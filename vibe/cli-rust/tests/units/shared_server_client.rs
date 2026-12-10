@@ -9,7 +9,7 @@ use serde_json::json;
 use vibe_rs::server::Launch;
 use vibe_rs::shared_server::gates::{shared_build, GateInputs};
 use vibe_rs::shared_server::hello::{parse_answer, SharedSession};
-use vibe_rs::shared_server::spawn::{self, RefusalLog};
+use vibe_rs::shared_server::spawn;
 use vibe_rs::shared_server::telemetry::count_working;
 use vibe_rs::shared_server::{
     connection_environment, refusal, ConnectReport, FallbackReason, Outcome,
@@ -35,7 +35,6 @@ fn gate(
         requested,
         stdin_tty: ttys,
         stdout_tty: ttys,
-        windows: false,
     })
 }
 
@@ -100,34 +99,92 @@ fn hello_answers_map_to_errors_and_reasons() {
 }
 
 #[test]
-fn refusal_reason_reads_this_servers_log_only() {
+fn refusal_reason_reads_the_spawned_pid_log_else_the_newest_since_the_start() {
     let home = tempfile::tempdir().unwrap();
     let logs = home.path().join("logs/app-server");
     std::fs::create_dir_all(&logs).unwrap();
     let build = "3.2.0+dev.ab/c";
     assert_eq!(spawn::safe_build(build), "3.2.0+dev.ab_c");
     assert_eq!(spawn::safe_build("1.0+é"), "1.0+_");
-    std::fs::write(logs.join("3.2.0+dev.ab_c-41.stderr.log"), "Error: stale\n").unwrap();
+    // An older server's log, still written to (a draining server appends to it).
+    let older = logs.join("3.2.0+dev.ab_c-41.stderr.log");
+    std::fs::write(&older, "Error: older\n").unwrap();
+    // A reused pid's log: the child appends to the older file of that pid.
+    let reused = logs.join("3.2.0+dev.ab_c-44.stderr.log");
+    std::fs::write(&reused, "Error: before\n").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let start = SystemTime::now();
+    std::thread::sleep(Duration::from_millis(50));
+    let mut appended = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&reused)
+        .unwrap();
+    std::io::Write::write_all(
+        &mut appended,
+        b"Error: Shared app server refused: elevated\n",
+    )
+    .unwrap();
+    drop(appended);
+    std::thread::sleep(Duration::from_millis(50));
     std::fs::write(
         logs.join("3.2.0+dev.ab_c-42.stderr.log"),
         "boot\nError: Run directory refused: /x has mode 755, not 700\n\n",
     )
     .unwrap();
-    assert_eq!(
-        spawn::refusal_reason(home.path(), build, RefusalLog::Pid(42)).as_deref(),
-        Some("Error: Run directory refused: /x has mode 755, not 700")
-    );
-    assert_eq!(
-        spawn::refusal_reason(home.path(), build, RefusalLog::Pid(43)),
-        None
-    );
+    let reason = Some("Error: Run directory refused: /x has mode 755, not 700");
     let later = SystemTime::now() + Duration::from_secs(60);
+
+    // The child is the server: its own log, created since the start.
     assert_eq!(
-        spawn::refusal_reason(home.path(), build, RefusalLog::Since(later)),
-        None
+        spawn::refusal_reason(home.path(), build, 42, start).as_deref(),
+        reason
     );
-    let earlier = SystemTime::now() - Duration::from_secs(60);
-    assert!(spawn::refusal_reason(home.path(), build, RefusalLog::Since(earlier)).is_some());
+    // A reused pid's log the child appended to since the start: the child's reason.
+    assert_eq!(
+        spawn::refusal_reason(home.path(), build, 44, start).as_deref(),
+        Some("Error: Shared app server refused: elevated")
+    );
+    // A log under the child's pid untouched since the start is stale: the newest instead.
+    assert_eq!(
+        spawn::refusal_reason(home.path(), build, 41, start).as_deref(),
+        reason
+    );
+    // A launcher's server logs under its own pid: the newest log created since the start.
+    assert_eq!(
+        spawn::refusal_reason(home.path(), build, 43, start).as_deref(),
+        reason
+    );
+    // Nothing created since the start: the generic reason.
+    assert_eq!(spawn::refusal_reason(home.path(), build, 43, later), None);
+}
+
+#[test]
+fn a_launchers_server_that_reused_a_pid_still_gives_its_reason() {
+    let home = tempfile::tempdir().unwrap();
+    let logs = home.path().join("logs/app-server");
+    std::fs::create_dir_all(&logs).unwrap();
+    // The server's pid was reused: its log is an older file it appends to.
+    let reused = logs.join("b-77.stderr.log");
+    std::fs::write(&reused, "Error: before\n").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let start = SystemTime::now();
+    std::thread::sleep(Duration::from_millis(50));
+    let mut appended = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&reused)
+        .unwrap();
+    std::io::Write::write_all(
+        &mut appended,
+        b"Error: Shared app server refused: elevated\n",
+    )
+    .unwrap();
+    drop(appended);
+
+    // The child is the launcher (pid 70): no log of its own, none created since the start.
+    assert_eq!(
+        spawn::refusal_reason(home.path(), "b", 70, start).as_deref(),
+        Some("Error: Shared app server refused: elevated")
+    );
 }
 
 #[test]
@@ -158,8 +215,6 @@ fn spawn_adds_the_shared_flags_to_the_launch() {
             "/r"
         ]
     );
-    assert!(!spawn::runs_through_uv(&launch));
-    assert!(spawn::runs_through_uv(&Launch::default()));
 }
 
 #[test]
@@ -199,7 +254,16 @@ fn hello_refusals_report_a_closed_set_of_reasons() {
     assert_eq!(code("not_vibe_cli"), "not_vibe_cli");
     assert_eq!(code("started_by_a_session"), "started_by_a_session");
     assert_eq!(code("build_mismatch"), "build_mismatch");
+    assert_eq!(code("overloaded"), "overloaded");
     assert_eq!(code("something /secret/path"), "not_allowed");
+}
+
+#[test]
+fn an_overloaded_server_says_so_rather_than_refusing_this_cli() {
+    assert_eq!(
+        FallbackReason::HelloRefused("overloaded".into()).line(),
+        "Using a private app server: the shared app server had too many CLIs to check at once."
+    );
 }
 
 #[test]

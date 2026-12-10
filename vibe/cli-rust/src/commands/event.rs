@@ -82,6 +82,8 @@ pub enum CommandEvent {
         previous_session_id: Option<String>,
         seed: Option<QueuedPrompt>,
     },
+    /// `session/history/clear` failed; the screen shows the conversation again.
+    ClearFailed(String),
     /// `session/compact` answered with the replacement state.
     Compacted {
         /// The session `session/compact` was sent to.

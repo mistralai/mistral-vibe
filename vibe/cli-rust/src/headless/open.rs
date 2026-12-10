@@ -62,6 +62,10 @@ pub fn open_failure(error: &RpcError) -> RunOutcome {
     if error.is_unauthorized() || error.is_config_error() {
         return RunOutcome::ConfigError;
     }
+    // `--session-id` naming a saved session; one open elsewhere may free up, so it stays exit 2.
+    if error.is_session_exists() {
+        return RunOutcome::UsageError;
+    }
     match error.code().as_str() {
         "invalid_params" | "not_found" => RunOutcome::UsageError,
         _ => RunOutcome::InfrastructureFailure,

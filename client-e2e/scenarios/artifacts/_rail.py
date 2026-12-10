@@ -8,7 +8,7 @@ CTRL_X = "\x18"
 ESCAPE = "\x1b[27u"
 OPEN_PRS = [CTRL_X, "p"]
 # The rail sits right above the input box and the bar; SGR rows are 1-indexed.
-RAIL_ROW = ROWS - 6
+RAIL_ROW = ROWS - 4
 FOOTER = "/test/workdir".ljust(COLUMNS - len("ctx        0/600k")) + "ctx        0/600k"
 # Back on the rail, navigation mode leads the cwd and the context gauge with their letters.
 NAV_FOOTER = (

@@ -14,13 +14,14 @@ from collections.abc import Collection
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Never, cast
+from typing import TYPE_CHECKING, Any, Literal, Never, cast
 
 from mistralai_vibe_local_harness.session_protocol import (
     IdleSessionStatus,
     PublicSession as HarnessPublicSession,
     RunningSessionStatus,
     SessionReadParams as HarnessSessionReadParams,
+    TokenUsage as HarnessTokenUsage,
 )
 from mistralai_vibe_local_harness.vibe import (
     HarnessSessionListItem,
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from vibe.app_server._runtime_host_port import ClosedContext
     from vibe.app_server._runtime_session_port import RuntimeSessionPort
     from vibe.app_server._session_api_commands import SessionApiCommands
+    from vibe.app_server._target_runtime_session import TargetRuntimeSession
     from vibe.app_server._target_session_store import TargetSessionStore
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedRuntimeDerivation,
@@ -72,6 +74,7 @@ class TargetRuntimeHost:
         # Each Session's folders and starter, read again only once its ``meta.json``
         # changed.
         self._recorded: dict[str, tuple[FileSignature, _Recorded]] = {}
+        self._pins: dict[Path, tuple[FileSignature, dict[SessionPin, str | None]]] = {}
         self._folders = _SessionFolders()
 
     @property
@@ -85,8 +88,17 @@ class TargetRuntimeHost:
         """A new Session, created in the runtime on its first command.
 
         Its Agent is built from Vibe's settings then; until then nothing is saved.
+        A configuration Core refuses is refused now, as a local Session's start
+        refuses it.
         """
-        return await self._loaded().open(generate_session_id(), request, create=True)
+        from vibe.app_server._runtime import check_core_config
+
+        await harness_call(
+            asyncio.to_thread(check_core_config, request.derivation),
+            model=request.derivation.runtime.config.active_model.alias,
+        )
+        session_id = request.session_id or generate_session_id()
+        return await self._loaded().open(session_id, request, create=True)
 
     async def reopen(self, session_id: str, request: OpenRequest) -> OpenedSession:
         """Reopen ``session_id`` with the Agent it was saved with.
@@ -148,24 +160,19 @@ class TargetRuntimeHost:
         *,
         resuming_owner: object = None,
         resuming_session_ids: Collection[str] | None = None,
-    ) -> Never:
-        target_unsupported("Reading a closed Session")
-
-    async def read_preview(
-        self,
-        params: HarnessSessionReadParams,
-        *,
-        resuming_owner: object = None,
-        resuming_session_ids: Collection[str] | None = None,
     ) -> HarnessSessionReadResult:
-        """Unlike ``read_closed``, reads it through a short-lived runtime manager.
+        """Read a closed Session through a short-lived runtime manager.
 
         The read loads nothing, so a Turn a stopped process left unfinished is
-        previewed as saved. It needs nothing of the folder's setup, so a broken
+        read as saved. It needs nothing of the folder's setup, so a broken
         config there does not fail it.
         """
         session_id = params.session_id
         cwd = await self.session_cwd(session_id)
+        if cwd is None:
+            journal = sessions_dir(self._storage_root) / session_id / TARGET_JOURNAL
+            if await asyncio.to_thread(journal.is_file):
+                cwd = await self._loaded().saved_workdir(session_id)
         if cwd is None:
             raise _not_found(session_id)
         snapshot = await self._loaded().read_preview(
@@ -183,12 +190,19 @@ class TargetRuntimeHost:
             sessions_dir(self._storage_root), session_id
         ).started_by
 
+    async def started_by_session_id(self, session_id: str) -> str | None:
+        return await asyncio.to_thread(self.started_by, session_id)
+
     async def delete(
         self, session_id: str, *, owner: object | None = None
     ) -> list[str]:
         deleted = await self._loaded().delete(session_id, owner=owner)
         for deleted_id in deleted:
             self._recorded.pop(deleted_id, None)
+            self._pins.pop(
+                sessions_dir(self._storage_root) / deleted_id / "target" / "pins.json",
+                None,
+            )
         return deleted
 
     async def session_cwd(self, session_id: str) -> str | None:
@@ -208,25 +222,43 @@ class TargetRuntimeHost:
         turns = {session.id: store.active_turn_id(session.id) for session in catalog}
 
         def listed() -> list[HarnessSessionListItem]:
-            return [
-                HarnessSessionListItem(
-                    session=HarnessPublicSession(
-                        id=session.id,
-                        root_session_id=session.root_session_id,
-                        title=session.title,
-                        preview=session.preview,
-                        status=IdleSessionStatus()
-                        if (turn := turns[session.id]) is None
-                        else RunningSessionStatus(active_turn_id=turn),
-                        created_at=session.created_at,
-                        updated_at=session.updated_at,
-                    ),
-                    cwd=(saved := self._saved_record(sessions, session.id)).cwd,
-                    origin_cwd=saved.origin,
-                    started_by_session_id=saved.started_by,
+            paths = {
+                sessions / session.id / "target" / "pins.json" for session in catalog
+            }
+            self._pins = {
+                path: value
+                for path, value in self._pins.copy().items()
+                if path in paths
+            }
+            items: list[HarnessSessionListItem] = []
+            for session in catalog:
+                saved = self._saved_record(sessions, session.id)
+                # Pins have their own signature cache: a model pick can change
+                # them without changing meta.json. Never load a Session here.
+                pins = read_target_pins(sessions / session.id, cache=self._pins)
+                items.append(
+                    HarnessSessionListItem(
+                        session=HarnessPublicSession(
+                            id=session.id,
+                            root_session_id=session.root_session_id,
+                            title=session.title,
+                            preview=session.preview,
+                            status=IdleSessionStatus()
+                            if (turn := turns[session.id]) is None
+                            else RunningSessionStatus(active_turn_id=turn),
+                            created_at=session.created_at,
+                            updated_at=session.updated_at,
+                            token_usage=saved.token_usage,
+                            context_usage=saved.context_usage,
+                        ),
+                        cwd=saved.cwd,
+                        origin_cwd=saved.origin,
+                        started_by_session_id=saved.started_by,
+                        active_model=pins[SessionPin.ACTIVE_MODEL] or saved.model_name,
+                        reasoning_effort=pins[SessionPin.REASONING_EFFORT] or None,
+                    )
                 )
-                for session in catalog
-            ]
+            return items
 
         return await asyncio.to_thread(listed)
 
@@ -273,6 +305,9 @@ class TargetRuntimeHost:
         commands = cast("SessionApiCommands", opened.commands)
         try:
             await commands.move_to(str(workdir), request.derivation.session_config)
+            await cast("TargetRuntimeSession", opened.session).follow_provider(
+                request.derivation.session_config
+            )
             read = await opened.session.read(
                 HarnessSessionReadParams(
                     session_id=session_id, history_limit=request.history_limit
@@ -317,8 +352,15 @@ class TargetRuntimeHost:
         return pins
 
     async def check_summarizable(
-        self, session_id: str, entry_id: str, *, scope: Any
+        self,
+        session_id: str,
+        entry_id: str,
+        *,
+        scope: Any,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> Any:
+        """The target stops no background process: running ones refuse it."""
+        del running_processes
         from vibe.app_server._target_summarize import check_summarizable
 
         async with self._loaded()._using_execution(session_id) as execution:
@@ -333,7 +375,10 @@ class TargetRuntimeHost:
         summary: str,
         message: str,
         expected_last_entry_id: str | None,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> None:
+        """The target stops no background process: running ones refuse it."""
+        del running_processes
         from vibe.app_server._target_summarize import summarize
 
         async with self._loaded()._using_execution(session_id) as execution:
@@ -348,6 +393,9 @@ class TargetRuntimeHost:
 
     def turn_limit(self, session_id: str) -> int | None:
         return None if self._store is None else self._store.turn_limit(session_id)
+
+    async def rewrite_session_plugins(self, session_id: str, requested: Any) -> Any:
+        return await self._loaded().rewrite_session_plugins(session_id, requested)
 
     async def close(self) -> None:
         if self._store is not None:
@@ -381,6 +429,9 @@ class _Recorded:
     moved local Session. ``None`` while it has not moved."""
     started_by: str | None = None
     """The Session whose attached start started this one."""
+    model_name: str | None = None
+    token_usage: HarnessTokenUsage | None = None
+    context_usage: HarnessTokenUsage | None = None
 
 
 def _read_record(folder: Path) -> _Recorded:
@@ -389,8 +440,26 @@ def _read_record(folder: Path) -> _Recorded:
         return _Recorded(None, None)
     cwd = metadata.environment.get("working_directory")
     origin = metadata.origin_directory
+    model_name = (metadata.config or {}).get("model_name")
+    usages: list[HarnessTokenUsage | None] = []
+    for saved in (metadata.token_usage, metadata.context_usage):
+        usages.append(
+            HarnessTokenUsage(
+                input_tokens=saved.input_tokens,
+                output_tokens=saved.output_tokens,
+                total_tokens=saved.total_tokens,
+                cached_input_tokens=saved.cached_input_tokens,
+            )
+            if saved is not None
+            else None
+        )
     return _Recorded(
-        cwd, origin if origin != cwd else None, metadata.started_by_session_id
+        cwd=cwd,
+        origin=origin if origin != cwd else None,
+        started_by=metadata.started_by_session_id,
+        model_name=model_name if isinstance(model_name, str) and model_name else None,
+        token_usage=usages[0],
+        context_usage=usages[1],
     )
 
 

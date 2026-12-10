@@ -23,7 +23,7 @@ timeline: Timeline = [
     turn_completed(),
     "draft text",
     _SHIFT_LEFT * 4,
-    "\x1b[<0;101;34M\x1b[<0;101;34m",  # click the rail's subagents item: the list takes focus on Main
+    "\x1b[<0;101;36M\x1b[<0;101;36m",  # click the rail's subagents item: the list takes focus on Main
     "\x1b",  # Esc: the list closes and focus returns to the input
     "X",
 ]

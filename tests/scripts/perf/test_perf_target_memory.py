@@ -411,10 +411,10 @@ async def test_the_fake_model_listens_where_the_generated_session_saved_its_prov
         '[[providers]]\nname = "perf-fake"\napi_base = "http://127.0.0.1:41873/v1"\n'
     )
     monkeypatch.setattr(shared_target_memory.store_gen, "MANIFEST", "manifest.json")
-    ports: list[int] = []
+    calls: list[tuple[int, object]] = []
 
-    async def serve(_host: str, port: int, *_: Any, **__: Any) -> Any:
-        ports.append(port)
+    async def serve(_host: str, port: int, *_: Any, **kwargs: Any) -> Any:
+        calls.append((port, kwargs.get("text_ack_for")))
         raise RuntimeError("stop here")
 
     monkeypatch.setattr(fake_model, "serve", serve)
@@ -428,7 +428,9 @@ async def test_the_fake_model_listens_where_the_generated_session_saved_its_prov
         )
 
     # A saved session keeps the port of the model it was generated against.
-    assert ports == [41873]
+    [(port, text_ack)] = calls
+    assert port == 41873
+    assert text_ack is None
 
 
 def test_a_peak_that_did_not_reset_fails_the_run_instead_of_hiding_a_later_phase() -> (

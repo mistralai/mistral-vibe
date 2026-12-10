@@ -6,6 +6,7 @@ use vibe_rs::update_notifier::cache::{
 use vibe_rs::update_notifier::gateway::{
     Update, UpdateGateway, UpdateGatewayCause, UpdateGatewayError, UpdateSource,
 };
+use vibe_rs::update_notifier::progress::{UpdateProgress, UpdateStep};
 use vibe_rs::update_notifier::update::{
     any_command_upgraded, command_source, entry_source_trusted, get_update_if_available,
     mark_update_as_dismissed, not_updated_reason, pending_update_from_cache, performed_upgrade,
@@ -14,6 +15,10 @@ use vibe_rs::update_notifier::update::{
 };
 
 const NOW: i64 = 1_000_000;
+
+fn progress() -> tokio::sync::watch::Sender<UpdateProgress> {
+    tokio::sync::watch::channel(UpdateProgress::default()).0
+}
 
 struct TempHome(std::path::PathBuf);
 
@@ -556,6 +561,7 @@ async fn update_commands_run_with_plain_colors() {
         "echo \"$NO_COLOR:${FORCE_COLOR-unset}:${CLICOLOR_FORCE-unset}:$UV_NO_PROGRESS\""
             .to_owned(),
         terminate,
+        progress(),
     )
     .await;
     assert!(outcome.succeeded);
@@ -571,10 +577,30 @@ async fn a_progress_frame_does_not_hide_the_upgrade_line() {
         "printf 'Downloading mistral-vibe (34.6MiB)\\rUpdated mistral-vibe v3.0.4 -> v3.0.5\\n' >&2"
             .to_owned(),
         terminate,
+        progress(),
     )
     .await;
     assert_eq!(outcome.output, "Updated mistral-vibe v3.0.4 -> v3.0.5");
     assert!(performed_upgrade(&outcome));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn update_command_lines_advance_the_progress_as_they_arrive() {
+    // uv writes its steps to stderr, brew to stdout, `\r`-redrawn and colored; both pipes feed one progress.
+    let (sender, progress) = tokio::sync::watch::channel(UpdateProgress::default());
+    spawn_update_command(
+        "printf 'Downloading pydantic-core (1.9MiB)\\r' >&2; printf '\\033[34m==>\\033[0m Pouring mistral-vibe.tar.gz\\n'"
+            .to_owned(),
+        tokio::sync::watch::channel(false).1,
+        sender,
+    )
+    .await;
+    let progress = progress.borrow();
+    assert_eq!(progress.step, UpdateStep::Install);
+    assert!(progress
+        .log
+        .contains(&"Downloading pydantic-core (1.9MiB)".to_owned()));
 }
 
 #[cfg(unix)]
@@ -584,7 +610,11 @@ async fn a_terminated_update_command_stops_within_the_grace_window() {
     // asked to stop gently first, so a well-behaved command exits well before
     // the hard kill's 2s grace would end.
     let (terminate_update, terminate) = tokio::sync::watch::channel(false);
-    let running = tokio::spawn(spawn_update_command("sleep 30".to_owned(), terminate));
+    let running = tokio::spawn(spawn_update_command(
+        "sleep 30".to_owned(),
+        terminate,
+        progress(),
+    ));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     terminate_update.send(true).expect("receiver alive");
     let settled = tokio::time::timeout(std::time::Duration::from_secs(5), running).await;
@@ -605,6 +635,7 @@ async fn a_terminated_update_command_does_not_wait_on_a_grandchild_pipe() {
     let running = tokio::spawn(spawn_update_command(
         "sleep 15 & wait".to_owned(),
         terminate,
+        progress(),
     ));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     terminate_update.send(true).expect("receiver alive");

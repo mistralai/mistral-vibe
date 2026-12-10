@@ -22,22 +22,13 @@ API, the default), `local-direct` (`experimental_local_runtime_session_api = fal
 `target` (`experimental_target_runtime = true`).
 
 In CI (Buildkite `dashboard-prs`, `tools/buildkite-pipeline/steps/units/vibe_ci.py`), these
-steps run in parallel on every PR that touches `vibe/**` or `agents/harness/harness/**`:
+steps run in parallel on the PRs that touch what each one measures:
 
 | step | runs | on failure |
 |---|---|---|
-| `vibe-app-server-budgets` | `run --runtime local --out perf-budget/local.json --summary perf-budget/local.md` (workload ~30 s, lane ~1.5 min on 2 CPU / 8 GB) | retried once on exit 1 (a budget violation or a run that stopped early; a malformed `budgets.toml` or report, exit 2, is not retried), then blocks the PR; the summary becomes an error annotation, which a passing retry removes |
+| `vibe-app-server-budgets` (`vibe/**`, `agents/harness/harness/**`) | `run --runtime local --out perf-budget/local.json --summary perf-budget/local.md` (workload ~30 s, lane ~1.5 min on 2 CPU / 8 GB) | retried once on exit 1 (a budget violation or a run that stopped early; a malformed `budgets.toml` or report, exit 2, is not retried), then blocks the PR; the summary becomes an error annotation, which a passing retry removes |
+| `vibe-app-server-budgets-target` | the same with `--runtime target` (`perf-budget/target.json`, `target.md`), on this tree's target runtime: the Unified Harness wheel replaces Vibe's locked `mistralai-vibe-harness`, so a change to that runtime's Python or Core is measured too, and a bump of the pin does not move the limits. It runs on PRs that touch `vibe/**`, Core, the target runtime (`agents/harness/runtimes/python/**`) or the local runtime's Python, not their tests (workload ~45 s, lane ~1 min on 2 CPU / 8 GB, as the local lane) | as `vibe-app-server-budgets` |
 | `vibe-perf-bench-smoke` | `VIBE_PERF_SMOKE=1 uv run pytest tests/scripts/perf/test_perf_smoke.py tests/scripts/perf/test_multiplicity_guard.py -n 0 --timeout 900` (the bench's end-to-end check, then the [shared-resources guard](../README.md#multiplicity-guard-and-shared-budgets); uploads `perf-budget/shared-*.json`) | blocks the PR |
-
-CI does not run the target runtime's budgets: no session uses it yet, and its counts move whenever
-it gains I/O (the [shared-resources guard](../README.md#multiplicity-guard-and-shared-budgets) does
-run it). Its limits stay in `budgets.toml` as last calibrated, and `run --runtime
-target` still measures it by hand, but nothing exercises that path any more, so expect to
-fix the workload or its `[runtimes.target]` entries before trusting it again. To gate it,
-add its lane back to `vibe_ci.py` and recalibrate its limits from that lane's CI runs (see
-[Budgets](#budgets)); keep it soft-fail while `session/resume` after a restart fails there
-(`invalid_params` on `notice.detail`,
-[HAR-1586](https://linear.app/mistral-ai/issue/HAR-1586)).
 
 The report is a build artifact, and the lane's log says how long the workload took.
 
@@ -132,8 +123,7 @@ run-level is a hand-written list of globs; everything else is per phase.
   unnoticed. Only `outside:bytes_written`, the whole process's writes, gets at least
   + 64 KiB (a few timer batches' writes); on one file's few KB that much would let each
   rewrite grow several times over. Limits with
-  fewer comparable runs stay as they are, and `--update` says so (the target runtime's
-  run limits, while its `relaunch` and `resume` fail). A counter with no limit and no
+  fewer comparable runs stay as they are, and `--update` says so. A counter with no limit and no
   rule at its level fails as *unbudgeted*, so new work always shows up as a diff of this
   file.
 - `[runtimes.<runtime>.gaps]`: requests a runtime is known to refuse, with why. Any
@@ -173,7 +163,7 @@ the PR head's CI reports, below) so reviewers see the cost. When a PR removes wo
 The limits are calibrated on the Linux CI image, which gates. macOS counts differ in a
 few places (for example how often a chunk file is rewritten after a restart, and no
 `outside:` counts at all), so a local macOS run can report a counter over its Linux
-limit. To recalibrate, download `perf-budget/local.json` from at least 3 CI runs of the
+limit. To recalibrate, download `perf-budget/local.json` (or `target.json`) from at least 3 CI runs of the
 budget lane, across at least 2 builds (retry the failed jobs; a passed job can only be
 rerun with the whole build), then run
 `check <reports> --update` from `vibe/`. Some counts (notifications after a restart, the

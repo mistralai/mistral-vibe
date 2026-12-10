@@ -156,6 +156,18 @@ def test_ordinary_and_worktree_paths_are_not_protected_and_match_the_runtime(
         "curl --output=.git/hooks/pre-commit https://x",
         "echo x >> ~/.vibe/config.toml/",
         "echo x > ~/.vibe/.env/.",
+        "cd ~/.vibe/scratch/s && python a.py",
+        "cd ~/.vibe/scratch/s && echo x > ../../config.toml",
+        "cd ~/.vibe/scratch/s && cd .\\./.\\. && echo x > hooks.toml",
+        "cd ~/.vibe/scratch/s && HOME=.; HOME+=.; echo x > $HOME/$HOME/config.toml",
+        "cd C:\\Users\\me\\.vibe\\scratch\\s && cp x plugins\\p",
+        "cd ~/.vibe/scratch && cp -t.. evil.toml",
+        'cd "/home/john doe/.vibe/scratch/s" && python a.py',
+        "cd ~/.vibe/scratch/s && cd - && echo x > config.toml",
+        "cd ~/.vibe/scratch/s && cd -&& echo x > config.toml",
+        'cd ~/.vibe/scratch/s && cd && echo x > ".v"ibe/config.toml',
+        'echo x>~/.vibe/scratch/s/a>~/".bash"rc',
+        "cd ~/.vibe/scratch/s && git log main..HEAD > log.txt",
     ],
 )
 def test_a_shell_line_is_judged_as_the_runtime_judges_it(command: str) -> None:

@@ -10,7 +10,7 @@ use tokio::time::{timeout_at, Instant};
 
 use super::browser_sign_in::SignInHandle;
 pub use super::oidc_sink::OidcCancel;
-use super::oidc_sink::{Attempt, EventSink};
+use super::oidc_sink::{Attempt, EventSink, PollCompletion};
 use super::rpc::{call, SetupError};
 use super::sign_in_flow::{SignInEvent, SignInStatus, StoredApiKeyRemoval};
 use crate::server::{CliAuthMechanism, Client};
@@ -59,11 +59,8 @@ pub struct OidcPoll {
     pub cli_auth_mechanism: Option<String>,
     #[serde(default)]
     pub stored_api_key_removal: Option<String>,
-}
-
-struct PollCompletion {
-    cli_auth_mechanism: Option<CliAuthMechanism>,
-    stored_api_key_removal: Option<StoredApiKeyRemoval>,
+    #[serde(default)]
+    pub shell_api_key_preserved: bool,
 }
 
 pub async fn start(client: &Client) -> Result<OidcStart, SetupError> {
@@ -164,11 +161,11 @@ async fn run(
             // Prefer an already-resolved completion over a same-tick cancel.
             result = authenticate(&mut attempt, tx, busy, deadline, is_device_flow) => {
                 match result {
-                    Ok(done) => return send_completed(tx, done).await,
+                    Ok(done) => return tx.send_completed(done).await,
                     Err(err) => {
                         if let Some(done) = attempt.cancel_and_check_bounded(busy, tx.clone()).await
                         {
-                            return send_completed(tx, done.into()).await;
+                            return tx.send_completed(done.into()).await;
                         }
                         return Err(err);
                     }
@@ -179,26 +176,9 @@ async fn run(
     };
     *busy = stopping;
     if let Some(done) = attempt.cancel_and_check(busy).await {
-        let _ = send_completed(tx, done.into()).await;
+        let _ = tx.send_completed(done.into()).await;
     }
     Ok(())
-}
-
-impl From<super::oidc_sink::CancelCompletion> for PollCompletion {
-    fn from(value: super::oidc_sink::CancelCompletion) -> Self {
-        Self {
-            cli_auth_mechanism: Some(value.cli_auth_mechanism),
-            stored_api_key_removal: value.stored_api_key_removal,
-        }
-    }
-}
-
-async fn send_completed(tx: &EventSink, done: PollCompletion) -> Result<(), String> {
-    tx.send(SignInEvent::OidcCompleted {
-        cli_auth_mechanism: done.cli_auth_mechanism,
-        stored_api_key_removal: done.stored_api_key_removal,
-    })
-    .await
 }
 
 async fn authenticate(
@@ -272,6 +252,7 @@ async fn authenticate(
                 return Ok(PollCompletion {
                     cli_auth_mechanism,
                     stored_api_key_removal,
+                    shell_api_key_preserved: result.shell_api_key_preserved,
                 });
             }
         }

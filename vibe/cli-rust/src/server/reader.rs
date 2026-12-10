@@ -14,7 +14,7 @@ use super::{notification, Incoming, Notification};
 
 /// Parked-notification byte cap: past it the event loop is wedged, and the
 /// transport fails decisively instead of growing without bound.
-const BACKLOG_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const BACKLOG_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Notification sink for the reader: a full channel parks frames in a
 /// bounded backlog instead of blocking, so responses keep routing.

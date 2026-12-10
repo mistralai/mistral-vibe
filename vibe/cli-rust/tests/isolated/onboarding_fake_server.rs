@@ -272,10 +272,10 @@ async fn a_clean_completion_prints_setup_complete() {
     });
     assert!(oidc_override_msg.contains("Mistral sign-in saved."));
     assert!(oidc_override_msg.contains(
-        "MISTRAL_API_KEY is set in your shell environment and overrides your saved sign-in."
+        "Interactive Vibe will use your Mistral sign-in and leave MISTRAL_API_KEY in your shell untouched for other tools (`vibe -p` and CI keep using MISTRAL_API_KEY)."
     ));
-    assert!(oidc_override_msg.contains("Unset MISTRAL_API_KEY ("));
-    assert!(!oidc_override_msg.contains("Unset or update"));
+    assert!(!oidc_override_msg.contains("overrides your saved sign-in"));
+    assert!(!oidc_override_msg.contains("Unset MISTRAL_API_KEY"));
 
     let api_key_override_msg = setup_exit_message(&SetupCompletion {
         warnings: vec![],

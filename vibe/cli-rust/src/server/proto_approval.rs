@@ -23,6 +23,8 @@ pub struct ApprovalDetail {
     pub required_permissions: Vec<RequiredPermission>,
     #[serde(default)]
     pub choices: Vec<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
     /// Keyed by the remembering answer's wire name.
     #[serde(default)]
     pub grant_scopes: HashMap<String, Vec<GrantScope>>,

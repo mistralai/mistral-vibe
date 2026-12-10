@@ -81,7 +81,7 @@ def shell_profile(
     if profile == "git_bash" and get_windows_bash_path() is None:
         pytest.skip("Git Bash is not installed")
     monkeypatch.setattr(
-        "vibe.app_server._runtime._command_environment_mode", lambda: profile
+        "vibe.app_server._runtime.host_command_environment_mode", lambda: profile
     )
     return profile
 
@@ -177,7 +177,7 @@ async def test_vibe_enables_background_processes_for_every_host_shell_profile(
     # Prepare
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
     monkeypatch.setattr(
-        "vibe.app_server._runtime._command_environment_mode", lambda: profile
+        "vibe.app_server._runtime.host_command_environment_mode", lambda: profile
     )
     process = HarnessProcess(HarnessFilesManager(sources=()), services=process_services)
 

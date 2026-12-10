@@ -1,11 +1,14 @@
 //! `vibe stop --force` on a server that does not answer: signal only the pid of a registration
-//! whose lock is known to be held, never a process name.
+//! whose lock is known to be held, never a process name. On Windows it ends no process yet: it
+//! names the pid to end.
 
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use super::registry::{lock_state, open_lock, probe, LockState, SharedServerEntry};
+use super::registry::{lock_state, LockState, SharedServerEntry};
+#[cfg(unix)]
+use super::registry::{open_lock, probe};
 use super::stop::StopTimings;
 use crate::clock;
 
@@ -25,6 +28,7 @@ pub async fn wait_until_free(lock: &Path, wait: Duration) -> bool {
     }
 }
 
+#[cfg(unix)]
 /// The lock's state for a signal, or why it cannot vouch for its pid. The hello checks the
 /// server's uid only once connected; a server whose socket is gone or closed is vouched for by
 /// its registration lock alone, so that lock must be this user's own: in a registry directory
@@ -77,6 +81,7 @@ pub fn signal_lock_state(lock: &Path) -> Result<LockState, String> {
     Ok(probe(&file))
 }
 
+#[cfg(unix)]
 /// SIGTERM, then SIGKILL once `timings.term` passed; true once the server's lock is free.
 pub async fn terminate(
     entry: &SharedServerEntry,
@@ -140,7 +145,23 @@ pub async fn terminate(
     Ok(false)
 }
 
+#[cfg(unix)]
 fn signalable(pid: u32) -> Option<libc::pid_t> {
     let pid = libc::pid_t::try_from(pid).ok()?;
     (pid > 1 && pid as u32 != std::process::id()).then_some(pid)
+}
+
+/// Windows: no signal ends a server yet; say which process to end, and that it was not stopped.
+#[cfg(windows)]
+pub async fn terminate(
+    entry: &SharedServerEntry,
+    _timings: StopTimings,
+    out: &mut dyn Write,
+) -> io::Result<bool> {
+    writeln!(
+        out,
+        "`vibe stop --force` cannot end a server on Windows yet: end pid {} (`Stop-Process -Id {}`), then run `vibe status`.",
+        entry.pid, entry.pid
+    )?;
+    Ok(false)
 }

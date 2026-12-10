@@ -218,6 +218,16 @@ impl PendingExternalCall {
         post_tool_call_warning(turn_id, &self.call, hook_binding_ids, result, hooked)
     }
 
+    /// The run time the Runtime reported, or else the time from sending the
+    /// call to `now_unix_ms`.
+    pub(crate) fn result_duration_ms(
+        &self,
+        reported_ms: Option<u64>,
+        now_unix_ms: u64,
+    ) -> Option<u64> {
+        reported_ms.or_else(|| self.run_duration_ms(now_unix_ms))
+    }
+
     /// How long the tool ran once its result arrives at `now_unix_ms`. None
     /// when the tool has not run, or when its pending call has no dispatch time.
     pub(crate) fn run_duration_ms(&self, now_unix_ms: u64) -> Option<u64> {
@@ -274,10 +284,9 @@ impl PendingExternalCall {
         &mut self,
         hook_binding_ids: Vec<String>,
         result: ToolResult,
-        now_unix_ms: u64,
+        duration_ms: Option<u64>,
         turn_id: &str,
     ) -> Action {
-        let duration_ms = self.run_duration_ms(now_unix_ms);
         self.stage = ExternalCallStage::AwaitingPostHook {
             hook_action_id: hook_action_id(&self.call.action_id, HookPoint::PostToolCall),
             hook_binding_ids,

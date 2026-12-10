@@ -55,6 +55,55 @@ async def test_reads_toml_file(tmp_working_directory: Path) -> None:
     assert fingerprint
 
 
+# PowerShell 5.1 saves UTF-8 with a BOM (`Set-Content -Encoding UTF8`) and
+# UTF-16 (`Out-File`, `>`); tomllib alone fails at line 1, column 1.
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+@pytest.mark.asyncio
+async def test_reads_a_file_saved_with_a_byte_order_mark(
+    tmp_working_directory: Path, encoding: str
+) -> None:
+    path = tmp_working_directory / random_config_file_name()
+    path.write_bytes('active_model = "mistral-large"\r\n'.encode(encoding))
+
+    data = await UserConfigLayer(path=path).load()
+
+    assert data.model_extra == {"active_model": "mistral-large"}
+
+
+@pytest.mark.asyncio
+async def test_saving_a_file_read_from_utf_16_writes_it_as_utf_8(
+    tmp_working_directory: Path,
+) -> None:
+    path = tmp_working_directory / random_config_file_name()
+    path.write_bytes('active_model = "old"\r\n'.encode("utf-16"))
+    layer = UserConfigLayer(path=path)
+    await layer.load()
+    fingerprint = layer.fingerprint
+    assert isinstance(fingerprint, str)
+
+    await layer.apply(
+        ConfigPatch(
+            ReplaceOperationPatch(path="/active_model", value="new"),
+            fingerprint=fingerprint,
+        )
+    )
+
+    assert tomllib.loads(path.read_bytes().decode("utf-8")) == {"active_model": "new"}
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_is_not_utf_8_still_fails_to_load(
+    tmp_working_directory: Path,
+) -> None:
+    path = tmp_working_directory / random_config_file_name()
+    path.write_bytes('active_model = "\u00e9t\u00e9"\n'.encode("cp1252"))
+
+    with pytest.raises(LayerImplementationError) as excinfo:
+        await UserConfigLayer(path=path).load()
+
+    assert isinstance(excinfo.value.__cause__, UnicodeDecodeError)
+
+
 @pytest.mark.asyncio
 async def test_always_trusted(tmp_working_directory: Path) -> None:
     path = tmp_working_directory / random_config_file_name()

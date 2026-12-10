@@ -65,9 +65,9 @@ class AgentResultInput(AgentInputIdentity):
 class AgentSessionEndedInput(AgentInputIdentity):
     """The source child Session ended, sent by the host in the child's place.
 
-    It names no Turn. The recipient fails whatever it records as running for that child,
-    and stops sending it work. Public history shows the failed Turn as an ordinary result,
-    so this input never enters it.
+    It names no Turn. The recipient fails whatever it records as running for that child, or
+    the first Turn of a spawn that failed because of that child, and stops sending it work.
+    Public history shows the failed Turn as an ordinary result, so this input never enters it.
     """
 
     kind: Literal["session_ended"] = "session_ended"

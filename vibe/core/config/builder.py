@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import dataclass
 from typing import Any, cast
@@ -18,6 +18,11 @@ from vibe.core.config.layer import (
     UntrustedLayerError,
 )
 from vibe.core.config.schema import ConfigFragment, ConfigSchema, MergeFieldMetadata
+from vibe.core.tools.builtins.web_fetch import (
+    merge_web_fetch_admin_over_user,
+    merge_web_fetch_project_over_user,
+    merge_web_fetch_same_trust,
+)
 from vibe.core.utils.merge import MergeKeyError, MergeStrategy
 
 
@@ -118,19 +123,35 @@ class ConfigBuilder[S: ConfigSchema]:
             overrides = layer_overrides or {}
 
             layer_dicts: list[_LayerData] = []
+            key_check_documents: list[tuple[str, dict[str, Any]]] = []
             load_warnings: list[str] = []
             for layer in internal_layers:
                 try:
                     data = overrides.get(layer.name)
+                    loaded = data is None
                     if data is None:
                         data = await layer.load(force=force_load)
                         load_warnings.extend(layer.load_warnings)
                     raw = data.model_dump()
+                    # Even when ``raw`` is empty: a layer merged from several
+                    # files may have dropped every key one of them holds. An
+                    # override is not what the layer holds: it is its own and
+                    # only document.
+                    key_check_documents.extend(
+                        layer.key_check_documents(raw)
+                        if loaded
+                        else ((layer.name, raw),)
+                    )
                     if raw:
                         layer.check_lower_layers([
                             (below.name, below.data) for below in layer_dicts
                         ])
-                        layer_dicts.append(_LayerData(name=layer.name, data=raw))
+                        documents = layer.merge_documents(raw) if loaded else (raw,)
+                        layer_dicts.extend(
+                            _LayerData(name=layer.name, data=document)
+                            for document in documents
+                            if document
+                        )
                 except (UntrustedLayerError, EmptyLayerError):
                     continue
 
@@ -146,9 +167,18 @@ class ConfigBuilder[S: ConfigSchema]:
             # The whole stack, not only the layers that loaded: an empty user
             # file still sits between the layers below it and those above.
             config._layer_order = tuple(layer.name for layer in internal_layers)
-            config.check_layer_keys([(ld.name, ld.data) for ld in layer_dicts])
+            config.check_layer_keys(key_check_documents)
             config.report_load_warnings(load_warnings)
             return config
+
+    def merge(self, sources: Sequence[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+        """Merge named sparse sources, lowest priority first, without validating.
+
+        The result stays sparse, so it can feed another merge as one layer.
+        """
+        layer_dicts = [_LayerData(name=name, data=data) for name, data in sources]
+        merged, _, _ = self._merge_fields(self._schema, layer_dicts)
+        return dict(merged)
 
     def _merge_fields(
         self, schema: type[S], layer_dicts: list[_LayerData]
@@ -156,6 +186,7 @@ class ConfigBuilder[S: ConfigSchema]:
         accumulated: dict[str, Any] = defaultdict(dict)
         origins: dict[str, str] = {}
         defined_entries: dict[str, dict[str, tuple[str, ...]]] = defaultdict(dict)
+        non_default_web_fetch: dict[str, Any] = {}
 
         for ld in layer_dicts:
             for key, value in ld.data.items():
@@ -214,8 +245,12 @@ class ConfigBuilder[S: ConfigSchema]:
                     key, meta, accumulated, value, layer_name=ld.name
                 )
                 if key == "tools" and isinstance(value, dict):
-                    accumulated[key] = _merge_allowlist_additions(
-                        below, accumulated[key], value
+                    accumulated[key], non_default_web_fetch = _merge_tools_layer(
+                        below,
+                        accumulated[key],
+                        value,
+                        layer_name=ld.name,
+                        non_default_web_fetch=non_default_web_fetch,
                     )
                 origins[key] = ld.name
                 if meta.merge_strategy is MergeStrategy.DEEP_MERGE and isinstance(
@@ -227,7 +262,13 @@ class ConfigBuilder[S: ConfigSchema]:
                         if schema.defines_entry(key, payload)
                     )
                     if defined:
-                        defined_entries[key][ld.name] = defined
+                        # A layer may come as several documents, one per file.
+                        defined_entries[key][ld.name] = tuple(
+                            dict.fromkeys([
+                                *defined_entries[key].get(ld.name, ()),
+                                *defined,
+                            ])
+                        )
 
         return accumulated, origins, dict(defined_entries)
 
@@ -359,3 +400,41 @@ def _merge_allowlist_additions(
             continue
         merged = {**merged, tool: {**merged[tool], "allowlist_extra": extra}}
     return merged
+
+
+_ADMIN_LAYER_NAME = "admin"
+_DEFAULT_LAYER_NAME = "default"
+_PROJECT_LAYER_NAME = "project-toml"
+
+
+def _merge_tools_layer(
+    below: Any,
+    merged: dict[str, Any],
+    layer: dict[str, Any],
+    *,
+    layer_name: str,
+    non_default_web_fetch: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    merged = _merge_allowlist_additions(below, merged, layer)
+    wf = layer.get("web_fetch")
+    base_wf = (
+        merged.get("web_fetch") if isinstance(merged.get("web_fetch"), dict) else None
+    )
+    if layer_name == _ADMIN_LAYER_NAME:
+        if not isinstance(wf, dict):
+            return merged, non_default_web_fetch
+        combined = merge_web_fetch_admin_over_user(
+            wf, non_default_web_fetch, base_merged=base_wf
+        )
+        return {**merged, "web_fetch": combined}, non_default_web_fetch
+    if layer_name == _DEFAULT_LAYER_NAME or not isinstance(wf, dict):
+        return merged, non_default_web_fetch
+    if layer_name == _PROJECT_LAYER_NAME:
+        combined, updated_explicit = merge_web_fetch_project_over_user(
+            non_default_web_fetch, wf, base_merged=base_wf
+        )
+        return {**merged, "web_fetch": combined}, updated_explicit
+    combined, updated_explicit = merge_web_fetch_same_trust(
+        non_default_web_fetch, wf, base_merged=base_wf
+    )
+    return {**merged, "web_fetch": combined}, updated_explicit

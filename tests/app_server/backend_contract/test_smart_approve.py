@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 import tomllib
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -237,6 +238,81 @@ async def test_parallel_tool_calls_are_classified_in_parallel(
         assert all(isinstance(effect.state, CompletedEffectState) for effect in effects)
     finally:
         await connection.host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.one_path
+@pytest.mark.usefixtures("smart_approve_in_app_server")
+@pytest.mark.parametrize("runtime", ["local", "target"])
+@pytest.mark.parametrize(
+    ("folder", "held"),
+    [
+        pytest.param("/tmp", False, id="tmp"),
+        pytest.param("{workspace}", False, id="workspace"),
+        pytest.param("/opt/vibe-outside", True, id="outside"),
+    ],
+)
+async def test_only_a_redirect_outside_the_roots_asks_on_both_runtimes(
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    runtime: str,
+    folder: str,
+    held: bool,
+) -> None:
+    """*Prepare*: A Session in Smart Approve mode on each runtime; the
+        classifier judges the call safe.
+    *Do*: Run a Turn whose model redirects ``echo`` to ``/tmp``, to the
+        workspace, or to a folder outside both; refuse when asked.
+    *Assert*: Only the write outside the writable roots and the temporary
+        directories asks the user, the same on both runtimes.
+    """
+    # Prepare
+    if runtime == "target":
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true")
+    else:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+    target = f"{folder.format(workspace=tmp_path)}/vibe-{uuid4().hex}.txt"
+    target_model.mock(
+        side_effect=[
+            _bash_call(backend_contract_mistral_response, f"echo hi > {target}"),
+            backend_contract_mistral_response(_SAFE),
+            backend_contract_mistral_response("done"),
+        ]
+    )
+    connection = await _connect(tmp_path, process_services)
+    try:
+        session = await connection.host.open_session()
+
+        # Do
+        reasons: list[str | None] = []
+        async for event in session.act("write hi"):
+            if not isinstance(event, CallbackRequested):
+                continue
+            detail = event.callback.detail
+            assert isinstance(detail, ApprovalCallbackDetail)
+            reasons.append(detail.reason)
+            await session.respond_to_callback(
+                event.callback.callback_id,
+                ApprovalCallbackOutput(
+                    decision=ApprovalDecision(type=ApprovalDecisionType.DENY)
+                ),
+            )
+
+        # Assert
+        effect = _effect(session.history)
+        if held:
+            assert len(reasons) == 1
+            assert "outside the session's writable roots" in (reasons[0] or "")
+            assert isinstance(effect.state, FailedEffectState)
+        else:
+            assert reasons == []
+            assert isinstance(effect.state, CompletedEffectState)
+    finally:
+        await connection.host.close()
+        Path(target).unlink(missing_ok=True)
 
 
 async def _connect(tmp_path: Path, process_services: ProcessServices):

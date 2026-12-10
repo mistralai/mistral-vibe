@@ -9,8 +9,8 @@ __all__ = ["handshake"]
 
 env = {"SSH_TTY": "/dev/pts/0"}
 
-# The objective is row 36, inside the window's left border (1-based SGR coordinates).
-_DRAG = "\x1b[<0;3;36M\x1b[<32;22;36M\x1b[<0;22;36m"
+# The objective is row 37, inside the window's left border (1-based SGR coordinates).
+_DRAG = "\x1b[<0;3;37M\x1b[<32;22;37M\x1b[<0;22;37m"
 
 timeline: Timeline = [*SETUP, CTRL_X, "g", _DRAG, take_snapshot()]
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 import contextlib
+import functools
 import os
 from pathlib import Path
 import signal
@@ -320,23 +321,42 @@ async def test_a_peer_that_exits_while_checked_is_refused(
         assert await checks.for_intent(peer, "connect") == "not_vibe_cli"
 
 
-async def _free_slot(threads: CheckThreads) -> int:
-    """A check run as soon as a thread is free."""
-    deadline = time.monotonic() + 5
-    while True:
-        try:
-            return await threads.run(lambda: 7)
-        except CheckThreadsBusy:
-            assert time.monotonic() < deadline, "no check thread was freed"
-            await asyncio.sleep(0.01)
+@pytest.mark.asyncio
+async def test_a_burst_of_checks_waits_for_threads_in_turn() -> None:
+    """More checks at once than threads, as when several CLIs start together:
+    each waits for a thread rather than being refused, and no more than the
+    limit read at once.
+    """
+    threads = CheckThreads(limit=2)
+    lock = threading.Lock()
+    reading = 0
+    most = 0
+
+    def read(n: int) -> int:
+        nonlocal reading, most
+        with lock:
+            reading += 1
+            most = max(most, reading)
+        time.sleep(0.05)
+        with lock:
+            reading -= 1
+        return n
+
+    answers = await asyncio.wait_for(
+        asyncio.gather(*(threads.run(functools.partial(read, n)) for n in range(8))), 10
+    )
+
+    assert answers == list(range(8))
+    assert most == 2
 
 
 @pytest.mark.asyncio
 async def test_hung_checks_hold_their_own_threads_only() -> None:
-    """Beyond the limit, a peer is refused at once rather than queued, and
-    the default executor, which the server's other work uses, stays free.
+    """Beyond the limit, a check waits for a thread for a bounded time, then
+    is refused as busy; the default executor, which the server's other work
+    uses, stays free.
     """
-    threads = CheckThreads(limit=2)
+    threads = CheckThreads(limit=2, wait_s=0.1)
     release = threading.Event()
     held: list[threading.Thread] = []
 
@@ -347,8 +367,8 @@ async def test_hung_checks_hold_their_own_threads_only() -> None:
     hung = [asyncio.create_task(threads.run(hang)) for _ in range(2)]
     await asyncio.sleep(0.05)
     try:
-        with pytest.raises(CheckThreadsBusy):
-            await threads.run(lambda: None)
+        with pytest.raises(CheckThreadsBusy, match="no check thread came free"):
+            await asyncio.wait_for(threads.run(lambda: None), 5)
         other = await asyncio.wait_for(asyncio.to_thread(lambda: "other"), 5)
         assert other == "other"
         # Two threads of this instance, neither of the default executor.
@@ -358,12 +378,93 @@ async def test_hung_checks_hold_their_own_threads_only() -> None:
         release.set()
 
     assert await asyncio.wait_for(asyncio.gather(*hung), 5) == [True, True]
-    assert await _free_slot(threads) == 7
+    assert await asyncio.wait_for(threads.run(lambda: 7), 5) == 7
+
+
+@pytest.mark.asyncio
+async def test_a_check_behind_too_many_waiters_is_refused_at_once() -> None:
+    threads = CheckThreads(limit=1, waiters=1)
+    release = threading.Event()
+    hung = asyncio.create_task(threads.run(release.wait))
+    await asyncio.sleep(0.05)
+    waiting = asyncio.create_task(threads.run(lambda: "waited"))
+    await asyncio.sleep(0.05)
+    try:
+        started = time.monotonic()
+        with pytest.raises(CheckThreadsBusy, match="1 checks already wait"):
+            await threads.run(lambda: None)
+        assert time.monotonic() - started < 1
+        assert not waiting.done()
+    finally:
+        release.set()
+
+    assert await asyncio.wait_for(hung, 5) is True
+    assert await asyncio.wait_for(waiting, 5) == "waited"
+
+
+@pytest.mark.asyncio
+async def test_a_waiter_cancelled_while_waiting_frees_its_place() -> None:
+    """A peer whose hello timeout ends while it waits leaves the queue: the
+    next one takes its place, and the thread goes to it once free.
+    """
+    threads = CheckThreads(limit=1, waiters=1)
+    release = threading.Event()
+    hung = asyncio.create_task(threads.run(release.wait))
+    await asyncio.sleep(0.05)
+    cancelled = asyncio.create_task(threads.run(lambda: "never"))
+    await asyncio.sleep(0.05)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    waiting = asyncio.create_task(threads.run(lambda: "waited"))
+    await asyncio.sleep(0.05)
+    assert not waiting.done()  # Queued, not refused as one waiter too many.
+    release.set()
+
+    assert await asyncio.wait_for(hung, 5) is True
+    assert await asyncio.wait_for(waiting, 5) == "waited"
+
+
+@pytest.mark.asyncio
+async def test_a_waiter_cancelled_as_the_thread_is_handed_to_it_passes_it_on() -> None:
+    """The thread is handed to the first waiter, which is cancelled before
+    it runs: the thread goes to the next waiter rather than being lost.
+    """
+    threads = CheckThreads(limit=1)
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    first: asyncio.Task[str]
+
+    def hold_the_loop_then_cancel() -> None:
+        # The held read ends meanwhile and queues the hand-over of its
+        # thread, which runs before the cancel queued after this sleep.
+        time.sleep(0.2)
+        loop.call_soon(first.cancel)
+
+    def held() -> str:
+        release.wait()
+        loop.call_soon_threadsafe(hold_the_loop_then_cancel)
+        return "held"
+
+    holding = asyncio.create_task(threads.run(held))
+    await asyncio.sleep(0.05)
+    first = asyncio.create_task(threads.run(lambda: "first"))
+    await asyncio.sleep(0.05)
+    second = asyncio.create_task(threads.run(lambda: "second"))
+    await asyncio.sleep(0.05)
+    release.set()
+
+    assert await asyncio.wait_for(holding, 5) == "held"
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert await asyncio.wait_for(second, 5) == "second"
+    assert await asyncio.wait_for(threads.run(lambda: 7), 5) == 7
 
 
 @pytest.mark.asyncio
 async def test_a_check_given_up_on_keeps_its_thread_until_its_read_ends() -> None:
-    threads = CheckThreads(limit=1)
+    threads = CheckThreads(limit=1, wait_s=0.05)
     release = threading.Event()
 
     with pytest.raises(TimeoutError):
@@ -372,7 +473,7 @@ async def test_a_check_given_up_on_keeps_its_thread_until_its_read_ends() -> Non
         await threads.run(lambda: None)
     release.set()
 
-    assert await _free_slot(threads) == 7
+    assert await asyncio.wait_for(threads.run(lambda: 7), 5) == 7
 
 
 @pytest.mark.asyncio

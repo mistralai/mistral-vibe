@@ -45,7 +45,7 @@ fn knowledge_folders_and_plugins_are_sent_as_instructions() {
         keys.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
         ["core.knowledge_folders", "core.plugins", "core.connectors"]
     );
-    assert!(keys[0].1.contains("<name>atlas</name>"));
+    assert!(keys[0].1.contains("- atlas ("));
     assert!(keys[1].1.contains("<name>briefing</name>"));
     let system = system_text(messages);
     assert!(!system.contains("atlas") && !system.contains("briefing"));

@@ -51,6 +51,9 @@ pub struct TerminalNotifier {
     enabled: bool,
     title_enabled: bool,
     bell_context: Option<NotificationContext>,
+    /// What the running turns report once the session goes idle: the latest
+    /// one the agent worked in. A turn a hook skipped adds nothing.
+    run_report: Option<NotificationContext>,
     last_notification_time: Option<UiInstant>,
     bell_pending: bool,
     dirty: bool,
@@ -71,6 +74,7 @@ impl Default for TerminalNotifier {
             enabled: false,
             title_enabled: false,
             bell_context: None,
+            run_report: None,
             last_notification_time: None,
             bell_pending: false,
             dirty: true,
@@ -109,6 +113,14 @@ impl TerminalNotifier {
         }
         self.dirty = true;
         changed
+    }
+
+    pub fn record_run(&mut self, context: NotificationContext) {
+        self.run_report = Some(context);
+    }
+
+    pub fn drop_run_report(&mut self) {
+        self.run_report = None;
     }
 
     pub fn set_error_message(&mut self, message: &str) {
@@ -247,6 +259,26 @@ impl TerminalNotifier {
 
     fn use_protocol_presentation(&self) -> bool {
         self.report_enabled && self.title_enabled && self.program_status_detection.supported()
+    }
+}
+
+/// Once the session is idle (nothing runs, no queued prompt will start), report
+/// what its turns did: done or failed if the agent worked, nothing otherwise.
+pub fn report_run(app: &mut crate::app::App) {
+    if !matches!(app.session.status, crate::app::Status::Ready)
+        || (!app.queue.is_empty() && !app.queue.paused)
+        || app.session.deferred_completion.is_some()
+    {
+        return;
+    }
+    let Some(context) = app.terminal_notifier.run_report.take() else {
+        return;
+    };
+    if app.approval.open || app.question_app.open {
+        app.terminal_notifier
+            .remember_completion(context.program_state());
+    } else if !crate::goal::quiet_turn_end(app) {
+        app.terminal_notifier.notify(context, crate::clock::now());
     }
 }
 

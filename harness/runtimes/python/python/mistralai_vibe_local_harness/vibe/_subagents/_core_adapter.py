@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Literal
 
 from pydantic import Field, JsonValue, field_validator, model_validator
 
 from mistralai_vibe_local_harness.protocol import (
+    RustHarnessConfig,
     RustProtocolError,
     RustRuntimeBuiltinToolCallAction,
     RustTextContentBlock,
@@ -28,6 +30,7 @@ from mistralai_vibe_local_harness.vibe._subagents._models import (
 )
 
 CORE_AGENT_TOOL_NAMES = frozenset({
+    "agents.list_configs",
     "agents.list",
     "agents.spawn",
     "agents.send_message",
@@ -119,6 +122,27 @@ def controller_action(
     return action.model_copy(
         update={"call": action.call.model_copy(update={"arguments": arguments})}
     )
+
+
+def core_list_configs_output(
+    config: RustHarnessConfig, bound: Collection[str | None]
+) -> dict[str, JsonValue]:
+    """The agent types ``config`` advertises that a binding can start, by name."""
+    advertised = {
+        definition.name: definition.description
+        for capabilities in (
+            config.capabilities,
+            *(plugin.capabilities for plugin in config.plugins),
+        )
+        for definition in capabilities.agent_types
+        if definition.name in bound
+    }
+    return {
+        "configs": [
+            {"name": name, "description": description}
+            for name, description in sorted(advertised.items())
+        ]
+    }
 
 
 def core_list_output(state: SubagentRuntimeState) -> dict[str, JsonValue]:

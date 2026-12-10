@@ -511,3 +511,33 @@ async def test_a_removed_plan_default_agent_yields_to_a_set_default_policy(
     manager = AgentManager(await build_default_orchestrator())
 
     assert manager.active_policy.name == policy
+
+
+@pytest.mark.asyncio
+async def test_an_agent_refusal_names_config_d_when_a_fragment_sets_the_timeouts(
+    config_dir: Path,
+) -> None:
+    """*Prepare*: A config.d fragment that sets bash timeouts of 120 s and
+    1800 s, and an agent that sets 1200 s.
+    *Do*: Start the agent.
+    *Assert*: The refusal names config.d, where the user fixes it, not the
+    layer's internal name.
+    """
+    # Prepare
+    _write_user_config(config_dir, {})
+    fragment = config_dir / "config.d" / "bash.toml"
+    fragment.parent.mkdir()
+    fragment.write_text(
+        "[tools.bash]\ndefault_timeout = 120\nmax_timeout_seconds = 1800\n",
+        encoding="utf-8",
+    )
+    orchestrator = await build_default_orchestrator()
+
+    # Do / Assert
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "but your config.d sets default_timeout 120 and max_timeout_seconds 1800."
+        ),
+    ):
+        AgentManager(orchestrator, initial_agent=_PROVER)

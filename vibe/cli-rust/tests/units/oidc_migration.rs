@@ -328,6 +328,7 @@ fn apply_event_folds_device_flow_and_completion_rebinds_client_mechanism() {
             event: SignInEvent::OidcCompleted {
                 cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                 stored_api_key_removal: Some(StoredApiKeyRemoval::Removed),
+                shell_api_key_preserved: false,
             },
         },
     );
@@ -389,6 +390,7 @@ fn apply_event_reports_kept_api_key_on_account_mismatch_and_unverified() {
                 event: SignInEvent::OidcCompleted {
                     cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                     stored_api_key_removal: Some(removal),
+                    shell_api_key_preserved: false,
                 },
             },
         );
@@ -422,4 +424,140 @@ fn apply_event_reports_kept_api_key_on_account_mismatch_and_unverified() {
         assert_eq!(notice.text, "Switched to Mistral account sign-in (OIDC)");
         assert_eq!(notice.severity, Severity::Warning);
     }
+}
+
+#[test]
+fn apply_event_reports_shell_api_key_preserved_as_information() {
+    let client = Arc::new(Client::stub());
+    for (removal, expected_wire, expected_substr, expected_severity) in [
+        (
+            None,
+            "skipped",
+            "Your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Information,
+        ),
+        (
+            Some(StoredApiKeyRemoval::Removed),
+            "removed",
+            "Removed your local stored API key; your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Information,
+        ),
+        (
+            Some(StoredApiKeyRemoval::Skipped),
+            "skipped",
+            "Your local API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Warning,
+        ),
+        (
+            Some(StoredApiKeyRemoval::AccountMismatch),
+            "account_mismatch",
+            "Your API key belongs to a different workspace or account and was kept; your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Warning,
+        ),
+        (
+            Some(StoredApiKeyRemoval::Unverified),
+            "unverified",
+            "Could not verify account ownership, so your API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Warning,
+        ),
+    ] {
+        let mut app = App::default();
+        let (tx, mut rx) = mpsc::channel(16);
+        app.telemetry_tx = Some(tx);
+        app.oidc_migration.open = true;
+        app.oidc_migration.generation = 3;
+        app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+
+        oidc_migration::apply_event(
+            &mut app,
+            &client,
+            Event {
+                generation: 3,
+                event: SignInEvent::OidcCompleted {
+                    cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+                    stored_api_key_removal: removal,
+                    shell_api_key_preserved: true,
+                },
+            },
+        );
+        let event = rx.try_recv().expect("outcome telemetry emitted");
+        assert_eq!(event.name, telemetry::event::OIDC_MIGRATION_OUTCOME);
+        assert_eq!(event.properties.get("outcome"), Some(&json!("completed")));
+        assert_eq!(
+            event.properties.get("api_key_removal"),
+            Some(&json!(expected_wire))
+        );
+        let last_id = app
+            .view
+            .transcript
+            .entry_count()
+            .checked_sub(1)
+            .and_then(|i| app.view.transcript.entry(i))
+            .expect("status entry")
+            .id
+            .to_owned();
+        let text = app
+            .view
+            .transcript
+            .entry_raw(&last_id)
+            .expect("raw entry")
+            .to_string();
+        assert!(
+            text.contains(expected_substr),
+            "expected {expected_substr:?} in {text}"
+        );
+        let notice = app.overlays.notice.as_ref().expect("inline notice");
+        assert_eq!(notice.severity, expected_severity);
+    }
+}
+
+#[test]
+fn account_is_payg_and_prompt_copy_distinguishes_chat_vs_payg() {
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::Terminal;
+
+    assert!(oidc_migration::account_is_payg(
+        &json!({"plan": {"kind": "api", "name": "PAYG"}})
+    ));
+    assert!(!oidc_migration::account_is_payg(
+        &json!({"plan": {"kind": "chat", "name": "INDIVIDUAL"}})
+    ));
+    assert!(!oidc_migration::account_is_payg(&json!({})));
+
+    let render_prompt = |is_payg: bool| -> String {
+        let mut app = App::default();
+        app.oidc_migration.open = true;
+        app.oidc_migration.is_payg_plan = is_payg;
+        app.oidc_migration.phase = Phase::Prompt;
+        let (w, h) = (100u16, 12u16);
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| vibe_rs::ui::oidc_migration::draw(&mut app, f, Rect::new(0, 0, w, h)))
+            .unwrap();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let chat_text = render_prompt(false);
+    assert!(
+        chat_text.contains("Personal Vibe API keys are being deprecated."),
+        "{chat_text}"
+    );
+
+    let payg_text = render_prompt(true);
+    assert!(
+        !payg_text.contains("deprecated"),
+        "PAYG prompt must not mention deprecation:\n{payg_text}"
+    );
+    assert!(
+        payg_text.contains("Sign in with your Mistral account so we can deliver remote control"),
+        "{payg_text}"
+    );
 }

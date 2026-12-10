@@ -7,4 +7,4 @@ from e2e.app_server.scenario import Timeline
 
 timeline: Timeline = ["a" * (COLUMNS - 5) + "  ", " "]
 
-screen_cursor = (36, 3)
+screen_cursor = (37, 3)

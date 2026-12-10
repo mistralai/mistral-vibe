@@ -15,7 +15,7 @@ own keys, hence the bundle.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -60,6 +60,9 @@ class UtilityCredentials:
     platform: PlatformCredentialFactory
     for_provider: Callable[[str], ProviderCredentialProvider]
     run_keys: Mapping[str, str] | None = None
+    prepare_config: (
+        Callable[[ConfigOrchestrator[VibeConfigSchema]], Awaitable[None]] | None
+    ) = None
 
 
 type UtilityCredentialsFactory = Callable[

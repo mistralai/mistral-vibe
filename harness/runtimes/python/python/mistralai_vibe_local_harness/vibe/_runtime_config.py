@@ -11,6 +11,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustEnabledBackgroundProcesses,
     RustEnabledRuntimeToolFeature,
     RustHarnessConfig,
+    RustHarnessSettings,
     RustMessage,
     RustRuntimeBuiltinToolName,
     RustToolDefinition,
@@ -372,6 +373,13 @@ class LocalRuntimeAdapterPorts:
     )
 
 
+def this_process_environment() -> Mapping[str, str]:
+    """What a command on the host starts from when its Host gives no
+    environment of its own (``LocalRuntimeAdapterConfig.base_env``).
+    """
+    return os.environ
+
+
 @dataclass(frozen=True, slots=True)
 class LocalRuntimeAdapterConfig:
     provider: str = "mistral"
@@ -474,10 +482,10 @@ class LocalRuntimeAdapterConfig:
     # login shell it reads, background processes and hooks. It is called at
     # each start, so a Host that changes what children see (a credential
     # removed, a session's own variables) reaches the next command of a
-    # running Session. ``None`` starts the bash tool, its login shell and hooks
-    # from this process's environment, and background processes from ``env``
-    # alone. See ``host_base_environment``.
-    base_env: Callable[[], Mapping[str, str]] | None = None
+    # running Session. By default, this process's whole environment
+    # (``this_process_environment``), credentials included: a Host whose
+    # commands must not see some of it passes its own.
+    base_env: Callable[[], Mapping[str, str]] = this_process_environment
     command_environment: CommandEnvironment = "unix"
     shell: str | None = None
     process_authority: ProcessAuthority = "disabled"
@@ -663,10 +671,6 @@ class LocalRuntimeAdapterConfig:
             return None
         return route.max_output_tokens or REQUIRED_MAX_TOKENS_FALLBACK
 
-    def host_base_environment(self) -> Mapping[str, str]:
-        """The environment a command on the host starts from, before ``env``."""
-        return os.environ if self.base_env is None else self.base_env()
-
     def with_workspace(self, workspace: SessionWorkspace) -> LocalRuntimeAdapterConfig:
         """Return this config projected onto the Session's canonical workspace."""
         if self.workspace == workspace:
@@ -842,6 +846,47 @@ def _updated_child_result_wakes(
     return agents.model_copy(update={"children_wake_idle_parent": wakes})
 
 
+def keeping_creation_agent_tools(
+    live: RustHarnessSettings, settings: RustHarnessSettings
+) -> RustHarnessSettings:
+    """``settings`` with ``live``'s agent tools, except the two idle-wake fields Core lets change after creation."""
+    current = live.tools.subagents
+    wanted = settings.tools.subagents
+    if not isinstance(current, RustEnabledAgentTools) or not isinstance(
+        wanted, RustEnabledAgentTools
+    ):
+        return settings
+    kept = current.model_copy(
+        update={
+            "idle_message_starts": wanted.idle_message_starts,
+            "children_wake_idle_parent": wanted.children_wake_idle_parent,
+        }
+    )
+    if kept == wanted:
+        return settings
+    return settings.model_copy(
+        update={"tools": settings.tools.model_copy(update={"subagents": kept})}
+    )
+
+
+def with_agent_operations_of(
+    template: RustHarnessSettings, settings: RustHarnessSettings
+) -> RustHarnessSettings:
+    """``settings`` with ``template``'s agent operations, which a new Session picks."""
+    current = settings.tools.subagents
+    wanted = template.tools.subagents
+    if (
+        not isinstance(current, RustEnabledAgentTools)
+        or not isinstance(wanted, RustEnabledAgentTools)
+        or current.operations == wanted.operations
+    ):
+        return settings
+    agents = current.model_copy(update={"operations": list(wanted.operations)})
+    return settings.model_copy(
+        update={"tools": settings.tools.model_copy(update={"subagents": agents})}
+    )
+
+
 def _with_tools_update(
     config: RustHarnessConfig, update: dict[str, object]
 ) -> RustHarnessConfig:
@@ -882,4 +927,5 @@ __all__ = [
     "SessionWorkspace",
     "ThinkingLevel",
     "ToolApprovalMode",
+    "this_process_environment",
 ]

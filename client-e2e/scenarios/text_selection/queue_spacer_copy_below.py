@@ -9,7 +9,7 @@ env = {"SSH_TTY": "/dev/pts/0"}
 expected_clipboard = "» Queued\nsecond"
 
 # Drag from a blank row above the queue down to the queued prompt pinned at the bottom.
-_SELECT = "\x1b[<0;60;21M\x1b[<32;120;32M\x1b[<0;120;32m"
+_SELECT = "\x1b[<0;60;21M\x1b[<32;120;35M\x1b[<0;120;35m"
 
 timeline: Timeline = [
     "first\r",

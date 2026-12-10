@@ -210,10 +210,12 @@ def resolve_process_start(
 def process_start_environment(
     request: ValidatedProcessStart, config: LocalRuntimeAdapterConfig
 ) -> dict[str, str]:
-    """The environment a start runs with, read now: the base environment
-    (``base_env`` at this moment) under ``config.env`` and the defaults, with
-    the explicit variables on top. In a sandbox, which supplies the
-    environment they are merged into, only the explicit variables.
+    """The environment a start runs with, read now.
+
+    Outside a sandbox: the base environment (``config.base_env``) as it is
+    at this moment, under ``config.env`` and the defaults, with the explicit
+    variables on top. In a sandbox, which supplies the environment they are
+    merged into: only the explicit variables.
     """
     if config.process_authority == "sandbox":
         return request.explicit_env
@@ -546,9 +548,6 @@ def _resolve_working_directory(
 
 
 def _process_base(config: LocalRuntimeAdapterConfig) -> dict[str, str]:
-    # Without a ``base_env``, ``env`` is the whole environment.
-    if config.base_env is None:
-        return config.env
     return {**config.base_env(), **config.env}
 
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+import tempfile
 from typing import Any
 
 import pytest
@@ -15,13 +17,23 @@ from vibe.core.tools.permissions import PermissionStore
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
 
+from mistralai_vibe_local_harness.vibe import (
+    LocalRuntimeAdapterConfig,
+    SessionWorkspace,
+    _local_actions,
+)
 from mistralai_vibe_local_harness.vibe._permissions import PermissionOutcome
 from vibe.app_server._unified_permissions import UnifiedPermissionResolver
-from vibe.app_server.approvals._rules import ResolverApprovalRules
+from vibe.app_server.approvals._rules import (
+    ResolverApprovalRules,
+    outside_writable_roots,
+)
 
 
 def _rules(
-    tmp_path: Path, profile_answer: PermissionOutcome | None = None
+    tmp_path: Path,
+    profile_answer: PermissionOutcome | None = None,
+    workspace: SessionWorkspace | None = None,
 ) -> ResolverApprovalRules:
     orchestrator = FakeConfigOrchestrator(build_test_vibe_config())
     store = PermissionStore()
@@ -45,6 +57,7 @@ def _rules(
         provided_modes=lambda: {"client": "allow"},
         provided_default=lambda: "ask",
         roots=lambda: ((str(tmp_path),), (str(tmp_path),)),
+        workspace=lambda: workspace,
     )
 
 
@@ -158,3 +171,73 @@ async def test_the_rules_carry_the_git_hold(tmp_path: Path) -> None:
     assert hooks.git_hold.can_remember is True
     assert hooks.git_hold.kind == "skipped_hooks"
     assert plain.git_hold is None
+
+
+# Outside every temp dir, so only the roots rule can let a write in them through.
+_ROOTS = (Path("/opt/vibe-root/repo"), Path("/opt/vibe-root/docs"))
+_OUTSIDE = Path("/opt/vibe-outside/out.txt")
+
+
+@pytest.mark.asyncio
+async def test_the_rules_keep_only_shell_writes_outside_the_workspace_and_temp_dirs(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: The rules of a Session whose workspace is outside the temp dirs.
+    *Do*: Ask about a command that redirects into the workspace, ``/tmp`` and
+    a folder outside both.
+    *Assert*: Only the write outside both is left for Smart Approve to hold.
+    """
+    rules = _rules(tmp_path, workspace=SessionWorkspace(cwd=_ROOTS[0]))
+
+    answer = await rules.decide(
+        "file_system.bash",
+        {"command": f"echo a > {_ROOTS[0]}/in; echo b > /tmp/t; echo c > {_OUTSIDE}"},
+        profile=None,
+    )
+
+    assert answer.shell_write_paths == (str(_OUTSIDE.resolve()),)
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+@pytest.mark.parametrize("path_space", ["host", "sandbox"])
+def test_shell_writes_are_held_by_the_local_runtimes_rule(
+    monkeypatch: pytest.MonkeyPatch, path_space: str, windows: bool
+) -> None:
+    """*Prepare*: A workspace with two roots, in each path space and platform.
+    *Do*: Filter redirect targets in ``/tmp``, the temp dir, each root, and
+    outside them, with the app server's rule and with the local runtime's.
+    *Assert*: Both keep the same targets, and never one inside a root.
+    """
+    monkeypatch.setattr("vibe.app_server.approvals._rules.is_windows", lambda: windows)
+    monkeypatch.setattr(_local_actions, "is_windows", lambda: windows)
+    workspace = SessionWorkspace(
+        cwd=_ROOTS[0],
+        roots=_ROOTS,
+        path_space="host" if path_space == "host" else "sandbox",
+    )
+    sandboxed: dict[str, Any] = (
+        {}
+        if path_space == "host"
+        else {"sandbox": object(), "process_authority": "sandbox"}
+    )
+    local = _local_actions._LocalActionState(
+        replace(LocalRuntimeAdapterConfig(), workspace=workspace, **sandboxed),
+        None,
+        None,
+        _local_actions.HookHandlers(),
+    )
+    paths = (
+        Path("/tmp/out.txt").resolve(),
+        Path("/tmp/out.txt"),
+        Path(tempfile.gettempdir()).resolve() / "out.txt",
+        *(root / "out.txt" for root in workspace.roots),
+        _OUTSIDE,
+    )
+
+    held = outside_writable_roots(paths, workspace)
+
+    assert held == tuple(
+        path for path in paths if local._outside_writable_roots((path,)) is not None
+    )
+    assert _OUTSIDE in held
+    assert not any(root / "out.txt" in held for root in workspace.roots)

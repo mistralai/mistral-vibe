@@ -905,7 +905,7 @@ async def test_a_signal_only_child_batch_skips_child_state_update_and_metadata_r
     from mistralai_vibe_local_harness.vibe._session_api_extensions import (
         VibeSessionReadResponse,
     )
-    from vibe.app_server import _unified_harness_backend_adapter as adapter_module
+    from vibe.app_server import _session_api_path as path_module
 
     async with api_adapter(tmp_path, process_services=process_services) as harness:
         adapter = harness.adapter
@@ -937,7 +937,7 @@ async def test_a_signal_only_child_batch_skips_child_state_update_and_metadata_r
         child_updates = 0
         metadata_reads = 0
         original_child_update = api_path._child_update
-        original_read_metadata = adapter_module.read_session_metadata
+        original_read_metadata = path_module.read_session_metadata
 
         async def counted_child_update(*args: Any, **kwargs: Any) -> Any:
             nonlocal child_updates
@@ -950,9 +950,7 @@ async def test_a_signal_only_child_batch_skips_child_state_update_and_metadata_r
             return original_read_metadata(*args, **kwargs)
 
         monkeypatch.setattr(api_path, "_child_update", counted_child_update)
-        monkeypatch.setattr(
-            adapter_module, "read_session_metadata", counted_read_metadata
-        )
+        monkeypatch.setattr(path_module, "read_session_metadata", counted_read_metadata)
 
         child_batches = StreamBatches(child_id)
         gate: dict[str, JsonValue] = {

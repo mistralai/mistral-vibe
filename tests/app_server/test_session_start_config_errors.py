@@ -442,3 +442,34 @@ async def test_a_disabled_default_policy_is_named_once(
         " 'disabled_agents' ['accept-edits']. Remove 'accept-edits' from"
         " 'disabled_agents', or set 'default_approval_policy' to an enabled policy."
     )
+
+
+@pytest.mark.asyncio
+async def test_a_model_window_too_small_for_vibe_is_a_configuration_error(
+    write_config: Callable[[str], None], client: AppServerClient
+) -> None:
+    """*Prepare*: A config whose model's context window is too small to hold
+    Vibe's system prompt and tools under its compaction threshold.
+    *Do*: Start a session.
+    *Assert*: A configuration error naming the settings to change, not a tool
+    the runtime cannot offer.
+    """
+    # Prepare
+    write_config("max_context_length = 16000\n")
+
+    # Do
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await client.request("session/start", SessionStartParams())
+
+    # Assert
+    error = exc_info.value.error
+    assert error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert error.data == {"kind": "configuration"}
+    assert error.message == (
+        "The model's compaction threshold is too small to hold Vibe's system"
+        " prompt, tools and compaction prompt. Use a model with a larger context"
+        " window, raise the model's auto_compact_threshold or max_context_length"
+        " in config.toml if the model allows it, raise the agent's"
+        " auto_compact_threshold if it sets one, or turn off MCP servers,"
+        " connectors or plugins you do not need."
+    )

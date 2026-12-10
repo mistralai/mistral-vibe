@@ -380,6 +380,30 @@ fn env_file_path_outside_home_renders_the_absolute_path() {
 }
 
 #[test]
+fn cli_oidc_with_ignored_shell_api_key_renders_note() {
+    let mut view = auth_view("api_key", json!([source("cli_oidc", "in_use")]));
+    view["apiKeyEnvVar"] = json!("MISTRAL_API_KEY");
+    view["shellApiKeyIgnored"] = json!(true);
+    let text = render_provider_auth_section(&view);
+    assert!(
+        text.contains("- **Credential (MISTRAL\\_API\\_KEY)**: CLI OIDC session"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "- **Note**: MISTRAL\\_API\\_KEY is set in your shell but ignored \
+             (run `/logout` or set `VIBE_AUTH_MECHANISM=api_key` to use it)\\."
+        ),
+        "{text}"
+    );
+
+    // Without shellApiKeyIgnored, no note appears.
+    view["shellApiKeyIgnored"] = json!(false);
+    let quiet = render_provider_auth_section(&view);
+    assert!(!quiet.contains("**Note**"), "{quiet}");
+}
+
+#[test]
 fn env_file_path_renders_literally() {
     // `VIBE_HOME` is user-controlled: markdown punctuation in the path must
     // reach the screen as those characters, not as injected structure.

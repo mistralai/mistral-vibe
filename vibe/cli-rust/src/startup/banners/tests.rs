@@ -129,8 +129,8 @@ fn the_banner_shows_the_active_reads_switch_offer() {
         switch_key_offer(&app).as_deref(),
         Some(
             "You have Vibe Pro, but this API key does not use it.\n\n\
-             To use your plan, quit and run `vibe --setup`, then choose **Launch browser** \
-             and sign in. Or copy your [Vibe Pro API key](https://example.test/key), \
+             To use your plan, quit and run `vibe --setup`, then choose the recommended \
+             sign-in option. Or copy your [Vibe Pro API key](https://example.test/key), \
              choose **Use an API key** and paste it."
         )
     );

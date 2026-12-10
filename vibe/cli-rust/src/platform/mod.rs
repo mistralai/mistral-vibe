@@ -9,6 +9,9 @@ pub use windows::{
     restore_vt_input,
 };
 
+#[cfg(windows)]
+use windows::vt_output;
+
 /// Only the Windows console needs resize events requested; elsewhere nothing is added.
 #[cfg(not(windows))]
 pub fn enable_window_input() -> bool {
@@ -34,4 +37,16 @@ pub fn keep_key_records() {}
 #[cfg(not(windows))]
 pub fn on_altgr_layer(_: char) -> bool {
     false
+}
+
+/// Whether stdout is a terminal that processes VT sequences instead of printing them as text.
+pub fn vt_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal() && vt_output()
+}
+
+/// Only a legacy Windows console prints VT sequences as text.
+#[cfg(not(windows))]
+fn vt_output() -> bool {
+    true
 }

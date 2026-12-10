@@ -8,6 +8,9 @@ from vibe.app_server._utils import iso_from_time_ms, optional_time_ms
 from vibe.app_server.models import (
     BlockedSessionStatus,
     FailedSessionStatus,
+    PublicHistoryEntry,
+    PublicMessageEntry,
+    PublicNoticeEntry,
     PublicSessionState,
     PublicTurnStatus,
 )
@@ -69,6 +72,44 @@ def _ms(at: datetime) -> int:
     return int(at.timestamp() * 1000)
 
 
+def _blocked_before_agent_activity(state: PublicSessionState) -> bool:
+    """Whether a hook ended the latest Turn before the agent did anything in it.
+
+    Such a Turn leaves nothing new to see: a hook blocked its message. When the
+    history window may not reach back to the Turn's start, it counts as an answer.
+    """
+    turn = state.latest_turn
+    if (
+        turn is None
+        or turn.status is not PublicTurnStatus.COMPLETED
+        or turn.skip_reason is None
+        or state.history is None
+    ):
+        return False
+    # Entries of other Turns come before the latest one's, so one in the window,
+    # like the Turn's own input, shows the window reaches back to its start.
+    if state.history_before_cursor is not None and not any(
+        entry.id == turn.input_entry_id or entry.turn_id not in {None, turn.id}
+        for entry in state.history
+    ):
+        return False
+    return not any(
+        entry.turn_id == turn.id and _is_agent_activity(entry)
+        for entry in state.history
+    )
+
+
+def _is_agent_activity(entry: PublicHistoryEntry) -> bool:
+    """Messages count only from the assistant and notices never do.
+
+    Any other entry, a kind added later included, counts as the agent's, so a
+    new kind can mark a session unseen for nothing but never hide an answer.
+    """
+    if isinstance(entry, PublicMessageEntry):
+        return entry.role == "assistant"
+    return not isinstance(entry, PublicNoticeEntry)
+
+
 def should_mark_session_unseen(
     previous: PublicSessionState, current: PublicSessionState
 ) -> bool:
@@ -102,4 +143,4 @@ def should_mark_session_unseen(
         previous_turn is None
         or previous_turn.id != current_turn.id
         or previous_turn.status != current_turn.status
-    )
+    ) and not _blocked_before_agent_activity(current)

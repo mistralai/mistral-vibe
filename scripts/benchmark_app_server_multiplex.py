@@ -208,6 +208,7 @@ async def run(  # noqa: PLR0915
             **os.environ,
             "VIBE_HOME": directory,
             "TEST_FAKE_API_KEY": "test",
+            "VIBE_TEST_DISABLE_KEYRING": "1",
             "LOG_LEVEL": "ERROR",
         }
         processes, sessions = [], []

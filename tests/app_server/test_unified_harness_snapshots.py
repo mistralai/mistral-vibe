@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Sequence
+import contextlib
 from pathlib import Path
 from typing import Any
 
@@ -1836,3 +1838,73 @@ class TestTargetRuntimeResults:
         assert recorder.restorable_paths(_anchor("t1")) == []
         assert recorder.restore(_anchor("t1")) == ([], [])
         assert _text(target) == "hello"
+
+
+class _LoopReads(FileStore):
+    """A file store that counts the reads made on the event loop's thread."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_loop = 0
+
+    def read(self, path: str) -> FileState:
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop()
+            self.on_loop += 1
+        return super().read(path)
+
+
+class TestReadAhead:
+    @pytest.mark.asyncio
+    async def test_turns_are_recorded_without_reading_on_the_event_loop(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "alpha.txt"
+        target.write_text("one\ntwo\n", encoding="utf-8")
+        files = _LoopReads()
+        recorder = RewindFileSnapshots(cwd=lambda: str(tmp_path), files=files)
+
+        async def observe(state: PublicSessionState) -> None:
+            recorder.observe(state, await recorder.read_ahead(state))
+
+        await observe(_state(None))
+        # t1's edit carries no replaced text: its pre-state is rebuilt from a
+        # read. t2 writes the carried path from a shell, with no effect.
+        edit = _edit_effect(
+            target, turn="t1", old_string="two\n", new_string="TWO\n", start_line=2
+        )
+        for turn, effects, content in (
+            ("t1", [edit], "one\nTWO\n"),
+            ("t2", [], "shell\n"),
+        ):
+            await observe(_state(turn))
+            target.write_text(content, encoding="utf-8")
+            await observe(_state(turn, effects))
+            await observe(_state(None))
+
+        assert files.on_loop == 0
+        recorder.restore(_anchor("t2"))
+        assert _text(target) == "one\nTWO\n"
+        recorder.restore(_anchor("t1"))
+        assert _text(target) == "one\ntwo\n"
+
+    @pytest.mark.asyncio
+    async def test_read_ahead_reads_the_disk_while_an_observe_holds_other_reads(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "alpha.txt"
+        target.write_text("one\ntwo\n", encoding="utf-8")
+        recorder = RewindFileSnapshots(cwd=lambda: str(tmp_path))
+        recorder.observe(_state(None))
+        recorder.observe(_state("t1"))
+        edit = _edit_effect(
+            target, turn="t1", old_string="two\n", new_string="TWO\n", start_line=2
+        )
+        state = _state("t1", [edit])
+        read = await recorder.read_ahead(state)
+        assert read
+        # An ``observe`` on the event loop holds another state's reads while
+        # ``read_ahead``'s thread runs.
+        recorder._read_ahead = dict.fromkeys(read, FileState.from_text("other\n"))
+
+        assert await recorder.read_ahead(state) == read

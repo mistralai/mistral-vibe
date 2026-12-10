@@ -51,6 +51,11 @@ pub struct Cli {
     #[arg(long = "resume", num_args = 0..=1, conflicts_with = "continue_session", overrides_with = "resume")]
     pub resume: Option<Option<String>>,
 
+    /// Start the new session under this ID (a UUID), to resume it later with
+    /// --resume. Refused when a saved session already has it.
+    #[arg(long = "session-id", value_name = "UUID", value_parser = parse_session_id, conflicts_with_all = ["continue_session", "resume"], overrides_with = "session_id")]
+    pub session_id: Option<String>,
+
     /// Setup API key and exit.
     #[arg(long = "setup", action = ArgAction::SetTrue, overrides_with = "setup")]
     pub setup: bool,
@@ -374,11 +379,21 @@ pub enum StartupInput {
     Ignored,
 }
 
-/// The new session's model and thinking level, applied to it only.
+/// The new session's ID, model and thinking level, applied to it only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StartModel {
     pub model: Option<String>,
     pub thinking: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// `--session-id`: a hyphenated UUID in any case, sent lowercase as `--resume` reads it.
+fn parse_session_id(value: &str) -> Result<String, String> {
+    uuid::Uuid::try_parse(value)
+        .ok()
+        .filter(|_| value.len() == 36)
+        .map(|id| id.hyphenated().to_string())
+        .ok_or_else(|| format!("'{value}' is not a hyphenated UUID"))
 }
 
 /// The session a headless run works in: `-c` as `--continue` does, `--resume <id>` that exact one.
@@ -395,6 +410,8 @@ pub enum HeadlessSession {
 pub struct HeadlessOptions {
     pub prompt: String,
     pub session: HeadlessSession,
+    /// `--session-id`: the ID a new session starts under.
+    pub session_id: Option<String>,
     pub output: OutputFormat,
     pub max_turns: Option<u32>,
     pub max_price: Option<f64>,
@@ -574,6 +591,7 @@ impl Cli {
         let worktree = self.worktree_request(Some(prompt.clone()));
         Ok(HeadlessOptions {
             session,
+            session_id: start_model.session_id,
             output: self.output.clone(),
             max_turns: self.max_turns,
             max_price: self.max_price,
@@ -641,6 +659,7 @@ impl Cli {
         Ok(StartModel {
             model: self.model.clone(),
             thinking: self.thinking.clone(),
+            session_id: self.session_id.clone(),
         })
     }
 

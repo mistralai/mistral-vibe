@@ -160,7 +160,7 @@ fn a_prompt_cannot_be_edited_while_its_replacement_is_pending() {
     app.queue.selected = Some("message-1".to_owned());
     app.queue.items[0].replacing = true;
 
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
 
     assert!(!app.queue.editing);
     assert!(app.chat_input.input.is_empty());
@@ -184,7 +184,7 @@ fn a_failed_replacement_allows_the_prompt_to_be_edited_again() {
             outcome: ReplacementOutcome::Failed(None),
         },
     );
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
 
     assert!(app.queue.editing);
     assert_eq!(app.chat_input.input, "@/tmp/diagram.png inspect");
@@ -197,7 +197,7 @@ fn editing_does_not_duplicate_an_existing_image_mention() {
     app.queue.items[0].prompt.text = "@diagram.png inspect".to_owned();
     app.queue.selected = Some("message-1".to_owned());
 
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
 
     assert_eq!(app.chat_input.input, "@diagram.png inspect");
 }

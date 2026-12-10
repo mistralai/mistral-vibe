@@ -499,8 +499,10 @@ async def _replacement_after_refusal(
     sends it again. Its owner may already hold a replacement, or issue one
     when told of the refusal. Only a credential whose revision changed is
     replayed, and only once: an unchanged credential, such as a static API
-    key, or a second refusal fails the call as before. A replacement that
-    stays unavailable past the wait fails it as retryable.
+    key, or a second refusal fails the call as before. When the owner instead
+    answers ``ProviderAuthRequired``, its typed reason, retryability and
+    message are surfaced directly (for example, an expired sign-in or a
+    credential that stays unavailable past the wait).
     """
     await config.credentials.reject(
         observed_revision=sent.revision, reason="http_unauthorized"
@@ -523,18 +525,15 @@ async def _replacement_after_refusal(
             action.action_id,
         )
         return replacement
-    if isinstance(replacement, ProviderAuthRequired) and replacement.reason == (
-        "unavailable"
-    ):
-        failure_event = _auth_required_event(action, replacement)
-    else:
-        failure_event = _unauthorized_event(
-            action,
-            "http_unauthorized",
-            sent.api_key_source,
-            details=_failure_details(action, config.provider, route, exc),
-            failure=read_provider_failure(exc),
-        )
+    failure_event = _refusal_failure_event(
+        action,
+        exc,
+        config,
+        sent,
+        route,
+        "http_unauthorized",
+        replacement if isinstance(replacement, ProviderAuthRequired) else None,
+    )
     return _logged_failure(action, failure_event, cause=exc, elapsed_s=elapsed_s)
 
 
@@ -587,17 +586,49 @@ async def _call_failure(
     await config.credentials.reject(
         observed_revision=credential.revision, reason=rejection
     )
+    after_refusal: ProviderAuthRequired | None = None
+    if rejection == "http_unauthorized":
+        # A replayed credential that fails 401 again may leave the owner in a
+        # typed auth-required state (for example, unauthorized after refresh);
+        # check once without waiting or replaying so its wording surfaces on
+        # this turn rather than falling back to a generic invalid-key message.
+        try:
+            resolved = await config.credentials.resolve()
+        except Exception:
+            logger.warning(
+                "Could not inspect credential state after refusal", exc_info=True
+            )
+            resolved = None
+        if isinstance(resolved, ProviderAuthRequired):
+            after_refusal = resolved
     return _logged_failure(
         action,
-        _unauthorized_event(
-            action,
-            rejection,
-            credential.api_key_source,
-            details=_failure_details(action, config.provider, route, exc),
-            failure=failure,
+        _refusal_failure_event(
+            action, exc, config, credential, route, rejection, after_refusal
         ),
         cause=exc,
         elapsed_s=elapsed_s,
+    )
+
+
+def _refusal_failure_event(
+    action: RustLLMCallAction,
+    exc: Exception,
+    config: LocalRuntimeAdapterConfig,
+    credential: ProviderCredentialSnapshot,
+    route: LocalModelRoute,
+    reason: ProviderRejectionReason,
+    auth_required: ProviderAuthRequired | None,
+) -> RustCompletionFailedEvent:
+    details = _failure_details(action, config.provider, route, exc)
+    if auth_required is not None:
+        return _auth_required_event(action, auth_required, details=details)
+    return _unauthorized_event(
+        action,
+        reason,
+        credential.api_key_source,
+        details=details,
+        failure=read_provider_failure(exc),
     )
 
 
@@ -911,18 +942,36 @@ def credential_rejection(
 
 
 def _auth_required_event(
-    action: RustLLMCallAction, credential: ProviderAuthRequired
+    action: RustLLMCallAction,
+    credential: ProviderAuthRequired,
+    *,
+    details: JsonObject | None = None,
 ) -> RustCompletionFailedEvent:
     # A credential that could not be checked is not a bad one: nothing was
     # sent, and the same request may pass once the Host can answer.
     unavailable = credential.reason == "unavailable"
+    auth_details: JsonObject = {
+        "provider": credential.provider,
+        "reason": credential.reason,
+    }
+    event_details = (
+        auth_details
+        if unavailable or details is None
+        else (
+            details
+            | {
+                "provider": credential.provider or details["provider"],
+                "reason": credential.reason,
+            }
+        )
+    )
     return RustCompletionFailedEvent(
         action_id=action.action_id,
         error=RustProtocolError(
             code=CREDENTIAL_UNAVAILABLE_CODE if unavailable else "model_unauthorized",
             message=credential.message,
             retryable=unavailable,
-            details={"provider": credential.provider, "reason": credential.reason},
+            details=event_details,
         ),
     )
 

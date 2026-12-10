@@ -22,4 +22,6 @@ pub(crate) use schema_errors::{
     HINT_START, allowed_fields, schema_error_detail, schema_error_detail_with_fields,
     schema_error_detail_without_value,
 };
-pub(crate) use strings::{edit_distance, normalized_similarity_score};
+pub(crate) use strings::{
+    edit_distance, normalized_similarity_score, single_line, without_line_breaks,
+};

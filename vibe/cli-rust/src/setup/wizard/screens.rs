@@ -188,6 +188,9 @@ pub(super) fn edit_key(input: &mut OnboardingInput, key: &KeyEvent) -> bool {
 }
 
 fn handle_browser_sign_in(state: &mut OnboardingState, key: KeyEvent) -> Option<Action> {
+    if state.browser_sign_in.is_finishing() {
+        return None;
+    }
     match key.code {
         KeyCode::Char('r') if state.browser_sign_in.variant == super::SignInVariant::Error => {
             Some(Action::RetrySignIn)
@@ -195,11 +198,11 @@ fn handle_browser_sign_in(state: &mut OnboardingState, key: KeyEvent) -> Option<
         KeyCode::Char('c') if state.browser_sign_in.sign_in_url.is_some() => {
             Some(Action::CopySignInUrl)
         }
-        KeyCode::Char('m') if state.browser_sign_in.variant != super::SignInVariant::Success => {
+        KeyCode::Char('m') => {
             state.screen = Screen::ApiKey;
             Some(Action::AbortSignIn)
         }
-        KeyCode::Esc if state.browser_sign_in.variant != super::SignInVariant::Success => {
+        KeyCode::Esc => {
             // Backing out abandons the attempted domain: the context returns
             // to the launch snapshot, so a later API-key submission cannot
             // whoami the abandoned host (the 'm' manual path below keeps the

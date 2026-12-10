@@ -18,14 +18,17 @@ never in a module global and never on `HarnessProcess`.
   the Vibe home), may be memoized in its module with a bounded `lru_cache`.
   What a link points to below those roots can change while the process runs,
   so it is resolved on each use.
-- One exception: the API keys setup holds in memory (`_held_api_keys`), what
-  it saved for child processes (`_env_file_api_key_names`,
-  `_keyring_api_keys_for_children`) and the parsed `$VIBE_HOME/.env`
-  (`_vibe_home_dotenv`) are module globals of `vibe/utils/api_keys.py`.
-  `vibe/setup` also serves `vibe-acp`, which has no `ProcessServices`, and
-  both are process-wide by nature: the process's own credentials and the one
-  `.env` of its Vibe home. The autouse `_release_process_api_keys` fixture
-  clears them after each test. VIBE-6645 moves them behind a service.
+- One exception: the API keys setup keeps (the keys it holds, what it saved
+  for child processes, and the parsed `$VIBE_HOME/.env`) are a process-wide
+  singleton, `_keys` in `vibe/utils/api_keys.py`, made when the module is
+  imported and reached only through that module's functions, not a
+  `ProcessServices` service. About twenty resolvers in `vibe/core` and
+  `vibe/setup` read them, and those modules also serve `vibe-acp`, which has
+  no `ProcessServices`.
+  The state is process-wide by nature: the process's own credentials and the
+  one `.env` of its Vibe home. It is one object behind one lock, held in a
+  plain module slot rather than a ContextVar so plain threads read it too.
+  The autouse `_process_api_keys` fixture gives each test a fresh one.
 
 A read that must never be served old (the account, the caller's identity, the
 registry skills listing) is not a remote value: no copy on disk, no background

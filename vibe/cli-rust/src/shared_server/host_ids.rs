@@ -46,11 +46,15 @@ pub fn uuid_upper(bytes: [u8; 16]) -> String {
 #[cfg(target_os = "macos")]
 use darwin::{boot_session_uuid as platform_boot_id, platform_uuid as platform_machine_id};
 
-/// Every OS but macOS reads the Linux files: Windows finds none and uses the host name, until
-/// the Windows server (VIBE-6428) decides.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn platform_machine_id() -> String {
     first_id_in(&LINUX_MACHINE_ID_FILES.map(Path::new))
+}
+
+/// `MachineGuid` of `HKLM\SOFTWARE\Microsoft\Cryptography`, as the server reads it.
+#[cfg(windows)]
+fn platform_machine_id() -> String {
+    super::win::machine_guid()
 }
 
 #[cfg(target_os = "linux")]
@@ -79,8 +83,10 @@ pub fn host_name() -> String {
             .unwrap_or(buffer.len());
         String::from_utf8_lossy(&buffer[..end]).into_owned()
     }
-    #[cfg(not(unix))]
-    std::env::var("COMPUTERNAME").unwrap_or_default()
+    #[cfg(windows)]
+    {
+        super::win::dns_host_name()
+    }
 }
 
 #[cfg(target_os = "macos")]

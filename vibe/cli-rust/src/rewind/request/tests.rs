@@ -39,3 +39,58 @@ fn done_fails_without_state() {
         Event::Failed(_)
     ));
 }
+
+/// A refusal for running processes, as `vibe/app_server/_harness_errors.py` builds it.
+fn processes_refusal() -> RpcError {
+    serde_json::from_value(serde_json::json!({
+        "code": "conflict",
+        "message": "Cannot summarize yet.",
+        "data": {
+            "reason": "background_processes_running",
+            "details": {"processes": [{"process_id": "process-a", "command": "sleep 30"}]},
+        },
+    }))
+    .expect("rpc error")
+}
+
+#[test]
+fn a_rewind_refused_for_running_processes_offers_to_stop_them_only_once() {
+    let offer = rewind_refused(processes_refusal(), "entry".into(), true, false);
+    assert!(matches!(
+        offer,
+        Event::ProcessesRunning { inplace: true, .. }
+    ));
+    let again = rewind_refused(processes_refusal(), "entry".into(), true, true);
+    assert!(matches!(again, Event::Failed(message) if message == "Cannot summarize yet."));
+}
+
+#[test]
+fn a_summary_refused_for_running_processes_offers_to_stop_them_only_once() {
+    let refused = || Refused {
+        target: super::super::target::Target {
+            entry_id: "entry".into(),
+            preview: "fix the parser".into(),
+            has_file_changes: false,
+            has_earlier: true,
+        },
+        scope: super::super::summary::Scope::FromHere,
+        instructions: String::new(),
+    };
+    let refuse = |stop_processes| {
+        summary_refused(
+            processes_refusal(),
+            "status".into(),
+            "session".into(),
+            refused(),
+            stop_processes,
+        )
+    };
+    assert!(matches!(
+        refuse(false),
+        Event::SummaryProcessesRunning { .. }
+    ));
+    assert!(matches!(
+        refuse(true),
+        Event::Summarized { state: Err(message), .. } if message == "Cannot summarize yet."
+    ));
+}

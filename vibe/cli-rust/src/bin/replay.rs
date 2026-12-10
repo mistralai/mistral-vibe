@@ -16,6 +16,8 @@ mod jitter;
 const TURN_ENQUEUE: &str = "session/turn/enqueue";
 const TURN_START: &str = "turn/start";
 const TURN_QUEUE_REPLACE: &str = "session/turn/queue/replace";
+const TURN_QUEUE_EDIT_START: &str = "session/turn/queue/edit/start";
+const TURN_QUEUE_EDIT_SAVE: &str = "session/turn/queue/edit/save";
 const AGENT_UPDATE: &str = "session/agent/update";
 const APPROVAL_POLICY_UPDATE: &str = "session/approvalPolicy/update";
 const SHELL_COMMAND: &str = "session/shellCommand";
@@ -134,13 +136,16 @@ fn idempotency_conflict(
     method: &str,
     params: Option<&Value>,
 ) -> Option<String> {
-    if !matches!(method, TURN_ENQUEUE | TURN_QUEUE_REPLACE) {
+    if !matches!(
+        method,
+        TURN_ENQUEUE | TURN_QUEUE_REPLACE | TURN_QUEUE_EDIT_SAVE
+    ) {
         return None;
     }
     let params = params?;
     let key = params.get("idempotencyKey")?.as_str()?.to_owned();
     let mut input = params.clone();
-    if method == TURN_QUEUE_REPLACE {
+    if matches!(method, TURN_QUEUE_REPLACE | TURN_QUEUE_EDIT_SAVE) {
         input.as_object_mut()?.remove("queueItemId");
     }
     match seen.get(&key) {
@@ -556,10 +561,13 @@ fn main() {
         });
         // A replace keeps the item's identity, so echo the requested id back.
         let answered_id = queued.clone().or_else(|| {
-            (method == TURN_QUEUE_REPLACE)
-                .then(|| msg.pointer("/params/queueItemId").and_then(Value::as_str))
-                .flatten()
-                .map(str::to_owned)
+            matches!(
+                method,
+                TURN_QUEUE_REPLACE | TURN_QUEUE_EDIT_START | TURN_QUEUE_EDIT_SAVE
+            )
+            .then(|| msg.pointer("/params/queueItemId").and_then(Value::as_str))
+            .flatten()
+            .map(str::to_owned)
         });
         let shell_run = method == SHELL_COMMAND
             && msg.pointer("/params/action").and_then(Value::as_str) == Some("run");

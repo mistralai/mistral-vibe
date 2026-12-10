@@ -41,22 +41,30 @@ def api_key_credentials(env_var: str) -> PlatformCredentialProvider:
     return ApiKeyPlatformCredentialProvider(env_var)
 
 
-def default_platform_credentials(env_var: str) -> PlatformCredentialProvider:
+def default_platform_credentials(
+    env_var: str, *, entrypoint: str | None = None
+) -> PlatformCredentialProvider:
     """The process's default Mistral credential when no connection selected one.
 
     Resolves the effective CLI auth mechanism and its telemetry source when
     ``env_var`` is Mistral's key variable: uses
     ``CliOidcPlatformCredentialProvider`` in OIDC mode and
-    ``ApiKeyPlatformCredentialProvider`` otherwise.
+    ``ApiKeyPlatformCredentialProvider`` otherwise. Respects the active
+    connection's ``allow_cli_oidc`` policy so ``programmatic`` / Desktop
+    contexts never fall back to CLI OIDC.
     """
     if (env_var or "MISTRAL_API_KEY") != "MISTRAL_API_KEY":
         return ApiKeyPlatformCredentialProvider(env_var)
+    from vibe.utils.api_keys import is_cli_oidc_allowed
+
+    if not is_cli_oidc_allowed():
+        return ApiKeyPlatformCredentialProvider(env_var, bypass_oidc=True)
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         resolve_cli_auth_mechanism,
     )
 
-    resolved = resolve_cli_auth_mechanism()
+    resolved = resolve_cli_auth_mechanism(entrypoint=entrypoint)
     mechanism_source = cast(TelemetryAuthMechanismSource, resolved.source.value)
     if resolved.mechanism is AuthMechanism.OIDC:
         from vibe.setup.auth._cli_oidc_platform_credentials import (

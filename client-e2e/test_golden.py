@@ -87,6 +87,8 @@ def _assert_scenario_expectations(captured: Capture, scenario: Scenario) -> None
         assert text in screen, f"screen is missing {text!r}"
     for text in scenario.screen_excludes:
         assert text not in screen, f"screen contains {text!r}"
+    for text in scenario.exit_output_contains:
+        assert text in captured.exit_output, f"exit output is missing {text!r}"
     for row, text in scenario.screen_rows.items():
         assert _screen_row(snapshot, row, text) == text, f"screen row {row} differs"
     if (cursor := scenario.screen_cursor) is not None:
@@ -194,6 +196,44 @@ def test_screen_expectations_check_the_final_frame_without_snapshots() -> None:
         )
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_screen_expectations_preserve_failure_frames(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fails: bool,
+) -> None:
+    name = "test/final_frame"
+    terminal = Terminal(2, 20)
+    terminal.feed(b"actual final frame")
+    final = terminal.snapshot("final")
+    scenario = Scenario(
+        name=name,
+        steps=[],
+        screen_contains=("missing" if fails else "actual final frame",),
+    )
+    captured = Capture([], [], [], final)
+    monkeypatch.setattr(golden, "GOLDEN_DIR", tmp_path / "committed")
+    monkeypatch.setitem(globals(), "_LIVE_DIR", tmp_path / "live")
+    monkeypatch.setitem(globals(), "load_scenario", lambda _: scenario)
+    monkeypatch.setitem(globals(), "capture_scenario", lambda _: captured)
+    monkeypatch.setitem(globals(), "golden_exists", lambda _: True)
+    monkeypatch.setitem(globals(), "load_golden_svgs", lambda _: [])
+    monkeypatch.setitem(globals(), "load_golden_requests", lambda _: [])
+
+    if fails:
+        with pytest.raises(AssertionError, match="screen is missing 'missing'"):
+            test_matches_golden(name)
+        live = tmp_path / "live" / name / "snapshot_00_final.svg"
+        assert live.read_text() == to_svg(normalize_snapshot(final), f"{name} [final]")
+        assert "'actual final frame'" in capsys.readouterr().out
+    else:
+        test_matches_golden(name)
+        assert not (tmp_path / "live").exists()
+        assert not capsys.readouterr().out
+    assert not (tmp_path / "committed").exists()
+
+
 def test_short_screen_rows_skip_the_scrollbar_column() -> None:
     terminal = Terminal(2, 10)
     terminal.feed(b"hello    \xe2\x94\x82")
@@ -269,6 +309,7 @@ def test_a_scenario_must_snapshot_or_expect_something() -> None:
     assert not _scenario(["a"]).has_expectations()
     assert _scenario(["a", take_snapshot()]).has_expectations()
     assert _scenario(["a"], screen_contains=("a",)).has_expectations()
+    assert _scenario(["a"], exit_output_contains=("a",)).has_expectations()
     assert _scenario(["a"], request_methods={"turn/start"}).has_expectations()
 
 
@@ -595,7 +636,18 @@ def test_matches_golden(name: str) -> None:
         pytest.skip("Client binary missing (run `make build_test`)")
 
     captured = capture_scenario(scenario)
-    _assert_scenario_expectations(captured, scenario)
+    try:
+        _assert_scenario_expectations(captured, scenario)
+    except AssertionError:
+        for index, row in enumerate(captured.final.rows):
+            print(f"{index}: {row!r}")
+        try:
+            _save_live_svgs(
+                name, [*captured.snapshots, captured.final], scenario.keep_braille
+            )
+        except OSError as error:
+            print(f"Could not save failure frames: {error}")
+        raise
 
     if normalize_requests(captured.requests) != golden_requests:
         _save_live_svgs(name, captured.snapshots, scenario.keep_braille)

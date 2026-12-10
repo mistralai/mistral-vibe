@@ -51,6 +51,7 @@ from vibe.core.types import (
     LLMMessage,
     Role,
 )
+from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import UtilityReply
@@ -482,6 +483,7 @@ class _SignedInCredentials:
     def __init__(self, *, signed_in: bool = True) -> None:
         self._signed_in = signed_in
         self.rejected: list[tuple[str, str]] = []
+        self.session_environment: SessionEnvironment | None = None
 
     async def resolve(self) -> ProviderCredentialResult:
         if not self._signed_in:
@@ -562,3 +564,42 @@ async def test_a_refused_session_credential_is_reported() -> None:
             await _complete_with(credentials)
 
     assert credentials.rejected == [("mistral:user", "http_unauthorized")]
+
+
+@pytest.mark.asyncio
+async def test_env_headers_come_from_the_credentials_session_not_the_running_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    completion = FakeUtilityCompletion("ok").install(monkeypatch)
+    monkeypatch.setenv("MISTRAL_PROJECT_ID", "process")
+    credentials = _SignedInCredentials()
+    credentials.session_environment = SessionEnvironment.from_client({
+        "MISTRAL_PROJECT_ID": "credential"
+    })
+    provider = _PROVIDER.model_copy(
+        update={"env_http_headers": {"x-project-id": "MISTRAL_PROJECT_ID"}}
+    )
+
+    with using_session_environment(
+        SessionEnvironment.from_client({"MISTRAL_PROJECT_ID": "running"})
+    ):
+        await complete_once(
+            provider=provider,
+            model=_MODEL,
+            messages=[LLMMessage(role=Role.user, content="hi")],
+            max_tokens=64,
+            metadata={},
+            transport=CompletionTransport(
+                timeout_s=3.0,
+                retry_budget_s=0,
+                stream_idle_timeout_s=30.0,
+                enable_system_trust_store=True,
+            ),
+            credentials=credentials,
+        )
+
+    [request] = completion.requests
+    assert request.config.extra_headers == {
+        "x-tenant": "acme",
+        "x-project-id": "credential",
+    }

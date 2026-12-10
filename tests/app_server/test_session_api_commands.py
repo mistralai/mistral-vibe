@@ -837,9 +837,10 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "agent_max_tokens",
     "api_style",
     "backend",
-    # The same function in every derivation of a Session (``base_environ_for``:
-    # the client's environment, else ``child_process_environ``), so a model
-    # switch keeps it.
+    # The same function in every derivation of a Session
+    # (``HarnessProcess._session_base_env``: the client's environment, else
+    # ``_desktop_child_environ`` for a Desktop session, else
+    # ``child_process_environ``), so a model switch keeps it.
     "base_env",
     "base_url",
     "bypass_approval",
@@ -1162,11 +1163,15 @@ def test_a_refused_question_fails_its_call_with_a_fixed_code() -> None:
 
 
 class _FakeTargetTransport:
-    """Records each request; answers a target Session's Turn commands."""
+    """Records each request; answers a target Session's Turn commands, which
+    start the Session as the real transport's do.
+    """
 
     session_id = "s-target"
 
     active_turn_id: str | None = None
+    started = False
+    starting = False
     idle_admission = staticmethod(contextlib.nullcontext)
 
     def __init__(self) -> None:
@@ -1190,6 +1195,7 @@ class _FakeTargetTransport:
 
         self.sent.append((method, params))
         if method == "app_server/session/turn/start":
+            self.started = True
             return result_type(
                 turn=TurnState(id="turn-1", status="running", started_at=100),
                 last_event_id="e1",
@@ -1197,7 +1203,7 @@ class _FakeTargetTransport:
         return result_type(last_event_id="e2")
 
 
-def _target_session(transport: _FakeTargetTransport, tmp_path: Path) -> Any:
+def _target_session(transport: Any, tmp_path: Path) -> Any:
     from vibe.app_server._target_runtime_session import TargetRuntimeSession
 
     return TargetRuntimeSession(
@@ -1225,6 +1231,169 @@ def _target_commands(
         cast(Any, object()),
         lambda _: None,
     )
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_waits_for_a_first_prompt_that_the_start_lock_delays(
+    tmp_path: Path,
+) -> None:
+    """A first prompt sent while another command holds the start lock is a start
+    the interrupt waits for too, not only the one that took the lock.
+    """
+    from vibe.app_server.protocol import TurnInterruptParams
+
+    class _SlowStart(_FakeTargetTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def request(
+            self, method: str, params: Any, result_type: Any, **kwargs: Any
+        ) -> Any:
+            if method == "app_server/session/turn/start":
+                self.starting = True
+                self.entered.set()
+                await self.release.wait()
+                self.starting = False
+            return await super().request(method, params, result_type, **kwargs)
+
+    transport = _SlowStart()
+    commands = _target_commands(transport, tmp_path)
+    first_prompt = asyncio.create_task(
+        commands.start_turn(
+            TurnStartParams(
+                session_id="s-target", message=[TextContentBlock(text="hi")]
+            )
+        )
+    )
+    await asyncio.wait_for(transport.entered.wait(), timeout=5)
+
+    interrupt = asyncio.create_task(
+        commands.interrupt_turn(
+            TurnInterruptParams(session_id="s-target", expected_turn_id="turn-1")
+        )
+    )
+    for _ in range(10):
+        await asyncio.sleep(0)
+    waited = not interrupt.done()
+    transport.release.set()
+    await first_prompt
+    await asyncio.gather(interrupt, return_exceptions=True)
+
+    assert waited
+    assert [method for method, _ in transport.sent].count(
+        "app_server/session/turn/interrupt"
+    ) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start_fails", [True, False], ids=["fails", "succeeds"])
+async def test_an_interrupt_waits_for_a_start_another_command_holds(
+    tmp_path: Path, start_fails: bool
+) -> None:
+    """A command that is not a Turn start, such as an injected context, starts
+    the Session under the start lock. A request that arrives meanwhile waits for
+    that start: once it failed, the request is answered as on an unstarted
+    Session and does not start the Session itself.
+    """
+    from mistralai_vibe_local_harness.vibe import HarnessStaleTurnError
+    from vibe.app_server._target_session_transport import TargetSessionApiTransport
+    from vibe.app_server.protocol import TurnInterruptParams
+
+    class _Attachment:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def request(self, method: str, params: Any, result: Any) -> Any:
+            self.sent.append(method)
+            return SimpleNamespace(
+                model_dump=lambda **_: result(last_event_id="e1").model_dump(
+                    mode="json", by_alias=True
+                )
+            )
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    starts = 0
+
+    async def start() -> str:
+        nonlocal starts
+        starts += 1
+        if starts > 1:
+            return "event-1"
+        entered.set()
+        await release.wait()
+        if start_fails:
+            raise RuntimeError("the start failed")
+        return "event-1"
+
+    attachment = _Attachment()
+    transport = TargetSessionApiTransport(
+        cast(Any, attachment), "s-target", start=start
+    )
+    session = _target_session(transport, tmp_path)
+    commands = SessionApiCommands.for_target(
+        session, cast(Any, transport), cast(Any, object()), lambda _: None
+    )
+    context = asyncio.create_task(
+        session.inject_context(
+            ContextInjectParams(
+                session_id="s-target", input=[TextContentBlock(text="context")]
+            )
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5)
+
+    interrupt = asyncio.create_task(
+        commands.interrupt_turn(
+            TurnInterruptParams(session_id="s-target", expected_turn_id="turn-1")
+        )
+    )
+    for _ in range(10):
+        await asyncio.sleep(0)
+    answered_early = interrupt.done()
+    release.set()
+    await asyncio.gather(context, return_exceptions=True)
+
+    assert not answered_early
+    if start_fails:
+        with pytest.raises(HarnessStaleTurnError) as raised:
+            await interrupt
+        assert raised.value.details == {"active_turn_id": None}
+        assert not transport.started
+        assert attachment.sent == []
+    else:
+        await interrupt
+        assert transport.started
+        assert attachment.sent.count("app_server/session/turn/interrupt") == 1
+    assert starts == 1
+
+
+@pytest.mark.asyncio
+async def test_a_client_steer_before_the_first_prompt_starts_nothing(
+    tmp_path: Path,
+) -> None:
+    """A client's steer finds no Turn to steer, as on a local Session, and does
+    not create the target Session to learn it.
+    """
+    from mistralai_vibe_local_harness.vibe import HarnessStaleTurnError
+    from vibe.app_server.protocol import TurnSteerParams
+
+    transport = _FakeTargetTransport()
+    commands = _target_commands(transport, tmp_path)
+
+    with pytest.raises(HarnessStaleTurnError) as raised:
+        await commands.steer_turn(
+            TurnSteerParams(
+                session_id="s-target",
+                expected_turn_id="turn-1",
+                message=[TextContentBlock(text="follow-up")],
+            )
+        )
+
+    assert raised.value.details == {"active_turn_id": None}
+    assert transport.sent == []
+    assert not transport.started
 
 
 @pytest.mark.asyncio
@@ -1481,6 +1650,7 @@ async def test_a_target_image_named_by_its_path_is_sent_as_data(
     ]
 
     if command == "steer":
+        transport.started = True
         await commands.steer_turn(
             TurnSteerParams(
                 session_id="s-target", expected_turn_id="turn-1", message=message

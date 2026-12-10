@@ -4,6 +4,7 @@ import asyncio
 import base64
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import errno
 import hashlib
 import json
 import logging
@@ -2626,3 +2627,262 @@ async def test_logout_during_load_with_generations_fences_refresh_and_does_not_r
                 task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _use_auto_browser_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.delenv("SSH_TTY", raising=False)
+    monkeypatch.delenv("SSH_CLIENT", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+
+
+@pytest.mark.asyncio
+async def test_callback_port_in_use_surfaces_actionable_error_and_bind_reason(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_auto_browser_flow(monkeypatch)
+
+    async def fail_busy(self: FakeCallback) -> FakeCallback:
+        raise OSError(errno.EADDRINUSE, "secret-os-bind-detail")
+
+    monkeypatch.setattr(FakeCallback, "__aenter__", fail_busy)
+    attempt = await flow.service.start()
+    assert attempt.task is not None
+    await asyncio.wait_for(attempt.task, 2)
+    assert attempt.status == "failed"
+    assert attempt.error_type == "unexpected_error"
+    assert attempt.error_reason == "callback_bind_error"
+    assert attempt.detail == (
+        "Port 8766 for the local sign-in callback is already in use; "
+        "close the program using it, or set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
+    )
+    assert "secret-os-bind-detail" not in attempt.detail
+    assert all(session.is_closed for session in flow.sessions)
+    assert all(callback.closed for callback in flow.callbacks)
+
+
+@pytest.mark.asyncio
+async def test_callback_port_in_use_omits_device_hint_when_browser_flow_is_explicit(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail_busy(self: FakeCallback) -> FakeCallback:
+        raise OSError(errno.EADDRINUSE, "secret-os-bind-detail")
+
+    monkeypatch.setattr(FakeCallback, "__aenter__", fail_busy)
+
+    # Explicit flow="browser" overrides VIBE_CLI_OIDC_FLOW=device (ACP browser-auth).
+    monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "device")
+    attempt = await flow.service.start(flow="browser")
+    assert attempt.task is not None
+    await asyncio.wait_for(attempt.task, 2)
+    assert attempt.status == "failed"
+    assert attempt.error_type == "unexpected_error"
+    assert attempt.error_reason == "callback_bind_error"
+    assert attempt.detail == (
+        "Port 8766 for the local sign-in callback is already in use; "
+        "close the program using it and try again"
+    )
+    assert "VIBE_CLI_OIDC_FLOW=device" not in attempt.detail
+    assert "secret-os-bind-detail" not in attempt.detail
+
+    # Explicit VIBE_CLI_OIDC_FLOW=browser also omits the device-code suggestion.
+    monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
+    attempt_env = await flow.service.start()
+    assert attempt_env.task is not None
+    await asyncio.wait_for(attempt_env.task, 2)
+    assert attempt_env.error_reason == "callback_bind_error"
+    assert attempt_env.detail == (
+        "Port 8766 for the local sign-in callback is already in use; "
+        "close the program using it and try again"
+    )
+    assert all(session.is_closed for session in flow.sessions)
+    assert all(callback.closed for callback in flow.callbacks)
+
+
+@pytest.mark.asyncio
+async def test_callback_real_port_collision_surfaces_actionable_error(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_auto_browser_flow(monkeypatch)
+    blocker = await asyncio.start_server(lambda _r, _w: None, "127.0.0.1", 0)
+    try:
+        sockets = blocker.sockets
+        assert sockets
+        busy_port = sockets[0].getsockname()[1]
+        config = OidcConfig(
+            issuer=flow.client.config.issuer,
+            client_id=flow.client.config.client_id,
+            audience=flow.client.config.audience,
+            redirect_uri=f"http://127.0.0.1:{busy_port}/callback",
+            scope=flow.client.config.scope,
+        )
+        flow.client = OidcClient(config)
+        flow.service = OidcService(flow.client, flow.store)
+        monkeypatch.setattr(_oidc_service, "OidcCallback", OidcCallback)
+
+        attempt = await flow.service.start()
+        assert attempt.task is not None
+        await asyncio.wait_for(attempt.task, 2)
+        assert attempt.status == "failed"
+        assert attempt.error_type == "unexpected_error"
+        assert attempt.error_reason == "callback_bind_error"
+        assert attempt.detail is not None
+        assert f"Port {busy_port}" in attempt.detail
+        assert "VIBE_CLI_OIDC_FLOW=device" in attempt.detail
+        assert all(session.is_closed for session in flow.sessions)
+    finally:
+        blocker.close()
+        await blocker.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_callback_non_busy_os_error_surfaces_bind_detail_and_reason(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_auto_browser_flow(monkeypatch)
+
+    class _WinExcludedPortError(OSError):
+        winerror = 10013
+
+    async def fail_permission(self: FakeCallback) -> FakeCallback:
+        raise _WinExcludedPortError(errno.EACCES, "secret-os-permission-detail")
+
+    monkeypatch.setattr(FakeCallback, "__aenter__", fail_permission)
+    attempt = await flow.service.start()
+    assert attempt.task is not None
+    await asyncio.wait_for(attempt.task, 2)
+    assert attempt.status == "failed"
+    assert attempt.error_type == "unexpected_error"
+    assert attempt.error_reason == "callback_bind_error"
+    assert attempt.detail == (
+        "Could not open the local sign-in callback on port 8766; "
+        "set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
+    )
+    assert "secret-os-permission-detail" not in attempt.detail
+    assert all(session.is_closed for session in flow.sessions)
+    assert all(callback.closed for callback in flow.callbacks)
+
+    attempt_explicit = await flow.service.start(flow="browser")
+    assert attempt_explicit.task is not None
+    await asyncio.wait_for(attempt_explicit.task, 2)
+    assert attempt_explicit.status == "failed"
+    assert attempt_explicit.error_reason == "callback_bind_error"
+    assert (
+        attempt_explicit.detail
+        == "Could not open the local sign-in callback on port 8766"
+    )
+    assert "VIBE_CLI_OIDC_FLOW=device" not in attempt_explicit.detail
+    assert "secret-os-permission-detail" not in attempt_explicit.detail
+
+
+@pytest.mark.asyncio
+async def test_callback_windows_busy_port_and_unparseable_redirect_uri_fallback(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_auto_browser_flow(monkeypatch)
+
+    class _WinBusyError(OSError):
+        winerror = 10048
+
+    async def fail_win_busy(self: FakeCallback) -> FakeCallback:
+        raise _WinBusyError(errno.EACCES, "secret-win-bind-detail")
+
+    monkeypatch.setattr(FakeCallback, "__aenter__", fail_win_busy)
+    attempt = await flow.service.start()
+    assert attempt.task is not None
+    await asyncio.wait_for(attempt.task, 2)
+    assert attempt.status == "failed"
+    assert attempt.error_type == "unexpected_error"
+    assert attempt.error_reason == "callback_bind_error"
+    assert attempt.detail is not None
+    assert "Port 8766" in attempt.detail
+    assert "VIBE_CLI_OIDC_FLOW=device" in attempt.detail
+    assert "secret-win-bind-detail" not in attempt.detail
+
+    bad_config = OidcConfig(
+        issuer=flow.client.config.issuer,
+        client_id=flow.client.config.client_id,
+        audience=flow.client.config.audience,
+        redirect_uri="http://127.0.0.1:invalid/callback",
+        scope=flow.client.config.scope,
+    )
+    flow.client = OidcClient(bad_config)
+    flow.service = OidcService(flow.client, flow.store)
+    attempt_bad_port = await flow.service.start()
+    assert attempt_bad_port.task is not None
+    await asyncio.wait_for(attempt_bad_port.task, 2)
+    assert attempt_bad_port.status == "failed"
+    assert attempt_bad_port.error_type == "unexpected_error"
+    assert attempt_bad_port.error_reason == "callback_bind_error"
+    assert attempt_bad_port.detail == (
+        "The local sign-in callback port is already in use; "
+        "close the program using it, or set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
+    )
+    assert "secret-win-bind-detail" not in attempt_bad_port.detail
+
+    async def fail_eacces(self: FakeCallback) -> FakeCallback:
+        raise OSError(errno.EACCES, "secret-eacces-detail")
+
+    monkeypatch.setattr(FakeCallback, "__aenter__", fail_eacces)
+    attempt_bad_port_eacces = await flow.service.start(flow="browser")
+    assert attempt_bad_port_eacces.task is not None
+    await asyncio.wait_for(attempt_bad_port_eacces.task, 2)
+    assert attempt_bad_port_eacces.error_reason == "callback_bind_error"
+    assert (
+        attempt_bad_port_eacces.detail
+        == "Could not open the local sign-in callback port"
+    )
+    assert "secret-eacces-detail" not in attempt_bad_port_eacces.detail
+
+
+@pytest.mark.asyncio
+async def test_oidc_login_always_persists_ignore_shell_api_key(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        AuthMechanismSource,
+        ResolvedAuthMechanism,
+        read_persisted_auth_mechanism_with_source,
+        resolve_cli_auth_mechanism,
+    )
+
+    # Without shell MISTRAL_API_KEY: explicit OIDC still persists ignore_shell_api_key=True
+    # so adding MISTRAL_API_KEY to the shell later (e.g. for lgtm/SDK) never silently flips
+    # interactive Vibe back to API-key auth.
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    attempt = await flow.login()
+    assert attempt.status == "completed"
+    assert read_persisted_auth_mechanism_with_source() == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.OIDC,
+        source=AuthMechanismSource.EXPLICIT,
+        ignore_shell_api_key=True,
+    )
+    shell_env = {"MISTRAL_API_KEY": "added-later-shell-key"}
+    assert (
+        resolve_cli_auth_mechanism(entrypoint="cli", environ=shell_env).mechanism
+        is AuthMechanism.OIDC
+    )
+    assert (
+        resolve_cli_auth_mechanism(
+            entrypoint="programmatic", environ=shell_env
+        ).mechanism
+        is AuthMechanism.API_KEY
+    )
+    assert (
+        resolve_cli_auth_mechanism(
+            entrypoint="cli", environ={**shell_env, "CI": "1"}
+        ).mechanism
+        is AuthMechanism.API_KEY
+    )
+
+    # With explicit shell MISTRAL_API_KEY already set: ignore_shell_api_key is True.
+    monkeypatch.setenv("MISTRAL_API_KEY", "added-later-shell-key")
+    attempt_with_shell = await flow.login()
+    assert attempt_with_shell.status == "completed"
+    assert read_persisted_auth_mechanism_with_source() == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.OIDC,
+        source=AuthMechanismSource.EXPLICIT,
+        ignore_shell_api_key=True,
+    )

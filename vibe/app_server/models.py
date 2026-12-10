@@ -1114,13 +1114,23 @@ class GoalNoticeDetail(ProtocolModel):
     starts_goal: bool | None = None
 
 
+class UnreadableEntryNoticeDetail(ProtocolModel):
+    """Stands in for a history entry the app server could not project, under
+    its ID, so the rest of the Session still reads.
+    """
+
+    kind: Literal["unreadable_entry"] = "unreadable_entry"
+    entry_type: str | None = None
+
+
 NoticeDetail = Annotated[
     HookNoticeDetail
     | AgentChangedNoticeDetail
     | SessionTitleUpdatedNoticeDetail
     | WaitingForInputNoticeDetail
     | ScheduledLoopFiredNoticeDetail
-    | GoalNoticeDetail,
+    | GoalNoticeDetail
+    | UnreadableEntryNoticeDetail,
     Field(discriminator="kind"),
 ]
 

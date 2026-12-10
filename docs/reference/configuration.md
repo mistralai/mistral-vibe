@@ -37,9 +37,10 @@ The effective order is:
    users GrowthBook reaches, and the client applies it, like an
    `allowed_models` the org's admin config sets: neither is access control,
    which only the server can enforce;
-4. the user TOML layer (`~/.vibe/config.toml`) when the `"user"` source is
-   enabled, followed by the project TOML layer (a discovered trusted
-   `.vibe/config.toml`) when the `"project"` source is enabled;
+4. when the `"user"` source is enabled, the read-only user config fragments
+   layer (`~/.vibe/config.d/*.toml`) followed by the user TOML layer
+   (`~/.vibe/config.toml`), followed by the project TOML layer (a discovered
+   trusted `.vibe/config.toml`) when the `"project"` source is enabled;
 5. `VIBE_*` environment values;
 6. session/runtime overrides;
 7. the active agent layer (`AgentProfileLayer`, named `agent-profile`);
@@ -88,6 +89,20 @@ opt-out. The rule applies to every agent profile, the user's own included.
 The environment and the org admin config still decide above the project
 config; an agent profile's `false` wins over the environment, as any profile
 value does.
+
+The fragments layer lets a user split a large user config (providers and
+models, tool rules, MCP servers) into several files. It merges every
+`config.d/*.toml` in file-name order with the same per-field strategies, so a
+later file behaves exactly like a higher layer. It sits above GrowthBook, so a
+fragment value overrides an experiment assignment like any user TOML value, and
+below `config.toml`, so settings persisted by Vibe still take effect and a
+sparse `config.toml` entry can refine a model a fragment defines. The layer is
+never a write target and config migrations never rewrite fragment files: the
+layer applies them to each file it loads, before the merge, on every read (some
+exist so the data validates at all) and logs a warning once per fragment
+content. Settings Vibe does not use are checked file by file, so a warning
+names the fragment (`your config.d/models.toml`).
+Fragments are user-scope only: a project `config.d/` is not discovered.
 
 The default write target is selected from the installed layers:
 
@@ -209,9 +224,11 @@ TOML.
 
 ## Settings Vibe does not use
 
-`VibeConfigSchema.check_layer_keys` checks the keys of the user TOML, a
-supplied user config, the trusted project TOML and the active agent profile
-against the schema (`vibe.core.config._setting_keys`). It reports:
+`VibeConfigSchema.check_layer_keys` checks the keys of the user TOML, each user
+`config.d` fragment, a supplied user config, the trusted project TOML and the
+active agent profile against the schema (`vibe.core.config._setting_keys`). A
+layer read from several files hands each one over on its own
+(`ConfigLayer.key_check_documents`). It reports:
 
 - a key that is not a setting, with the closest setting name when there is one;
 - a retired setting, such as `include_model_info`; and
@@ -327,12 +344,13 @@ change when idle or at its next turn boundary, and announces it with
 ### Session-less pull request defaults
 
 `config/pr_automations/read` and `config/pr_automations/update` serve the same
-kind of settings screen for `pr_auto_fix_new_prs` and
+kind of settings screen for `pr_auto_fix_new_prs`, `pr_auto_merge_new_prs` and
 `pr_archive_on_merge_new_prs`, read from the user config with no project
-config: `{available, autoFix: {enabled, origin, locked}, archiveOnMerge: {...}}`.
+config: `{available, autoFix: {enabled, origin, locked}, autoMerge: {...},
+archiveOnMerge: {...}}`.
 `available` says a Vibe Desktop session opened now offers PR auto-fix
-(`enable_pr_monitoring`, `experimental_enable_pr_auto_fix`, and not the target
-runtime). An update writes only the defaults it names, or answers `rejected`
+(`enable_pr_monitoring` and `experimental_enable_pr_auto_fix`). An update
+writes only the defaults it names, or answers `rejected`
 while the environment or the org admin config decides one of them; once
 written, open sessions re-read their config as for usage telemetry.
 

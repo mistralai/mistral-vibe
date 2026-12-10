@@ -18,6 +18,8 @@ class HarnessSession:
         config_json: str,
         initial_history_json: str,
         conversation_json: str | None = None,
+        # The Session's committed token usage so far; later replies add to it.
+        token_usage_json: str | None = None,
     ) -> HarnessSession: ...
     @staticmethod
     def restore(

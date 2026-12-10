@@ -17,6 +17,7 @@ from mcp.client.auth import OAuthFlowError
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import (
+    Implementation,
     PaginatedRequestParams,
     ReadResourceRequest,
     ReadResourceRequestParams,
@@ -62,16 +63,46 @@ _MAX_TOOLS_LIST_PAGES = 1_000
 _MAX_DISCOVERED_TOOLS = 1_000
 
 
-def _vibe_distribution_version() -> str:
-    try:
-        return importlib.metadata.version("mistral-vibe")
-    except importlib.metadata.PackageNotFoundError:
-        return importlib.metadata.version("mistralai-vibe-local-harness")
+def _vibe_distribution() -> tuple[str, str | None]:
+    """The name and version of the installed distribution that ships this Runtime.
 
+    The combined ``mistral-vibe`` package, else the standalone Harness. The
+    version is None when the distribution's metadata has none.
+    """
+    try:
+        return "mistral-vibe", importlib.metadata.version("mistral-vibe")
+    except importlib.metadata.PackageNotFoundError:
+        name = "mistralai-vibe-local-harness"
+        return name, importlib.metadata.version(name)
+
+
+def _vibe_client_info(name: str, version: str | None) -> Implementation | None:
+    """The `clientInfo` naming the distribution, or None for the MCP SDK default.
+
+    A distribution whose metadata has no usable version keeps the SDK default
+    rather than failing at import and taking every MCP transport down with it.
+    """
+    if not version:
+        logger.warning(
+            "Distribution %s has no usable version; MCP servers will see the MCP"
+            " SDK default clientInfo",
+            name,
+        )
+        return None
+    return Implementation(name=name, version=version)
+
+
+_VIBE_DISTRIBUTION_NAME, _VIBE_DISTRIBUTION_VERSION = _vibe_distribution()
 
 # Default User-Agent of MCP HTTP calls; the host overrides it per product
 # (``MCPHTTPTransportPolicy.user_agent``) for connectors-gateway attribution.
-_VIBE_CLI_USER_AGENT = f"MistralAI-VibeCLI/{_vibe_distribution_version()}"
+_VIBE_CLI_USER_AGENT = f"MistralAI-VibeCLI/{_VIBE_DISTRIBUTION_VERSION}"
+
+# The `clientInfo` of the MCP handshake, so a server, stdio ones included, can
+# tell which client calls it. Without it, the MCP SDK names itself ("mcp" 0.1.0).
+_VIBE_CLIENT_INFO = _vibe_client_info(
+    _VIBE_DISTRIBUTION_NAME, _VIBE_DISTRIBUTION_VERSION
+)
 
 # The request `_meta` key that tells a Mistral-hosted MCP server which Vibe session made a
 # tool call, so its analytics join the session's own events and traces.
@@ -288,6 +319,7 @@ class _HttpSessionContext:
                     write,
                     read_timeout_seconds=server.startup_timeout_s,
                     sampling_callback=cast(Any, self._sampling_callback),
+                    client_info=_VIBE_CLIENT_INFO,
                 )
             )
             await session.initialize()
@@ -390,6 +422,7 @@ class _StdioConnection(MCPClientConnection):
                     write,
                     read_timeout_seconds=server.startup_timeout_s,
                     sampling_callback=cast(Any, sampling_callback),
+                    client_info=_VIBE_CLIENT_INFO,
                 )
             )
             await session.initialize()

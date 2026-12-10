@@ -102,3 +102,8 @@ pub fn keep_key_records() {
         }
     });
 }
+
+/// Whether the console takes VT, turning it on; crossterm also says yes if that fails but `TERM` is set and not `dumb`.
+pub fn vt_output() -> bool {
+    crossterm::ansi_support::supports_ansi()
+}

@@ -19,6 +19,8 @@ import html
 import re
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import JsonValue
+
 from vibe.app_server._skill_invocation import public_session_preview
 from vibe.core.skills.models import SkillScope
 from vibe.user_content import UserDisplayContent
@@ -304,6 +306,37 @@ def is_plugin_hint(text: str) -> bool:
     return text.startswith(_HINT_OPENING) and text.rstrip().endswith(_HINT_CLOSING)
 
 
+PLUGIN_HINT_META_KEY = "vibe.pluginHint"
+
+
+def plugin_hint_block_meta() -> dict[str, JsonValue]:
+    """Block metadata marking a target ``ContextMessage`` as a plugin hint."""
+    return {PLUGIN_HINT_META_KEY: True}
+
+
+def is_plugin_hint_blocks(blocks: Sequence[object]) -> bool:
+    """Whether target context blocks carry the plugin-hint marker."""
+    return any(
+        isinstance(meta := getattr(b, "meta", None), dict)
+        and meta.get(PLUGIN_HINT_META_KEY) is True
+        for b in blocks
+    )
+
+
+def is_plugin_hint_context_entry(entry: object) -> bool:
+    """Whether a queued input entry is a hidden plugin-hint context entry."""
+    if getattr(entry, "role", None) != "context" or not (
+        content := getattr(entry, "content", ())
+    ):
+        return False
+    return all(
+        getattr(b, "type", None) == "text"
+        and isinstance(text := getattr(b, "text", None), str)
+        and is_plugin_hint(text)
+        for b in content
+    )
+
+
 def plugin_hint_indices(
     texts: Sequence[str | None], display: UserDisplayContent | None
 ) -> set[int]:
@@ -368,13 +401,17 @@ def _one_line(text: str) -> str:
 
 
 __all__ = [
+    "PLUGIN_HINT_META_KEY",
     "PLUGIN_MENTION_DISPLAY_BLOCK",
     "MentionedPlugin",
     "PluginMentionInputKind",
     "PluginMentionReport",
     "is_plugin_hint",
+    "is_plugin_hint_blocks",
+    "is_plugin_hint_context_entry",
     "mentionable_plugin_names",
     "mentioned_plugins",
+    "plugin_hint_block_meta",
     "plugin_hint_indices",
     "plugin_hints",
     "plugin_mention_aliases",

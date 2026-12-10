@@ -14,9 +14,26 @@ use crate::work::Work;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(super) struct PollCompletion {
+    pub cli_auth_mechanism: Option<CliAuthMechanism>,
+    pub stored_api_key_removal: Option<StoredApiKeyRemoval>,
+    pub shell_api_key_preserved: bool,
+}
+
+impl From<CancelCompletion> for PollCompletion {
+    fn from(value: CancelCompletion) -> Self {
+        Self {
+            cli_auth_mechanism: Some(value.cli_auth_mechanism),
+            stored_api_key_removal: value.stored_api_key_removal,
+            shell_api_key_preserved: value.shell_api_key_preserved,
+        }
+    }
+}
+
 pub(super) struct CancelCompletion {
     pub cli_auth_mechanism: CliAuthMechanism,
     pub stored_api_key_removal: Option<StoredApiKeyRemoval>,
+    pub shell_api_key_preserved: bool,
 }
 
 /// Dropping this handle cancels the in-flight OIDC migration attempt on the server.
@@ -76,6 +93,7 @@ impl Attempt {
                                 .send(SignInEvent::OidcCompleted {
                                     cli_auth_mechanism: Some(done.cli_auth_mechanism),
                                     stored_api_key_removal: done.stored_api_key_removal,
+                                    shell_api_key_preserved: done.shell_api_key_preserved,
                                 })
                                 .await;
                         }
@@ -96,9 +114,14 @@ fn parse_cancel_completion(value: &serde_json::Value) -> Option<CancelCompletion
         .get("storedApiKeyRemoval")
         .and_then(serde_json::Value::as_str)
         .and_then(StoredApiKeyRemoval::from_wire);
+    let shell_api_key_preserved = value
+        .get("shellApiKeyPreserved")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     Some(CancelCompletion {
         cli_auth_mechanism,
         stored_api_key_removal,
+        shell_api_key_preserved,
     })
 }
 
@@ -128,6 +151,15 @@ pub(super) enum EventSink {
 }
 
 impl EventSink {
+    pub(super) async fn send_completed(&self, done: PollCompletion) -> Result<(), String> {
+        self.send(SignInEvent::OidcCompleted {
+            cli_auth_mechanism: done.cli_auth_mechanism,
+            stored_api_key_removal: done.stored_api_key_removal,
+            shell_api_key_preserved: done.shell_api_key_preserved,
+        })
+        .await
+    }
+
     pub(super) async fn send(&self, event: SignInEvent) -> Result<(), String> {
         match self {
             Self::Wizard(tx) => tx

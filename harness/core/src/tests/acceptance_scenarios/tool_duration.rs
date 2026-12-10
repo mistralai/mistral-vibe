@@ -498,6 +498,109 @@ fn earlier_checkpoint_without_dispatch_times_restores_a_pending_program_call() {
     finish_program_read(&mut runtime, turn_id, &read, &post_hook, &result, None);
 }
 
+/// *Prepare*: No hook is bound, and Core dispatches a direct file read.
+/// *Do*: 250 ms after the dispatching step, the Runtime reports the read as succeeded with a measured `duration_ms` of 40.
+/// *Assert*: The committed result carries `duration_ms` 40, not the 250 ms between Core's steps.
+#[test]
+fn a_direct_call_commits_the_duration_the_runtime_measured() {
+    // Prepare
+    let turn_id = "measured-direct";
+    let mut runtime = SynchronousRuntime::new(config());
+    let read = dispatch_direct_read(&mut runtime, turn_id);
+    let result = measured(text_tool_success(&read, "notes"), 40);
+
+    // Do
+    let completion = runtime
+        .apply_at(
+            result.clone(),
+            DISPATCHED_AT_MS + 250,
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe_completed_tool_result(&read, &result, 40),
+        )
+        .only_action();
+
+    // Assert
+    runtime.finish_turn_with_text(turn_id, &completion, "read");
+}
+
+/// *Prepare*: A post-tool hook is bound, and Core dispatches a direct file read.
+/// *Do*: 400 ms after the dispatching step, the Runtime reports the read as failed with a measured `duration_ms` of 40.
+/// *Assert*: The post-tool hook input and the committed result both carry `duration_ms` 40.
+#[test]
+fn a_failed_direct_call_gives_its_hook_the_duration_the_runtime_measured() {
+    // Prepare
+    let turn_id = "measured-failure";
+    let mut runtime = SynchronousRuntime::new(post_tool_config());
+    let read = dispatch_direct_read(&mut runtime, turn_id);
+    let result = measured(tool_failure(&read), 40);
+
+    // Do
+    let post_hook = runtime
+        .apply_at(
+            result.clone(),
+            DISPATCHED_AT_MS + 400,
+            running(turn_id).dispatch(post_tool_hook(&read, &result, 40)),
+        )
+        .only_action();
+
+    // Assert
+    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result, Some(40));
+    assert_eq!(post_hook["input"]["duration_ms"], 40);
+}
+
+/// *Prepare*: No hook is bound, and a `run_typescript` program makes Core dispatch a file read.
+/// *Do*: 1,234 ms after the dispatching step, the Runtime reports the read as succeeded with a measured `duration_ms` of 40.
+/// *Assert*: The committed result carries `duration_ms` 40, and the program finishes.
+#[test]
+fn a_program_call_commits_the_duration_the_runtime_measured() {
+    // Prepare
+    let turn_id = "measured-program";
+    let mut runtime = SynchronousRuntime::new(config());
+    let read = dispatch_program_read(&mut runtime, turn_id);
+    let result = measured(text_tool_success(&read, "notes"), 40);
+
+    // Do
+    let completion = runtime
+        .apply_at(
+            result.clone(),
+            DISPATCHED_AT_MS + 1_234,
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe_tool_result(&read, &result, 40)
+                .observe_tool_execution_finished("program", run_typescript_success(json!("done"))),
+        )
+        .only_action();
+
+    // Assert
+    runtime.finish_turn_with_text(turn_id, &completion, "read");
+}
+
+/// *Prepare*: A post-tool hook is bound, and a `run_typescript` program makes Core dispatch a file read.
+/// *Do*: 1,234 ms after the dispatching step, the Runtime reports the read as succeeded with a measured `duration_ms` of 40.
+/// *Assert*: The post-tool hook input and the committed result both carry `duration_ms` 40.
+#[test]
+fn a_program_call_gives_its_hook_the_duration_the_runtime_measured() {
+    // Prepare
+    let turn_id = "measured-program-hook";
+    let mut runtime = SynchronousRuntime::new(post_tool_config());
+    let read = dispatch_program_read(&mut runtime, turn_id);
+    let result = measured(text_tool_success(&read, "notes"), 40);
+
+    // Do
+    let post_hook = runtime
+        .apply_at(
+            result.clone(),
+            DISPATCHED_AT_MS + 1_234,
+            running(turn_id).dispatch(post_tool_hook(&read, &result, 40)),
+        )
+        .only_action();
+
+    // Assert
+    finish_program_read(&mut runtime, turn_id, &read, &post_hook, &result, Some(40));
+    assert_eq!(post_hook["input"]["duration_ms"], 40);
+}
+
 fn post_tool_config() -> HarnessConfig {
     let mut config = config();
     config.capabilities.hook_bindings = serde_json::from_value(json!([{
@@ -550,6 +653,12 @@ fn dispatch_program_read(runtime: &mut SynchronousRuntime, turn_id: &str) -> Val
                 .observe(core_tool_execution_started(turn_id, "program")),
         )
         .only_action()
+}
+
+/// `command` with the run time the Runtime measured where the tool ran.
+fn measured(mut command: Value, duration_ms: u64) -> Value {
+    command["duration_ms"] = json!(duration_ms);
+    command
 }
 
 fn tool_failure(action: &Value) -> Value {

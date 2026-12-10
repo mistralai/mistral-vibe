@@ -80,8 +80,11 @@ def test_clear_persisted_mechanism_handles_os_error(
         raise PermissionError("read-only filesystem")
 
     monkeypatch.setattr(Path, "unlink", _fail_unlink)
-    # Must not raise.
+    # Default mode is best-effort and must not raise.
     clear_persisted_auth_mechanism(path=path)
+    # Opt-in strict mode surfaces the deletion failure.
+    with pytest.raises(PermissionError, match="read-only filesystem"):
+        clear_persisted_auth_mechanism(path=path, raise_on_error=True)
 
 
 def test_persisted_mechanism_wins_over_rollout_flag(
@@ -712,3 +715,196 @@ def test_per_run_session_key_keeps_stored_oidc_without_mechanism_file(
             mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.DEFAULT
         )
     assert not mechanism_path.exists()
+
+
+def test_ignore_shell_api_key_round_trip_omission_and_reset(tmp_path: Path) -> None:
+    import json
+
+    path = tmp_path / "auth_mechanism.json"
+
+    # Default write omits ignore_shell_api_key to keep files minimal.
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, path=path)
+    raw_default = json.loads(path.read_text(encoding="utf-8"))
+    assert raw_default == {"version": 1, "mechanism": "oidc", "source": "explicit"}
+    assert read_persisted_auth_mechanism_with_source(path) == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.OIDC,
+        source=AuthMechanismSource.EXPLICIT,
+        ignore_shell_api_key=False,
+    )
+
+    # Explicit OIDC with ignore_shell_api_key=True persists the field.
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, ignore_shell_api_key=True, path=path
+    )
+    raw_ignore = json.loads(path.read_text(encoding="utf-8"))
+    assert raw_ignore == {
+        "version": 1,
+        "mechanism": "oidc",
+        "source": "explicit",
+        "ignore_shell_api_key": True,
+    }
+    assert read_persisted_auth_mechanism_with_source(path) == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.OIDC,
+        source=AuthMechanismSource.EXPLICIT,
+        ignore_shell_api_key=True,
+    )
+
+    # Writing API_KEY resets/omits ignore_shell_api_key even if True is passed.
+    write_persisted_auth_mechanism(
+        AuthMechanism.API_KEY, ignore_shell_api_key=True, path=path
+    )
+    raw_api_key = json.loads(path.read_text(encoding="utf-8"))
+    assert "ignore_shell_api_key" not in raw_api_key
+    assert read_persisted_auth_mechanism_with_source(path) == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.API_KEY,
+        source=AuthMechanismSource.EXPLICIT,
+        ignore_shell_api_key=False,
+    )
+
+    # Non-boolean or legacy v1 files default ignore_shell_api_key to False.
+    path.write_text(
+        '{"version": 1, "mechanism": "oidc", "source": "explicit", "ignore_shell_api_key": "true"}\n',
+        encoding="utf-8",
+    )
+    assert read_persisted_auth_mechanism_with_source(path) == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.OIDC,
+        source=AuthMechanismSource.EXPLICIT,
+        ignore_shell_api_key=False,
+    )
+
+
+def test_explicit_oidc_with_ignore_shell_api_key_precedence_rules(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibe.setup.auth._auth_mechanism import AUTH_MECHANISM_ENV_VAR
+
+    path = tmp_path / "auth_mechanism.json"
+    for var in (
+        "CI",
+        "GITHUB_ACTIONS",
+        "BUILDKITE",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "CIRCLECI",
+        "TF_BUILD",
+        AUTH_MECHANISM_ENV_VAR,
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
+
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, ignore_shell_api_key=True, path=path
+    )
+
+    # Interactive CLI / ACP / default entrypoint: OIDC wins over shell key.
+    for ep in (None, "cli", "acp"):
+        assert resolve_cli_auth_mechanism(path, entrypoint=ep) == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.OIDC,
+            source=AuthMechanismSource.EXPLICIT,
+            ignore_shell_api_key=True,
+        )
+
+    # Non-interactive programmatic (`vibe -p`): shell MISTRAL_API_KEY still wins.
+    assert resolve_cli_auth_mechanism(
+        path, entrypoint="programmatic"
+    ) == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.INFERRED
+    )
+
+    # CI environments: shell MISTRAL_API_KEY still wins.
+    with monkeypatch.context() as mp:
+        mp.setenv("CI", "1")
+        assert resolve_cli_auth_mechanism(
+            path, entrypoint="cli"
+        ) == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.INFERRED
+        )
+
+    # Explicit VIBE_AUTH_MECHANISM=api_key override: API_KEY wins without mutating disk.
+    with monkeypatch.context() as mp:
+        mp.setenv(AUTH_MECHANISM_ENV_VAR, "api_key")
+        assert resolve_cli_auth_mechanism(
+            path, entrypoint="cli"
+        ) == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
+        )
+        assert read_persisted_auth_mechanism_with_source(path) == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.OIDC,
+            source=AuthMechanismSource.EXPLICIT,
+            ignore_shell_api_key=True,
+        )
+
+    # When VIBE_CLI_OIDC_ENABLED=0, shell MISTRAL_API_KEY wins.
+    with monkeypatch.context() as mp:
+        mp.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+        assert resolve_cli_auth_mechanism(
+            path, entrypoint="cli"
+        ) == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.INFERRED
+        )
+
+    # Non-explicit source with ignore_shell_api_key=True does NOT override shell key.
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC,
+        source=AuthMechanismSource.INFERRED,
+        ignore_shell_api_key=True,
+        path=path,
+    )
+    assert resolve_cli_auth_mechanism(path, entrypoint="cli") == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.INFERRED
+    )
+
+    # Clearing auth_mechanism.json restores shell MISTRAL_API_KEY immediately.
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, ignore_shell_api_key=True, path=path
+    )
+    assert effective_cli_auth_mechanism(path, entrypoint="cli") is AuthMechanism.OIDC
+    clear_persisted_auth_mechanism(path=path)
+    assert effective_cli_auth_mechanism(path, entrypoint="cli") is AuthMechanism.API_KEY
+
+
+def test_is_shell_api_key_ignored_reflects_persisted_flag_and_shell_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibe.setup.auth._auth_mechanism import is_shell_api_key_ignored
+
+    path = tmp_path / "auth_mechanism.json"
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, ignore_shell_api_key=True, path=path
+    )
+
+    # No shell key -> False.
+    assert is_shell_api_key_ignored("MISTRAL_API_KEY", path=path) is False
+    # Explicit shell key in client environ -> True for MISTRAL_API_KEY only.
+    assert (
+        is_shell_api_key_ignored(
+            "MISTRAL_API_KEY", path=path, environ={"MISTRAL_API_KEY": "shell-key"}
+        )
+        is True
+    )
+    assert (
+        is_shell_api_key_ignored(
+            "OPENAI_API_KEY", path=path, environ={"OPENAI_API_KEY": "other-key"}
+        )
+        is False
+    )
+    # Without ignore_shell_api_key=True -> False.
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, ignore_shell_api_key=False, path=path
+    )
+    assert (
+        is_shell_api_key_ignored(
+            "MISTRAL_API_KEY", path=path, environ={"MISTRAL_API_KEY": "shell-key"}
+        )
+        is False
+    )
+    # API_KEY mechanism -> False.
+    write_persisted_auth_mechanism(AuthMechanism.API_KEY, path=path)
+    assert (
+        is_shell_api_key_ignored(
+            "MISTRAL_API_KEY", path=path, environ={"MISTRAL_API_KEY": "shell-key"}
+        )
+        is False
+    )

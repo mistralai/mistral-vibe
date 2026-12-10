@@ -1,6 +1,10 @@
-//! `cwd::follow`: the client state that moves with the session's folder.
+//! `cwd::follow` and `cwd::launch_index`: the client state that moves with the session's folder.
+
+use std::path::{Path, PathBuf};
 
 use vibe_rs::app::App;
+use vibe_rs::utils::file_index::FileIndexAction;
+use vibe_rs::utils::startup_cache::StartupConfig;
 use vibe_rs::worktree::WorktreeInfo;
 
 fn worktree() -> WorktreeInfo {
@@ -63,6 +67,43 @@ fn the_index_parks_at_the_new_root_and_a_broad_root_stays_held() {
 }
 
 #[test]
+fn a_launch_in_the_home_or_root_never_starts_the_index() {
+    let home = vibe_rs::utils::paths::user_home().expect("tests run with a home");
+    for root in [home, PathBuf::from("/")] {
+        for start_index in [false, true] {
+            let files = vibe_rs::cwd::launch_index(Some(root.clone()), &enabled(), start_index);
+            files.stop();
+            assert!(
+                files.held(),
+                "{root:?} is never indexed (start: {start_index})"
+            );
+            assert_eq!(files.parked_root.as_deref(), Some(root.as_path()));
+            let plan = FileIndexAction::plan(&files, &enabled(), root.to_str());
+            assert!(plan.is_none(), "no config apply starts {root:?}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_launch_in_a_drive_root_never_starts_the_index() {
+    let root = PathBuf::from(r"C:\");
+    let files = vibe_rs::cwd::launch_index(Some(root.clone()), &enabled(), true);
+    files.stop();
+    assert!(files.held(), "{root:?} is never indexed");
+}
+
+#[test]
+fn a_launch_in_a_project_parks_the_index_until_the_config_starts_it() {
+    let files = vibe_rs::cwd::launch_index(Some("/work/repo".into()), &enabled(), false);
+    assert!(!files.held() && !files.running());
+    let plan = FileIndexAction::plan(&files, &enabled(), None);
+    assert!(
+        matches!(plan, Some(FileIndexAction::Start { root, .. }) if root == Path::new("/work/repo"))
+    );
+}
+
+#[test]
 fn a_move_drops_the_launch_folders_trust_but_keeps_its_extra_roots() {
     let mut app = app_in("/work/repo");
     app.session.agent_config.trust_workspace = true;
@@ -96,4 +137,11 @@ fn cd_back_to_the_checkout_after_entering_a_worktree_moves() {
         app.session.previous_cwd.as_deref(),
         Some("/work/worktrees/feature")
     );
+}
+
+fn enabled() -> StartupConfig {
+    StartupConfig {
+        enable_file_autocomplete: true,
+        ..Default::default()
+    }
 }

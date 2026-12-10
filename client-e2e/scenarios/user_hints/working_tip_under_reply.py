@@ -1,4 +1,4 @@
-"""A working tip sits one blank row under the streamed reply, marked with `?`, and follows the reply down."""
+"""A working tip sits one blank row under a short streamed reply, marked with `?`, and hides once the reply fills the transcript."""
 
 from __future__ import annotations
 

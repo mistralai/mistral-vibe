@@ -7,9 +7,9 @@ from scenarios.rail._fixtures import CTRL_X, ESCAPE, SETUP, handshake
 
 __all__ = ["handshake"]
 
-# The todo item sits just left of ` · ⌕ search` on rail row 34 (1-based SGR coordinates).
-_HOVER_TODO = "\x1b[<35;105;34M"
-_CLICK_TODO = "\x1b[<0;105;34M\x1b[<0;105;34m"
+# The todo item sits just left of ` · ⌕ search` on rail row 36 (1-based SGR coordinates).
+_HOVER_TODO = "\x1b[<35;105;36M"
+_CLICK_TODO = "\x1b[<0;105;36M\x1b[<0;105;36m"
 
 timeline: Timeline = [
     *SETUP,

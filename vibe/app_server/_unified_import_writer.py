@@ -103,6 +103,7 @@ class UnifiedSessionImportWriter:
             session_dir,
             read.snapshot.state.session,
             read.cwd,
+            runtime="local",
             project=project,
             title_source="manual" if titled is not None else _UNCHANGED,
         )

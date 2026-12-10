@@ -48,7 +48,7 @@ from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._peer_process import FileId
 from vibe.app_server._run_dir import SharedEndpoint, boot_id, machine_id
 from vibe.app_server._shared_access import AccessChecks, CheckThreads, SharedPeerChecks
-from vibe.app_server._shared_hello import NotAllowedReason
+from vibe.app_server._shared_hello import HelloIntent, NotAllowedReason
 from vibe.app_server._shared_server import (
     EXIT_LOST_ELECTION,
     EXIT_REFUSED,
@@ -837,12 +837,55 @@ async def test_connect_from_another_program_is_refused(
 
 
 @pytest.mark.asyncio
+async def test_a_burst_of_connects_is_checked_in_turn_not_refused(
+    in_process_setup: SharedServerSetup,
+) -> None:
+    """Many CLIs started at once, as a tmux layout does: more peers than
+    check threads, each check holding its thread a while. Every one is
+    checked in turn and served; none falls back to a private server.
+    """
+
+    class _Slow(AccessChecks):
+        __slots__ = ()
+
+        def before_hello(self, pid: int) -> NotAllowedReason | None:
+            time.sleep(0.05)
+            return None
+
+        def for_intent(self, pid: int, intent: HelloIntent) -> NotAllowedReason | None:
+            time.sleep(0.05)
+            return None
+
+    host = EchoHost()
+    access = _Slow(server_pid=_exited_pid(), cli=FileId.of(this_program()))
+    listener = SharedListenerServer(
+        host,
+        in_process_setup,
+        self_check_interval_s=60,
+        sessions=no_sessions,
+        peer_checks=SharedPeerChecks(access),
+    )
+    serving = asyncio.create_task(listener.serve())
+    path = in_process_setup.endpoint.socket
+    try:
+        answers = await asyncio.gather(*(_ask(path, {"n": n}) for n in range(16)))
+
+        assert sorted(answer["echo"]["n"] for answer in answers if answer) == list(
+            range(16)
+        )
+    finally:
+        listener.stop()
+        await asyncio.wait_for(serving, 10)
+
+
+@pytest.mark.asyncio
 async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
     in_process_setup: SharedServerSetup,
 ) -> None:
-    """A check that does not end within the hello timeout refuses its peer;
-    while it holds every check thread, the next peer is refused at once.
-    Once its read ends, peers are checked again.
+    """A check that does not end within the hello timeout refuses its peer
+    with its own reason; while it holds every check thread, the next peer
+    waits for one, then is refused as ``overloaded``, which says nothing
+    about who it is. Once the read ends, peers are checked again.
     """
     release = threading.Event()
 
@@ -860,7 +903,7 @@ async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
         in_process_setup,
         self_check_interval_s=60,
         sessions=no_sessions,
-        peer_checks=SharedPeerChecks(access, CheckThreads(limit=1)),
+        peer_checks=SharedPeerChecks(access, CheckThreads(limit=1, wait_s=0.1)),
         hello_timeout_s=0.5,
     )
     serving = asyncio.create_task(listener.serve())
@@ -868,7 +911,8 @@ async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
     try:
         hung = await _hello_answer(path, hello_line(IN_PROCESS_BUILD, "connect"))
         busy = await _hello_answer(path, hello_line(IN_PROCESS_BUILD, "connect"))
-        assert hung == busy == _REFUSED_AS_STARTED_BY_A_SESSION
+        assert hung == _REFUSED_AS_STARTED_BY_A_SESSION
+        assert busy == {"vibeHello": 1, "ok": False, "error": "overloaded"}
         assert host.channel_ids == []
     finally:
         release.set()
@@ -880,6 +924,25 @@ async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
     assert await _ask(path, {"n": 1}) == {"channel": "1", "echo": {"n": 1}}
     listener.stop()
     await asyncio.wait_for(serving, 10)
+
+
+def test_checks_that_wait_past_the_hello_timeout_are_rejected(
+    in_process_setup: SharedServerSetup,
+) -> None:
+    """A peer that waited that long would be refused with the check's own
+    reason rather than ``overloaded``.
+    """
+    access = AccessChecks(server_pid=_exited_pid(), cli=FileId.of(this_program()))
+
+    with pytest.raises(ValueError, match="not less than the 0.5s hello timeout"):
+        SharedListenerServer(
+            EchoHost(),
+            in_process_setup,
+            self_check_interval_s=60,
+            sessions=no_sessions,
+            peer_checks=SharedPeerChecks(access, CheckThreads(wait_s=0.5)),
+            hello_timeout_s=0.5,
+        )
 
 
 def _exited_pid() -> int:

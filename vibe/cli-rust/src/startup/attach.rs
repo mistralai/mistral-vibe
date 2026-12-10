@@ -55,8 +55,9 @@ pub(super) async fn start_session(
         history_limit: HISTORY_LIMIT,
         model: start_model.model.clone(),
         reasoning_effort: start_model.thinking.clone(),
-        session_only: *start_model != StartModel::default(),
+        session_only: start_model.model.is_some() || start_model.thinking.is_some(),
         kind: start_kind(resume),
+        session_id: start_model.session_id.clone(),
     };
     let params = serde_json::to_value(&start).map_err(|e| StartError::Other(e.into()))?;
     let result = client

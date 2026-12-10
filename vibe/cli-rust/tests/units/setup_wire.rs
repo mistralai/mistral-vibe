@@ -106,6 +106,11 @@ fn the_store_outcomes_round_trip_the_server_payload() {
         vec![
             StoreOutcome::Completed {
                 cli_auth_mechanism: None,
+                same_as_process_env: false,
+            },
+            StoreOutcome::Completed {
+                cli_auth_mechanism: None,
+                same_as_process_env: true,
             },
             StoreOutcome::EnvVarError {
                 detail: String::new()

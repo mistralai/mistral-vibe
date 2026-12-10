@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use vibe_rs::server::Launch;
-use vibe_rs::shared_server::{endpoint_for, resolved_vibe_home};
+use vibe_rs::shared_server::{rendezvous_for, resolved_vibe_home};
 
 /// What the fake does: `serve`, `slow_start`, `refuse`, `refuse_silent`, `hang`, `mismatch`,
 /// `drain_once`, `drain_always`, `init_error`.
@@ -66,9 +66,9 @@ pub fn serve() {
     let vibe_home = resolved_vibe_home().unwrap();
     // SAFETY: no preconditions.
     let euid = unsafe { libc::geteuid() };
-    let endpoint = endpoint_for(&build, &vibe_home, euid);
+    let rendezvous = rendezvous_for(&build, &vibe_home, &euid.to_string());
     assert_eq!(
-        endpoint.run_dir, run_dir,
+        rendezvous.run_dir, run_dir,
         "client and server agree on the run dir"
     );
     let pid = std::process::id();
@@ -87,12 +87,12 @@ pub fn serve() {
         "refuse_silent" => std::process::exit(78),
         _ => {}
     }
-    let lock = std::fs::File::create(run_dir.join(format!("{}.lock", endpoint.key))).unwrap();
+    let lock = std::fs::File::create(run_dir.join(format!("{}.lock", rendezvous.key))).unwrap();
     // SAFETY: a descriptor this process owns.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         std::process::exit(75);
     }
-    let socket = run_dir.join(format!("{}.sock", endpoint.key));
+    let socket = run_dir.join(format!("{}.sock", rendezvous.key));
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).unwrap();
     // P2's server accepts as soon as it listens, but answers only once its services are up.

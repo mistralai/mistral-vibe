@@ -64,7 +64,7 @@ fn disabled_programmatic_tool_calling_removes_its_tools_and_guidance() {
     for absent in [
         "run_typescript",
         "search_tool_functions",
-        "### Searchable connector groups",
+        "## Searchable connector groups",
         "## Current time",
         "discovering tools",
         // No skills are configured, so the Session exposes no `skill` tool.
@@ -439,7 +439,7 @@ fn nothing_to_discover_offers_no_search_tool() {
             .contains("search_tool_functions")
     );
     let system = system_text(&completion);
-    for absent in ["search_tool_functions", "### Searchable connector groups"] {
+    for absent in ["search_tool_functions", "## Searchable connector groups"] {
         assert!(
             !system.contains(absent),
             "system prompt mentions {absent:?}"
@@ -598,7 +598,7 @@ fn builtin_switches_cannot_be_reconfigured() {
                     "code": "invalid_command",
                     "message": format!("{field} cannot be reconfigured after session creation"),
                     "retryable": false,
-                    "details": null,
+                    "details": {"field": field},
                 },
             }),
         );

@@ -70,7 +70,9 @@ class RuleOutcome:
     allowed_by: Literal["rules", "session_grant"] | None
     """``None`` when the rules say "ask"."""
     shell_write_paths: tuple[str, ...]
-    """Files a shell command's redirects write, where Vibe can place them."""
+    """Files a shell command's redirects write, where Vibe can place them,
+    outside the writable roots and the temporary directories: the rules have
+    already dropped the others."""
     unplaced_shell_writes: tuple[str, ...]
     """Redirect targets Vibe cannot place before the shell runs."""
     writable_roots: tuple[str, ...]

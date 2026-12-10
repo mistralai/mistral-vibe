@@ -21,6 +21,7 @@ SHARED_APP_SERVER_KEY: Final = "experimental_shared_app_server"
 # The only layers whose value the merge keeps.
 SHARED_APP_SERVER_LAYERS: frozenset[str] = frozenset({
     "default",
+    "user-fragments-toml",
     "user-toml",
     "user-supplied",
     "admin",
@@ -41,7 +42,8 @@ def ignored_shared_app_server_warning(
         return None
     return (
         f"{label} sets {SHARED_APP_SERVER_KEY}, which Vibe ignores there: only"
-        " your user config.toml or your organization's config can set it."
+        " your user config (config.toml or config.d) or your organization's"
+        " config can set it."
     )
 
 

@@ -53,8 +53,7 @@ from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.log_reader import PaginatedLogs
 from vibe.core.skills.models import InstalledSkill, SkillInfo, SkillScope, SkillSource
 from vibe.core.types import Backend
-from vibe.utils.api_keys import resolve_api_key
-from vibe.utils.keyring import keyring_read_failure
+from vibe.utils.api_keys import keyring_read_problem, resolve_api_key
 
 
 class Selection(NamedTuple):
@@ -319,9 +318,10 @@ def _missing_api_key(
     env_var = provider.api_key_env_var
     if not env_var or resolve_api_key(env_var) is not None:
         return None
-    # A keyring that failed to answer may hold the key: the turn error asks to
-    # unlock it, and a prompt would only store a second copy.
-    if keyring_read_failure(env_var) is not None:
+    # A keyring that failed to answer, or has not answered yet, may hold the
+    # key: the turn error asks to unlock it, and a prompt would only store a
+    # second copy.
+    if keyring_read_problem(env_var) is not None:
         return None
     return MissingApiKeyView(provider=provider.name, env_var=env_var)
 

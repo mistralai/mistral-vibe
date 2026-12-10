@@ -1,0 +1,14 @@
+[
+ {
+  "method": "setup/oidc-start",
+  "params": {
+   "removeStoredApiKey": true
+  }
+ },
+ {
+  "method": "setup/oidc-poll",
+  "params": {
+   "attemptId": "mig-payg-1"
+  }
+ }
+]

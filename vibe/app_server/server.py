@@ -27,7 +27,9 @@ from vibe import __version__
 from vibe.app_server._account import AccountGateway
 from vibe.app_server._client_provided_tools import (
     ClientToolCall,
+    ClientToolCaller,
     ClientToolError,
+    ClientToolPermissionContext,
     ClientToolResult,
     ClientToolRunner,
 )
@@ -38,6 +40,8 @@ from vibe.app_server._connection_protocol import (
     ClientToolCallParams,
     ClientToolCallResponse,
     ClientToolDefinitionParams,
+    ClientToolResolvePermissionParams,
+    ClientToolResolvePermissionResponse,
 )
 from vibe.app_server._credential_selection import (
     MISTRAL_API_KEY_ENV,
@@ -419,6 +423,7 @@ from vibe.core.hooks.models import _DEFAULT_HOOK_TIMEOUT
 from vibe.core.paths import VIBE_HOME, WORKTREES_DIR
 from vibe.core.platform_auth import PlatformCredentialProvider
 from vibe.core.telemetry.send import TelemetryClient
+from vibe.core.utils.shell import uses_posix_shell
 from vibe.observability.logging import logger
 from vibe.observability.sentry import (
     capture_sentry_exception,
@@ -3175,6 +3180,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             self._platform_credentials = ConnectionPlatformCredentialProvider(
                 self._resolve_platform_credentials,
                 kind=params.capabilities.platform_credentials.kind,
+                audience=params.capabilities.platform_credentials.audience,
                 tenants=self._oidc_tenants,
             )
         # The mechanism a CLI connection binds reads its environment: an
@@ -3194,6 +3200,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             process_id=os.getpid(),
             platform_credentials=self._platform_credentials is not None,
             cli_auth_mechanism=self._credential_selection.cli_mechanism,
+            # VIBE-7011: cmd.exe still gets quoted arguments escaped by the spawn.
+            shell_command_syntax="posix" if uses_posix_shell() else "cmd",
         )
 
     @property
@@ -4081,9 +4089,15 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             snapshot = self._oidc_tenants.snapshot()
             self._pre_clear_oidc_tenants.append(snapshot)
         try:
-            result = await self._setup_oidc.dispatch(
-                method, raw_params, client_info=self._initialized_client_info()
-            )
+            with using_session_environment(self._environment):
+                result = await self._setup_oidc.dispatch(
+                    method,
+                    raw_params,
+                    client_info=self._initialized_client_info(),
+                    environ=None
+                    if self._environment is None
+                    else self._environment.vars,
+                )
         finally:
             if snapshot is not None:
                 self._pre_clear_oidc_tenants.remove(snapshot)
@@ -4240,27 +4254,14 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 # persisted credentials and auth_mechanism.json: compute the
                 # post-logout default directly from explicit shell env + flag.
                 from vibe.setup.auth._auth_mechanism import (
-                    AuthMechanismSource,
-                    has_explicit_shell_api_key,
+                    resolve_post_logout_auth_mechanism,
                 )
-                from vibe.setup.auth._oidc_config import oidc_enabled
 
-                resolved = (
-                    ResolvedAuthMechanism(
-                        mechanism=AuthMechanism.API_KEY,
-                        source=AuthMechanismSource.INFERRED,
-                    )
-                    if has_explicit_shell_api_key(MISTRAL_API_KEY_ENV)
-                    else ResolvedAuthMechanism(
-                        mechanism=(
-                            AuthMechanism.OIDC
-                            if oidc_enabled()
-                            else AuthMechanism.API_KEY
-                        ),
-                        source=AuthMechanismSource.DEFAULT,
+                self.rebind_cli_credentials(
+                    resolve_post_logout_auth_mechanism(
+                        None if self._environment is None else self._environment.vars
                     )
                 )
-                self.rebind_cli_credentials(resolved)
                 # Sign-out removed the stored key every connection resolves;
                 # an API-key-only logout never runs the OIDC clear that
                 # announces it, and that one fires before the key goes.
@@ -4271,7 +4272,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
     ) -> None:
         """Re-resolve CLI credentials in place for an in-process entry point."""
         if self._credential_selection is not None:
-            self._credential_selection.rebind_cli_mechanism(resolved)
+            with using_session_environment(self._environment):
+                self._credential_selection.rebind_cli_mechanism(resolved)
 
     def platform_credentials(self, api_key_env_var: str) -> PlatformCredentialProvider:
         if self._credential_selection is not None:
@@ -5560,6 +5562,35 @@ class _ConnectionClientToolRunner:
             if result.error is not None
             else None,
         )
+
+    async def resolve_permission(
+        self, name: str, input_value: JsonValue, caller: ClientToolCaller | None
+    ) -> ClientToolPermissionContext:
+        if caller is None:
+            return ClientToolPermissionContext()
+        capabilities = self._server.client_capabilities()
+        if "tools/resolvePermission" not in capabilities.client_tools or not (
+            _declares_client_tool(capabilities, name)
+        ):
+            return ClientToolPermissionContext()
+        params = ClientToolResolvePermissionParams(
+            name=name,
+            input=input_value,
+            caller=ClientToolCallerParams(
+                session_id=caller.session_id,
+                root_session_id=caller.root_session_id,
+                parent_session_id=caller.parent_session_id,
+                name=caller.name,
+                agent_type=caller.agent_type,
+            ),
+        )
+        try:
+            result = await self._server._request_client(
+                "tools/resolvePermission", params, ClientToolResolvePermissionResponse
+            )
+        except (_ClientRequestLost, _ClientRequestFailed):
+            return ClientToolPermissionContext()
+        return ClientToolPermissionContext(origin=result.origin, target=result.target)
 
 
 async def _local_project_roots() -> list[Path]:

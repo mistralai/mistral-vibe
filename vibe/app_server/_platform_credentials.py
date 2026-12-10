@@ -25,6 +25,7 @@ from vibe.app_server._connection_protocol import (
     PlatformCredentialsResolveResponse,
     PlatformCredentialsSnapshot,
 )
+from vibe.app_server._sign_in_endpoints import SignInEndpoints
 from vibe.core.platform_auth import (
     AuthTelemetry,
     PlatformCredentialIdentity,
@@ -36,8 +37,11 @@ from vibe.core.platform_auth import (
 from vibe.observability.logging import logger
 from vibe.setup.auth._oidc_config import (
     OidcError,
-    RegisteredWebOrigin,
-    registered_web_origin,
+    RegisteredAudienceAlias,
+    is_registered_console_origin,
+    is_registered_primary_audience,
+    normalized_origin,
+    registered_audience_alias,
 )
 from vibe.setup.auth._oidc_tenant import (
     OidcDiscoveryFailed,
@@ -80,10 +84,14 @@ class ConnectionPlatformCredentialProvider:
         *,
         tenants: OidcTenantResolver,
         kind: PlatformCredentialsKind = "oauth_access_token",
+        audience: str | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._resolver = resolver
         self._kind: PlatformCredentialsKind = kind
+        # The server Desktop signed in to, when it named one: its API is the
+        # token's audience, and its chat host accepts the same token.
+        self._sign_in = SignInEndpoints.from_audience(audience)
         self._namespace = f"{kind}:desktop_connection"
         self._tenants = tenants
         self._clock = clock
@@ -142,6 +150,9 @@ class ConnectionPlatformCredentialProvider:
         self._local_loop_guard = None
         for user in stale:
             self._tenants.invalidate(user)
+
+    def sign_in_endpoints(self) -> SignInEndpoints | None:
+        return self._sign_in
 
     def owner_of(self, revision: str) -> SnapshotOwner | None:
         """Who snapshot ``revision`` belongs to, when it is the last one."""
@@ -202,28 +213,76 @@ class ConnectionPlatformCredentialProvider:
         self._local_loop_guard = (refusal, self._clock() + _LOCAL_LOOP_GUARD_S)
         return refusal
 
+    def blocks_target(self, target: PlatformCredentialTarget) -> bool:
+        """Whether this connection's dedicated sign-in server forbids sending
+        its token to ``target``.
+
+        On a Connected Private Cloud or custom home server, Desktop may still
+        lend its SaaS ID token for ``https://api.mistral.ai`` so
+        ``console.mistral.ai`` reads keep working. Refusing Mistral's public
+        API, regional API, and public chat hosts here ensures calls that miss
+        endpoint routing fail closed instead of leaking to public SaaS.
+        """
+        if (
+            self._kind != "oidc_id_token"
+            or self._sign_in is None
+            or self._sign_in.is_public_api
+        ):
+            return False
+        origin = _audience_from_base_url(target.base_url)
+        target_origin = normalized_origin(origin)
+        sign_in_origin = normalized_origin(self._sign_in.origin)
+        sign_in_chat = (
+            normalized_origin(self._sign_in.vibe_base_url)
+            if self._sign_in.vibe_base_url is not None
+            else None
+        )
+        if target_origin is not None and target_origin in {
+            sign_in_origin,
+            sign_in_chat,
+        }:
+            return False
+        alias = registered_audience_alias(origin)
+        if alias is not None and normalized_origin(alias.audience) == sign_in_origin:
+            return False
+        if is_registered_console_origin(origin):
+            return False
+        return is_registered_primary_audience(origin) or alias is not None
+
     async def resolve(
         self, target: PlatformCredentialTarget
     ) -> PlatformCredentialResult:
+        if self.blocks_target(target):
+            return PlatformCredentialRequired(reason="invalid")
         if (refusal := self._active_local_loop_guard()) is not None:
             return refusal
         return await self._resolve(target)
 
     def _resolve_audience(
         self, target: PlatformCredentialTarget
-    ) -> tuple[str, RegisteredWebOrigin | None]:
+    ) -> tuple[str, RegisteredAudienceAlias | None]:
         audience = target.audience or _audience_from_base_url(target.base_url)
         # Desktop lends its ID token for the API audience only. A registered
-        # first-party web origin (chat, console) accepts that same token, so
-        # it is asked for the audience and sent there by this server's rule.
-        web_origin = (
-            registered_web_origin(audience)
+        # first-party alias origin (chat, console, regional API) accepts
+        # that same token, so it is asked for the primary audience and sent
+        # there by this server's rule.
+        alias = (
+            registered_audience_alias(audience)
             if self._kind == "oidc_id_token" and target.audience is None
             else None
         )
-        if web_origin is not None:
-            audience = web_origin.audience
-        return audience, web_origin
+        if alias is not None:
+            audience = alias.audience
+        elif (
+            self._kind == "oidc_id_token"
+            and self._sign_in is not None
+            and (signed_in := self._sign_in.audience_for(target)) is not None
+        ):
+            # The signed-in server's API, asked for as Desktop spelled it (it
+            # compares the exact string), and its chat host, as a registered
+            # alias is for Mistral's own: the token is for its API.
+            audience = signed_in
+        return audience, alias
 
     async def reject(
         self,
@@ -233,7 +292,11 @@ class ConnectionPlatformCredentialProvider:
         reason: Literal["http_unauthorized"],
     ) -> PlatformCredentialResult:
         del reason
-        if observed.kind != self._kind or observed.cache_namespace != self._namespace:
+        if (
+            self.blocks_target(target)
+            or observed.kind != self._kind
+            or observed.cache_namespace != self._namespace
+        ):
             return PlatformCredentialRequired(reason="invalid")
         audience, _ = self._resolve_audience(target)
         async with self._reject_lock:
@@ -284,7 +347,7 @@ class ConnectionPlatformCredentialProvider:
         resolved: PlatformCredentialsSnapshot,
         *,
         audience: str,
-        web_origin_issuer: str | None,
+        alias_issuer: str | None,
         rejected_revision: str | None,
         discovery_rejected: bool,
         forbid_discovery_retry: bool,
@@ -292,10 +355,10 @@ class ConnectionPlatformCredentialProvider:
         if (
             resolved.audience != audience
             or resolved.kind != self._kind
-            # Another issuer's token: the registered origins are not its own.
+            # Another issuer's token: the registered alias origins are not its own.
             or (
-                web_origin_issuer is not None
-                and _unverified_claims(resolved.token).get("iss") != web_origin_issuer
+                alias_issuer is not None
+                and _unverified_claims(resolved.token).get("iss") != alias_issuer
             )
         ):
             return PlatformCredentialRequired(reason="invalid")
@@ -332,7 +395,7 @@ class ConnectionPlatformCredentialProvider:
         _discovery_rejected_revisions: frozenset[str] = frozenset(),
         _forbid_discovery_retry: bool = False,
     ) -> PlatformCredentialResult:
-        audience, web_origin = self._resolve_audience(target)
+        audience, alias = self._resolve_audience(target)
         generation = self._generation
         try:
             resolved = await self._resolver(
@@ -360,7 +423,7 @@ class ConnectionPlatformCredentialProvider:
             refusal := self._validate_resolved_snapshot(
                 resolved,
                 audience=audience,
-                web_origin_issuer=web_origin.issuer if web_origin is not None else None,
+                alias_issuer=alias.issuer if alias is not None else None,
                 rejected_revision=rejected_revision,
                 discovery_rejected=bool(_discovery_rejected_revisions),
                 forbid_discovery_retry=_forbid_discovery_retry,
@@ -464,10 +527,21 @@ class ConnectionPlatformCredentialProvider:
             and subject
         ):
             return PlatformCredentialRequired(reason="invalid")
+        # Keep one stable tenant discovery and principal per connection even
+        # when a Connected Private Cloud connection lends its SaaS ID token to
+        # both its tenant API (``self._sign_in.audience``) and
+        # ``console.mistral.ai`` (``https://api.mistral.ai``), so discovery
+        # always hits the tenant API and process caches do not thrash or miss
+        # invalidation on sign-out.
+        principal_audience = (
+            self._sign_in.audience if self._sign_in is not None else audience
+        )
         user = f"{issuer}\0{client_id}\0{subject}"
         self._discovery_users[user] += 1
         try:
-            tenant = await self._tenants.resolve(audience, user, id_token, selection)
+            tenant = await self._tenants.resolve(
+                principal_audience, user, id_token, selection
+            )
         except OidcUnauthorized:
             return "unauthorized"
         except OidcError as exc:
@@ -492,7 +566,7 @@ class ConnectionPlatformCredentialProvider:
         # after the logout. That answer belongs to the previous session.
         if generation != self._generation or (
             not selection.organization_id
-            and self._tenants.cached(audience, user, selection) is None
+            and self._tenants.cached(principal_audience, user, selection) is None
         ):
             return PlatformCredentialRequired(reason="reauthentication_required")
         self._user = user
@@ -504,7 +578,7 @@ class ConnectionPlatformCredentialProvider:
         self._principal = tenant_principal(
             issuer=issuer,
             client_id=client_id,
-            audience=audience,
+            audience=principal_audience,
             subject=subject,
             tenant=tenant,
         )

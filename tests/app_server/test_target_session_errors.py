@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from mistralai.vibe.harness.app_server.session.local_record import (
+    LocalSessionProcedureError,
+)
 from mistralai.vibe.harness.app_server.session.transport import (
     SessionForkRejectedError,
     SessionTurnActiveError,
@@ -16,7 +19,11 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessSessionError,
 )
 from vibe.app_server._session_backend_port import SessionBackendError
-from vibe.app_server._target_session_errors import fork_refusals, session_refusals
+from vibe.app_server._target_session_errors import (
+    fork_refusals,
+    session_refusals,
+    target_refusals,
+)
 from vibe.app_server.protocol import ProtocolErrorCode
 
 
@@ -92,3 +99,39 @@ def test_a_session_saved_by_a_newer_vibe_is_refused_as_a_local_one() -> None:
     assert refused.value.code is ProtocolErrorCode.INTERNAL_ERROR
     assert refused.value.data == {"harnessCode": "store_requires_newer_reader"}
     assert refused.value.expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param(
+            "Unknown local Session callback '00000000-0000-0000-0000-000000000000'",
+            id="unknown-uuid",
+        ),
+        pytest.param(
+            "Local Session callback ids are UUIDs, got 'not-a-uuid'", id="non-uuid"
+        ),
+    ],
+)
+async def test_unknown_callback_procedure_error_maps_to_callback_not_found(
+    message: str,
+) -> None:
+    async def _no_turn() -> str | None:
+        return None
+
+    with pytest.raises(HarnessSessionError) as refused:
+        async with target_refusals("session", _no_turn):
+            raise LocalSessionProcedureError(message)
+
+    assert refused.value.code == "callback_not_found"
+
+
+@pytest.mark.asyncio
+async def test_unrelated_procedure_error_stays_unmapped() -> None:
+    async def _no_turn() -> str | None:
+        return None
+
+    with pytest.raises(LocalSessionProcedureError):
+        async with target_refusals("session", _no_turn):
+            raise LocalSessionProcedureError("The local Session execution is closed")

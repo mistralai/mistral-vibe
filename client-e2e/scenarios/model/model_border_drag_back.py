@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from e2e.app_server.scenario import Timeline
 
-# The input box's top border is row 35; "mistral-medium-3.5[medium]" fills columns 78-103 of 120.
-_ROW = 35
+# The input box's top border is row 37; "mistral-medium-3.5[medium]" fills columns 78-103 of 120.
+_ROW = 37
 _PRESS = f"\x1b[<0;85;{_ROW}M"
 _DRAG_AWAY = f"\x1b[<32;92;{_ROW}M"
 _DRAG_BACK = f"\x1b[<32;85;{_ROW}M"

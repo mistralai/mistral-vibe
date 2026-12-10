@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::core::config::{HarnessConfig, ToolGroupDefinition};
 use crate::core::features::skills::SkillDefinition;
 use crate::core::features::subagents;
-use crate::core::helpers::escape_xml;
+use crate::core::helpers::{escape_xml, single_line, without_line_breaks};
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::HookToolKey;
 
@@ -363,31 +363,18 @@ fn render_knowledge(
     let entries = folders
         .into_iter()
         .map(|(folder, source)| {
-            let source = match source {
-                CapabilitySource::Root => r#"    <source>
-      <type>standalone</type>
-    </source>"#
-                    .to_string(),
-                CapabilitySource::Plugin(plugin_name) => format!(
-                    r#"    <source>
-      <type>plugin</type>
-      <plugin-name>{}</plugin-name>
-    </source>"#,
-                    escape_xml(plugin_name)
-                ),
+            let plugin = match source {
+                CapabilitySource::Root => String::new(),
+                CapabilitySource::Plugin(plugin_name) => {
+                    format!("plugin {}, ", without_line_breaks(plugin_name))
+                }
             };
             format!(
-                r#"  <knowledge-folder>
-    <name>{}</name>
-    <description>{}</description>
-    <path>{}</path>
-    <access>{}</access>
-{source}
-  </knowledge-folder>"#,
-                escape_xml(&folder.name),
-                escape_xml(&folder.description),
-                escape_xml(&folder.path),
+                "- {} ({plugin}{}, {}): {}",
+                without_line_breaks(&folder.name),
                 folder.access.as_str(),
+                without_line_breaks(&folder.path),
+                single_line(&folder.description),
             )
         })
         .collect::<Vec<_>>()
@@ -395,11 +382,9 @@ fn render_knowledge(
     format!(
         r#"## Available knowledge folders
 
-Use the descriptions below to identify relevant knowledge folders. Before answering, read the listed `KNOWLEDGE.md` for each relevant folder. Respect each folder's access mode and any product-specific rules.
+Use the descriptions below to identify relevant knowledge folders. Before answering, read the listed `KNOWLEDGE.md` for each relevant folder. Respect each folder's access mode and any product-specific rules. Each entry reads `- name (plugin <plugin name>, access, path): description`; a standalone folder has no plugin part.
 
-<available-knowledge-folders>
-{entries}
-</available-knowledge-folders>"#
+{entries}"#
     )
 }
 
@@ -473,7 +458,7 @@ mod tests {
             capabilities: HarnessCapabilitySet {
                 knowledge_folders: vec![KnowledgeFolderDefinition {
                     name: "finance:policy".to_string(),
-                    description: "Policy <index>".to_string(),
+                    description: "Policy\n  <index>".to_string(),
                     path: "/plugins/finance/knowledge/policy/KNOWLEDGE.md".to_string(),
                     access: KnowledgeFolderAccess::ReadWrite,
                 }],
@@ -493,8 +478,9 @@ mod tests {
         config.plugins = vec![plugin()];
         let knowledge = render_knowledge_section(&config).unwrap();
         let plugins = render_plugins(&config.plugins).unwrap();
-        assert!(knowledge.contains("Policy &lt;index&gt;"));
-        assert!(knowledge.contains("<plugin-name>finance</plugin-name>"));
+        assert!(knowledge.contains(
+            "- finance:policy (plugin finance, read_write, /plugins/finance/knowledge/policy/KNOWLEDGE.md): Policy <index>"
+        ));
         assert!(plugins.contains("Finance &lt;tools&gt;"));
     }
 

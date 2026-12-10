@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-import sys
 import threading
 import time
 
@@ -19,6 +18,7 @@ from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._turns_in_flight_peers import APP_SERVERS
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.transport import memory_transport_pair
+from vibe.core.git import repo
 
 
 @pytest.mark.asyncio
@@ -88,7 +88,7 @@ def test_a_git_that_hangs_holds_up_neither_serving_nor_the_exit(
 ) -> None:
     git_released = threading.Event()
     monkeypatch.setattr(
-        _channel_host, "_import_git_python", lambda: git_released.wait(timeout=10)
+        repo, "import_git_python", lambda: git_released.wait(timeout=10)
     )
     monkeypatch.setattr(_channel_host, "_GIT_IMPORT_WAIT_SECONDS", 0.05)
 
@@ -111,26 +111,30 @@ def test_a_git_that_hangs_holds_up_neither_serving_nor_the_exit(
 
 
 @pytest.mark.asyncio
-async def test_a_git_python_that_cannot_be_imported_is_logged_and_never_waited_out(
+@pytest.mark.usefixtures("config_dir")
+async def test_a_peers_start_cancelled_from_inside_is_logged(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # ``None`` in ``sys.modules`` makes the module import raise ImportError.
-    monkeypatch.setitem(sys.modules, "vibe.core.git.repo", None)
+    """*Prepare*: Answering other app-server processes fails to start with a
+        ``CancelledError`` that no one outside asked for.
+    *Do*: Open the channel host.
+    *Assert*: It opens, and the failed start is logged, not swallowed.
+    """
+    # Prepare
+    services = ProcessServices.create()
 
-    with caplog.at_level(logging.WARNING, logger=_channel_host.__name__):
-        await asyncio.wait_for(_channel_host._import_git_python_in_background(), 2)
+    async def cancelled_inside() -> None:
+        raise asyncio.CancelledError
 
-    assert "Could not import GitPython before serving" in caplog.text
+    monkeypatch.setattr(services.turns_in_flight_peers, "start", cancelled_inside)
+    monkeypatch.setattr(repo, "import_git_python", lambda: None)
+    try:
+        # Do
+        with caplog.at_level(logging.ERROR, logger="vibe"):
+            async with ChannelHost(services, additional_builtin_plugin_roots=()):
+                pass
 
-
-@pytest.mark.asyncio
-async def test_an_import_that_raises_past_the_logger_still_ends_the_wait(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def interrupted() -> None:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(_channel_host, "_import_git_python", interrupted)
-    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
-
-    await asyncio.wait_for(_channel_host._import_git_python_in_background(), 2)
+        # Assert: it opened, and
+        assert "Could not answer other app-server processes: cancelled" in caplog.text
+    finally:
+        await services.close()

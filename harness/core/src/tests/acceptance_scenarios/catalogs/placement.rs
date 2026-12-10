@@ -94,7 +94,7 @@ fn users_with_different_connectors_share_the_system_prompt_up_to_the_connector_i
             .rsplit_once(
                 "
 
-### Searchable connector groups
+## Searchable connector groups
 
 ",
             )
@@ -153,11 +153,11 @@ fn users_with_different_catalogs_share_the_system_prompt_and_tools() {
     let (grace_messages, grace_tools) = grace.last_model_request();
     assert_eq!(ada_messages[0], grace_messages[0]);
     assert_eq!(ada_tools, grace_tools);
-    assert!(!system_text(ada_messages).contains("<name>review</name>"));
+    assert!(!system_text(ada_messages).contains("- review: "));
     assert!(ada_tools.iter().any(|tool| {
         tool["description"]
             .as_str()
-            .is_some_and(|text| text.contains("listed in `<available-skills>`"))
+            .is_some_and(|text| text.contains("listed in `## Skill catalog`"))
     }));
 }
 

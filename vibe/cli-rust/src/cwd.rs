@@ -5,7 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::app::App;
 use crate::transcript::local;
 use crate::utils::file_index::{env_opt_out, FileIndexHandle};
-use crate::utils::paths::{dangerous_directory_reason_at, user_home};
+use crate::utils::paths::{dangerous_directory_reason_at, is_filesystem_root, user_home};
+use crate::utils::startup_cache::StartupConfig;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResolveError {
@@ -109,7 +110,7 @@ pub fn follow(app: &mut App, cwd: String) {
         app.session.prepared_worktree = None;
     }
     let reason = dangerous_reason(&cwd);
-    reroot_index(app, &cwd, reason.is_some() || cwd == "/");
+    reroot_index(app, &cwd, too_broad(Path::new(&cwd)));
     if let Some(reason) =
         reason.filter(|_| app.session.startup_config.show_dangerous_directory_warning)
     {
@@ -136,4 +137,32 @@ fn reroot_index(app: &mut App, cwd: &str, broad: bool) {
     if broad {
         files.hold();
     }
+}
+
+/// The launch folder's index: built at once when `start`, with `config`'s watcher flag,
+/// else parked for a config apply to start. A folder too broad to index stays parked for
+/// good, as after a move.
+pub fn launch_index(root: Option<PathBuf>, config: &StartupConfig, start: bool) -> FileIndexHandle {
+    let broad = root.as_deref().is_some_and(too_broad);
+    if start && !broad {
+        return FileIndexHandle::start(
+            root.unwrap_or_default(),
+            config.file_watcher_for_autocomplete,
+        );
+    }
+    let Some(root) = root else {
+        return FileIndexHandle::default();
+    };
+    let mut files = FileIndexHandle::parked(root);
+    if broad {
+        files.hold();
+    }
+    files
+}
+
+/// A filesystem root or a dangerous folder such as the home: indexing and watching it
+/// would walk far more than a project.
+fn too_broad(path: &Path) -> bool {
+    is_filesystem_root(path)
+        || user_home().is_some_and(|home| dangerous_directory_reason_at(path, &home).is_some())
 }

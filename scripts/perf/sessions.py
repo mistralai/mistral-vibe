@@ -28,12 +28,15 @@ covers both.
 All latencies use ``time.perf_counter()``: the fake model runs in this process, so it is one
 clock for the driver and the model.
 
-Sessions reach the server through a transport (``--transport``). Today the only one is
-``stdio-multiplex``: one ``vibe-app-server --multiplex`` process, one channel per session, the
-way Vibe Desktop connects and the shared CLI app server will hold one ``AppServer`` per
-connection. The shared app server's own transport plugs in as another entry of
-``TRANSPORTS``. ``--processes P`` spreads the sessions over P processes, to compare one process
-with Desktop's pool; CPU is then reported per process too.
+Sessions reach the server through a transport (``--transport``):
+
+- ``stdio-multiplex`` (the default): one ``vibe-app-server --multiplex`` process, one channel
+  per session, the way Vibe Desktop connects. ``--processes P`` spreads the sessions over P
+  processes, to compare one process with Desktop's pool; CPU is then reported per process too.
+- ``shared-socket``: the shared app server (``--shared``), started as the CLI starts it, with
+  one connection to its socket per session, the way each ``vibe`` CLI connects
+  (``socket_client``). It sends the bench's environment in ``initialize``, as the CLI does,
+  so its sessions run on the local runtime. One process only, on a source checkout only.
 """
 
 from __future__ import annotations
@@ -72,6 +75,7 @@ from scripts.perf.sessions_model import (
     ToolRound,
     marker,
 )
+from scripts.perf.socket_client import TEST_CLI_ENV, SocketAppServer, this_program
 
 SCENARIOS = ("idle", "busy", "isolation", "churn")
 STREAMS = tuple(PROFILES)
@@ -157,7 +161,64 @@ async def stdio_multiplex(
     return server
 
 
-TRANSPORTS: dict[str, Connector] = {"stdio-multiplex": stdio_multiplex}
+async def shared_socket(
+    launcher: Launcher, home: Path, cwd: Path, stderr_path: Path
+) -> Connection:
+    """One shared app server (``--shared``), started as the CLI starts it; every session gets a
+    connection of its own to its socket, as every ``vibe`` CLI does.
+    """
+    if launcher.variant.runtime == "target":
+        raise ValueError(
+            "the shared app server keeps the sessions of a client that sends its environment, "
+            "as the CLI does, on the local runtime: pick a local runtime"
+        )
+    env = launcher.env(
+        home, extra={"HOME": str(home.parent), TEST_CLI_ENV: str(this_program())}
+    )
+    build = await asyncio.to_thread(launcher.build_id, env)
+    if "+dev." not in build:
+        raise ValueError(
+            f"the shared transport needs a source checkout's build, got {build!r}: a release "
+            f"takes connects from its own vibe-rs only and ignores {TEST_CLI_ENV}"
+        )
+    # Short and under /tmp: a socket path must fit in 104 bytes on macOS.
+    run_dir = Path(tempfile.mkdtemp(prefix="vsb-", dir="/tmp"))
+    # The CLI sends its environment minus the server's private variables; sessions read the
+    # fake provider's key from it, never from the keyring.
+    session_env = {k: v for k, v in env.items() if not k.startswith(PRIVATE_PREFIXES)}
+    server = SocketAppServer(
+        tag=launcher.variant.label,
+        command=launcher.command([
+            "--shared",
+            "--build",
+            build,
+            "--run-dir",
+            str(run_dir),
+        ]),
+        env=env,
+        cwd=cwd,
+        stderr_path=stderr_path,
+        initialize_params={"environment": {"vars": session_env, "cwd": str(cwd)}},
+        build=build,
+        run_dir=run_dir,
+    )
+    try:
+        await server.start()
+        await server.initialize(CATALOGUE_CHANNEL, timeout=RPC_TIMEOUT_S)
+    except BaseException:
+        # The server leads its own session: nothing else would ever stop it.
+        await server.stop()
+        raise
+    return server
+
+
+TRANSPORTS: dict[str, Connector] = {
+    "stdio-multiplex": stdio_multiplex,
+    "shared-socket": shared_socket,
+}
+SINGLE_PROCESS_TRANSPORTS = frozenset({"shared-socket"})
+"""One server per Vibe home and build: a second one would lose the election and exit."""
+PRIVATE_PREFIXES = ("VIBE_APP_SERVER_", "VIBE_SHARED_")
 
 
 # ---- spec and records
@@ -193,6 +254,10 @@ class SessionsSpec:
             raise ValueError(f"streams are {STREAMS}")
         if self.transport not in TRANSPORTS:
             raise ValueError(f"transports are {sorted(TRANSPORTS)}")
+        if self.transport in SINGLE_PROCESS_TRANSPORTS and self.processes != 1:
+            raise ValueError(
+                f"--transport {self.transport} runs one server process: --processes must be 1"
+            )
         if min(self.processes, self.rounds, self.sessions, self.probe_turns) < 1:
             raise ValueError(
                 "--processes, --rounds, --sessions and --probe-turns must be at least 1"

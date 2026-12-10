@@ -87,12 +87,28 @@ _HOME_RE = re.compile(
     r"(?<![\w\\/])(?:[A-Za-z]:[\\/]|~?[\\/])(?:Users|home)[\\/]"
     r"[^\s\"'`\\/]++(?!(?:[ ]+[^\s\"'`\\/]+)*+[\\/][^\s\"'`\\/])"
 )
+# UNC paths (\\host\share\..., //host/share/...), also with repr/JSON-escaped separators.
+_UNC_RE = re.compile(
+    r"(?<![\w:\\/])(?:\\{4}|\\{2}|//)[^\s\"'`\\/]+"
+    r"(?:(?:\\{1,2}|/)[^\s\"'`\\/]+(?:[ ]+[^\s\"'`\\/]+)*(?=[\\/]))*"
+    r"(?:\\{1,2}|/)[^\s\"'`\\/]+"
+)
+_UNC_SEP_RE = re.compile(r"\\{1,2}|/")
 _FILTERED = "[Filtered]"
+
+
+def _scrub_unc_path(match: re.Match[str]) -> str:
+    _host, *parents, name = _UNC_SEP_RE.split(match[0].lstrip("\\/"))
+    # A bare share or home directory is often named after the user.
+    if not parents or parents[-1].lower() in {"home", "users"}:
+        return _FILTERED
+    return f"{_FILTERED}/{name}"
 
 
 def scrub_paths(value: Any) -> Any:
     match value:
         case str():
+            value = _UNC_RE.sub(_scrub_unc_path, value)
             return _PATH_RE.sub(rf"{_FILTERED}/\1", _HOME_RE.sub(_FILTERED, value))
         case dict():
             return {key: scrub_paths(item) for key, item in value.items()}

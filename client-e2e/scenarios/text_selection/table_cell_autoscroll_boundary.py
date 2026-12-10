@@ -7,7 +7,7 @@ from e2e.app_server.scenario import Timeline
 
 env = {"SSH_TTY": "/dev/pts/0"}
 screen_contains = ("│ Table", "Selection remains scoped to this cell")
-screen_rows = {3: "  Earlier paragraph 09."}
+screen_rows = {2: "  Earlier paragraph 07."}
 
 _PROMPT = "keep the table selection still"
 _PREFACE = "\n\n".join(f"Earlier paragraph {index:02d}." for index in range(1, 21))
@@ -23,7 +23,7 @@ timeline: Timeline = [
     user_msg(_PROMPT),
     assistant_msg(f"{_PREFACE}\n\n{_TABLE}"),
     turn_completed(),
-    "\x1b[<0;18;29M",
+    "\x1b[<0;18;32M",
     "\x1b[<32;18;2M",
     "\x1b[<0;18;2m",
 ]

@@ -135,7 +135,7 @@ async def test_batches_give_the_state_the_runtime_publishes(
     assert state.history == [
         entry
         for raw in runtime.history.entries
-        for entry in project_raw_history_entry(raw, (tmp_path,))
+        for entry in project_raw_history_entry(raw, (tmp_path,), session_id="session-1")
     ]
     await transport.close()
     await host.shutdown()

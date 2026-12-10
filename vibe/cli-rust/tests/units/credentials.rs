@@ -58,13 +58,58 @@ fn a_non_utf8_env_value_resolves_lossily() {
 }
 
 #[test]
+fn env_flag_enabled_or_uses_default_when_blank_and_opt_out_otherwise() {
+    assert!(oidc::env_flag_enabled_or(None, true));
+    for enabled in ["", "  ", "1", "true", "TRUE", "yes", "on", "maybe"] {
+        assert!(
+            oidc::env_flag_enabled_or(Some(enabled), true),
+            "expected enabled with default=true for {enabled:?}"
+        );
+    }
+    for disabled in [
+        "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF",
+    ] {
+        assert!(
+            !oidc::env_flag_enabled_or(Some(disabled), true),
+            "expected disabled with default=true for {disabled:?}"
+        );
+    }
+
+    assert!(!oidc::env_flag_enabled_or(None, false));
+    for disabled in [
+        "", "  ", "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF",
+    ] {
+        assert!(
+            !oidc::env_flag_enabled_or(Some(disabled), false),
+            "expected disabled with default=false for {disabled:?}"
+        );
+    }
+    for enabled in [
+        "1", "true", "TRUE", " true ", "yes", "YES", "on", "ON", "maybe",
+    ] {
+        assert!(
+            oidc::env_flag_enabled_or(Some(enabled), false),
+            "expected enabled with default=false for {enabled:?}"
+        );
+    }
+}
+
+#[test]
 fn env_flag_defaults_enabled_and_honors_rollback_values() {
     let _guard = locked_and_keyring_disabled();
     std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
-    assert!(oidc::env_flag_enabled());
-    for enabled in ["", "  ", "1", "true", "TRUE", "yes", "on"] {
+    assert_eq!(oidc::env_flag_enabled(), !cfg!(windows));
+    for enabled in ["1", "true", "TRUE", "yes", "on"] {
         std::env::set_var("VIBE_CLI_OIDC_ENABLED", enabled);
         assert!(oidc::env_flag_enabled(), "expected enabled for {enabled:?}");
+    }
+    for empty in ["", "  "] {
+        std::env::set_var("VIBE_CLI_OIDC_ENABLED", empty);
+        assert_eq!(
+            oidc::env_flag_enabled(),
+            !cfg!(windows),
+            "unexpected flag for {empty:?}"
+        );
     }
     for disabled in [
         "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF",
@@ -103,7 +148,7 @@ fn bound_oidc_mechanism_overrides_disabled_rollout_flag() {
 #[test]
 fn bound_api_key_mechanism_overrides_enabled_rollout_flag() {
     let _guard = locked_and_keyring_disabled();
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
+    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "1");
     std::env::set_var("MISTRAL_API_KEY", "persisted-api-key");
     let client = Client::stub();
     client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
@@ -111,11 +156,12 @@ fn bound_api_key_mechanism_overrides_enabled_rollout_flag() {
         resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
         Some(RequestCredential::ApiKey("persisted-api-key".into()))
     );
-    // Legacy server (no cliAuthMechanism set) falls back to env flag (default on).
+    // Legacy server (no cliAuthMechanism set) falls back to env flag.
     let legacy = Client::stub();
     assert_eq!(
         resolve_request_credential("MISTRAL_API_KEY", Some(&legacy)),
         Some(RequestCredential::Oidc)
     );
+    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     std::env::remove_var("MISTRAL_API_KEY");
 }

@@ -2,7 +2,7 @@
 //! resolved view (`setup/status`), never from raw config.toml — the server
 //! owns the read side too.
 
-use crate::setup::auth::rpc::{ProviderView, SetupStatus};
+use crate::setup::auth::rpc::{OidcFlow, ProviderView, SetupStatus};
 
 pub const DEFAULT_MISTRAL_API_ENV_KEY: &str = "MISTRAL_API_KEY";
 const DEFAULT_MISTRAL_SERVER_URL: &str = "https://api.mistral.ai";
@@ -37,6 +37,8 @@ pub struct OnboardingContext {
     /// client-side guess: it also weighs the provider's backend.
     pub supports_browser_sign_in: bool,
     pub oidc_enabled: bool,
+    /// Server-resolved OIDC flow (`SetupStatus.oidcFlow`), when OIDC is enabled.
+    pub oidc_flow: Option<OidcFlow>,
     /// The server-resolved TLS trust flag (ADR 0015).
     pub enable_system_trust_store: bool,
     /// The administrator-pinned console URL (`VIBE_CUSTOM_CONSOLE_URL`), when
@@ -60,6 +62,7 @@ impl Default for OnboardingContext {
             theme: "auto".into(),
             supports_browser_sign_in: true,
             oidc_enabled: false,
+            oidc_flow: None,
             enable_system_trust_store: false,
             pinned_console_url: None,
             sign_in_urls_derived: false,
@@ -72,6 +75,11 @@ impl OnboardingContext {
     /// OIDC follows the explicit Mistral AI target, independently of inference.
     pub fn uses_oidc(&self, default_target: bool) -> bool {
         self.oidc_enabled && default_target && self.pinned_console_url.is_none()
+    }
+
+    /// Whether signing in with Mistral runs the RFC 8628 device flow.
+    pub fn uses_oidc_device_flow(&self) -> bool {
+        self.uses_oidc(true) && self.oidc_flow == Some(OidcFlow::Device)
     }
 
     /// Seed from the server's resolved view (`setup/status`); the server
@@ -90,6 +98,7 @@ impl OnboardingContext {
             theme,
             supports_browser_sign_in: status.supports_browser_sign_in,
             oidc_enabled: status.oidc_enabled,
+            oidc_flow: status.oidc_flow,
             enable_system_trust_store: status.enable_system_trust_store,
             pinned_console_url: status.pinned_console_url.clone(),
             sign_in_urls_derived: status.sign_in_urls_derived,

@@ -90,7 +90,7 @@ fn pinned(item: Item) -> bool {
 /// Paint the rail on the last row of its loading-area column, against the box or window under it.
 pub fn draw_in(app: &mut App, f: &mut Frame, column: Rect) {
     let row = match column.height {
-        0 | 1 => Rect::default(),
+        0 => Rect::default(),
         _ => Rect {
             y: column.bottom() - 1,
             height: 1,

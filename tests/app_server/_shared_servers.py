@@ -19,6 +19,7 @@ import tempfile
 import time
 from typing import Any
 
+from tests.offline import offline_environment
 from vibe.app_server._peer_process import executable
 from vibe.app_server._run_dir import SharedEndpoint, current_rendezvous_key
 from vibe.app_server._shared_hello import SharedSession
@@ -86,11 +87,11 @@ class SharedServers:
     ) -> subprocess.Popen[bytes]:
         user_home = self.vibe_home / "user"
         user_home.mkdir(exist_ok=True)
-        environment = {
+        environment = offline_environment({
             key: value
             for key, value in os.environ.items()
             if not key.startswith("VIBE_SHARED_")
-        }
+        })
         environment.update({
             "VIBE_HOME": str(self.vibe_home),
             "HOME": str(user_home),

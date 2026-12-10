@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TextIO
 
 import httpx2
 
+from vibe import __version__
 from vibe.core.tools.base import BaseTool, BaseToolConfig, BaseToolState
 from vibe.core.tools.mcp.authorization import (
     MCPAuthorizationRequired,
@@ -17,20 +18,35 @@ from vibe.core.tools.mcp.authorization import (
 )
 from vibe.core.tools.remote import MCPTool, MCPToolResult, RemoteTool, _OpenArgs
 from vibe.observability.logging import logger
-from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context, mcp_user_agent
+from vibe.utils.http import (
+    MCP_CLIENT_NAME,
+    VibeAsyncHTTPClient,
+    build_ssl_context,
+    mcp_user_agent,
+)
 from vibe.utils.io import decode_console_safe
 
 # The MCP SDK is imported where used: its package import loads ~230 modules.
 if TYPE_CHECKING:
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters
-    from mcp.types import Tool
+    from mcp.types import Implementation, Tool
 
 
 # Mirrors MCP's default Streamable HTTP timeout values while avoiding an import from
 # mcp.shared._httpx_utils, which is an internal module.
 _MCP_DEFAULT_TIMEOUT = 30.0
 _MCP_DEFAULT_SSE_READ_TIMEOUT = 300.0
+
+
+def _vibe_client_info() -> Implementation:
+    """The ``clientInfo`` of the MCP handshake, so a server can tell Vibe is the caller.
+
+    Without it, the MCP SDK names itself ("mcp" 0.1.0).
+    """
+    from mcp.types import Implementation
+
+    return Implementation(name=MCP_CLIENT_NAME, version=__version__)
 
 
 def _stderr_logger_thread(read_fd: int) -> None:
@@ -136,7 +152,10 @@ async def list_tools_http(
             url, http_client=http_client, max_sse_event_size=None
         ) as (read, write):
             async with ClientSession(
-                read, write, read_timeout_seconds=timeout
+                read,
+                write,
+                read_timeout_seconds=timeout,
+                client_info=_vibe_client_info(),
             ) as session:
                 await session.initialize()
                 tools_resp = await session.list_tools()
@@ -236,7 +255,12 @@ async def enter_stdio_session(
     errlog = await stack.enter_async_context(_mcp_stderr_capture())
     read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
     session = await stack.enter_async_context(
-        ClientSession(read, write, read_timeout_seconds=init_timeout)
+        ClientSession(
+            read,
+            write,
+            read_timeout_seconds=init_timeout,
+            client_info=_vibe_client_info(),
+        )
     )
     await session.initialize()
     return session

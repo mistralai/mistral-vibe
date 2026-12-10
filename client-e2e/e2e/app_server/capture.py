@@ -64,6 +64,10 @@ _COMPARED_METHODS = frozenset({
     "session/compact",
     "session/shellCommand",
     "session/turn/enqueue",
+    "session/turn/queue/edit/abandon",
+    "session/turn/queue/edit/cancel",
+    "session/turn/queue/edit/save",
+    "session/turn/queue/edit/start",
     "session/turn/queue/remove",
     "session/turn/queue/replace",
     "session/turn/queue/steer",
@@ -95,6 +99,7 @@ class Capture:
     """The last settled frame, which screen and clipboard expectations check."""
     titles: tuple[str, ...] = ()
     resume_reports: tuple[ResumeReport, ...] = ()
+    exit_output: str = ""
 
 
 @dataclass(frozen=True)
@@ -161,6 +166,7 @@ def capture_scenario(scenario: Scenario, launch: Launcher = exec_launch) -> Capt
                 frames.final,
                 frames.titles,
                 frames.resume_reports,
+                frames.exit_output,
             )
         finally:
             if step_fd is not None:

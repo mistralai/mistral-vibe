@@ -34,6 +34,7 @@ class ExperimentName(StrEnum):
     PR_AUTO_FIX_NEW_PRS = "vibe_pr_auto_fix_new_prs"
     TARGET_RUNTIME = "vibe_cli_target_runtime_migration"
     OIDC_MIGRATION = "vibe_cli_oidc_migration"
+    OIDC_MIGRATION_INCLUDE_PAYG = "vibe_cli_oidc_migration_include_payg"
     FINAL_MESSAGE_GUIDANCE = "vibe_cli_final_message_guidance"
 
 
@@ -54,6 +55,7 @@ DEFAULT_VARIANTS: Final[dict[ExperimentName, object]] = {
     ExperimentName.PR_AUTO_FIX_NEW_PRS: False,
     ExperimentName.TARGET_RUNTIME: False,
     ExperimentName.OIDC_MIGRATION: False,
+    ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG: False,
     ExperimentName.FINAL_MESSAGE_GUIDANCE: False,
 }
 
@@ -89,6 +91,7 @@ EXPERIMENT_SURFACES: Final[dict[ExperimentName, frozenset[ExperimentSurface]]] =
     # Only the Unified backend's app server chooses a Session's runtime.
     ExperimentName.TARGET_RUNTIME: frozenset({ExperimentSurface.UNIFIED}),
     ExperimentName.OIDC_MIGRATION: frozenset(ExperimentSurface),
+    ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG: frozenset(ExperimentSurface),
     # Only the Unified app server appends the client surface block.
     ExperimentName.FINAL_MESSAGE_GUIDANCE: frozenset({ExperimentSurface.UNIFIED}),
 }

@@ -13,6 +13,7 @@ from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Protocol
 
+from vibe.app_server._plugin_mention import is_plugin_hint_context_entry
 from vibe.app_server._prompt_queue import QueuedItem, StartedTurn, TurnStartRefused
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._skill_invocation import is_invoked_skill_context_entry
@@ -101,7 +102,10 @@ class QueueBridge:
 
     async def send_queued_context(self, entries: tuple[TurnInputEntry, ...]) -> None:
         remaining = [
-            entry for entry in entries if not is_invoked_skill_context_entry(entry)
+            entry
+            for entry in entries
+            if not is_invoked_skill_context_entry(entry)
+            and not is_plugin_hint_context_entry(entry)
         ]
         if not remaining:
             return
@@ -155,12 +159,12 @@ class QueueBridge:
 
 
 def _skill_context_messages(item: QueuedItem) -> tuple[object, ...]:
-    from vibe.app_server._target_display_content import invoked_skill_context_message
+    from vibe.app_server._target_display_content import hidden_target_context_message
 
     return tuple(
         msg
         for entry in item.entries
-        if (msg := invoked_skill_context_message(entry)) is not None
+        if (msg := hidden_target_context_message(entry)) is not None
     )
 
 

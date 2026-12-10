@@ -17,11 +17,13 @@ def _wide_reply(lines: int) -> str:
 
 # Every gesture first selects within its owning surface, then moves through the
 # other surface. The owner must not change and copy must use that owner only.
-_CHAT_TO_INPUT = "\x1b[<0;4;18M\x1b[<32;30;18M\x1b[<32;40;36M\x1b[<0;40;36m"
-_INPUT_TO_CHAT = "\x1b[<0;10;36M\x1b[<32;22;36M\x1b[<32;40;18M\x1b[<0;40;18m"
+_CHAT_TO_INPUT = "\x1b[<0;4;19M\x1b[<32;30;19M\x1b[<32;40;38M\x1b[<0;40;38m"
+_INPUT_TO_CHAT = "\x1b[<0;10;38M\x1b[<32;22;38M\x1b[<32;40;19M\x1b[<0;40;19m"
 _INPUT_TO_CHAT_TO_INPUT = (
-    "\x1b[<0;10;36M\x1b[<32;22;36M\x1b[<32;40;18M\x1b[<32;30;36M\x1b[<0;30;36m"
+    "\x1b[<0;10;38M\x1b[<32;22;38M\x1b[<32;40;19M\x1b[<32;30;38M\x1b[<0;30;38m"
 )
+
+screen_contains = ("Copied",)
 
 timeline: Timeline = [
     "show cross-surface selection\r",

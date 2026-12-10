@@ -54,6 +54,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
     if let SignInEvent::OidcCompleted {
         cli_auth_mechanism,
         stored_api_key_removal,
+        shell_api_key_preserved,
     } = event.event
     {
         app.oidc_migration.generation = app.oidc_migration.generation.wrapping_add(1);
@@ -63,8 +64,8 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
         app.whoami.clear();
         crate::post_ready::fetch(app, client);
         let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
-        let message = completed_message(stored_api_key_removal);
-        let severity = if matches!(
+        let message = completed_message(stored_api_key_removal, shell_api_key_preserved);
+        let is_warning = matches!(
             stored_api_key_removal,
             Some(
                 StoredApiKeyRemoval::AccountMismatch
@@ -72,7 +73,8 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
                     | StoredApiKeyRemoval::Failed
                     | StoredApiKeyRemoval::Skipped
             )
-        ) {
+        );
+        let severity = if is_warning {
             local::add_warning(&mut app.view.transcript, &id, message);
             Severity::Warning
         } else {
@@ -139,22 +141,40 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
     }
 }
 
-fn completed_message(removal: Option<StoredApiKeyRemoval>) -> &'static str {
-    match removal {
-        None => "Switched to Mistral account sign-in (OIDC).",
-        Some(StoredApiKeyRemoval::Removed) => {
+fn completed_message(
+    removal: Option<StoredApiKeyRemoval>,
+    shell_api_key_preserved: bool,
+) -> &'static str {
+    match (removal, shell_api_key_preserved) {
+        (None, true) => {
+            "Switched to Mistral account sign-in (OIDC). Your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (Some(StoredApiKeyRemoval::Removed), true) => {
+            "Switched to Mistral account sign-in (OIDC). Removed your local stored API key; your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (Some(StoredApiKeyRemoval::Skipped), true) => {
+            "Switched to Mistral account sign-in (OIDC). Your local API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (None, false) => "Switched to Mistral account sign-in (OIDC).",
+        (Some(StoredApiKeyRemoval::Removed), false) => {
             "Switched to Mistral account sign-in (OIDC). Removed your local stored API key."
         }
-        Some(StoredApiKeyRemoval::Skipped) => {
+        (Some(StoredApiKeyRemoval::Skipped), false) => {
             "Switched to Mistral account sign-in (OIDC). Your local API key was kept."
         }
-        Some(StoredApiKeyRemoval::AccountMismatch) => {
+        (Some(StoredApiKeyRemoval::AccountMismatch), true) => {
+            "Switched to Mistral account sign-in (OIDC). Your API key belongs to a different workspace or account and was kept; your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (Some(StoredApiKeyRemoval::AccountMismatch), false) => {
             "Switched to Mistral account sign-in (OIDC). Your local API key belongs to a different workspace or account and was kept."
         }
-        Some(StoredApiKeyRemoval::Unverified) => {
+        (Some(StoredApiKeyRemoval::Unverified), true) => {
+            "Switched to Mistral account sign-in (OIDC). Could not verify account ownership, so your API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (Some(StoredApiKeyRemoval::Unverified), false) => {
             "Switched to Mistral account sign-in (OIDC). Could not verify account ownership, so your local API key was kept."
         }
-        Some(StoredApiKeyRemoval::Failed) => {
+        (Some(StoredApiKeyRemoval::Failed), _) => {
             "Switched to Mistral account sign-in (OIDC). Could not remove your local stored API key; it was kept."
         }
     }

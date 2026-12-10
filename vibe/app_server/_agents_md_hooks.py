@@ -37,11 +37,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mistralai_vibe_local_harness.protocol import (
     RustAlwaysHookSelector,
+    RustContentBlock,
     RustHarnessHookBinding,
     RustPostToolCallHookInput,
     RustPostToolCallHookResult,
@@ -94,6 +96,27 @@ def _passthrough(tool_result: RustToolResult) -> RustPostToolCallHookResult:
     return RustPostToolCallHookResult(
         output=RustPostToolCallOutput(tool_result=tool_result)
     )
+
+
+def _model_visible_content(tool_result: RustToolResult) -> list[RustContentBlock]:
+    """The content blocks the model reads for ``tool_result``.
+
+    Mirrors Core's ``model_tool_result_content`` and ``structured_content_text``
+    (``agents/harness/harness/core/src/core/tools/result.rs``): a successful
+    result shows the model its ``structured_content`` only when its ``content``
+    is empty, a string as is and any other value as compact JSON. Rendering it
+    here the same way keeps that output visible once a block is appended to
+    ``content``.
+    """
+    if tool_result.content:
+        return list(tool_result.content)
+    structured = tool_result.structured_content
+    if structured is None:
+        return []
+    if isinstance(structured, str):
+        return [RustTextContentBlock(text=structured)]
+    text = json.dumps(structured, ensure_ascii=False, separators=(",", ":"))
+    return [RustTextContentBlock(text=text)]
 
 
 def access_roots_for(workspace: SessionWorkspace) -> tuple[Path, ...]:
@@ -242,7 +265,7 @@ def agents_md_hook(harness_files: HarnessFilesManager) -> PostToolCallHookHandle
                 tool_result=tool_result.model_copy(
                     update={
                         "content": [
-                            *tool_result.content,
+                            *_model_visible_content(tool_result),
                             RustTextContentBlock(text=text),
                         ]
                     }

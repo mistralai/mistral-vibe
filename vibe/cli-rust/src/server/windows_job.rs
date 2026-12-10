@@ -73,7 +73,7 @@ impl WindowsJob {
     }
 }
 
-fn initial_thread(pid: u32) -> Result<OwnedHandle> {
+pub(crate) fn initial_thread(pid: u32) -> Result<OwnedHandle> {
     // SAFETY: thread-only snapshots need no process handle or module access.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == INVALID_HANDLE_VALUE {

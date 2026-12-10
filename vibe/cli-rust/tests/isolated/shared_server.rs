@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
-use vibe_rs::shared_server::{connect, endpoint_for, resolved_vibe_home, FallbackReason, Outcome};
+use vibe_rs::shared_server::{
+    connect, rendezvous_for, resolved_vibe_home, FallbackReason, Outcome,
+};
 
 use super::shared_server_fake::{self as fake, alive, kill_all, started, MODE_ENV};
 
@@ -129,12 +131,12 @@ async fn two_clis_at_once_end_on_one_server() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_socket_file_is_replaced_by_a_new_server() {
     let home = Home::new("serve");
-    let endpoint = endpoint_for(BUILD, &home.path(), unsafe { libc::geteuid() });
-    std::fs::create_dir_all(&endpoint.run_dir).unwrap();
+    let rendezvous = rendezvous_for(BUILD, &home.path(), &unsafe { libc::geteuid() }.to_string());
+    std::fs::create_dir_all(&rendezvous.run_dir).unwrap();
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&endpoint.run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    drop(std::os::unix::net::UnixListener::bind(endpoint.socket()).unwrap());
-    assert!(endpoint.socket().exists());
+    std::fs::set_permissions(&rendezvous.run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(rendezvous.socket()).unwrap());
+    assert!(rendezvous.socket().exists());
     assert_eq!(attempt().await.report.outcome, Outcome::Spawned);
 }
 

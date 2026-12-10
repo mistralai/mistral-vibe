@@ -77,6 +77,8 @@ TOOL_NAME_ALIASES: Mapping[str, str] = {
     "file_system.edit": "edit",
     "file_system.bash": "bash",
     "skill.read": "skill",
+    "vibe.web_fetch": "web_fetch",
+    "vibe.web_search": "web_search",
 }
 """The name Vibe knows a builtin by, from its stable runtime ID."""
 
@@ -106,15 +108,20 @@ def gated_tool(tool_id: str, *, builtin: bool) -> GatedTool:
     return GatedTool(ToolGate.UNKNOWN, route)
 
 
+def pinned_provided_mode(route: str, modes: ProvidedToolModes) -> ToolMode | None:
+    """The explicitly pinned mode of one provided tool, or ``None`` if unpinned."""
+    group, _, tool = route.partition(".")
+    mode = modes.get(group)
+    if isinstance(mode, Mapping):
+        return mode.get(tool)
+    return mode
+
+
 def provided_tool_mode(
     route: str, modes: ProvidedToolModes, default: ToolMode
 ) -> ToolMode:
     """The mode of one provided tool: its group's, or its own within the group."""
-    group, _, tool = route.partition(".")
-    mode = modes.get(group)
-    if isinstance(mode, Mapping):
-        mode = mode.get(tool)
-    return mode or default
+    return pinned_provided_mode(route, modes) or default
 
 
 __all__ = [
@@ -124,6 +131,7 @@ __all__ = [
     "ToolGate",
     "ToolMode",
     "gated_tool",
+    "pinned_provided_mode",
     "provided_tool_mode",
     "vibe_tool_name",
 ]

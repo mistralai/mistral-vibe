@@ -6,7 +6,7 @@ from e2e.app_server.scenario import Timeline, advance
 
 env = {"SSH_TTY": "/dev/pts/0"}
 
-_DOUBLE_CLICK = "\x1b[<0;10;36M\x1b[<0;10;36m" * 2
+_DOUBLE_CLICK = "\x1b[<0;10;38M\x1b[<0;10;38m" * 2
 
 timeline: Timeline = [
     "a draft in the composer",

@@ -8,15 +8,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use vibe_rs::shared_server::gates::{shared_build, GateInputs};
-use vibe_rs::terminal_detect::EnvSource;
-
 /// What reaches the shared server, as `shared_server` exports it: the launch's one entry point,
 /// and the steps behind it. `*` stands for a glob import, which would bring them all in.
 const SHARED_ENTRY_POINTS: [&str; 6] = [
     "start_server",
     "connect",
-    "endpoint_for",
+    "rendezvous_for",
     "spawn",
     "run_dir",
     "*",
@@ -206,8 +203,8 @@ fn only_the_interactive_launch_reaches_the_shared_server() {
 #[test]
 fn the_scan_sees_paths_and_imports() {
     assert_eq!(
-        shared_names("use crate::shared_server::{connect, gates::shared_build, endpoint_for};"),
-        ["connect", "gates", "endpoint_for"]
+        shared_names("use crate::shared_server::{connect, gates::shared_build, rendezvous_for};"),
+        ["connect", "gates", "rendezvous_for"]
     );
     assert_eq!(
         shared_names("let s = vibe_rs::shared_server::start_server(&l).await;"),
@@ -221,9 +218,9 @@ fn the_scan_sees_paths_and_imports() {
     assert_eq!(
         shared_names(
             "use crate::shared_server::{\n    gates::shared_build, // note, see {x}\n    \
-             connect, /* not start_server, } */ endpoint_for,\n};"
+             connect, /* not start_server, } */ rendezvous_for,\n};"
         ),
-        ["gates", "connect", "endpoint_for"]
+        ["gates", "connect", "rendezvous_for"]
     );
 }
 
@@ -239,29 +236,4 @@ fn each_private_path_keeps_its_own_spawn() {
             "{run} keeps a private app server: src/{file} must start it with {spawn}"
         );
     }
-}
-
-struct Env(&'static [(&'static str, &'static str)]);
-
-impl EnvSource for Env {
-    fn get(&self, name: &str) -> Option<String> {
-        self.0
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| (*value).to_owned())
-    }
-}
-
-#[test]
-fn windows_keeps_a_private_server_even_when_every_other_gate_holds() {
-    let env = Env(&[("VIBE_APP_SERVER_BUILD", "3.2.0+r.abc")]);
-    let inputs = |windows| GateInputs {
-        env: &env,
-        requested: true,
-        stdin_tty: true,
-        stdout_tty: true,
-        windows,
-    };
-    assert_eq!(shared_build(&inputs(true)), Err("windows"));
-    assert_eq!(shared_build(&inputs(false)), Ok("3.2.0+r.abc".into()));
 }

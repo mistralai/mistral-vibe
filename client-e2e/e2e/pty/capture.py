@@ -162,6 +162,8 @@ class Frames:
     """The terminal title once startup and each settled step finished."""
     resume_reports: tuple[ResumeReport, ...] = ()
     """Decoded OSC 7577 program-resume reports emitted during the run."""
+    exit_output: str = ""
+    """What an exiting client printed after its last step, escapes included."""
 
 
 def capture(
@@ -188,12 +190,14 @@ def capture(
         client.settle()
         snapshots = [] if startup_label is None else [client.snapshot(startup_label)]
         titles = [client.terminal.title]
+        exit_output = ""
         for index, step in enumerate(spec.steps):
             client.release(step_fd, releases[index] if index < len(releases) else 0)
             if spec.exit_after_last_step and index == len(spec.steps) - 1:
                 _write_all(fd, step.encode())
                 drained = _wait_for_exit(pid, fd, spec.failsafe, spec.exit_responses)
                 client.resume.feed(drained)
+                exit_output = drained.decode(errors="replace")
                 continue
             resize = spec.resizes[index] if index < len(spec.resizes) else None
             if resize is None:
@@ -211,6 +215,7 @@ def capture(
             client.snapshot("final"),
             tuple(titles),
             tuple(client.resume.reports),
+            exit_output,
         )
     finally:
         _terminate(pid, fd)

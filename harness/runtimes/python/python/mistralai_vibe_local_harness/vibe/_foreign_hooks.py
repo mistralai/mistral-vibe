@@ -77,6 +77,10 @@ from mistralai_vibe_local_harness.vibe._local_actions import (
     HookContext,
     ToolScopedHook,
 )
+
+# Local-runtime only, unlike the keys ``_hook_core`` shares: the projection that
+# reads it owns it.
+from mistralai_vibe_local_harness.vibe._projection import HOOK_HIDE_MESSAGE_META_KEY
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 
 __all__ = [
@@ -128,6 +132,23 @@ def _agent_selector(match: str | None) -> Callable[[HookAgentIdentity], bool]:
 def _text_reason(text: str) -> list[RustContentBlock]:
     block: RustContentBlock = RustTextContentBlock(text=text)
     return [block]
+
+
+def _pre_agent_skip(
+    reason: str, *, hiding_hook: str | None = None
+) -> RustPreAgentTurnHookResult:
+    if hiding_hook is None:
+        return RustPreAgentTurnHookResult(
+            output=RustHookSkip(reason=_text_reason(reason))
+        )
+    # The Core hands the reason back unchanged on the skipped Turn, so its _meta
+    # tells public history to drop the message rather than keep it as skipped.
+    block: RustContentBlock = RustTextContentBlock.model_validate({
+        "type": "text",
+        "text": reason,
+        "_meta": {HOOK_HIDE_MESSAGE_META_KEY: hiding_hook},
+    })
+    return RustPreAgentTurnHookResult(output=RustHookSkip(reason=[block]))
 
 
 def _retry_feedback(text: str) -> list[RustContentBlock]:
@@ -423,10 +444,11 @@ def build_pre_agent_turn_handler(
             typed_text=typed_text,
             context_text=context_text,
             resolver_context=context,
+            can_hide_message=True,
         )
         if decision.kind == "skip":
-            return RustPreAgentTurnHookResult(
-                output=RustHookSkip(reason=_text_reason(decision.reason))
+            return _pre_agent_skip(
+                decision.reason, hiding_hook=name if decision.hide_message else None
             )
         content = user_content
         if decision.rewritten_prompt is not None:

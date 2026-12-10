@@ -10,7 +10,7 @@ use crate::support::{message, session_state};
 const WIDTH: u16 = 60;
 const HEIGHT: u16 = 40;
 /// Scrolled so the link's first row sits under the pinned separator and its second just below.
-const SCROLL: u16 = 11;
+const SCROLL: u16 = 8;
 
 /// Whether each screen row shows the link hover style, with the pointer at `at`.
 fn hovered_rows(at: (u16, u16)) -> Vec<bool> {

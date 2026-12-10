@@ -80,7 +80,9 @@ class AcpCommandController:
         commands.sort(key=lambda command: command.name)
         await self._client().session_update(
             session_id=session.id,
-            update=AvailableCommandsUpdate(available_commands=commands),
+            update=AvailableCommandsUpdate(
+                session_update="available_commands_update", available_commands=commands
+            ),
         )
 
     def dollar_skill_to_slash(

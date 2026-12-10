@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import difflib
 import logging
 from pathlib import Path
 import time
@@ -22,6 +23,7 @@ from mistralai_vibe_local_harness.protocol import (
     JsonObject,
     RustEvent,
     RustFailTurnEvent,
+    RustHarnessConfig,
     RustHarnessNotification,
     RustProtocolError,
     RustRuntimeBuiltinToolCallAction,
@@ -49,6 +51,7 @@ from mistralai_vibe_local_harness.vibe._subagents._core_adapter import (
     CORE_AGENT_TOOL_NAMES,
     controller_action,
     core_failure,
+    core_list_configs_output,
     core_list_output,
 )
 from mistralai_vibe_local_harness.vibe._subagents._host import (
@@ -142,6 +145,9 @@ class ParentRuntime(Protocol):
 
     @property
     def session_root(self) -> Path: ...
+
+    @property
+    def config(self) -> RustHarnessConfig: ...
 
     async def update_runtime_state(
         self, update: Callable[[RuntimeStateV3], RuntimeStateV3]
@@ -392,6 +398,8 @@ class SubagentController:
     ) -> RustEvent:
         if action.call.name in DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES:
             return deprecated_tool_failure(action)
+        if action.call.name == "agents.list_configs":
+            return self._list_configs(action)
         try:
             adapted = controller_action(action)
         except ValueError as exc:
@@ -411,6 +419,15 @@ class SubagentController:
                     detail if separator else message,
                 )
         return event
+
+    def _list_configs(self, action: RustRuntimeBuiltinToolCallAction) -> RustEvent:
+        if action.call.arguments:
+            return core_failure(
+                action, "agents_invalid_arguments", "list_configs takes no arguments"
+            )
+        return _result_event(
+            action, core_list_configs_output(self._runtime.config, self._bindings)
+        )
 
     async def reconcile_actions(self, pending_action_ids: frozenset[str]) -> None:
         """Prune consumed receipts and finish effects abandoned by Core."""
@@ -1166,7 +1183,10 @@ class SubagentController:
                     if binding is None:
                         return error_output(
                             _unbound_agent_type_failure(
-                                request.agent_type, self._rejected_agent_types
+                                request.agent_type,
+                                self._rejected_agent_types,
+                                self._bindings,
+                                lists_configs=self._runtime.config.settings.lists_agent_configs(),
                             )
                         ), {}
                     state = self._subagents()
@@ -2370,13 +2390,35 @@ class UnsafeSubagentRecovery(Exception):
         super().__init__(message)
 
 
+# Bounds the names an unknown agent type error lists.
+_LISTED_AGENT_TYPES = 30
+
+
 def _unbound_agent_type_failure(
-    agent_type: str | None, rejected_agent_types: Mapping[str, str]
+    agent_type: str | None,
+    rejected_agent_types: Mapping[str, str],
+    bound: Iterable[str | None],
+    *,
+    lists_configs: bool,
 ) -> SubagentFailure:
     reason = rejected_agent_types.get(agent_type) if agent_type is not None else None
     if reason is None:
+        names = sorted(name for name in bound if name is not None)
+        if agent_type is None:
+            message = "A generic subagent is not available."
+        else:
+            message = f"Unknown subagent type {agent_type!r}."
+            if close := difflib.get_close_matches(agent_type, names, n=3):
+                message += f" Did you mean {', '.join(map(repr, close))}?"
+        listed = ", ".join(names[:_LISTED_AGENT_TYPES]) or "none"
+        if len(names) > _LISTED_AGENT_TYPES:
+            listed += f" and {len(names) - _LISTED_AGENT_TYPES} more"
+            if lists_configs:
+                listed += " (tools.agents.list_configs lists them all)"
         return failure(
-            "subagent_type_not_found", "Unknown subagent type", retryable=False
+            "subagent_type_not_found",
+            f"{message} Available types: {listed}",
+            retryable=False,
         )
     return failure(
         "subagent_type_rejected",

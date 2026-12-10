@@ -148,6 +148,41 @@ wizard (vibe-acp bundles the terminal binary for `--setup`). Public releases alw
 components. The source distribution bundles both Rust sources, so building from
 it needs Rust.
 
+### Python worker stacks on musl
+
+On musl-linked Linux Python (for example Alpine), Vibe configures future Python
+worker threads before app-server or ACP configuration and worker startup. The
+unset default is **1,048,576 bytes (1 MiB)**; an existing explicit Python stack
+policy at least that large is preserved. Other interpreters ignore this policy,
+including an invalid musl-only override.
+
+Set `VIBE_MUSL_THREAD_STACK_SIZE` in the launching process's environment, in
+ASCII decimal **bytes**, not `config.toml` or a CLI flag. Values loaded later
+from `$VIBE_HOME/.env` do not control this startup policy:
+
+```bash
+VIBE_MUSL_THREAD_STACK_SIZE=2097152 vibe -p "Describe this project"
+VIBE_MUSL_THREAD_STACK_SIZE=0 vibe-acp
+```
+
+A positive override is honored even when smaller than the default. It must be
+at least 32,768 bytes. Empty, signed, suffixed, malformed or too-small values,
+and values Python rejects when setting the policy, fail startup clearly on
+stderr. If Python rejects the default policy, startup also fails; set
+`VIBE_MUSL_THREAD_STACK_SIZE=0` to leave the existing policy unchanged. `0` opts
+out without resetting another caller's existing choice. Accepting a policy does
+not guarantee later thread allocation: very large accepted sizes or resource
+limits can still prevent workers from starting.
+
+The default was qualified against a real nested-schema MCP turn and a larger
+catalog, plus bounded recursive validation up to its structured recursion guard.
+It is not a guarantee for every schema or recursion depth; undersizing an
+explicit override can still crash. Stacks reserve virtual address space and
+commit physical pages as used, so physical-memory overhead varies. This only
+sizes future Python-created threads: it cannot resize existing or main threads,
+or independent Rust/V8 threads. The single-channel app-server executor remains
+capped at eight workers.
+
 ### Logging Configuration
 
 Logs are written to `~/.vibe/logs/vibe.log` by default. Control logging via environment variables:

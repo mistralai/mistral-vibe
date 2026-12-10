@@ -45,6 +45,7 @@ from mistralai_vibe_local_harness.vibe._local_actions import (
     HookNoticeData,
     HookNoticeEmitter,
 )
+from mistralai_vibe_local_harness.vibe._runtime_config import this_process_environment
 from vibe.app_server._host_hooks import (
     SESSION_START_CONTEXT_BINDING_ID,
     SessionStartContexts,
@@ -106,6 +107,9 @@ class TargetHookEnv:
     command_environment: str | None = None
     shell: str | None = None
     shell_env: Mapping[str, str] = field(default_factory=dict)
+    # What a hook starts from, read at each run: the session's base
+    # environment (``LocalRuntimeAdapterConfig.base_env``).
+    base_env: Callable[[], Mapping[str, str]] = this_process_environment
 
     def run_context(self, turn_id: str) -> HookRunContext:
         active_model = (
@@ -123,6 +127,7 @@ class TargetHookEnv:
             command_environment=self.command_environment,
             shell=self.shell,
             shell_env=self.shell_env,
+            base_env=self.base_env,
             emit_notice=wrap_notice_emitter(self.emit_notice),
         )
 

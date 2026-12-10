@@ -49,8 +49,16 @@ impl Cursor {
             return Vec::new();
         };
         let items = items::list(transcript, layout, expanded);
+        // Entering adds no scroll of its own: a glide jumps to where it was going, and the paint lands on what that frame shows.
+        let entering = moved.key == session_nav::NEWEST;
+        if entering {
+            *scroll.0 = *scroll.1;
+        }
         let at = session_nav::resolve(&items, &moved.key, moved.entering.as_deref());
-        let Some(item) = at.map(|at| &items[at]).filter(|_| moved.reveal) else {
+        let Some(item) = at
+            .map(|at| &items[at])
+            .filter(|_| moved.reveal && !entering)
+        else {
             return items;
         };
         let max_scroll = total.saturating_sub(viewport);
@@ -87,21 +95,24 @@ impl Cursor {
         let items = layout.map_or_else(Vec::new, |layout| {
             items::list(&view.transcript, layout, &view.expanded)
         });
-        self.paint(nav, items, f, (area, first_entry));
+        self.paint(nav, items, f, (area, first_entry, 0));
     }
 
-    /// Hand the frame's items to navigation mode, then tint the cursor's item block.
+    /// Hand the frame's items to navigation mode, then tint the cursor's item block; `covered` rows of `area` go under the pinned prompt.
     pub(super) fn paint(
         &self,
         nav: &mut SessionNav,
         items: Vec<Item>,
         f: &mut Frame,
-        (area, first_entry): (Rect, i32),
+        (area, first_entry, covered): (Rect, i32, u16),
     ) {
-        if self.0.is_none() {
+        let Some(moved) = &self.0 else {
             return;
-        }
+        };
         session_nav::update(nav, items);
+        if moved.key == session_nav::NEWEST {
+            land(nav, f, (area, first_entry, covered));
+        }
         let at = nav
             .cursor
             .as_deref()
@@ -109,27 +120,62 @@ impl Cursor {
         let Some(item) = at.map(|at| &nav.items[at]) else {
             return;
         };
-        let visible = i32::from(area.y)..i32::from(area.bottom());
-        let rows = first_entry + i32::from(item.top)..first_entry + i32::from(item.bottom);
-        let rows: Vec<u16> = rows
-            .filter(|y| visible.contains(y))
-            .map(|y| y as u16)
-            .collect();
-        // The left column, or inside an open group the column of the item's own chevron, past its groups' guides.
-        let column = area.x + GUIDE * depth(&nav.items, item);
-        // The band runs from the item's first painted row to its last: its gap rows, guides aside, stay unmarked.
-        let painted: Vec<bool> = rows.iter().map(|&y| !blank(f, area, column, y)).collect();
-        let first = painted.iter().position(|&p| p).unwrap_or(rows.len());
-        let last = painted.iter().rposition(|&p| p).map_or(0, |at| at + 1);
-        let (Some(&top), Some(&bottom)) = (rows.get(first), rows.get(last.saturating_sub(1)))
-        else {
-            return;
-        };
-        // The whole block the item paints, from its column to the right edge, tinted under its text.
-        let band =
-            Rect::new(column, top, area.right() - column, bottom + 1 - top).intersection(area);
-        crate::ui::list_hover::tint(f.buffer_mut(), band);
+        if let Some(band) = band(&nav.items, item, f, (area, first_entry)) {
+            crate::ui::list_hover::tint(f.buffer_mut(), band);
+        }
     }
+}
+
+/// A cursor entering the conversation lands on the newest item painting on screen; with none, the nearest one scrolls in next frame.
+fn land(nav: &mut SessionNav, f: &mut Frame, (area, first_entry, covered): (Rect, i32, u16)) {
+    let items = &nav.items;
+    // The pinned prompt paints over its rows after this: what they hold shows nothing.
+    let covered = covered.min(area.height);
+    let free = Rect::new(area.x, area.y + covered, area.width, area.height - covered);
+    let painted =
+        (items.iter().rev()).find(|item| band(items, item, f, (free, first_entry)).is_some());
+    // An item whose blank or pinned-over rows alone show is the nearest one.
+    let unpainted = (items.iter().rev()).find(|item| !rows(item, (area, first_entry)).is_empty());
+    // The view above the oldest item's end, the banner filling it, comes down to it; below every item, a streaming answer or queued prompts filling it, it goes up to the newest.
+    let above = (items.first())
+        .is_some_and(|item| first_entry + i32::from(item.bottom) > i32::from(area.bottom()));
+    let nearest = match above {
+        true => items.first(),
+        false => items.last(),
+    };
+    let Some(item) = painted.or(unpainted).or(nearest) else {
+        return;
+    };
+    nav.reveal = painted.is_none();
+    nav.owes_frame = nav.reveal;
+    nav.cursor = Some(item.key.clone());
+}
+
+/// The screen rows of `item` inside `area`.
+fn rows(item: &Item, (area, first_entry): (Rect, i32)) -> Vec<u16> {
+    let visible = i32::from(area.y)..i32::from(area.bottom());
+    let rows = first_entry + i32::from(item.top)..first_entry + i32::from(item.bottom);
+    rows.filter(|y| visible.contains(y))
+        .map(|y| y as u16)
+        .collect()
+}
+
+/// The block `item` paints on screen, from its column to the right edge; `None` when none of its rows shows.
+fn band(
+    items: &[Item],
+    item: &Item,
+    f: &mut Frame,
+    (area, first_entry): (Rect, i32),
+) -> Option<Rect> {
+    let rows = rows(item, (area, first_entry));
+    // The left column, or inside an open group the column of the item's own chevron, past its groups' guides.
+    let column = area.x + GUIDE * depth(items, item);
+    // The band runs from the item's first painted row to its last: its gap rows, guides aside, stay unmarked.
+    let painted: Vec<bool> = rows.iter().map(|&y| !blank(f, area, column, y)).collect();
+    let first = painted.iter().position(|&p| p)?;
+    let last = painted.iter().rposition(|&p| p)?;
+    let (top, bottom) = (rows[first], rows[last]);
+    Some(Rect::new(column, top, area.right() - column, bottom + 1 - top).intersection(area))
 }
 
 /// Columns each enclosing group's guide takes: `│ `.

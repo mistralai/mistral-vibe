@@ -32,7 +32,20 @@ fn fake_setup_server_shell_override() {
     serve_setup(Some("process_env"));
 }
 
+#[test]
+#[ignore]
+fn fake_setup_server_shell_exports_the_saved_key() {
+    serve_setup_with(
+        Some("process_env"),
+        json!({"outcome": "completed", "sameAsProcessEnv": true}),
+    );
+}
+
 fn serve_setup(active_source: Option<&'static str>) {
+    serve_setup_with(active_source, json!({"outcome": "completed"}));
+}
+
+fn serve_setup_with(active_source: Option<&'static str>, stored: serde_json::Value) {
     fake_server::serve_scripted(move |method, _msg| match method {
         "initialize" => Ok(json!({"serverInfo": {"version": "test"}})),
         "setup/status" => {
@@ -40,7 +53,7 @@ fn serve_setup(active_source: Option<&'static str>) {
             status.active_credential_source = active_source.map(str::to_owned);
             Ok(serde_json::to_value(status).unwrap())
         }
-        "setup/store-credential" => Ok(json!({"outcome": "completed"})),
+        "setup/store-credential" => Ok(stored.clone()),
         "setup/submit-choices" => Ok(json!({"outcome": "completed", "failures": []})),
         _ => Ok(json!({})),
     });
@@ -237,6 +250,33 @@ fn setup_complete_emits_leave_alternate_screen_once_before_confirmation_and_over
             "Warning: MISTRAL_API_KEY is set in your shell environment and overrides your saved API key."
         ),
         "repeated shell-override warning missing: {after_leave:?}"
+    );
+}
+
+#[test]
+fn setup_complete_skips_the_override_warning_when_the_shell_exports_the_saved_key() {
+    let mut pty = PtySetup::spawn(&test_name!("fake_setup_server_shell_exports_the_saved_key"));
+    pty.wait_for(b"continue");
+    pty.send(b"\r");
+    pty.wait_for(b"theme");
+    pty.send(b"\r");
+    pty.wait_for(b"Use an API key");
+    pty.send(b"\x1b[B\r");
+    pty.wait_for(b"Paste API key");
+    pty.send(b"test-api-key-123\r");
+
+    let (status, raw) = pty.wait_exit();
+    assert!(status.success(), "expected exit 0, got {status:?}");
+
+    let leaves = find_all(&raw, LEAVE_ALT_SCREEN);
+    let after_leave = String::from_utf8_lossy(&raw[leaves[0] + LEAVE_ALT_SCREEN.len()..]);
+    assert!(
+        after_leave.contains("Saved Mistral API key (MISTRAL_API_KEY)."),
+        "saved-credential confirmation missing: {after_leave:?}"
+    );
+    assert!(
+        !after_leave.contains("is set in your shell environment"),
+        "the shell exports the saved key, so no override warning: {after_leave:?}"
     );
 }
 

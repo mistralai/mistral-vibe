@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from e2e.app_server.scenario import Timeline
 
-# The composer's `/ sta` sits on SGR row 36; column 4 puts the caret after `/s`.
-_CLICK = "\x1b[<0;4;36M\x1b[<0;4;36m"
+# The composer's `/ sta` sits on SGR row 38; column 4 puts the caret after `/s`.
+_CLICK = "\x1b[<0;4;38M\x1b[<0;4;38m"
 
 timeline: Timeline = ["/sta", _CLICK]
 

@@ -44,6 +44,7 @@ pub(crate) use features::file_system::{BashTimeout, BashTimeoutSettings, restore
 #[cfg(test)]
 pub(crate) use features::large_output::Policy as LargeOutputPolicy;
 pub(crate) use features::permissions::{PermissionPolicy, UnmatchedToolPattern};
+pub(crate) use features::usage::CommittedTokenUsage;
 #[cfg(feature = "python-binding")]
 pub(crate) use helpers::{NormalizedImage, normalize_image_bytes};
 pub(crate) use session::HarnessSession;
@@ -137,6 +138,14 @@ pub(crate) fn validate_permission_pattern(pattern: &str, arguments: bool) -> Res
         features::permissions::PermissionPatternField::Tools
     };
     features::permissions::validate_permission_pattern(pattern, field)
+}
+
+/// The namespace that a `tools` pattern names, as
+/// [`unmatched_permission_tool_patterns`] reads it, so a Runtime can tell a
+/// pattern that a tool catalog can disprove from one it never can. `None` when
+/// the pattern names no one namespace.
+pub(crate) fn permission_tool_pattern_namespace(pattern: &str) -> Result<Option<String>, String> {
+    features::permissions::permission_tool_pattern_namespace(pattern)
 }
 
 /// The `tools` patterns of `policy` that name a namespace of `tool_ids` but

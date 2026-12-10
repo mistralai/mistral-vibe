@@ -60,6 +60,7 @@ pub fn headless_options() -> HeadlessOptions {
     HeadlessOptions {
         prompt: "say hi".to_owned(),
         session: HeadlessSession::New,
+        session_id: None,
         output: OutputFormat::Silent,
         max_turns: None,
         max_price: None,

@@ -34,6 +34,18 @@ pub fn reasoning(id: &str, text: &str) -> Entry {
     Entry(json!({"id": id, "type": "reasoning", "text": text}))
 }
 
+/// A notice whose detail is of `kind` (`hook_completed`, `compaction`...).
+pub fn notice(id: &str, kind: &str) -> Entry {
+    Entry(
+        json!({"id": id, "type": "notice", "level": "info", "message": kind, "detail": {"kind": kind}}),
+    )
+}
+
+/// An entry of a `type` this client does not model.
+pub fn unknown(id: &str, kind: &str) -> Entry {
+    Entry(json!({"id": id, "type": kind}))
+}
+
 impl Entry {
     pub fn set(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.0[key] = value.into();

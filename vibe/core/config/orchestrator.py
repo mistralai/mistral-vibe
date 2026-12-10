@@ -26,6 +26,7 @@ from vibe.core.config.layer import (
 )
 from vibe.core.config.layers.admin import AdminConfigLayer
 from vibe.core.config.layers.default import DefaultConfigLayer
+from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
 from vibe.core.config.layers.model_catalog import ModelCatalogLayer
 from vibe.core.config.layers.project import ProjectConfigLayer
 from vibe.core.config.layers.user import UserConfigLayer
@@ -108,6 +109,7 @@ type DefaultLayerResolver = Callable[[], ConfigLayer[RawConfig]]
 # field-only entry would be an orphan.
 _SPARSE_OVERRIDE_LAYER_TYPES = (
     DefaultConfigLayer,
+    UserConfigFragmentsLayer,
     UserConfigLayer,
     ProjectConfigLayer,
     ModelCatalogLayer,

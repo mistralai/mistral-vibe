@@ -142,7 +142,7 @@ class TargetSessionMCP(McpCapabilityHost):
                 tool_timeout_seconds=s.tool_timeout_s,
             )
             for s in self._catalog.servers
-            if not s.disabled
+            if not s.disabled and not self._needs_sign_in(s.name)
         }
 
     def sources(self) -> dict[str, AgentMcpSource]:
@@ -209,7 +209,10 @@ class TargetSessionMCP(McpCapabilityHost):
         if state is None:
             raise McpSourceUnavailableError(f"MCP server {name!r} is not configured")
         if state.status == "needs_auth":
-            raise McpOAuthRequiredError(f"MCP server {name!r} needs sign-in")
+            # As on a local Session, a server waiting for sign-in offers no
+            # tools and tells the model nothing; the client gets the sign-in
+            # prompt. The next write of the sources leaves it out (_sources).
+            return McpToolCatalog()
         if state.status not in {"connected", "enabled"}:
             raise McpSourceUnavailableError(
                 f"MCP server {name!r} is unavailable ({state.error or state.status})"
@@ -272,6 +275,12 @@ class TargetSessionMCP(McpCapabilityHost):
 
     def _state(self, name: str) -> MCPSourceState | None:
         return next((s for s in self._runtime.snapshot.sources if s.name == name), None)
+
+    def _needs_sign_in(self, name: str) -> bool:
+        # Left out of the sources, as a disabled server is: a source listed
+        # with no tools after a notice would read as recovered to the runtime.
+        state = self._state(name)
+        return state is not None and state.status == "needs_auth"
 
     async def _discover(self) -> None:
         async with self._lock:

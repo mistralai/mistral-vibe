@@ -12,7 +12,8 @@ use crate::transcript::local;
 use anyhow::Result;
 
 pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: CommandEvent) -> bool {
-    if app.session.shell_operation_id.is_none() {
+    // A `/clear` keeps its loader until its own event settles it.
+    if app.session.shell_operation_id.is_none() && !clear::in_flight(app) {
         app.view.command_loading = false;
     }
     let id = format!("rs-command-{}", app.view.transcript.revision());
@@ -99,21 +100,18 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
             previous_session_id,
             seed,
         } => {
-            clear::apply_cleared(app, &state);
-            local::add_command_status(
-                &mut app.view.transcript,
-                &id,
-                &clear::new_conversation_text(previous_session_id.as_deref()),
-            );
+            crate::message_queue::abandon_edit_hold(app, client);
+            clear::confirmed(app, client, &state, previous_session_id.as_deref());
             if let Some(seed) = seed {
-                local::add_message(
-                    &mut app.view.transcript,
-                    &seed.message_id,
-                    "user",
-                    &seed.text,
-                );
                 clear::start_seed_turn(app, client, state.session.id, seed);
             }
+        }
+        CommandEvent::ClearFailed(text) => {
+            let text = match clear::failed(app, client) {
+                Some(seed) => format!("{text}\n\nYour prompt was not sent: {seed}"),
+                None => text,
+            };
+            local::add_command_error(&mut app.view.transcript, &id, &text);
         }
         CommandEvent::Compacted {
             session_id,
@@ -239,8 +237,9 @@ pub(super) fn redraw_frame(
         .notice
         .as_ref()
         .is_some_and(|new| Some(new.until) != notice);
-    // The draw may set a new glide target (an expansion scrolling into view).
-    let animating = app.view.scroll != app.view.scroll_target || posted;
+    // The draw may set a new glide target (an expansion scrolling into view), or a navigation mode landing to scroll in.
+    let owed = std::mem::take(&mut app.session_nav.owes_frame);
+    let animating = app.view.scroll != app.view.scroll_target || posted || owed;
     crate::older_history::load_older_history_page(app, client);
     Ok((animating, mounting))
 }

@@ -13,7 +13,6 @@ import asyncio
 from collections.abc import Sequence
 import logging
 from pathlib import Path
-import threading
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
@@ -37,6 +36,7 @@ from vibe.app_server._scheduled_loop_registry import (
 )
 from vibe.app_server.multiplex import serve_channel
 from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.core.git.repo import prewarm_git_python
 from vibe.core.trusted_folders import trusted_folders_manager
 
 if TYPE_CHECKING:
@@ -48,45 +48,6 @@ logger = logging.getLogger(__name__)
 
 # How long serving waits for GitPython's first import (``git version``).
 _GIT_IMPORT_WAIT_SECONDS = 5.0
-
-
-def _import_git_python() -> None:
-    # The module import is inside the try too: a failure there is logged,
-    # never raised on the import thread.
-    try:
-        from vibe.core.git.repo import import_git_python
-
-        import_git_python()
-    except Exception:
-        logger.warning("Could not import GitPython before serving", exc_info=True)
-
-
-def _import_git_python_in_background() -> asyncio.Future[None]:
-    """Run ``_import_git_python`` on a daemon thread; the future ends with it.
-
-    Not on the loop's executor: closing the loop waits for its threads, so a
-    ``git version`` that hangs would hold up the process's exit.
-    """
-    loop = asyncio.get_running_loop()
-    done: asyncio.Future[None] = loop.create_future()
-
-    def finish() -> None:
-        if not done.done():
-            done.set_result(None)
-
-    def run() -> None:
-        # The future ends however the import ends, so serving never waits out
-        # the whole timeout for an import that already failed.
-        try:
-            _import_git_python()
-        finally:
-            try:
-                loop.call_soon_threadsafe(finish)
-            except RuntimeError:  # The loop closed while git ran.
-                pass
-
-    threading.Thread(target=run, name="vibe-git-import", daemon=True).start()
-    return done
 
 
 class ChannelHost:
@@ -119,25 +80,29 @@ class ChannelHost:
         self._park_on_client_loss = park_on_client_loss
 
     async def __aenter__(self) -> Self:
-        # GitPython's first import writes the process environment: do it
-        # before any channel, alongside the peers start, so no command a
-        # session starts inherits it. A git that hangs delays serving by the
-        # wait below at most, and never the exit; until it ends, commands
-        # inherit GitPython's variable, which names the git it pins anyway.
-        git_import = _import_git_python_in_background()
+        # Before any channel: GitPython's first import writes the process
+        # environment, which no command a session starts may inherit. A git
+        # that hangs delays serving by the warm-up's wait at most, and never
+        # the exit; until it ends, commands inherit GitPython's
+        # ``GIT_PYTHON_GIT_EXECUTABLE``, which names the git it pins anyway.
+        async with asyncio.TaskGroup() as group:
+            group.create_task(prewarm_git_python(_GIT_IMPORT_WAIT_SECONDS))
+            group.create_task(self._start_peers())
+        return self
+
+    async def _start_peers(self) -> None:
         try:
             await self._services.turns_in_flight_peers.start()
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling() == 0:
+                # Cancelled from inside the start, not by whoever serves: the
+                # task group ends the start silently, so say so here.
+                logger.error("Could not answer other app-server processes: cancelled")
+            raise
         except Exception:
             # The other processes then miss this one's turns: say so loudly.
             logger.error("Could not answer other app-server processes", exc_info=True)
-        try:
-            await asyncio.wait_for(asyncio.shield(git_import), _GIT_IMPORT_WAIT_SECONDS)
-        except TimeoutError:
-            logger.warning(
-                "GitPython is still importing after %ss; serving without waiting",
-                _GIT_IMPORT_WAIT_SECONDS,
-            )
-        return self
 
     async def __aexit__(
         self,

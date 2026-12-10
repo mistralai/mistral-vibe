@@ -19,7 +19,8 @@ fn operator_discovery_description_reconfiguration_rejects_blank_text() {
             }),
             json!({"code":"invalid_command", "error":{
                 "code":"invalid_command", "message":"prompt must not be empty",
-                "retryable":false, "details":null,
+                "retryable":false,
+                "details":{"field":"settings.prompts.discovery_description"},
             }}),
         );
     }

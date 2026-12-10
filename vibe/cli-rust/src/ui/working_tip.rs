@@ -1,4 +1,4 @@
-//! The working tip: one blank row under the transcript's document, scrolling with it.
+//! The working tip: one blank row under the transcript's document, shown only in rows the document leaves free.
 
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -18,23 +18,24 @@ pub(crate) fn line(app: &App, chat: Rect, screen_height: u16) -> (u16, Option<Li
     }
 }
 
-/// Paint the tip one blank row under the document `end` when in view, then the jump chip over it; return the tip's area.
+/// Paint the tip one blank row under the document `end` when its rows were laid out, then the jump chip over it; return the tip's area.
 pub(crate) fn draw(
     app: &mut App,
     f: &mut Frame,
     chat: Rect,
-    end: i32,
+    end: Option<i32>,
     line: Option<Line<'static>>,
 ) -> Rect {
-    let y = (end + 1).max(i32::from(chat.y));
-    let area = match line.is_some() && y < i32::from(chat.bottom()) {
-        false => Rect::default(),
-        true => Rect {
+    let y = end.map(|end| (end + 1).max(i32::from(chat.y)));
+    let line = line.filter(|_| y.is_some_and(|y| y < i32::from(chat.bottom())));
+    let area = match (&line, y) {
+        (Some(_), Some(y)) => Rect {
             y: y as u16,
             height: 1,
             width: chat.width.saturating_sub(transcript::GUTTER),
             ..chat
         },
+        _ => Rect::default(),
     };
     // Registered before overlays such as the code preview, which then take the pointer over it.
     crate::mouse::register_region(app, area, crate::mouse::MouseTarget::Loading);

@@ -7,7 +7,6 @@ from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass, field
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -115,23 +114,15 @@ async def _spawn_hook_command(
     command_environment: str | None = None,
     shell: str | None = None,
     shell_env: Mapping[str, str] | None = None,
-    base_env: Callable[[], Mapping[str, str]] | None = None,
+    base_env: Callable[[], Mapping[str, str]],
 ) -> asyncio.subprocess.Process:
     pipe = asyncio.subprocess.PIPE
     cwd = str(hook_process.cwd or default_cwd)
     # A hook starts from the host environment (``base_env``), not ``shell_env``.
-    # Without a ``base_env`` and variables of its own, ``None`` inherits this
-    # process's environment unchanged, as hooks always have. Read off the event
-    # loop: base_env may read $VIBE_HOME/.env, and a hung mount there must stall
-    # only this hook, not every connection.
-    base: Mapping[str, str] = (
-        os.environ if base_env is None else await asyncio.to_thread(base_env)
-    )
-    env = (
-        {**base, **hook_process.env}
-        if hook_process.env or base_env is not None
-        else None
-    )
+    # Read off the event loop: base_env may read $VIBE_HOME/.env, and a hung
+    # mount there must stall only this hook, not every connection.
+    base = await asyncio.to_thread(base_env)
+    env = {**base, **hook_process.env}
     # A hook talks through pipes. On Windows, a shell started without this flag
     # can get a console of its own, which the default terminal (Windows
     # Terminal) shows as a window for each hook run. 0 elsewhere.
@@ -172,12 +163,12 @@ async def run_hook_command(
     command_environment: str | None = None,
     shell: str | None = None,
     shell_env: Mapping[str, str] | None = None,
-    base_env: Callable[[], Mapping[str, str]] | None = None,
+    base_env: Callable[[], Mapping[str, str]],
 ) -> str:
     """Spawn ``command`` with ``stdin``; return stdout text or raise HookCommandError.
 
     ``base_env`` is the environment the hook starts from, read at each run
-    (``LocalRuntimeAdapterConfig.base_env``); ``None`` inherits this process's.
+    (``LocalRuntimeAdapterConfig.base_env``).
     """
     if not command.strip():
         raise HookCommandError("hook command is empty")
@@ -226,7 +217,7 @@ async def run_host_hook_command(
     command_environment: str | None = None,
     shell: str | None = None,
     shell_env: Mapping[str, str] | None = None,
-    base_env: Callable[[], Mapping[str, str]] | None = None,
+    base_env: Callable[[], Mapping[str, str]],
 ) -> HostHookResult:
     try:
         stdin = json.dumps(dict(payload)).encode("utf-8")

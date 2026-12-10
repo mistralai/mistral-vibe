@@ -47,15 +47,14 @@ pub fn width(app: &App) -> u16 {
 }
 
 pub fn draw(app: &App, f: &mut Frame, area: Rect) {
-    if area.width == 0 || area.height < 2 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     let Some((glyph, label)) = marker(app) else {
         return;
     };
-    // Same top padding as the loading spinner.
     let content = Rect {
-        y: area.y + 1,
+        y: area.bottom() - 1,
         height: 1,
         ..area
     };

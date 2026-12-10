@@ -16,4 +16,4 @@ _FULL_ROW = "a" * (COLUMNS - 3)
 
 timeline: Timeline = [_FULL_ROW, take_snapshot()]
 
-screen_cursor = (36, 2)
+screen_cursor = (37, 2)

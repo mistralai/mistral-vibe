@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+import errno
 from hashlib import sha256
 import math
 import secrets
 import time
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.httpx_client import AsyncOAuth2Client
@@ -114,11 +116,20 @@ def _clear_persisted_oidc_mechanism() -> None:
 
 
 async def _persist_oidc_mechanism_on_complete() -> None:
-    """Persist ``AuthMechanism.OIDC`` without leaving a detached thread write
-    running past cancellation.
+    """Persist ``AuthMechanism.OIDC`` with ``ignore_shell_api_key=True``
+    without leaving a detached thread write running past cancellation.
+
+    Every explicit OIDC sign-in records ``ignore_shell_api_key=True`` so
+    interactive CLI/ACP sessions stay on OIDC even if ``MISTRAL_API_KEY`` is
+    exported in the shell now or added later for other tools (``vibe -p``, CI,
+    and ``VIBE_AUTH_MECHANISM=api_key`` continue to honor the shell key).
     """
     write_task = asyncio.create_task(
-        asyncio.to_thread(write_persisted_auth_mechanism, AuthMechanism.OIDC)
+        asyncio.to_thread(
+            write_persisted_auth_mechanism,
+            AuthMechanism.OIDC,
+            ignore_shell_api_key=True,
+        )
     )
     try:
         await asyncio.shield(write_task)
@@ -153,8 +164,48 @@ async def _close_device_session(
         )
 
 
+_WSAEADDRINUSE = 10048
+
+
 class _CallbackBindError(Exception):
     """Loopback callback listener could not bind its local port."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+def _callback_bind_detail(
+    redirect_uri: str, exc: OSError, *, suggest_device: bool
+) -> str:
+    try:
+        port = urlsplit(redirect_uri).port
+    except ValueError:
+        port = None
+    is_busy = (
+        exc.errno == errno.EADDRINUSE
+        or getattr(exc, "winerror", None) == _WSAEADDRINUSE
+    )
+    if is_busy:
+        subject = (
+            f"Port {port} for the local sign-in callback"
+            if port
+            else "The local sign-in callback port"
+        )
+        if suggest_device:
+            return (
+                f"{subject} is already in use; close the program using it, "
+                "or set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
+            )
+        return f"{subject} is already in use; close the program using it and try again"
+    prefix = (
+        f"Could not open the local sign-in callback on port {port}"
+        if port
+        else "Could not open the local sign-in callback port"
+    )
+    if suggest_device:
+        return f"{prefix}; set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
+    return prefix
 
 
 def _record_attempt_failure(attempt: OidcAttempt, exc: Exception) -> None:
@@ -185,6 +236,7 @@ def _record_attempt_failure(attempt: OidcAttempt, exc: Exception) -> None:
         attempt.error_reason = "network_error"
     elif isinstance(exc, _CallbackBindError):
         attempt.error_reason = "callback_bind_error"
+        attempt.detail = exc.detail
     else:
         attempt.error_reason = "unexpected_error"
 
@@ -248,9 +300,9 @@ class OidcService:
     ) -> OidcAttempt:
         require_oidc_enabled()
         selected_flow = resolve_oidc_flow(flow, delegated=delegated)
-        allow_browser_fallback = (
-            selected_flow == "device" and not is_explicit_oidc_flow(flow)
-        )
+        explicit_flow = is_explicit_oidc_flow(flow)
+        allow_browser_fallback = selected_flow == "device" and not explicit_flow
+        suggest_device = not explicit_flow
         async with self._lock:
             await self.cancel()
             attempt = OidcAttempt(secrets.token_urlsafe(24), flow=selected_flow)
@@ -265,13 +317,17 @@ class OidcService:
                     attempt, allow_browser_fallback=allow_browser_fallback
                 )
                 if selected_flow == "device"
-                else self._complete(attempt)
+                else self._complete(attempt, suggest_device=suggest_device)
             )
             attempt.task = asyncio.create_task(coro)
             return attempt
 
     async def _complete(
-        self, attempt: OidcAttempt, *, metadata: OidcMetadata | None = None
+        self,
+        attempt: OidcAttempt,
+        *,
+        metadata: OidcMetadata | None = None,
+        suggest_device: bool = False,
     ) -> None:
         session: AsyncOAuth2Client | None = None
         callback: OidcCallback | None = None
@@ -291,7 +347,13 @@ class OidcService:
                 try:
                     await callback.__aenter__()
                 except OSError as exc:
-                    raise _CallbackBindError from exc
+                    raise _CallbackBindError(
+                        _callback_bind_detail(
+                            self.client.config.redirect_uri,
+                            exc,
+                            suggest_device=suggest_device,
+                        )
+                    ) from exc
                 extra = (
                     {"audience": self.client.config.audience}
                     if self.client.config.audience
@@ -460,7 +522,7 @@ class OidcService:
                     self._notify_attempt_done(attempt)
         if fallback_to_browser:
             attempt.flow = "browser"
-            await self._complete(attempt, metadata=metadata)
+            await self._complete(attempt, metadata=metadata, suggest_device=False)
 
     def _notify_attempt_done(self, attempt: OidcAttempt) -> None:
         if self.on_attempt_done is None or attempt._done_notified:
@@ -551,7 +613,9 @@ class OidcService:
     async def clear_session(self, *, require_flag: bool | None = None) -> bool:
         enforce_flag = self._require_flag if require_flag is None else require_flag
         if enforce_flag and not oidc_enabled():
-            if not has_configured_cli_oidc():
+            if not has_configured_cli_oidc() and not await asyncio.to_thread(
+                self.store.has_any_stored_session
+            ):
                 require_oidc_enabled()
         # Advance the slot generation and invalidate connection caches
         # immediately so any in-flight refresh or discovery on this or another

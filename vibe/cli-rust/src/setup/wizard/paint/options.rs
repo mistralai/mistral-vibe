@@ -41,30 +41,80 @@ pub(super) fn provider_opts(provider: &str) -> Vec<Opt> {
     ]
 }
 
-pub(super) const AUTH_OPTS: [Opt; 2] = [
+const API_KEY_OPT: Opt = Opt {
+    title: Cow::Borrowed("Use an API key"),
+    badge: "",
+    desc: "Already have a key? Paste it manually instead.",
+};
+
+const AUTH_OPTS: [Opt; 2] = [
     Opt {
         title: Cow::Borrowed("Launch browser"),
         badge: "Recommended",
         desc: "Sign in to Mistral AI Studio and finish setup automatically.",
     },
-    Opt {
-        title: Cow::Borrowed("Use an API key"),
-        badge: "",
-        desc: "Already have a key? Paste it manually instead.",
-    },
+    API_KEY_OPT,
 ];
-pub(super) const TARGET_OPTS: [Opt; 2] = [
+
+const DEVICE_AUTH_OPTS: [Opt; 2] = [
+    Opt {
+        title: Cow::Borrowed("Sign in with a device code"),
+        badge: "Recommended",
+        desc: "Open a link in any browser to sign in and finish setup.",
+    },
+    API_KEY_OPT,
+];
+
+/// Auth-method options matching the server-resolved sign-in flow.
+pub(super) fn auth_opts(device_flow: bool) -> &'static [Opt] {
+    if device_flow {
+        &DEVICE_AUTH_OPTS
+    } else {
+        &AUTH_OPTS
+    }
+}
+
+/// Sign-in-target heading: neutral in device mode since "Other" uses browser sign-in.
+pub(super) fn sign_in_target_title(device_flow: bool) -> &'static str {
+    if device_flow {
+        "Sign in"
+    } else {
+        &AUTH_OPTS[0].title
+    }
+}
+
+const OTHER_TARGET_OPT: Opt = Opt {
+    title: Cow::Borrowed("Other"),
+    badge: "",
+    desc: "Sign in to a Mistral-compatible deployment on your own domain.",
+};
+
+const TARGET_OPTS: [Opt; 2] = [
     Opt {
         title: Cow::Borrowed("Mistral AI"),
         badge: "Recommended",
         desc: "Sign in to Mistral AI Studio.",
     },
-    Opt {
-        title: Cow::Borrowed("Other"),
-        badge: "",
-        desc: "Sign in to a Mistral-compatible deployment on your own domain.",
-    },
+    OTHER_TARGET_OPT,
 ];
+
+const DEVICE_TARGET_OPTS: [Opt; 2] = [
+    Opt {
+        title: Cow::Borrowed("Mistral AI"),
+        badge: "Recommended",
+        desc: "Sign in to Mistral AI Studio with a code in any browser.",
+    },
+    OTHER_TARGET_OPT,
+];
+
+/// Sign-in-target options matching the server-resolved sign-in flow.
+pub(super) fn target_opts(device_flow: bool) -> &'static [Opt] {
+    if device_flow {
+        &DEVICE_TARGET_OPTS
+    } else {
+        &TARGET_OPTS
+    }
+}
 
 /// Draw a centered option list with title, subtitle, bordered cards, markers,
 /// and an optional warning under the cards: the armed override confirm wins
@@ -82,7 +132,7 @@ pub(super) fn draw(
     opts: Cow<'static, [Opt]>,
     chat_frame: &str,
     warning: Option<&str>,
-    shell_key_override: Option<&str>,
+    shell_notice: Option<&str>,
 ) {
     // The wrapped warning sits one blank row under the cards; the hint keeps
     // the two blank rows every panel screen uses after the last content row.
@@ -90,11 +140,9 @@ pub(super) fn draw(
     if let Some(domain) = warning {
         rows.push(Row::Blank(1));
         rows.push(Row::Warning(wrapped_warning(domain, 68)));
-    } else if let Some(env_var) = shell_key_override {
+    } else if let Some(notice) = shell_notice {
         rows.push(Row::Blank(1));
-        rows.push(Row::Feedback(ValidationState::Warning(
-            shell_override_notice(env_var),
-        )));
+        rows.push(Row::Feedback(ValidationState::Warning(notice.to_owned())));
     } else {
         rows.push(Row::Blank(2));
     }
@@ -139,6 +187,22 @@ pub(super) fn shell_override_notice(env_var: &str) -> String {
     format!(
         "{env_var} is set in your shell and overrides the key saved by setup. \
          Unset it (e.g. in your shell rc file) to use the new key."
+    )
+}
+
+pub(super) fn shell_override_oidc_auth_notice(env_var: &str) -> String {
+    format!(
+        "{env_var} is set in your shell. Signing in to Mistral AI uses OIDC in Vibe \
+         without changing {env_var}. If you choose \"Use an API key\", the shell value \
+         still overrides it until you unset it."
+    )
+}
+
+pub(super) fn shell_override_oidc_target_notice(env_var: &str) -> String {
+    format!(
+        "{env_var} is set in your shell. Mistral AI sign-in uses OIDC in Vibe \
+         without changing {env_var}. If you choose \"Other\", the shell value still \
+         overrides it until you unset it."
     )
 }
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Set as AbstractSet
+from collections.abc import Iterable, Sequence, Set as AbstractSet
 from typing import Any
 
 from vibe.core.agents.models import ApprovalPolicyName
@@ -14,6 +14,7 @@ from vibe.core.config.layer import (
     UntrustedLayerError,
 )
 from vibe.core.config.layers._base import BaseTomlConfigLayer
+from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
 from vibe.core.config.layers.user import SuppliedUserConfigLayer, UserConfigLayer
 from vibe.core.config.models import merge_model_payloads
 from vibe.core.config.patch import ConfigPatch, ReplaceOperationPatch
@@ -108,32 +109,37 @@ async def migrate_config_layers(layers: Iterable[ConfigLayer[RawConfig]]) -> Non
     loaded: list[
         tuple[BaseTomlConfigLayer | SuppliedUserConfigLayer, dict[str, Any]]
     ] = []
+    # Fragments migrate themselves in memory on every read and are never
+    # rewritten; they are read here only for their complete model aliases.
+    read_only: list[dict[str, Any]] = []
     for layer in layers:
-        if not isinstance(layer, (BaseTomlConfigLayer, SuppliedUserConfigLayer)):
+        if not isinstance(
+            layer,
+            BaseTomlConfigLayer | SuppliedUserConfigLayer | UserConfigFragmentsLayer,
+        ):
             continue
 
         try:
             data = (await layer.load()).model_dump()
         except (EmptyLayerError, UntrustedLayerError):
             continue
-        loaded.append((layer, data))
+        if isinstance(layer, UserConfigFragmentsLayer):
+            read_only.append(data)
+        else:
+            loaded.append((layer, data))
 
     # A complete entry in any file fills same-alias sparse entries at merge
     # time; stamping identity here would shadow it in a higher-precedence file.
-    complete_aliases = {
-        key
-        for _, data in loaded
-        for key, model in _model_entries(data)
-        if key and model.get("name") and model.get("provider")
-    }
+    complete_aliases = complete_model_aliases([
+        *read_only,
+        *(data for _, data in loaded),
+    ])
     # Only the user file was seeded, and a 300 that any file pairs with a
     # maximum is a real setting: the merge sets both.
-    shells_with_max = {
-        name
-        for _, data in loaded
-        for name in SHELL_TOOLS
-        if _sets_shell_maximum(data, name)
-    }
+    shells_with_max = shells_setting_maximum([
+        *read_only,
+        *(data for _, data in loaded),
+    ])
 
     for layer, _ in loaded:
         user_layer = isinstance(layer, (UserConfigLayer, SuppliedUserConfigLayer))
@@ -198,8 +204,8 @@ def migrate_config(
 
     Returns whether anything changed, so the caller can decide to persist.
     ``complete_aliases`` lists model aliases that some config file defines
-    completely; completion migrations must not stamp those (see
-    ``_migrate_removed_local``). ``seeded_shells`` lists the shell tools
+    completely; the migrations of removed models must not stamp or drop those
+    (see ``_migrate_removed_local``). ``seeded_shells`` lists the shell tools
     whose ``default_timeout = 300`` alone is the first run's seeded value
     (see ``_migrate_seeded_shell_default_timeout``). ``user_layer`` says
     ``data`` is a user config: frozen shell allowlists are only unfrozen there,
@@ -212,7 +218,7 @@ def migrate_config(
         changed |= _migrate_frozen_shell_allowlists(data)
     changed |= _migrate_model_renames(data)
     changed |= _migrate_large_4_old_name(data)
-    changed |= _migrate_removed_devstral_small(data)
+    changed |= _migrate_removed_devstral_small(data, complete_aliases=complete_aliases)
     changed |= _migrate_removed_local(data, complete_aliases=complete_aliases)
     changed |= _migrate_renamed_tools(data)
     changed |= _migrate_renamed_agents(data)
@@ -222,6 +228,68 @@ def migrate_config(
     changed |= _migrate_renamed_worktree_copy_on_write(data)
     changed |= _migrate_renamed_enable_model_catalog(data)
     return changed
+
+
+def complete_model_aliases(documents: Iterable[dict[str, Any]]) -> set[str]:
+    """The model aliases some document defines completely, with a ``name``
+    and a ``provider``: the ``complete_aliases`` of ``migrate_config``.
+    """
+    return {
+        key
+        for data in documents
+        for key, model in _model_entries(data)
+        if key and model.get("name") and model.get("provider")
+    }
+
+
+def complete_aliases_per_file(documents: Sequence[dict[str, Any]]) -> list[set[str]]:
+    """The ``complete_aliases`` of each of the files one layer merges, lowest
+    priority first.
+
+    An alias the files define completely between them is complete in each. A
+    ``local`` they leave incomplete is completed in the first file that holds
+    it only: the files after it override what that file is stamped with, so a
+    ``name`` or ``provider`` a later file sets still wins the merge.
+
+    ``devstral-small`` counts as complete in each: the merge sets aside a
+    sparse entry no layer completes, while dropping it here would lose a tweak
+    on the model ``config.toml`` defines, which these files cannot see.
+    """
+    complete = {*_jointly_complete_model_aliases(documents), "devstral-small"}
+    per_file: list[set[str]] = []
+    stamped = False
+    for data in documents:
+        per_file.append({*complete, "local"} if stamped else set(complete))
+        stamped |= any(
+            _resolved_alias(key, model) == "local"
+            for key, model in _model_entries(data)
+        )
+    return per_file
+
+
+def _jointly_complete_model_aliases(documents: Iterable[dict[str, Any]]) -> set[str]:
+    """The model aliases the documents define completely between them: a
+    ``name`` in one and a ``provider`` in another make a complete entry once
+    they merge, as the files of one layer do.
+    """
+    found: dict[str, set[str]] = {}
+    for data in documents:
+        for key, model in _model_entries(data):
+            if key:
+                found.setdefault(key, set()).update(
+                    field for field in ("name", "provider") if model.get(field)
+                )
+    return {key for key, fields in found.items() if {"name", "provider"} <= fields}
+
+
+def shells_setting_maximum(documents: Iterable[dict[str, Any]]) -> set[str]:
+    """The shell tools whose ``max_timeout_seconds`` some document sets."""
+    return {
+        name
+        for data in documents
+        for name in SHELL_TOOLS
+        if _sets_shell_maximum(data, name)
+    }
 
 
 def _model_entries(data: dict[str, Any]) -> list[tuple[str | None, dict[str, Any]]]:
@@ -394,13 +462,16 @@ def _migrate_large_4_old_name(data: dict[str, Any]) -> bool:
     return True
 
 
-def _migrate_removed_devstral_small(data: dict[str, Any]) -> bool:
+def _migrate_removed_devstral_small(
+    data: dict[str, Any], *, complete_aliases: AbstractSet[str]
+) -> bool:
     """Drop incomplete ``devstral-small`` overrides left behind by its removal.
 
     Sparse entries (missing ``name``/``provider``) relied on the default layer
     to fill in identity; without it they fail validation on load. Complete
-    entries are kept. Pins are left to the load-time fallback, which warns
-    and resolves unknown pins.
+    entries are kept, and so are sparse ones under an alias another file
+    defines completely: the merge fills them from that definition. Pins are
+    left to the load-time fallback, which warns and resolves unknown pins.
     """
     alias = "devstral-small"
     name = "devstral-small-latest"
@@ -413,6 +484,8 @@ def _migrate_removed_devstral_small(data: dict[str, Any]) -> bool:
     dropped = False
     for key, model in _model_entries(data):
         if not is_devstral_small(model, key=key) or not _is_sparse_model(model):
+            continue
+        if _resolved_alias(key, model) in complete_aliases:
             continue
         dropped = True
         if isinstance(models, dict):

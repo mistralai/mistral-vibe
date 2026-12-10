@@ -11,6 +11,7 @@ use crate::transcript::local;
 /// Adopt `state` as the attached session, replacing the one the page was opened from;
 /// `verb` names what happened ("Resumed", "Started").
 pub fn adopt(app: &mut App, client: &Arc<Client>, state: &PublicSessionState, verb: &str) {
+    drop_departed_callbacks(app, state);
     // The session left behind was on screen until now: nothing in it is unread.
     super::mark_current_seen(app, client);
     // The rows this client added to the session it leaves (its notices, its
@@ -47,6 +48,7 @@ pub fn adopt(app: &mut App, client: &Arc<Client>, state: &PublicSessionState, ve
         true => crate::message_queue::take_held(app),
         false => Vec::new(),
     };
+    crate::message_queue::abandon_edit_hold(app, client);
     crate::message_queue::adopt(app, state.turn_queue.as_ref());
     app.subagents.seed_snapshot(state.child_sessions.clone());
     crate::subagents::reset_views(app);
@@ -71,6 +73,61 @@ pub fn adopt(app: &mut App, client: &Arc<Client>, state: &PublicSessionState, ve
     crate::message_queue::flush_pending(app, client);
     crate::event_handler::process_initial_prompt(app, client);
     crate::message_queue::requeue(app, client, held);
+}
+
+/// Before adopting `state`, drop the callbacks of other sessions, held or late: resuming one delivers them again.
+pub fn drop_departed_callbacks(app: &mut App, state: &PublicSessionState) {
+    let adopted = |id: &str| {
+        id == state.session.id || state.child_sessions.iter().any(|child| child.id == id)
+    };
+    let departing: Vec<String> = app
+        .session
+        .session_id
+        .iter()
+        .chain(app.subagents.sessions.iter().map(|child| &child.id))
+        .filter(|id| !adopted(id))
+        .cloned()
+        .collect();
+    app.session.departed_sessions.retain(|id| !adopted(id));
+    for id in departing {
+        remember_departed(app, id);
+    }
+    // On an older server no callback names its session, the adopted one's included: keep those.
+    let other = |session: Option<&str>| session.is_some_and(|id| !adopted(id));
+    let questions = crate::question_app::dismiss_sessions(app, other);
+    let approvals = crate::approval::dismiss_sessions(app, other);
+    if questions || approvals {
+        relabel_waiting(app);
+    }
+}
+
+/// Record a subagent a departed session announces after the switch, so the callbacks it sends next are dropped.
+pub fn on_foreign_child(app: &mut App, params: &serde_json::Value) {
+    let Some(child) = params["childSession"]["id"].as_str() else {
+        return;
+    };
+    if app.departed_session(params["sessionId"].as_str()) {
+        remember_departed(app, child.to_owned());
+    }
+}
+
+fn remember_departed(app: &mut App, id: String) {
+    if !app.session.departed_sessions.contains(&id) {
+        app.session.departed_sessions.push(id);
+    }
+}
+
+/// The waiting label may name a dropped callback: show the label of one still waiting.
+fn relabel_waiting(app: &mut App) {
+    let label = match crate::approval::waiting(app) {
+        Some(callback) => Some(crate::approval::waiting_label(callback).to_owned()),
+        None => crate::question_app::question_callback_active(app)
+            .then(|| app.question_app.title.clone())
+            .flatten(),
+    };
+    if let Some(label) = label {
+        app.view.loading.begin_action_required(&label);
+    }
 }
 
 /// A status row under the adopted transcript.

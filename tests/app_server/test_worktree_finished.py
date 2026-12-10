@@ -9,11 +9,12 @@ import pytest
 from vibe.app_server._storage_usage.removal import finished_worktrees
 from vibe.app_server._worktree_cleanup import WorktreeCleanup
 from vibe.app_server._worktree_finished import (
+    configured_session_root,
     session_finished,
     unattached_worktree_finished,
 )
 from vibe.core.git.worktree import ManagedWorktree, WorktreeRepository
-from vibe.core.paths import SESSION_LOG_DIR, WORKTREES_DIR
+from vibe.core.paths import SESSION_LOG_DIR, VIBE_HOME, WORKTREES_DIR
 
 
 def _meta(
@@ -237,3 +238,34 @@ def test_unattached_worktree_finished_checks_custom_roots_and_fails_closed_on_os
 
     monkeypatch.setattr(os, "scandir", lambda _p: _FailingScan())
     assert unattached_worktree_finished(wt, session_roots=(child_only,)) is False
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_the_configured_session_root_is_read_from_a_config_saved_with_a_bom(
+    tmp_path: Path, encoding: str
+) -> None:
+    """*Prepare*: A ``config.toml`` with a session ``save_dir``, saved in UTF-8,
+    with a UTF-8 BOM, or as UTF-16, as Windows tools write it.
+    *Do*: Read the configured session root.
+    *Check*: It is the ``save_dir``.
+    """
+    save_dir = tmp_path / "sessions"
+    (VIBE_HOME.path / "config.toml").write_bytes(
+        f"[session_logging]\nsave_dir = {json.dumps(str(save_dir))}\n".encode(encoding)
+    )
+
+    assert configured_session_root() == save_dir.resolve()
+
+
+def test_an_undecodable_config_still_fails_to_give_a_session_root() -> None:
+    """*Prepare*: A ``config.toml`` that is neither UTF-8 nor marked by a BOM.
+    *Do*: Read the configured session root.
+    *Check*: It raises, as before, rather than reporting no custom root: the
+    worktree cleanup must not miss sessions saved there.
+    """
+    (VIBE_HOME.path / "config.toml").write_bytes(
+        '[session_logging]\nsave_dir = "\u00e9t\u00e9"\n'.encode("cp1252")
+    )
+
+    with pytest.raises(UnicodeDecodeError):
+        configured_session_root()

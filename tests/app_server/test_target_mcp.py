@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock
 
 from mistralai.vibe.harness.runtime.capabilities.models import (
@@ -101,11 +101,6 @@ def _call_request(
 @pytest.mark.parametrize(
     ("sources", "exc", "match"),
     [
-        (
-            (MCPSourceState(name="demo", status="needs_auth"),),
-            McpOAuthRequiredError,
-            "needs sign-in",
-        ),
         ((), McpSourceUnavailableError, "not configured"),
         (
             (MCPSourceState(name="demo", status="unavailable", error="boom"),),
@@ -123,8 +118,11 @@ async def test_list_tools_errors(
     cast(AsyncMock, mcp._runtime.reconfigure).assert_not_awaited()
 
 
-async def test_list_tools_enabled_with_no_group_returns_empty_catalog() -> None:
-    mcp = _target_mcp(MCPSourceState(name="demo", status="enabled"))
+@pytest.mark.parametrize("status", ["enabled", "needs_auth"])
+async def test_list_tools_with_no_group_returns_empty_catalog(
+    status: Literal["enabled", "needs_auth"],
+) -> None:
+    mcp = _target_mcp(MCPSourceState(name="demo", status=status))
     catalog = await mcp.list_tools(_host_source("demo"))
     assert catalog.tools == []
 

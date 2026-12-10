@@ -57,6 +57,8 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     BackgroundProcessStopParams,
     CallbacksTreeResponse,
     EventsReadParams,
+    MessageSendParams,
+    MessageSendResponse,
     SessionHistoryListResponse,
     SessionReadParams,
     SessionReadResponse,
@@ -108,8 +110,9 @@ class TargetSessionApiTransport:
         self._start = start
         self._pending_title = pending_title
         self._start_lock = asyncio.Lock()
-        # Held by a Turn start until it records its Turn, and by a write that
-        # must not land during one (``idle_admission``).
+        # Held by a Turn start (``turn/start``, ``send_context_turn``) until it
+        # records its Turn, and by a write that must not land during one
+        # (``idle_admission``).
         self._admission = asyncio.Lock()
         self._started = asyncio.Event()
         self._start_event_id = ""
@@ -178,6 +181,18 @@ class TargetSessionApiTransport:
         return self._started.is_set()
 
     @property
+    def starting(self) -> bool:
+        """Whether a command is starting the Session in the target runtime, or
+        is waiting for that start (``wait_if_starting``).
+        """
+        return self._start_lock.locked()
+
+    async def wait_if_starting(self) -> None:
+        """Wait for the command starting the Session, if any, without starting it."""
+        async with self._start_lock:
+            pass
+
+    @property
     def subagent_turns_run(self) -> bool:
         """Whether a followed subagent runs a Turn."""
         return any(child in self._subagent_streams for child in self._subagent_turns)
@@ -241,6 +256,27 @@ class TargetSessionApiTransport:
                     "The Session runs a Turn", active_turn_id=turn_id
                 )
             yield
+
+    async def send_context_turn(self, params: MessageSendParams) -> MessageSendResponse:
+        """Start a Turn from context alone, refused while one runs.
+
+        The Session API would steer the context into a running Turn, so the
+        check, the send and the record of the new Turn share one admission.
+        """
+        async with self.idle_admission():
+            response = await self._request(
+                "app_server/session/message/send", params, MessageSendResponse
+            )
+            if response.turn_id is not None and response.steered:
+                # A Turn this transport had not seen joined the context: the
+                # start is refused, and the next check sees that Turn.
+                self._record_turn_start(response.turn_id)
+                raise SessionTurnActiveError(
+                    "The Session runs a Turn", active_turn_id=response.turn_id
+                )
+            if response.turn_id is not None:
+                self._record_turn_start(response.turn_id)
+            return response
 
     async def request[ResultT: SessionModel](
         self, method: str, params: SessionModel, result_type: type[ResultT]

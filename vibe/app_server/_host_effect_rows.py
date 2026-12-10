@@ -27,7 +27,6 @@ from vibe.app_server._goal_notice_store import kept_after_rewind
 from vibe.app_server._session_data_store import SessionDataStore
 from vibe.app_server._unified_history_projection import project_raw_history_entry
 from vibe.app_server.models import PublicEffectEntry, PublicMessageEntry
-from vibe.observability.logging import logger
 
 __all__ = ["HostEffectRows", "HostRow", "kept_by_fork", "read_stored_host_effects"]
 
@@ -186,16 +185,9 @@ def _projected(
 ) -> list[tuple[_Raw, HostRow]]:
     rows: list[tuple[_Raw, HostRow]] = []
     for value in raw:
-        try:
-            projected = project_raw_history_entry(value, display_roots)
-        except Exception:
-            logger.warning(
-                "Skipping host effect row %s of %s, which this build cannot show",
-                value.get("id"),
-                session_dir,
-                exc_info=True,
-            )
-            continue
+        projected = project_raw_history_entry(
+            value, display_roots, session_id=session_dir.name
+        )
         rows.extend(
             (value, entry)
             for entry in projected

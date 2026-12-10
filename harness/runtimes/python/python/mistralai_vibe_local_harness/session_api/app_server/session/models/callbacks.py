@@ -1,6 +1,7 @@
 """Durable callback requests and results for the Session API."""
 
-from typing import Annotated, Any, Literal, get_args
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -19,7 +20,13 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
-from ....session_values import EXPERIMENTAL, refuse_known_original
+from ....session_values import (
+    EXPERIMENTAL,
+    _known_tags,
+    _read_raw_variant,
+    _variant_tag,
+    _write_raw_variant,
+)
 from .base import JsonSchema, SessionModel, read_unknown_variant, write_unknown_variant
 from .common import (
     CallbackId,
@@ -43,6 +50,23 @@ type CallbackKind = Literal[
     "execute_code",
     "start_subagent",
 ]
+
+# Whether an open callback of each kind leaves its session waiting on a client answer. A
+# reader treats a kind missing from this table as not blocking, so a new kind is classed
+# here before a worker opens it.
+CALLBACK_KIND_BLOCKS: Mapping[CallbackKind, bool] = {
+    "approval": True,
+    "user_input": True,
+    "auth": True,
+    "client_tool": True,
+    "client_hook": False,
+    "execute_code": False,
+    "start_subagent": False,
+}
+
+BLOCKING_CALLBACK_KINDS: frozenset[CallbackKind] = frozenset(
+    kind for kind, blocks in CALLBACK_KIND_BLOCKS.items() if blocks
+)
 
 
 class BaseSessionCallback(SessionModel):
@@ -300,11 +324,7 @@ class UnknownCallback(BaseSessionCallback):
 
 
 def _callback_variant(value: object) -> str | None:
-    kind = value.get("kind") if isinstance(value, dict) else getattr(value, "kind", None)
-    # A missing or non-string kind is malformed, not unknown: no variant accepts it.
-    if not isinstance(kind, str):
-        return None
-    return kind if kind in _CALLBACK_KINDS else "unknown"
+    return _variant_tag(value, "kind", _CALLBACK_KINDS)
 
 
 # TODO: an older client reads a new callback kind but cannot answer it, so its turn waits. Gate
@@ -323,13 +343,7 @@ type SessionCallback = Annotated[
     Discriminator(_callback_variant),
 ]
 
-# The tags of the union's variants, so a new kind is known once it joins the union.
-_CALLBACK_KINDS: frozenset[str] = frozenset(
-    metadata.tag
-    for variant in get_args(get_args(SessionCallback.__value__)[0])
-    for metadata in variant.__metadata__
-    if isinstance(metadata, Tag) and metadata.tag != "unknown"
-)
+_CALLBACK_KINDS = _known_tags(SessionCallback)
 
 SessionCallbackAdapter: TypeAdapter[SessionCallback] = TypeAdapter(SessionCallback)
 
@@ -337,6 +351,20 @@ SessionCallbackAdapter: TypeAdapter[SessionCallback] = TypeAdapter(SessionCallba
 def callback_wire_kind(callback: SessionCallback) -> str:
     """The callback's kind as the wire names it, also for a kind this reader does not know."""
     return callback.original_kind if isinstance(callback, UnknownCallback) else callback.kind
+
+
+def callback_kind(callback: SessionCallback) -> str:
+    """The kind of the callback, sealed or not: an encrypted callback names the kind it seals in
+    plain text, and a callback of a kind this reader does not know keeps its own."""
+    if isinstance(callback, EncryptedCallback):
+        return str(callback.callback_kind)
+    return callback_wire_kind(callback)
+
+
+def callback_blocks(callback: SessionCallback) -> bool:
+    """Whether the open callback leaves its session waiting on a client answer, whether or not
+    this reader can open or answer it."""
+    return callback_kind(callback) in BLOCKING_CALLBACK_KINDS
 
 
 class TreeCallback(SessionModel):
@@ -500,34 +528,15 @@ class UnknownCallbackOutcome(SessionModel):
     @model_validator(mode="before")
     @classmethod
     def wrap_wire_outcome(cls, value: object) -> object:
-        """Read an outcome off the wire, where it carries its own outcome and fields.
-
-        An outcome that already has this model's shape, with an original outcome and the
-        outcome ``unknown``, is read as it is, unless that outcome is a known one.
-        """
-        if not isinstance(value, dict):
-            return value
-        has_original = "original_outcome" in value or "originalOutcome" in value
-        if has_original and value.get("outcome", "unknown") == "unknown":
-            refuse_known_original(value, _CALLBACK_OUTCOMES, "outcome")
-            return value
-        return {"original_outcome": value.get("outcome"), "raw": value}
+        return _read_raw_variant(value, "outcome", _CALLBACK_OUTCOMES)
 
     @model_serializer
     def write_wire_outcome(self) -> dict[str, JsonValue]:
-        """The outcome as it came on the wire, with its real outcome."""
-        return {
-            "outcome": self.original_outcome,
-            **{key: item for key, item in self.raw.items() if key != "outcome"},
-        }
+        return _write_raw_variant(self.raw, "outcome", self.original_outcome)
 
 
 def _callback_outcome_variant(value: object) -> str | None:
-    outcome = value.get("outcome") if isinstance(value, dict) else getattr(value, "outcome", None)
-    # A missing or non-string outcome is malformed, not unknown: no variant accepts it.
-    if not isinstance(outcome, str):
-        return None
-    return outcome if outcome in _CALLBACK_OUTCOMES else "unknown"
+    return _variant_tag(value, "outcome", _CALLBACK_OUTCOMES)
 
 
 type CallbackOutcome = Annotated[
@@ -538,10 +547,4 @@ type CallbackOutcome = Annotated[
     Discriminator(_callback_outcome_variant),
 ]
 
-# The tags of the union's variants, so a new outcome is known once it joins the union.
-_CALLBACK_OUTCOMES: frozenset[str] = frozenset(
-    metadata.tag
-    for variant in get_args(get_args(CallbackOutcome.__value__)[0])
-    for metadata in variant.__metadata__
-    if isinstance(metadata, Tag) and metadata.tag != "unknown"
-)
+_CALLBACK_OUTCOMES = _known_tags(CallbackOutcome)

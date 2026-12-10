@@ -8,6 +8,7 @@ use vibe_rs::app::{App, Status};
 use vibe_rs::collapsed_pastes::CollapsedPastes;
 use vibe_rs::completion_manager::plugin_entries::{self, Loaded, Plugin, ReadState};
 use vibe_rs::completion_manager::Origin;
+use vibe_rs::input_modes::InputMode;
 use vibe_rs::message_queue::{self as mq, Prompt, QueueItem};
 use vibe_rs::{display_content, plugin_mention};
 
@@ -98,6 +99,14 @@ async fn a_glued_at_a_path_another_session_or_a_reload_offers_no_plugin() {
     let mut app = app_with_plugins();
     app.plugins.reloads = 1;
     type_text(&mut app, "@dev");
+    assert!(!labels(&app).contains(&"@devtools"));
+}
+
+#[tokio::test]
+async fn a_shell_command_offers_no_plugin() {
+    let mut app = app_with_plugins();
+    app.chat_input.mode = InputMode::Bash;
+    type_text(&mut app, "ls @dev");
     assert!(!labels(&app).contains(&"@devtools"));
 }
 
@@ -216,7 +225,7 @@ fn editing_a_queued_prompt_restores_its_chips() {
         ..queued("m1", "fix @docs now")
     });
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
 
     assert_eq!(app.chat_input.input, "fix @docs now");
     assert_eq!(app.chat_input.plugin_chips(), names(&["docs"]));
@@ -344,6 +353,6 @@ fn a_resumed_queue_keeps_its_plugins_for_the_next_edit() {
 
     assert!(mq::enter(&mut app));
     mq::select_older(&mut app);
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
     assert_eq!(app.chat_input.plugin_chips(), names(&["docs"]));
 }

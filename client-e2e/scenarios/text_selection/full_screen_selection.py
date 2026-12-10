@@ -29,13 +29,15 @@ def _wide_reply(lines: int) -> str:
 
 # Press mid chat area, drag within the transcript, then down into the input box.
 # The transcript owns the selection for the entire gesture.
-_PRESS = "\x1b[<0;4;18M"
-_DRAG_MID = "\x1b[<32;60;28M"
-_DRAG_END = "\x1b[<32;40;36M"
-_RELEASE = "\x1b[<0;40;36m"
+_PRESS = "\x1b[<0;4;19M"
+_DRAG_MID = "\x1b[<32;60;29M"
+_DRAG_END = "\x1b[<32;40;38M"
+_RELEASE = "\x1b[<0;40;38m"
 
 _SELECT = _PRESS + _DRAG_MID + _DRAG_END + _RELEASE
 _SCROLL_UP = "\x1b[1;2A"
+
+screen_contains = ("Copied",)
 
 timeline: Timeline = [
     "tell me a story\r",

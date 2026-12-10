@@ -8,6 +8,7 @@ core behaviour and the helpers these tests share.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 from pathlib import Path
 from typing import Any, cast
@@ -21,10 +22,18 @@ from tests.app_server.test_unified_harness_backend_adapter import (
 )
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
+from vibe.app_server._config_errors import CORE_COMPACTION_THRESHOLD
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_hosts import NO_SESSION_HOSTS
-from vibe.app_server.protocol import AppServerResponseError, ProtocolErrorCode
+from vibe.app_server.protocol import (
+    AppServerResponseError,
+    ConfigReloadParams,
+    ConfigWriteOpWire,
+    ConfigWriteParams,
+    ModelConfigWriteParams,
+    ProtocolErrorCode,
+)
 from vibe.core.config import VibeConfigSchema
 
 
@@ -209,3 +218,129 @@ async def test_a_config_reload_of_a_config_toml_the_schema_refuses_is_a_configur
         caught.value
     )
     assert session.applied == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused_by", ["preflight", "live check"])
+@pytest.mark.parametrize("change", ["model pick", "config write", "reload"])
+async def test_a_config_the_agent_cannot_run_is_a_configuration_error(
+    tmp_path: Path, change: str, refused_by: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """*Prepare*: A session whose preflight, or its live context check, refuses
+    the candidate config for its compaction threshold.
+    *Do*: Pick a model, write a setting, or reload the config.
+    *Assert*: Invalid params of kind configuration naming the settings to
+    change, logged at warning with the model; nothing is applied.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.vibe import HarnessConfigurationRejectedError
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+
+    refusal = "token threshold cannot fit the generated system prompt"
+    orchestrator = FakeConfigOrchestrator(build_test_vibe_config())
+    context, derivation = _stub_unified_context(tmp_path, orchestrator)
+
+    async def preflight(_config: Any, _settings: Any, _candidate: Any = None) -> Any:
+        if refused_by == "live check":
+            return derivation
+        raise _CoreRefusal(refusal, CORE_COMPACTION_THRESHOLD)
+
+    class LiveCheckRefusingSession(_RecordingSession):
+        async def check_config_fits(self, config: object) -> None:
+            raise HarnessConfigurationRejectedError(refusal) from _CoreRefusal(
+                refusal, CORE_COMPACTION_THRESHOLD
+            )
+
+    session = (
+        LiveCheckRefusingSession()
+        if refused_by == "live check"
+        else _RecordingSession()
+    )
+    adapter = UnifiedHarnessBackendAdapter(
+        cast(Any, session),
+        replace(context, preflight=preflight),
+        derivation,
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
+    )
+    alias = orchestrator.config.get_active_model().alias
+
+    with caplog.at_level(logging.WARNING), pytest.raises(SessionBackendError) as caught:
+        if change == "reload":
+            await adapter.reload_config(
+                ConfigReloadParams(session_id=_RecordingSession.session_id)
+            )
+        elif change == "config write":
+            await adapter.write_config(
+                ConfigWriteParams(
+                    session_id=_RecordingSession.session_id,
+                    ops=[
+                        ConfigWriteOpWire(op="set", path="/vim_keybindings", value=True)
+                    ],
+                )
+            )
+        else:
+            await adapter.write_model_config(
+                ModelConfigWriteParams(
+                    session_id=_RecordingSession.session_id,
+                    model_alias=alias,
+                    session_only=True,
+                )
+            )
+
+    assert caught.value.code == ProtocolErrorCode.INVALID_PARAMS
+    assert caught.value.data == {"kind": "configuration"}
+    assert "auto_compact_threshold or max_context_length" in str(caught.value)
+    assert any(
+        record.levelno == logging.WARNING and alias in record.getMessage()
+        for record in caplog.records
+    )
+    assert session.applied == []
+
+
+@pytest.mark.asyncio
+async def test_a_core_refusal_of_a_setting_vibe_derives_stays_a_vibe_error(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A session whose preflight finds Core refuses a setting Vibe
+    builds, not one the user sets.
+    *Do*: Reload the config.
+    *Assert*: Core's refusal escapes as it is, an internal error, not a
+    configuration error that would point the user at their config.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+
+    refused = _CoreRefusal("must be greater than 0", "settings.turn.max_iterations")
+
+    async def preflight(_config: Any, _settings: Any, _candidate: Any = None) -> Any:
+        raise refused
+
+    orchestrator = FakeConfigOrchestrator(build_test_vibe_config())
+    context, derivation = _stub_unified_context(tmp_path, orchestrator)
+    adapter = UnifiedHarnessBackendAdapter(
+        cast(Any, _RecordingSession()),
+        replace(context, preflight=preflight),
+        derivation,
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
+    )
+
+    with pytest.raises(_CoreRefusal) as caught:
+        await adapter.reload_config(
+            ConfigReloadParams(session_id=_RecordingSession.session_id)
+        )
+
+    assert caught.value is refused
+
+
+class _CoreRefusal(ValueError):
+    """Core's refusal as the local runtime raises it, ``field`` naming the setting."""
+
+    def __init__(self, message: str, field: str) -> None:
+        super().__init__(message)
+        self.field = field

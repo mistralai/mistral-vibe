@@ -44,6 +44,7 @@ When using `--prompt`, you can specify additional options:
 - **`--agent NAME`**: Select the agent for this run. A policy name (`ask`, `accept-edits`, `smart-approve`, `auto-approve`) still selects that approval policy.
 - **`--approval-policy NAME`**: Select the approval policy for this run: `ask`, `accept-edits`, `smart-approve` or `auto-approve`. Without it the run uses `default_approval_policy`, whatever its agent. `--smart-approve` is short for `--approval-policy smart-approve`.
 - **`--model ALIAS`**: Use this model alias for the run instead of `active_model`, without saving it as the default. Only for a new session; an unknown alias is a usage error.
+- **`--session-id UUID`**: Start the run's new session under this ID, a hyphenated UUID in any case, so the caller can continue it later with `--resume UUID`. A saved session with that ID makes the run a usage error (exit 1); a session open elsewhere under it, which may close, an infrastructure failure (exit 2). Not with `-c` or `--resume`.
 - **`--thinking LEVEL`**: Run the model (`--model` or `active_model`) at this thinking level (`off`, `low`, `medium`, `high`, `xhigh`, `max`, or a level the model lists; any other word is sent to the provider as written), without saving it. Only for a new session; a level an agent profile or the admin config fixes for the model is a usage error.
 - **`--auto-approve`, `--yolo`**: Approves all tool calls without prompting, including in interactive sessions. A new or resumed session runs in the `auto-approve` policy, whatever its agent, which Shift+Tab can leave; a resumed session saves it in place of its previous policy. The flag is ignored when `enable_auto_approve` is `false`.
 - **`--enabled-tools TOOL`**: Enable specific tools. In programmatic mode, this disables all other tools. Can be specified multiple times. Supports exact names, glob patterns (e.g., `bash*`), or regex with `re:` prefix (e.g., `re:^serena_.*$`).
@@ -211,10 +212,11 @@ Replies may carry fields Vibe does not know, which it ignores.
   not at all when the server serves no sandbox: `workspace` is the absolute
   sandbox path the session starts in, and `python` the interpreter that runs
   Vibe's tool helper (Python 3.9 or later). Each tool is
-  `{"namespace"?: str, "name": str, "description"?: str, "inputSchema"?: object, "outputSchema"?: object, "modelAccess"?: "direct" | "programmatic" | "both"}`;
-  `namespace` defaults to `client` and `modelAccess` to `programmatic`. A
-  namespace cannot be `vibe` or `ui`, nor the name of an MCP server the session
-  has, and a `<namespace>.<name>` is declared once. `toolTimeoutSeconds`, a
+  `{"namespace"?: str, "name": str, "description"?: str, "inputSchema"?: object, "outputSchema"?: object, "modelAccess"?: "direct" | "programmatic" | "both", "defaultPermission"?: "always" | "ask"}`;
+  `namespace` defaults to `client`, `modelAccess` to `programmatic`, and
+  `defaultPermission` to `always` (`ask` routes calls through Vibe's approval
+  gate). A namespace cannot be `vibe` or `ui`, nor the name of an MCP server
+  the session has, and a `<namespace>.<name>` is declared once. `toolTimeoutSeconds`, a
   positive number, is how long a `tools/call` may take; it defaults to 600.
   `instructions` are project instructions for the session. The system prompt
   carries them where it carries the project's `AGENTS.md` files, under the

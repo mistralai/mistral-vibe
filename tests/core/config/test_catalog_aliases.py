@@ -153,6 +153,28 @@ async def test_the_catalog_id_entry_wins_over_the_old_name(config_dir: Path) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second"), [(_GLM, _OLD), (_OLD, _GLM)], ids=["old-later", "id-later"]
+)
+async def test_a_later_config_d_file_wins_whichever_name_it_uses(
+    config_dir: Path, first: str, second: str
+) -> None:
+    fragments = config_dir / "config.d"
+    fragments.mkdir()
+    (fragments / "10-first.toml").write_text(
+        tomli_w.dumps({"models": {first: {"temperature": 0.9}}}), encoding="utf-8"
+    )
+    (fragments / "20-second.toml").write_text(
+        tomli_w.dumps({"models": {second: {"temperature": 0.7}}}), encoding="utf-8"
+    )
+
+    config = (await _orchestrator(config_dir)).config
+
+    assert config.models[_GLM].temperature == 0.7
+    assert _OLD not in config.models
+
+
+@pytest.mark.asyncio
 async def test_a_pick_writes_into_the_entry_under_the_old_name(
     config_dir: Path,
 ) -> None:

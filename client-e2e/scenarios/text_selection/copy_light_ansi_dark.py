@@ -1,4 +1,4 @@
-"""Without a palette reply, ansi-dark falls back to a white band across the copied selection."""
+"""Without a palette reply, a copied selection on ansi-dark stays plain: no light crosses it."""
 
 from __future__ import annotations
 

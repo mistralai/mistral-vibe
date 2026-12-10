@@ -14,6 +14,7 @@ from vibe.app_server._prompt_queue import (
     QueueState,
     StartedTurn,
     TurnStartRefused,
+    TurnStartSource,
     _driver,
 )
 from vibe.app_server._session_backend_port import SessionBackendError
@@ -45,6 +46,7 @@ class _Runtime:
     active: str | None = None
     compacting_now: bool = False
     started: list[tuple[str, str]] = field(default_factory=list)
+    started_items: list[QueuedItem] = field(default_factory=list)
     steered: list[tuple[str, str, str]] = field(default_factory=list)
     contexts: list[str] = field(default_factory=list)
     taken_entries: set[str] = field(default_factory=set)
@@ -67,6 +69,7 @@ class _Runtime:
             raise error
         turn_id = f"turn-{len(self.started) + 1}"
         self.started.append((_text(item), key))
+        self.started_items.append(item)
         self.active = turn_id
         entry = item.user_entry
         if entry is not None and entry.entry_id is not None:
@@ -709,6 +712,372 @@ async def test_other_turn_starts_are_refused_while_prompts_wait() -> None:
     assert refused.value.data == {"harnessCode": "turn_queue_pending"}
 
 
+async def _paused_with(queue: PromptQueue, runtime: _Runtime, text: str) -> None:
+    runtime.active = "turn-a"
+    await _enqueue(queue, text)
+    _end(queue, runtime, PublicTurnStatus.INTERRUPTED)
+    await _settle(queue)
+
+
+def _admit(queue: PromptQueue) -> int:
+    admission = queue.check_turn_start("client", injected=True)
+    assert admission is not None
+    return admission
+
+
+def _start_ahead(queue: PromptQueue, runtime: _Runtime) -> None:
+    with queue.starting_ahead(_admit(queue)) as ahead:
+        runtime.active = "turn-retry"
+        ahead.started("turn-retry")
+
+
+@pytest.mark.asyncio
+async def test_an_injected_client_start_runs_ahead_of_a_paused_queue() -> None:
+    """*Prepare*: A paused queue holding B.
+    *Do*: Start an injected client Turn (``/retry``), then complete it.
+    *Assert*: The Turn is admitted; once it completes, the queue resumes and
+    B starts.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+
+    # Do
+    _start_ahead(queue, runtime)
+    await _settle(queue)
+    started_while_running = list(runtime.started)
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+
+    # Assert
+    assert started_while_running == []
+    assert queue.state.paused is False
+    assert [text for text, _key in runtime.started] == ["B"]
+
+
+@pytest.mark.asyncio
+async def test_only_an_injected_client_start_runs_ahead_of_a_paused_queue() -> None:
+    """*Prepare*: A paused queue, then a running queue, each holding B.
+    *Do*: Check injected starts from other sources and from a client on the
+    running queue.
+    *Assert*: Each is refused with ``turn_queue_pending``.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+    running_runtime = _Runtime(active="turn-a")
+    running = _queue(running_runtime, _Host())
+    await _enqueue(running, "B")
+
+    # Do
+    starts: list[tuple[PromptQueue, TurnStartSource]] = [
+        (queue, "goal"),
+        (queue, "scheduled_loop"),
+        (running, "client"),
+    ]
+    refusals: list[object] = []
+    for target, source in starts:
+        with pytest.raises(SessionBackendError) as refused:
+            target.check_turn_start(source, injected=True)
+        refusals.append(refused.value.data)
+
+    # Assert
+    assert refusals == [{"harnessCode": "turn_queue_pending"}] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status", [PublicTurnStatus.FAILED, PublicTurnStatus.INTERRUPTED]
+)
+async def test_a_turn_ahead_of_the_queue_that_does_not_complete_keeps_it_paused(
+    status: PublicTurnStatus,
+) -> None:
+    """*Prepare*: An injected Turn runs ahead of a paused queue holding B.
+    *Do*: End the Turn with ``status``.
+    *Assert*: The queue stays paused and B does not start.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+    _start_ahead(queue, runtime)
+
+    # Do
+    _end(queue, runtime, status)
+    await _settle(queue)
+
+    # Assert
+    assert queue.state.paused is True
+    assert runtime.started == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "starts_b"),
+    [(PublicTurnStatus.FAILED, True), (PublicTurnStatus.INTERRUPTED, False)],
+)
+async def test_a_resume_while_a_turn_runs_ahead_outlives_its_failure_not_an_interrupt(
+    status: PublicTurnStatus, starts_b: bool
+) -> None:
+    """*Prepare*: An injected Turn runs ahead of a paused queue holding B.
+    *Do*: Resume the queue, then end the Turn with ``status``.
+    *Assert*: A failure leaves the queue resumed and B starts; an interrupt
+    pauses it again.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+    _start_ahead(queue, runtime)
+
+    # Do
+    await queue.resume()
+    queue.after_change()
+    await _settle(queue)
+    started_while_running = list(runtime.started)
+    _end(queue, runtime, status)
+    await _settle(queue)
+
+    # Assert
+    assert started_while_running == []
+    assert queue.state.paused is not starts_b
+    assert [text for text, _key in runtime.started] == (["B"] if starts_b else [])
+
+
+@pytest.mark.asyncio
+async def test_a_resume_while_a_turn_ahead_is_starting_outlives_its_failure() -> None:
+    """*Prepare*: A paused queue holding B, and an injected Turn admitted
+    ahead of it whose start has not returned yet.
+    *Do*: Resume the queue, let the start return, then fail the Turn.
+    *Assert*: The queue stays resumed and B starts.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+
+    # Do
+    with queue.starting_ahead(_admit(queue)) as ahead:
+        await queue.resume()
+        runtime.active = "turn-retry"
+        ahead.started("turn-retry")
+    _end(queue, runtime, PublicTurnStatus.FAILED)
+    await _settle(queue)
+
+    # Assert
+    assert queue.state.paused is False
+    assert [text for text, _key in runtime.started] == ["B"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "resumed", "starts_b"),
+    [
+        (PublicTurnStatus.COMPLETED, False, True),
+        (PublicTurnStatus.FAILED, False, False),
+        (PublicTurnStatus.FAILED, True, True),
+        (PublicTurnStatus.INTERRUPTED, True, False),
+    ],
+)
+async def test_a_turn_ahead_that_ends_before_its_start_returns_settles_the_queue(
+    status: PublicTurnStatus, resumed: bool, starts_b: bool
+) -> None:
+    """*Prepare*: A paused queue holding B, and an injected Turn admitted
+    ahead of it, resumed meanwhile or not.
+    *Do*: Report the Turn ended with ``status``, then let its start return.
+    *Assert*: As when the end comes last: a completed Turn or a resumed failed
+    one starts B; otherwise the queue stays paused.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+
+    # Do
+    with queue.starting_ahead(_admit(queue)) as ahead:
+        if resumed:
+            await queue.resume()
+        runtime.active = "turn-retry"
+        _end(queue, runtime, status)
+        await _settle(queue)
+        ahead.started("turn-retry")
+    await _settle(queue)
+
+    # Assert
+    assert queue.state.paused is not starts_b
+    assert [text for text, _key in runtime.started] == (["B"] if starts_b else [])
+
+
+@pytest.mark.asyncio
+async def test_a_resume_while_a_start_ahead_runs_starts_nothing_before_its_turn_ends() -> (
+    None
+):
+    """*Prepare*: A paused queue holding B, and an injected start admitted
+    ahead of it, still running: the runtime has no active Turn yet.
+    *Do*: Resume the queue, let the start return, then interrupt the Turn.
+    *Assert*: B never starts and the queue is paused again.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+
+    # Do
+    with queue.starting_ahead(_admit(queue)) as ahead:
+        await queue.resume()
+        queue.after_change()
+        await _settle(queue)
+        started_while_starting = list(runtime.started)
+        runtime.active = "turn-retry"
+        ahead.started("turn-retry")
+    _end(queue, runtime, PublicTurnStatus.INTERRUPTED)
+    await _settle(queue)
+
+    # Assert
+    assert started_while_starting == []
+    assert runtime.started == []
+    assert queue.state.paused is True
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_ahead_lets_a_queue_resumed_meanwhile_start() -> None:
+    """*Prepare*: A paused queue holding B, and an injected start admitted
+    ahead of it.
+    *Do*: Resume the queue, then fail the start.
+    *Assert*: B starts once the start has failed.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+
+    # Do
+    with pytest.raises(RuntimeError), queue.starting_ahead(_admit(queue)):
+        await queue.resume()
+        queue.after_change()
+        await _settle(queue)
+        raise RuntimeError("refused")
+    await _settle(queue)
+
+    # Assert
+    assert [text for text, _key in runtime.started] == ["B"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_an_abandoned_start_ahead_stops_holding_the_queue(resumed: bool) -> None:
+    """*Prepare*: A paused queue holding B, and an injected Turn admitted
+    ahead of it, resumed meanwhile or not.
+    *Do*: Abandon the start's response: the Turn never runs.
+    *Assert*: A resumed queue starts B; a paused one stays paused.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+    with queue.starting_ahead(_admit(queue)) as ahead:
+        ahead.started("turn-retry")
+    if resumed:
+        await queue.resume()
+        queue.after_change()
+    await _settle(queue)
+    started_before = list(runtime.started)
+    then_ran: list[bool] = []
+    abandon = ahead.abandoned("turn-retry", lambda: then_ran.append(True))
+    assert abandon is not None
+
+    # Do
+    abandon()
+    await _settle(queue)
+
+    # Assert
+    assert started_before == []
+    assert then_ran == [True]
+    assert [text for text, _key in runtime.started] == (["B"] if resumed else [])
+
+
+@pytest.mark.asyncio
+async def test_a_lost_reply_the_runtime_does_not_drop_keeps_the_turn_ahead() -> None:
+    """*Prepare*: An injected Turn runs ahead of a paused queue holding B,
+    from a runtime with no hook for a lost reply: the Turn runs anyway.
+    *Do*: Resume the queue, then complete the Turn.
+    *Assert*: The lost reply wraps nothing; B starts only once the Turn ends.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+    with queue.starting_ahead(_admit(queue)) as ahead:
+        ahead.started("turn-retry")
+
+    # Do
+    lost_reply = ahead.abandoned("turn-retry", None)
+    await queue.resume()
+    queue.after_change()
+    await _settle(queue)
+    started_while_running = list(runtime.started)
+    runtime.active = "turn-retry"
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+
+    # Assert
+    assert lost_reply is None
+    assert started_while_running == []
+    assert [text for text, _key in runtime.started] == ["B"]
+
+
+@pytest.mark.asyncio
+async def test_a_history_reset_releases_a_turn_ahead_whose_end_is_never_reported() -> (
+    None
+):
+    """*Prepare*: An injected Turn ran ahead of a paused queue holding B, and
+    ended in an update that reset the history, so its end is never reported.
+    *Do*: Report the history reset, then resume the queue.
+    *Assert*: B starts.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+    _start_ahead(queue, runtime)
+    runtime.active = None
+
+    # Do
+    queue.history_reset()
+    await queue.resume()
+    queue.after_change()
+    await _settle(queue)
+
+    # Assert
+    assert [text for text, _key in runtime.started] == ["B"]
+
+
+@pytest.mark.asyncio
+async def test_a_history_reset_keeps_a_turn_ahead_that_still_runs() -> None:
+    """*Prepare*: An injected Turn runs ahead of a paused queue holding B.
+    *Do*: Report a history reset while it runs (a stream recovery), then
+    complete the Turn.
+    *Assert*: The queue resumes and B starts.
+    """
+    # Prepare
+    runtime, host = _Runtime(), _Host()
+    queue = _queue(runtime, host)
+    await _paused_with(queue, runtime, "B")
+    _start_ahead(queue, runtime)
+
+    # Do
+    queue.history_reset()
+    await _settle(queue)
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+
+    # Assert
+    assert queue.state.paused is False
+    assert [text for text, _key in runtime.started] == ["B"]
+
+
 @pytest.mark.asyncio
 async def test_a_prompt_queued_during_a_compaction_waits_for_its_end() -> None:
     """*Prepare*: A manual compaction runs, nothing queued.
@@ -1128,6 +1497,42 @@ async def test_a_prompts_context_is_sent_once_when_its_start_is_retried() -> Non
     # Assert
     assert runtime.contexts == ["note"]
     assert runtime.started == [("B", "queue-q1:2")]
+
+
+@pytest.mark.asyncio
+async def test_plain_context_delivery_preserves_invoked_skill_context_for_turn_start() -> (
+    None
+):
+    """Delivering plain context drops only the plain context, keeping invoked-skill
+    context attached to the item for start_queued_turn (even across a retry).
+    """
+    from vibe.app_server._skill_invocation import with_skill_invocation_display
+    from vibe.app_server.models import MessageAnnotations
+
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    runtime.refuse_next_start = True
+    queue = _queue(runtime, host)
+    skill_entry = TurnContextInputEntry(
+        content=[SessionTextContentBlock(text="skill body")],
+        annotations=MessageAnnotations.model_validate({
+            "vibe_user_display_content": with_skill_invocation_display(None, ["demo"])
+        }),
+    )
+    entries: list[TurnInputEntry] = [
+        TurnContextInputEntry(content=[SessionTextContentBlock(text="plain note")]),
+        skill_entry,
+        *_user("/demo run"),
+    ]
+    await queue.enqueue(entries, idempotency_key=None, request=entries)
+    queue.after_change()
+
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+
+    assert runtime.contexts == ["plain note"]
+    assert runtime.started == [("/demo run", "queue-q1:2")]
+    assert len(runtime.started_items) == 1
+    assert runtime.started_items[0].entries[0] == skill_entry
 
 
 @pytest.mark.asyncio

@@ -5,7 +5,7 @@ from collections.abc import Callable
 import contextlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -1216,6 +1216,97 @@ async def test_a_rewind_that_stops_background_processes_tells_the_model_about_ke
     )
     assert f"Background process {processes['sleep 30']} {_REWIND_STOP}" in prompt
     assert processes["sleep 31"] not in prompt
+
+
+@pytest.mark.parametrize("scope", ["from_here", "up_to_here"])
+@pytest.mark.asyncio
+async def test_a_summary_that_stops_background_processes_tells_the_model_about_them(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    scope: Literal["from_here", "up_to_here"],
+) -> None:
+    """*Prepare*: A session whose first and second turns each left a background
+        process running, then a third turn.
+    *Do*: Summarize around the second message without stopping processes, then
+        stopping them, then send a message.
+    *Assert*: The first summary is refused as a conflict naming the running
+        processes, before any summary is written, and leaves the conversation
+        whole. The second stops both processes and cuts the history once, and
+        the next model call reads the summary and hears of both stops.
+    """
+    # Prepare
+    process_model = process_starting_model(
+        backend_contract_mistral_response, {"First": "sleep 30", "Second": "sleep 31"}
+    )
+    summary_requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if b"conversation_transcript" in request.content:
+            summary_requests.append(request)
+            return backend_contract_mistral_response(
+                "<summary>Second was explored.</summary>"
+            )
+        return process_model(request)
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    connection, session = await open_auto_approved_session(process_services, tmp_path)
+    try:
+        await act(session, "First", "user-1")
+        await act(session, "Second", "user-2")
+        await act(session, "Third", "user-3")
+        processes = process_ids(session)
+        entry_id = _user_entry_id(session, "Second")
+        before = [entry.id for entry in session.history]
+
+        # Do
+        with pytest.raises(AppServerResponseError) as refused:
+            await session.resources.sessions.summarize(entry_id, scope=scope)
+        after_refusal = [entry.id for entry in session.history]
+        summary_requests_after_refusal = len(summary_requests)
+        summarized = await session.resources.sessions.summarize(
+            entry_id, scope=scope, stop_background_processes=True
+        )
+        checkpoints = [
+            entry
+            for entry in session.history
+            if isinstance(entry, PublicCheckpointEntry) and entry.kind == "summary"
+        ]
+        await act(session, "Fourth", "user-4")
+        prompt = "\n".join(_last_prompt(backend_contract_mistral_api))
+    finally:
+        await session.close()
+        await connection.host.close()
+
+    # Assert
+    assert refused.value.error.code is ProtocolErrorCode.CONFLICT
+    data = refused.value.error.data
+    assert isinstance(data, dict)
+    assert data["reason"] == "background_processes_running"
+    details = data["details"]
+    assert isinstance(details, dict)
+    running = details["processes"]
+    assert isinstance(running, list)
+    assert sorted(running, key=str) == sorted(
+        (
+            {"process_id": process_id, "command": command}
+            for command, process_id in processes.items()
+        ),
+        key=str,
+    )
+    assert summary_requests_after_refusal == 0
+    assert after_refusal == before
+    assert summarized.summary == "Second was explored."
+    assert len(summary_requests) == 1
+    assert len(checkpoints) == 1
+    assert not any(
+        process.status == "running" for process in summarized.state.background_processes
+    )
+    assert "Second was explored." in prompt
+    for process_id in processes.values():
+        assert f"Background process {process_id} {_REWIND_STOP}" in prompt
 
 
 def _process_starting_goal_model(

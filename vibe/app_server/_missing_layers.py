@@ -35,7 +35,7 @@ from vibe.app_server._session_config_cache import (
     SessionConfigCache,
     SessionConfigKey,
 )
-from vibe.core.config.default_orchestrator import build_default_orchestrator
+from vibe.app_server._sign_in_endpoints import build_session_orchestrator
 from vibe.core.experiments import wait as experiments_wait
 from vibe.core.experiments.wait import experiments_eval_runs
 from vibe.core.model_catalog import wait as model_catalog_wait
@@ -79,7 +79,9 @@ class MissingLayerFetches:
         self, harness_files: HarnessFilesManager
     ) -> BuiltSessionConfig:
         async def build() -> BuiltSessionConfig:
-            orchestrator = await build_default_orchestrator(harness_files=harness_files)
+            orchestrator = await build_session_orchestrator(
+                harness_files=harness_files, credentials=self._credentials
+            )
             pre_org_config = orchestrator.config
             org_key, tried, failure = await apply_cached_layers(
                 orchestrator,
@@ -271,7 +273,9 @@ async def _fetch_org_config(
     credentials: PlatformCredentialFactory | None,
 ) -> VibeConfigSchema:
     """Fill the process's org config; returns the config it applies to."""
-    orchestrator = await build_default_orchestrator(harness_files=harness_files)
+    orchestrator = await build_session_orchestrator(
+        harness_files=harness_files, credentials=credentials
+    )
     org_key, _, _ = await apply_cached_layers(
         orchestrator, None, credentials, model_catalog=None, experiments=experiments
     )

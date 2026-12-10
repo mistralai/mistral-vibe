@@ -34,7 +34,11 @@ class ClientInfo(ProtocolModel):
 
 type CallbackKind = Literal["approval", "user_input", "connector_auth"]
 type ClientToolCapability = Literal[
-    "filesystem/read", "filesystem/write", "terminal", "tools/call"
+    "filesystem/read",
+    "filesystem/write",
+    "terminal",
+    "tools/call",
+    "tools/resolvePermission",
 ]
 type TransportKind = Literal["in_process", "stdio", "local_socket"]
 
@@ -61,6 +65,14 @@ class PlatformCredentialsCapability(ProtocolModel):
     version: Literal[1]
     kind: PlatformCredentialsKind
     lifetime: PlatformCredentialsLifetime = "connection"
+    # The API origin the client's tokens are issued for, when it signed in to
+    # a server of its own (Private Cloud, on-prem): the sessions of this
+    # connection call that server's endpoints. Absent: Mistral's.
+    audience: Annotated[str, Field(min_length=1)] | None = None
+
+
+type ClientToolDefaultPermission = Literal["always", "ask"]
+type ClientToolPermissionScope = Literal["tool", "origin"]
 
 
 class ClientToolDefinitionParams(ProtocolModel):
@@ -69,6 +81,9 @@ class ClientToolDefinitionParams(ProtocolModel):
     description: str
     input_schema: dict[str, JsonValue]
     output_schema: dict[str, JsonValue] | None
+    default_permission: ClientToolDefaultPermission = "always"
+    permission_scope: ClientToolPermissionScope = "tool"
+    permission_group: Annotated[str, Field(min_length=1)] | None = None
 
 
 class AgentPlugin(ProtocolModel):
@@ -112,6 +127,27 @@ class ClientToolCallResponse(ProtocolModel):
     output: JsonValue = None
     annotations: dict[str, JsonValue] = Field(default_factory=dict)
     error: ClientToolCallError | None = None
+
+
+class ClientToolResolvePermissionParams(ProtocolModel):
+    name: Annotated[str, Field(min_length=1)]
+    input: JsonValue
+    caller: ClientToolCallerParams
+
+    @model_serializer(mode="wrap")
+    def serialize_call(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, JsonValue]:
+        serialized = handler(self)
+        # Null is a valid required input, not an absent optional parameter.
+        if self.input is None:
+            serialized["input"] = None
+        return serialized
+
+
+class ClientToolResolvePermissionResponse(ProtocolModel):
+    origin: str | None = None
+    target: str | None = None
 
 
 class ClientCapabilities(ProtocolModel):
@@ -296,6 +332,11 @@ class InitializeResponse(ProtocolModel):
     # (`api_key` or `oidc`). Omitted for Desktop / non-CLI connections and by
     # older servers.
     cli_auth_mechanism: CliAuthMechanism | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # How the shell running `session/shellCommand` reads quotes: `posix` (any
+    # `$SHELL` off Windows, Git Bash) or `cmd` (cmd.exe). Older servers omit it.
+    shell_command_syntax: Literal["posix", "cmd"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

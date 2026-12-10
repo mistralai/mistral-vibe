@@ -4,22 +4,20 @@ use ratatui::style::Color;
 
 use crate::ui::theme::color_system::truecolor;
 use crate::ui::theme::oklab::{in_gamut, luminance, oklab_of};
-use crate::ui::theme::{ansi_copy_light, blend, channels, primary, selection_bg, selection_fg};
+use crate::ui::theme::{blend, channels, primary, selection_bg, selection_fg};
 
 /// The OKLab lightness step the peak takes away from the text: darker under light text, lighter under dark text.
 const STEP: f32 = 0.06;
 /// How far the peak's hue moves toward the accent, and the most the whole step may span in OKLab, so it stays sober.
 const HUE: f32 = 0.3;
 const MAX_STEP: f32 = 0.08;
-/// Light from which a stepped gradient shows its peak.
-const STEPPED_PEAK: f32 = 0.5;
 
 /// The gradient's ends; the peak differs most from the selection, so the light reads as one band.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gradient {
     pub selection: Color,
     pub light: Color,
-    blend_from: Option<Color>,
+    base: Color,
 }
 
 impl Gradient {
@@ -42,52 +40,37 @@ impl Gradient {
         Self {
             selection: Color::from(selection),
             light: Color::from(in_gamut([lightness, a + da, b + db])),
-            blend_from: Some(Color::from(selection)),
-        }
-    }
-
-    /// A two-color gradient for named terminal colors, whose values are unknown.
-    pub fn stepped(selection: Color, light: Color) -> Self {
-        Self {
-            selection,
-            light,
-            blend_from: None,
+            base: Color::from(selection),
         }
     }
 
     /// The color `k` of the way to the peak, from 0 to 1.
     pub fn at(self, k: f32) -> Color {
-        match self.blend_from {
-            Some(base) => {
-                let shade = blend(base, self.light, k);
-                if shade == base {
-                    self.selection
-                } else {
-                    shade
-                }
-            }
-            None if k >= STEPPED_PEAK => self.light,
-            None => self.selection,
+        let shade = blend(self.base, self.light, k);
+        if shade == self.base {
+            self.selection
+        } else {
+            shade
         }
     }
 }
 
-/// Named colors stay terminal-owned outside the shine, even when their RGB values are known.
-pub fn gradient() -> Gradient {
+/// Named colors stay terminal-owned outside the shine; `None` when the palette probe gave no RGB to blend.
+pub fn gradient() -> Option<Gradient> {
     let selection = selection_bg();
     let colors = [selection, primary(), selection_fg()];
     if let [Some(bg), Some(accent), Some(text)] = colors.map(channels) {
-        return Gradient::new(bg, accent, text);
+        return Some(Gradient::new(bg, accent, text));
     }
     if truecolor() {
         let palette = crate::terminal_probe::palette();
         let rgb = colors.map(|color| crate::ui::theme::color_system::palette_rgb(color, palette));
         if let [Some(bg), Some(accent), Some(text)] = rgb {
-            return Gradient {
+            return Some(Gradient {
                 selection,
                 ..Gradient::new(bg, accent, text)
-            };
+            });
         }
     }
-    Gradient::stepped(selection, ansi_copy_light())
+    None
 }

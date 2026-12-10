@@ -237,6 +237,10 @@ fn append_missing_canonical(
                 push_pair(argv, "--thinking", thinking);
             }
         }
+        // Unsaved yet: reopen it under the same ID, as its launcher knows it.
+        if let Some(session_id) = spec.start_model.session_id.as_deref() {
+            push_pair(argv, "--session-id", session_id);
+        }
     }
     if !emitted.agent {
         if let Some(agent) = effective_agent {

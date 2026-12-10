@@ -105,7 +105,9 @@ pub async fn run_wizard(
                 state.redraw_pending = true;
             }
             // The success dwell is UI time: it runs before the next key's fence, so a scenario advances past it.
-            _ = crate::clock::sleep_until(wizard.browser_sign_in.finished_at()), if wizard.open => {
+            _ = crate::clock::sleep_until(wizard.browser_sign_in.finished_at()),
+                if wizard.open =>
+            {
                 let (_, action) = wizard.browser_sign_in.finished.take().expect("armed");
                 let client = client.as_ref().expect("the sign-in flow is past the gate");
                 if let Some(close) =
@@ -115,6 +117,18 @@ pub async fn run_wizard(
                     return Ok(close);
                 }
                 state.redraw_pending = true;
+            }
+            // Fold sign-in transitions before reading keys so Esc cannot act on stale state.
+            event = async { sign_in_rx.as_mut().expect("armed").recv().await },
+                if wizard.open && sign_in_rx.is_some() =>
+            {
+                match event {
+                    Some(event) => {
+                        super::sign_in::apply_sign_in_event(&mut wizard.browser_sign_in, event);
+                        state.redraw_pending = true;
+                    }
+                    None => sign_in_rx = None,
+                }
             }
             Some(event) = input.recv() => {
                 if matches!(event, Event::Resize(..)) {
@@ -179,15 +193,6 @@ pub async fn run_wizard(
                     state.apply_input(InputOutcome::Redraw { reset_blink: false });
                 }
                 crate::terminal::hold_cell_reports(app.view.mouse.holds_target());
-            }
-            Some(event) = async {
-                match &mut sign_in_rx {
-                    Some(handle) => handle.recv().await,
-                    None => std::future::pending().await,
-                }
-            }, if wizard.open && sign_in_rx.is_some() => {
-                super::sign_in::apply_sign_in_event(&mut wizard.browser_sign_in, event);
-                state.redraw_pending = true;
             }
             // The last tracked task may end without sending anything: re-check the ack.
             _ = crate::work::finished(), if replaying => state.redraw_pending = true,

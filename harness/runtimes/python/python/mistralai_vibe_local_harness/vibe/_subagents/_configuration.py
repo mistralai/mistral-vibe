@@ -327,13 +327,17 @@ def advertise_bound_agent_types(
     def filter_capabilities(
         capabilities: RustHarnessCapabilitySet,
     ) -> RustHarnessCapabilitySet:
+        # By name, so the prompt Core lists them in is the same on every machine.
         return capabilities.model_copy(
             update={
-                "agent_types": [
-                    definition
-                    for definition in capabilities.agent_types
-                    if definition.name in bound_names
-                ]
+                "agent_types": sorted(
+                    (
+                        definition
+                        for definition in capabilities.agent_types
+                        if definition.name in bound_names
+                    ),
+                    key=lambda definition: definition.name,
+                )
             },
             deep=True,
         )

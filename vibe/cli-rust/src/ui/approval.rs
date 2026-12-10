@@ -135,6 +135,7 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
     let mut detail_rows = detail::window(
         &callback.detail.effect,
         app.approval.detail_preview.as_ref(),
+        callback.detail.reason.as_deref(),
         detail_width,
         detail_scroll,
         detail_capacity,
@@ -146,6 +147,7 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
         detail_rows = detail::window(
             &callback.detail.effect,
             app.approval.detail_preview.as_ref(),
+            callback.detail.reason.as_deref(),
             width.saturating_sub(u16::from(scrollbar)),
             detail_scroll,
             detail_capacity,

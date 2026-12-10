@@ -11,7 +11,8 @@ from vibe.core.subscriptions.models import (
 )
 
 __all__ = [
-    "MAX_CONSECUTIVE_WAKEUPS",
+    "MAX_STALLED_WAKES",
+    "MAX_WAKE_TURNS",
     "TRUSTED_ASSOCIATIONS",
     "TRUSTED_BOT_LOGINS",
     "author_trust",
@@ -27,8 +28,13 @@ TRUSTED_BOT_LOGINS = frozenset({
     "cursor",
     "mistralai-felix",
 })
-# Wake-ups a subscription may cause before the user takes a turn again.
-MAX_CONSECUTIVE_WAKEUPS = 3
+# Wake-ups in a row that solve none of the problems the wake-up before them
+# handled before a subscription pauses, until the user writes again.
+MAX_STALLED_WAKES = 3
+# Wake turns since the user last wrote before every subscription pauses,
+# whatever they solved: a flaky check would otherwise start the count over
+# forever.
+MAX_WAKE_TURNS = 20
 
 
 def is_trusted_author(author: EventAuthor) -> bool:

@@ -29,5 +29,5 @@ timeline: Timeline = [
     "b",
 ]
 
-screen_rows = {35: "> " + _FULL_ROW, 36: "  b"}
-screen_cursor = (36, 3)
+screen_rows = {36: "> " + _FULL_ROW, 37: "  b"}
+screen_cursor = (37, 3)

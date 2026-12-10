@@ -8,6 +8,10 @@
 # Lowered once #95722 and #95724 landed: lane build 443228 (three reports of one head) and five
 # earlier lane attempts on main, pooled, worst median of 3 plus headroom; the two turn `fsyncs`
 # rows were raised to what main does (README, "Main moved").
+# The six `store_read_mib` rows of attach, turn and reopen were raised for the bounded reopen
+# (#95886): the history stays on disk and a record save copies the cold range; lane builds 447498,
+# 448675 and 448693 (six reports, worst of the pooled medians plus headroom). They go back to
+# their old values when the history log replaces those saves (each row's reason is in [why]).
 
 [why]
 total_http_clients = "Each httpx/httpx2 client builds its own connection pool and TLS context instead of reusing the process-shared transport."
@@ -32,6 +36,12 @@ fsyncs = "`fsync` calls under the Vibe home or the project in the phase."
 json_dump_kib = "KiB of text `json.dumps` produced in Python in the phase: model input or session state serialized again shows here."
 core_restores = "Times the Core was rebuilt from a saved record (`HarnessSession.restore`) in the phase: a restore on a turn, or a second one on attach, shows here."
 worker_restores = "Times a Session was re-bound to its Runtime (`LocalSessionExecution.restore`) in the phase."
+t12_attach_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
+t12_reopen_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
+t12_turn_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
+t96_attach_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
+t96_reopen_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
+t96_turn_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
 
 [runtimes.local.empty]
 counts = [1, 3]
@@ -149,7 +159,7 @@ t12_attach_fsyncs = 5
 t12_attach_held_mib = 166
 t12_attach_json_dump_kib = 6344
 t12_attach_peak_mib = 166
-t12_attach_store_read_mib = 50.0
+t12_attach_store_read_mib = 63.2
 t12_attach_store_writes = 3
 t12_attach_store_written_mib = 15.8
 t12_attach_worker_restores = 1
@@ -189,7 +199,7 @@ t12_reopen_fsyncs = 5
 t12_reopen_held_mib = 324
 t12_reopen_json_dump_kib = 6632
 t12_reopen_peak_mib = 139
-t12_reopen_store_read_mib = 44.9
+t12_reopen_store_read_mib = 58.4
 t12_reopen_store_writes = 3
 t12_reopen_store_written_mib = 16.2
 t12_reopen_worker_restores = 1
@@ -198,8 +208,8 @@ t12_turn_cpu_s = 2.3
 t12_turn_fsyncs = 57
 t12_turn_held_mib = 218
 t12_turn_json_dump_kib = 13739
-t12_turn_peak_mib = 76
-t12_turn_store_read_mib = 0.0
+t12_turn_peak_mib = 94
+t12_turn_store_read_mib = 94.6
 t12_turn_store_writes = 51
 t12_turn_store_written_mib = 266.4
 t12_turn_worker_restores = 0
@@ -209,7 +219,7 @@ t96_attach_fsyncs = 5
 t96_attach_held_mib = 479
 t96_attach_json_dump_kib = 43706
 t96_attach_peak_mib = 534
-t96_attach_store_read_mib = 171.6
+t96_attach_store_read_mib = 294.6
 t96_attach_store_writes = 3
 t96_attach_store_written_mib = 49.2
 t96_attach_worker_restores = 1
@@ -249,7 +259,7 @@ t96_reopen_fsyncs = 5
 t96_reopen_held_mib = 723
 t96_reopen_json_dump_kib = 42551
 t96_reopen_peak_mib = 252
-t96_reopen_store_read_mib = 51.8
+t96_reopen_store_read_mib = 175.8
 t96_reopen_store_writes = 3
 t96_reopen_store_written_mib = 25.7
 t96_reopen_worker_restores = 1
@@ -259,7 +269,7 @@ t96_turn_fsyncs = 93
 t96_turn_held_mib = 562
 t96_turn_json_dump_kib = 28749
 t96_turn_peak_mib = 341
-t96_turn_store_read_mib = 0.0
+t96_turn_store_read_mib = 1133.5
 t96_turn_store_writes = 85
 t96_turn_store_written_mib = 1531.9
 t96_turn_worker_restores = 0

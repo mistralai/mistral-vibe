@@ -21,10 +21,10 @@ started the message's Turn: the projection keeps it for each Turn.
 On a target Session (``inputs_from_history``), the projection also works out
 each entry's ``inputEntryId`` from the history, as the local runtime records it:
 for the model's output, tools and compactions, the last user message of the
-entry's Turn before it, the Turn's start or its latest steer. A user message,
-a context message, a notice or a subagent's result names none, nor does an
-entry of a Turn that no user message started yet (a subagent's result, Vibe's
-own injected prompt).
+entry's Turn before it, the Turn's start or its latest steer (a tool search's
+notice shows as a tool). A user message, a context message, another notice or
+a subagent's result names none, nor does an entry of a Turn that no user
+message started yet (a subagent's result, Vibe's own injected prompt).
 """
 
 from __future__ import annotations
@@ -79,6 +79,7 @@ from vibe.app_server._message_source import (
     turn_opener,
 )
 from vibe.app_server._patch import apply_json_patch
+from vibe.app_server._plugin_mention import is_plugin_hint_blocks
 from vibe.app_server._provided_tools import USER_QUESTION
 from vibe.app_server._skill_invocation import invoked_skill_from_blocks
 from vibe.app_server._target_display_content import display_from_blocks
@@ -105,6 +106,7 @@ from vibe.app_server.models import (
     PublicMessageSource,
     ShellEffectOutput,
     UserInputCallbackOutput,
+    UserQuestionRequest,
 )
 
 INJECTED = "vibe.injected"
@@ -123,6 +125,11 @@ UNREADABLE_ANSWER = "The answer to this question could not be read"
 
 SPAWN_TOOL = "agents.spawn"
 """The program call that starts a subagent, as the root's history names it."""
+
+_REFUSED_CALLS = frozenset({"invalid_tool_call", "tool_arguments_contract_mismatch"})
+"""The error codes of a call the Runtime refused before running it: such a
+question never reached the user.
+"""
 
 _SETTLED_QUESTIONS_KEPT = 100
 """How many questions' resolutions a projection keeps until their results come."""
@@ -270,6 +277,11 @@ class ApiHistoryProjection:
         # How many leading entries of ``_history`` no event replaced since
         # ``take_history`` last returned it.
         self._unchanged = 0
+
+    @property
+    def held_entries(self) -> list[HistoryEntry]:
+        """The API entries of the page, in order."""
+        return [self._entries[entry_id] for _, entry_id in self._order]
 
     @property
     def raw_entries(self) -> list[JsonObject]:
@@ -570,9 +582,13 @@ class ApiHistoryProjection:
         self, call: ToolCallHistoryEntry, result: ToolResultHistoryEntry | None
     ) -> JsonObject | None:
         """The settled callback of ``call``'s question to the user, if it settled:
-        as its resolution gave it, else as its result gives it.
+        as its resolution gave it, else as its result gives it. None for a
+        question no client could be shown, live or after a reopen alike.
         """
         if not self._root or call.name != USER_QUESTION:
+            return None
+        request = _question_request(call.arguments)
+        if request is None:
             return None
         settled = self._settled.get(
             question_callback_id(call.turn_id, call.tool_call_id)
@@ -581,11 +597,17 @@ class ApiHistoryProjection:
             return settled
         if result is None or result.generation_status == "generating":
             return None
-        return _raw_settled_question(call, result, self._session_id)
+        if result.error is not None and result.error.code in _REFUSED_CALLS:
+            return None
+        return _raw_settled_question(call, request, result, self._session_id)
 
     def _public(self, raw: JsonObject | None) -> list[PublicHistoryEntry]:
         return (
-            [] if raw is None else project_raw_history_entry(raw, self._display_roots)
+            []
+            if raw is None
+            else project_raw_history_entry(
+                raw, self._display_roots, session_id=self._session_id
+            )
         )
 
     def _replace(
@@ -682,6 +704,8 @@ def _raw_record(  # noqa: PLR0911 - one return per entry type
                 return None
             return _raw_message(entry, session_id, source)
         case InputContextMessageHistoryEntry():
+            if is_plugin_hint_blocks(entry.content):
+                return None
             if (name := invoked_skill_from_blocks(entry.content)) is not None:
                 return _raw_invoked_skill_effect(entry, session_id, name)
             return {
@@ -690,6 +714,7 @@ def _raw_record(  # noqa: PLR0911 - one return per entry type
                 "role": "context",
                 "kind": "input",
                 "content": [_raw_block(block) for block in entry.content],
+                **_display_field(entry.content),
                 **vibe_fields(entry.annotations, (SOURCE, USER_DISPLAY_CONTENT)),
             }
         case AgentContextMessageHistoryEntry() if is_user_message(entry):
@@ -705,13 +730,9 @@ def _raw_record(  # noqa: PLR0911 - one return per entry type
                 **vibe_fields(entry.annotations, (OUTCOME,)),
             }
         case CheckpointHistoryEntry():
-            kind = annotation(entry.annotations, CHECKPOINT_KIND)
-            return {
-                **_base(entry, session_id),
-                "type": "checkpoint",
-                "kind": kind if isinstance(kind, str) else str(entry.checkpoint_kind),
-                **_checkpoint_body(entry),
-            }
+            return _raw_checkpoint(entry, session_id)
+        case NoticeHistoryEntry(notice_kind="tool_discovery"):
+            return _raw_tool_discovery_effect(entry, session_id)
         case NoticeHistoryEntry():
             # Vibe's own notices carry a ``kind`` detail; runtime notices ride
             # as ``warning`` notifications (``runtime_notice_data``), not history.
@@ -736,6 +757,22 @@ def _raw_record(  # noqa: PLR0911 - one return per entry type
             raw = {key: extra.get(key) for key in AGENT_RESULT_ENTRY_FIELDS}
             return {**_base(entry, session_id), "type": "agent_result", **raw}
     return None
+
+
+def _raw_checkpoint(
+    entry: CheckpointHistoryEntry, session_id: str
+) -> JsonObject | None:
+    if entry.checkpoint_kind == "relocation" and entry.turn_id is not None:
+        # A move during a Turn is ``enter_worktree``'s, which shows no row on a
+        # local Session: clients follow it from ``cwd``.
+        return None
+    kind = annotation(entry.annotations, CHECKPOINT_KIND)
+    return {
+        **_base(entry, session_id),
+        "type": "checkpoint",
+        "kind": kind if isinstance(kind, str) else str(entry.checkpoint_kind),
+        **_checkpoint_body(entry),
+    }
 
 
 def _checkpoint_body(entry: CheckpointHistoryEntry) -> JsonObject:
@@ -817,8 +854,21 @@ def _output_text(output: object) -> str | None:
     return "\n\n".join(texts) or None
 
 
+def _question_request(arguments: JsonValue) -> UserQuestionRequest | None:
+    """The question ``arguments`` ask the user, or None when no client could
+    show them as one.
+    """
+    try:
+        return UserQuestionRequest.model_validate(arguments)
+    except ValidationError:
+        return None
+
+
 def _raw_settled_question(
-    call: ToolCallHistoryEntry, result: ToolResultHistoryEntry, session_id: str
+    call: ToolCallHistoryEntry,
+    request: UserQuestionRequest,
+    result: ToolResultHistoryEntry,
+    session_id: str,
 ) -> JsonObject:
     """The settled callback that asked the user ``call``'s question."""
     callback_id = question_callback_id(call.turn_id, call.tool_call_id)
@@ -838,7 +888,7 @@ def _raw_settled_question(
         "title": USER_QUESTION_TITLE,
         "detail": {
             "kind": "user_input",
-            "request": call.arguments,
+            "request": request.model_dump(mode="json", by_alias=True),
             "relatedEntryId": related,
         },
         "state": state,
@@ -903,6 +953,47 @@ def _raw_invoked_skill_effect(
     }
 
 
+def _raw_tool_discovery_effect(
+    entry: NoticeHistoryEntry, session_id: str
+) -> JsonObject:
+    """The target runtime's tool search notice as the local runtime records the
+    search (``_completed_tool_discovery_effect_entry``): a settled
+    ``search_tool_functions`` effect, without the model's query.
+    """
+    details = entry.details if isinstance(entry.details, dict) else {}
+    mode = details.get("mode")
+    searching = "Searching for relevant tools"
+    searched = "for relevant tools"
+    return {
+        **_base(entry, session_id),
+        "type": "effect",
+        "title": searching,
+        "detail": {
+            "kind": "tool",
+            "toolName": "search_tool_functions",
+            "input": {"mode": mode},
+            "display": {
+                "summary": searching,
+                "verb": "Searching",
+                "message": searching,
+                "settledVerb": "Searched",
+                "settledMessage": searched,
+                "statusText": searching,
+            },
+        },
+        "state": {
+            "status": "completed",
+            "output": {
+                "mode": mode,
+                "toolCount": details.get("tool_count"),
+                "connectorNoticeCount": details.get("connector_notice_count"),
+            },
+            "outputText": "",
+            "display": {"success": True, "verb": "Searched", "message": searched},
+        },
+    }
+
+
 _HOOK_ORIGINAL_TEXT_META_KEY = "vibe.hookOriginalText"
 _HOOK_CONTEXT_META_KEY = "vibe.hookContext"
 _LOOP_INSTRUCTIONS_META_KEY = "vibe.loopInstructions"
@@ -928,6 +1019,11 @@ def _visible_user_blocks(blocks: Sequence[Any]) -> list[JsonValue]:
     return shown
 
 
+def _display_field(blocks: Sequence[Any]) -> JsonObject:
+    display = display_from_blocks(blocks)
+    return {"userDisplayContent": display} if display is not None else {}
+
+
 def _raw_message(
     entry: MessageHistoryEntry | AgentContextMessageHistoryEntry,
     session_id: str,
@@ -940,14 +1036,13 @@ def _raw_message(
         else [_raw_block(block) for block in entry.content]
     )
     # A target Session keeps the display content on a block's meta (a hook may prepend).
-    display = display_from_blocks(entry.content)
     return {
         **_base(entry, session_id),
         "type": "message",
         "role": role,
         "content": content,
         **({"source": source} if source is not None else {}),
-        **({"userDisplayContent": display} if display is not None else {}),
+        **_display_field(entry.content),
         # The local runtime still names the source it set; it wins until that
         # runtime is replaced.
         **vibe_fields(entry.annotations, (SOURCE, USER_DISPLAY_CONTENT, OUTCOME)),
@@ -956,6 +1051,7 @@ def _raw_message(
 
 _TARGET_WAIT_TOOL = "wait"
 _WAIT_TOOL = "self.wait"
+_BASH_TOOL = "file_system.bash"
 
 
 def _tool_name(call: ToolCallHistoryEntry) -> str:
@@ -987,7 +1083,9 @@ def _raw_effect(
     state = (
         dict(raw_state)
         if isinstance(raw_state, dict)
-        else _unannotated_state(name, result)
+        else _unannotated_state(
+            name, result, provided=call.tool_kind in _PROVIDED_TOOL_KINDS
+        )
     )
     if not display and (card := _spawn_card(call, state)) is not None:
         detail, state = card
@@ -1073,8 +1171,12 @@ def _spawn_card(
     return detail, state
 
 
+_PROVIDED_TOOL_KINDS = frozenset({"mcp", "connector"})
+"""The kinds of an MCP server's or a connector's tool."""
+
+
 def _unannotated_state(
-    tool_name: str, result: ToolResultHistoryEntry | None
+    tool_name: str, result: ToolResultHistoryEntry | None, *, provided: bool = False
 ) -> JsonObject:
     """A call's state read from a result without Vibe state (target runtime)."""
     if result is None or result.generation_status == "generating":
@@ -1082,8 +1184,17 @@ def _unannotated_state(
     settled: JsonObject = {"durationMs": result.duration_ms or 0}
     if (text := _shell_output_text(result.result)) is not None:
         settled["outputText"] = text
-    if result.error is None:
-        display = {"success": True, "verb": "Ran", "message": tool_name}
+    # The target runtime fails a command that exits non-zero, beside its
+    # output; the local runtime completes it, and the shell projection reads
+    # the exit code (a grep's 1 is no match, not an error).
+    exited_non_zero = (
+        tool_name == _BASH_TOOL
+        and result.error is not None
+        and result.error.code == "command_failed"
+        and isinstance(result.result, dict)
+    )
+    if result.error is None or exited_non_zero:
+        display = {"success": not exited_non_zero, "verb": "Ran", "message": tool_name}
         return {"status": "completed", "display": display, **settled}
     message = result.error.message
     details = result.error.details
@@ -1091,6 +1202,10 @@ def _unannotated_state(
     if result.error.code != "permission_denied" or (
         isinstance(details, dict) and isinstance(details.get("path"), str)
     ):
+        # A failed MCP or connector call has no output, only its error: the
+        # local runtime shows the error's text as the call's output.
+        if provided and result.result is None:
+            settled["outputText"] = message
         return _failed_state(result.error.code, message, details, settled)
     # An approval answer's refusal: the user's (or an approval that went
     # unanswered), or the settings'.

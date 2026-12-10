@@ -58,6 +58,7 @@ pub enum Phase {
 pub struct OidcMigrationApp {
     pub open: bool,
     pub offered_this_session: bool,
+    pub is_payg_plan: bool,
     pub phase: Phase,
     pub list: OptionList<SingleAction>,
     pub opened_at: Option<UiInstant>,
@@ -78,6 +79,11 @@ pub fn input_guarded(app: &App) -> bool {
 /// Whether `account/read` flagged this CLI user as eligible for soft OIDC migration.
 pub fn server_offers_migration(account: &Value) -> bool {
     account.get("offerOidcMigration").and_then(Value::as_bool) == Some(true)
+}
+
+/// Whether `account/read` describes an API (PAYG) plan rather than a Vibe chat plan.
+pub fn account_is_payg(account: &Value) -> bool {
+    account.pointer("/plan/kind").and_then(Value::as_str) == Some("api")
 }
 
 /// Pure eligibility gate combining server signal, session freshness, TTY, and local suppression.
@@ -106,6 +112,7 @@ pub fn maybe_open(app: &mut App, account: &Value) {
     }
     app.oidc_migration.open = true;
     app.oidc_migration.offered_this_session = true;
+    app.oidc_migration.is_payg_plan = account_is_payg(account);
     app.oidc_migration.phase = Phase::Prompt;
     app.oidc_migration.list.select(DEFAULT_CHOICE);
     app.oidc_migration.opened_at = Some(crate::clock::now());

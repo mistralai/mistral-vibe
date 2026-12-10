@@ -13,9 +13,9 @@ import pytest
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from vibe.core.config import ModelConfig, ProviderConfig, VibeConfigSchema
-import vibe.utils.api_keys as api_keys
 from vibe.utils.api_keys import ApiKeyOrigin, ApiKeySource
 import vibe.utils.keyring as keyring_utils
+import vibe.utils.keyring_reads as keyring_reads
 
 if TYPE_CHECKING:
     from vibe.core.config.orchestrator import ConfigOrchestrator
@@ -516,7 +516,7 @@ async def test_a_credential_says_which_source_it_came_from(
     from_env = await service.resolve()
     monkeypatch.delenv("PRIMARY_KEY")
     monkeypatch.setattr(
-        api_keys, "get_api_key_from_keyring", lambda _key: "from-the-keyring"
+        keyring_reads, "get_api_key_from_keyring", lambda _key: "from-the-keyring"
     )
     from_keyring = await service.resolve()
 
@@ -887,7 +887,8 @@ async def test_a_rejected_api_key_connection_asks_to_update_the_key(
 ) -> None:
     """*Prepare*: An API-key connection whose key the model refused (401).
     *Do*: Resolve the model credential again.
-    *Assert*: The user is told to update the API key, not that it is missing.
+    *Assert*: The user sees the invalid API key message naming its source, not
+      that it is missing.
     """
     # Prepare
     monkeypatch.setenv("MISTRAL_API_KEY", "refused-key")
@@ -908,7 +909,7 @@ async def test_a_rejected_api_key_connection_asks_to_update_the_key(
     # Assert
     assert isinstance(resolved, ProviderAuthRequired)
     assert resolved.reason == "rejected"
-    assert "Update the API key" in resolved.message
+    assert resolved.message == invalid_api_key_message("env var MISTRAL_API_KEY")
 
 
 @pytest.mark.asyncio
@@ -1669,13 +1670,15 @@ async def test_non_mistral_provider_reusing_mistral_env_var_ignores_cli_oidc(
             "reauthentication_required",
             "expired",
             "Your Mistral sign-in has expired. Run `vibe --setup` to sign in again, "
-            "then retry.",
+            "then retry (or export MISTRAL_API_KEY in the environment for unattended "
+            "runs).",
         ),
         (
             "expired",
             "expired",
             "Your Mistral sign-in has expired. Run `vibe --setup` to sign in again, "
-            "then retry.",
+            "then retry (or export MISTRAL_API_KEY in the environment for unattended "
+            "runs).",
         ),
         (
             "rejected",
@@ -1688,6 +1691,13 @@ async def test_non_mistral_provider_reusing_mistral_env_var_ignores_cli_oidc(
             "missing",
             "You are not signed in to Mistral. Run `vibe --setup` to sign in, then "
             "retry.",
+        ),
+        (
+            "invalid",
+            "missing",
+            "Your Mistral sign-in cannot be used for https://api.mistral.ai/v1. "
+            "Run `vibe --setup` to configure an API key or set MISTRAL_API_KEY, "
+            "then retry.",
         ),
     ],
 )
@@ -1732,3 +1742,698 @@ async def test_cli_oidc_auth_required_messages_point_to_vibe_setup(
         provider="mistral",
         message=expected_message,
     )
+
+
+@pytest.mark.parametrize(
+    "api_base", ["https://api.eu.mistral.ai/v1", "https://api.us.mistral.ai/v1"]
+)
+@pytest.mark.asyncio
+async def test_cli_oidc_existing_user_switching_to_regional_host_resolves_token(
+    api_base: str,
+) -> None:
+    """An existing CLI OIDC user switching ``api_base`` to a supported
+    regional host resolves their stored OIDC ID token and tenant headers
+    without needing to re-authenticate.
+    """
+    from pydantic import SecretStr
+
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_credentials import OidcTenant as StoredTenant, OidcTokens
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    tokens = OidcTokens(
+        issuer="https://auth.mistral.ai",
+        client_id="829da7e7-628f-4795-829a-8cca609c76d4",
+        audience="https://api.mistral.ai",
+        access_token=SecretStr("access-token"),
+        refresh_token=SecretStr("refresh-token"),
+        id_token=SecretStr("regional-id-token"),
+        expires_at=9_999_999_999.0,
+        subject="user-1",
+        tenant=StoredTenant(
+            selection="", organization_id="org-regional", workspace_id=""
+        ),
+    )
+    config = build_test_vibe_config()
+    updated_providers = [
+        p.model_copy(update={"api_base": api_base}) if p.name == "mistral" else p
+        for p in config.providers
+    ]
+    config = config.model_copy(update={"providers": updated_providers})
+    cli_oidc = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(),
+        id_token=lambda: tokens.id_token.get_secret_value(),
+        stored_tokens=lambda: tokens,
+    )
+    service = ProviderCredentialService(
+        cast("ConfigOrchestrator[VibeConfigSchema]", FakeConfigOrchestrator(config)),
+        platform_credentials=lambda _env_var: cli_oidc,
+    )
+
+    resolved = await service.resolve()
+
+    assert isinstance(resolved, ProviderCredentialSnapshot)
+    assert resolved.token == "regional-id-token"
+    assert resolved.headers == {
+        "Authorization": "Bearer regional-id-token",
+        "x-external-organization-id": "org-regional",
+    }
+
+
+@pytest.mark.parametrize(
+    "api_base", ["https://api.ap.mistral.ai/v1", "https://proxy.custom.example/v1"]
+)
+@pytest.mark.asyncio
+async def test_cli_oidc_disallowed_host_points_to_setup_or_api_key_env_var(
+    api_base: str,
+) -> None:
+    """When an existing CLI OIDC user switches ``api_base`` to a host that does
+    not accept CLI OIDC ID tokens, the error directs them to ``vibe --setup``
+    or ``MISTRAL_API_KEY`` instead of suggesting to sign in again.
+    """
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    config = build_test_vibe_config()
+    updated_providers = [
+        p.model_copy(update={"api_base": api_base}) if p.name == "mistral" else p
+        for p in config.providers
+    ]
+    config = config.model_copy(update={"providers": updated_providers})
+    cli_oidc = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    service = ProviderCredentialService(
+        cast("ConfigOrchestrator[VibeConfigSchema]", FakeConfigOrchestrator(config)),
+        platform_credentials=lambda _env_var: cli_oidc,
+    )
+
+    resolved = await service.resolve()
+
+    assert resolved == ProviderAuthRequired(
+        reason="missing",
+        provider="mistral",
+        message=(
+            f"Your Mistral sign-in cannot be used for {api_base}. "
+            "Run `vibe --setup` to configure an API key or set MISTRAL_API_KEY, "
+            "then retry."
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_desktop_invalid_host_keeps_desktop_neutral_wording() -> None:
+    """Non-CLI (Desktop) OIDC ``invalid`` failures keep Desktop-neutral wording
+    instead of telling Desktop users to run ``vibe --setup``.
+    """
+    from typing import Literal
+
+    from vibe.core.platform_auth import (
+        PlatformCredentialIdentity,
+        PlatformCredentialRequired,
+        PlatformCredentialResult,
+        PlatformCredentialTarget,
+    )
+
+    class _InvalidDesktopProvider:
+        async def resolve(
+            self, target: PlatformCredentialTarget
+        ) -> PlatformCredentialResult:
+            del target
+            return PlatformCredentialRequired(reason="invalid")
+
+        async def reject(
+            self,
+            target: PlatformCredentialTarget,
+            *,
+            observed: PlatformCredentialIdentity,
+            reason: Literal["http_unauthorized"],
+        ) -> PlatformCredentialResult:
+            del target, observed, reason
+            return PlatformCredentialRequired(reason="invalid")
+
+    config = build_test_vibe_config()
+    updated_providers = [
+        p.model_copy(update={"api_base": "https://api.ap.mistral.ai/v1"})
+        if p.name == "mistral"
+        else p
+        for p in config.providers
+    ]
+    config = config.model_copy(update={"providers": updated_providers})
+    desktop = _InvalidDesktopProvider()
+    service = ProviderCredentialService(
+        cast("ConfigOrchestrator[VibeConfigSchema]", FakeConfigOrchestrator(config)),
+        platform_credentials=lambda _env_var: desktop,
+    )
+
+    resolved = await service.resolve()
+
+    assert resolved == ProviderAuthRequired(
+        reason="missing",
+        provider="mistral",
+        message=(
+            "Your Mistral sign-in cannot be used for https://api.ap.mistral.ai/v1. "
+            "Sign in again and retry."
+        ),
+    )
+
+
+async def _run_completion_against_response(
+    monkeypatch: pytest.MonkeyPatch,
+    service: ProviderCredentialService,
+    response: Any,
+    *,
+    backend: str = "mistral",
+    provider: str = "mistral",
+    model: str = "chat-model",
+    api_style: str = "openai",
+    base_url: str = "",
+    region: str = "",
+) -> Any:
+    import httpx2
+
+    from mistralai_vibe_local_harness.protocol import (
+        RustLLMCallAction,
+        RustModelInputUpdate,
+        RustModelMessageReplace,
+        RustModelToolCatalogReplace,
+    )
+    from mistralai_vibe_local_harness.vibe._completion import execute_completion
+    from mistralai_vibe_local_harness.vibe._runtime_config import (
+        LocalModelRoute,
+        LocalRuntimeAdapterConfig,
+    )
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        return cast(
+            "httpx2.Response", response(request) if callable(response) else response
+        )
+
+    monkeypatch.setattr(
+        httpx2, "AsyncHTTPTransport", lambda **_: httpx2.MockTransport(respond)
+    )
+    action = RustLLMCallAction(
+        action_id="completion-1",
+        turn_id="turn-1",
+        purpose="agent",
+        iteration=0,
+        max_iterations=1,
+        model_input=RustModelInputUpdate(
+            messages=RustModelMessageReplace(messages=[]),
+            tool_catalog=RustModelToolCatalogReplace(tools=[]),
+        ),
+    )
+    config = LocalRuntimeAdapterConfig(
+        backend=backend,
+        provider=provider,
+        api_style=api_style,
+        base_url=base_url,
+        region=region,
+        credentials=service,
+        active_model=LocalModelRoute(model=model),
+        credential_wait_s=0.0,
+    )
+    return await execute_completion(action, [], [], config)
+
+
+def _unauthorized_response(correlation_id: str = "corr-401") -> Any:
+    import httpx2
+
+    return httpx2.Response(
+        401,
+        json={"message": "Unauthorized"},
+        headers={"mistral-correlation-id": correlation_id},
+    )
+
+
+def _cli_oidc_tokens(id_token: str = "fresh-id-token") -> Any:
+    from pydantic import SecretStr
+
+    from vibe.setup.auth._oidc_credentials import OidcTokens
+
+    return OidcTokens(
+        issuer="https://auth.mistral.ai",
+        client_id="829da7e7-628f-4795-829a-8cca609c76d4",
+        audience="https://api.mistral.ai",
+        subject="user-1",
+        access_token=SecretStr("access-1"),
+        refresh_token=SecretStr("refresh-1"),
+        id_token=SecretStr(id_token),
+        expires_at=4_000_000_000.0,
+        id_token_expires_at=4_000_000_000.0,
+        session_id="session-1",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("clear_on_refresh_failure", "expected_reason", "expected_message"),
+    [
+        pytest.param(
+            True,
+            "expired",
+            (
+                "Your Mistral sign-in has expired. Run `vibe --setup` to sign in "
+                "again, then retry (or export MISTRAL_API_KEY in the environment "
+                "for unattended runs)."
+            ),
+            id="invalid-grant-clears-tokens",
+        ),
+        pytest.param(
+            False,
+            "rejected",
+            (
+                "Your Mistral sign-in was rejected. "
+                "Run `vibe --setup` to sign in again, then retry."
+            ),
+            id="non-transient-refresh-failure-withheld",
+        ),
+    ],
+)
+async def test_cli_oidc_mid_turn_401_surfaces_oidc_message_not_invalid_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    clear_on_refresh_failure: bool,
+    expected_reason: str,
+    expected_message: str,
+) -> None:
+    """*Prepare*: A locally fresh CLI OIDC session whose completion call hits
+      HTTP 401 mid-turn and whose refresh fails with a permanent OIDC error.
+    *Do*: Execute a completion action through ``mistralai_vibe_local_harness``
+      backed by ``ProviderCredentialService``.
+    *Assert*: The surfaced failure carries ``model_unauthorized``, is not
+      retryable, preserves HTTP 401 diagnostics, and uses the CLI OIDC message
+      instead of ``Invalid API key``.
+    """
+    from unittest.mock import AsyncMock
+
+    from mistralai_vibe_local_harness.protocol import RustCompletionFailedEvent
+    from vibe.acp.exceptions import UNAUTHENTICATED, from_public_error
+    from vibe.app_server.models import PublicError, TurnErrorCode
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_config import OidcError
+    from vibe.setup.auth._oidc_tenant import OidcTenant, OidcTenantResolver
+
+    # Prepare
+    stored: list[Any] = [_cli_oidc_tokens()]
+
+    def resolve_id_token() -> str:
+        if stored[0] is None:
+            raise OidcError("OIDC credentials are not available; run login")
+        return stored[0].id_token.get_secret_value()
+
+    def refresh_id_token(_rejected_revision: str) -> str:
+        if clear_on_refresh_failure:
+            stored[0] = None
+        raise OidcError("OIDC re-login required: refresh token rejected")
+
+    oidc_provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1", "ws-1"))),
+        id_token=resolve_id_token,
+        refresh_id_token=refresh_id_token,
+        stored_tokens=lambda: stored[0],
+    )
+    service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        platform_credentials=lambda _env_var: oidc_provider,
+    )
+
+    # Do
+    event = await _run_completion_against_response(
+        monkeypatch, service, _unauthorized_response()
+    )
+
+    # Assert
+    assert isinstance(event, RustCompletionFailedEvent)
+    assert event.error.code == "model_unauthorized"
+    assert event.error.retryable is False
+    assert event.error.message == expected_message
+    assert "Invalid API key" not in event.error.message
+    assert isinstance(event.error.details, dict)
+    assert event.error.details["provider"] == "mistral"
+    assert event.error.details["reason"] == expected_reason
+    assert event.error.details["httpStatus"] == 401
+    assert event.error.details["correlationId"] == "corr-401"
+    acp_error = from_public_error(
+        PublicError(
+            code=TurnErrorCode.INVALID_API_KEY,
+            message=event.error.message,
+            details=event.error.details,
+        )
+    )
+    assert acp_error.code == UNAUTHENTICATED
+    assert str(acp_error) == expected_message
+
+
+@pytest.mark.asyncio
+async def test_cli_oidc_mid_turn_401_after_refresh_surfaces_unauthorized_after_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A CLI OIDC session whose first completion hits HTTP 401,
+      refreshes to a new ID token, and hits HTTP 401 again on the replay.
+    *Do*: Execute a completion action through ``mistralai_vibe_local_harness``
+      backed by ``ProviderCredentialService``.
+    *Assert*: The failure surfaces ``UNAUTHORIZED_AFTER_REFRESH_MESSAGE`` on
+      this turn (never ``Invalid API key``) with ACP ``-32000``.
+    """
+    from unittest.mock import AsyncMock
+
+    from mistralai_vibe_local_harness.protocol import RustCompletionFailedEvent
+    from vibe.acp.exceptions import UNAUTHENTICATED, from_public_error
+    from vibe.app_server.models import PublicError, TurnErrorCode
+    from vibe.core.platform_auth import UNAUTHORIZED_AFTER_REFRESH_MESSAGE
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenant, OidcTenantResolver
+
+    # Prepare
+    stored: list[Any] = [_cli_oidc_tokens("id-token-1")]
+
+    def resolve_id_token() -> str:
+        return stored[0].id_token.get_secret_value()
+
+    def refresh_id_token(_rejected_revision: str) -> str:
+        stored[0] = _cli_oidc_tokens("id-token-2")
+        return "id-token-2"
+
+    oidc_provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1", "ws-1"))),
+        id_token=resolve_id_token,
+        refresh_id_token=refresh_id_token,
+        stored_tokens=lambda: stored[0],
+    )
+    service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        platform_credentials=lambda _env_var: oidc_provider,
+    )
+    seen_tokens: list[str] = []
+
+    def respond(request: Any) -> Any:
+        seen_tokens.append(
+            request.headers.get("authorization", "").removeprefix("Bearer ")
+        )
+        return _unauthorized_response(f"corr-{len(seen_tokens)}")
+
+    # Do
+    event = await _run_completion_against_response(monkeypatch, service, respond)
+
+    # Assert
+    assert seen_tokens == ["id-token-1", "id-token-2"]
+    assert isinstance(event, RustCompletionFailedEvent)
+    assert event.error.code == "model_unauthorized"
+    assert event.error.retryable is False
+    assert event.error.message == UNAUTHORIZED_AFTER_REFRESH_MESSAGE
+    assert "Invalid API key" not in event.error.message
+    assert isinstance(event.error.details, dict)
+    assert event.error.details["provider"] == "mistral"
+    assert event.error.details["reason"] == "rejected"
+    assert event.error.details["httpStatus"] == 401
+    assert event.error.details["correlationId"] == "corr-2"
+    acp_error = from_public_error(
+        PublicError(
+            code=TurnErrorCode.INVALID_API_KEY,
+            message=event.error.message,
+            details=event.error.details,
+        )
+    )
+    assert acp_error.code == UNAUTHENTICATED
+    assert str(acp_error) == UNAUTHORIZED_AFTER_REFRESH_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_plain_api_key_mid_turn_401_keeps_invalid_api_key_wording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A plain Mistral API key from the environment whose completion
+      call hits HTTP 401 mid-turn.
+    *Do*: Execute a completion action through ``mistralai_vibe_local_harness``
+      backed by ``ProviderCredentialService``.
+    *Assert*: The failure keeps the exact ``Invalid API key (from env var
+      MISTRAL_API_KEY)`` wording, preserved HTTP diagnostics, non-retryable
+      ``model_unauthorized`` code, and ACP ``-32000`` error mapping.
+    """
+    from mistralai_vibe_local_harness.protocol import RustCompletionFailedEvent
+    from vibe.acp.exceptions import UNAUTHENTICATED, from_public_error
+    from vibe.app_server.models import PublicError, TurnErrorCode
+
+    # Prepare
+    monkeypatch.setenv("MISTRAL_API_KEY", "bad-api-key")
+    service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        platform_credentials=api_key_credentials,
+    )
+
+    # Do
+    event = await _run_completion_against_response(
+        monkeypatch, service, _unauthorized_response()
+    )
+
+    # Assert
+    expected = invalid_api_key_message("env var MISTRAL_API_KEY")
+    assert isinstance(event, RustCompletionFailedEvent)
+    assert event.error.code == "model_unauthorized"
+    assert event.error.retryable is False
+    assert event.error.message == expected
+    assert isinstance(event.error.details, dict)
+    assert event.error.details["httpStatus"] == 401
+    assert event.error.details["correlationId"] == "corr-401"
+    acp_error = from_public_error(
+        PublicError(
+            code=TurnErrorCode.INVALID_API_KEY,
+            message=event.error.message,
+            details=event.error.details,
+        )
+    )
+    assert acp_error.code == UNAUTHENTICATED
+    assert str(acp_error) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "expected_code", "expected_retryable", "expected_acp_code"),
+    [
+        ("expired", "model_unauthorized", False, -32000),
+        ("reauthentication_required", "model_unauthorized", False, -32000),
+        ("rejected", "model_unauthorized", False, -32000),
+        ("unauthorized_after_refresh", "model_unauthorized", False, -32000),
+        ("invalid", "model_unauthorized", False, -32000),
+        ("missing", "model_unauthorized", False, -32000),
+        ("credential_unavailable", "model_unauthorized", False, -32000),
+        ("transient", "model_credential_unavailable", True, -31009),
+    ],
+)
+async def test_desktop_oidc_mid_turn_401_surfaces_sign_in_message_for_all_reasons(
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+    expected_code: str,
+    expected_retryable: bool,
+    expected_acp_code: int,
+) -> None:
+    """*Prepare*: A Desktop OIDC session whose completion call hits HTTP 401
+      mid-turn and whose owner answers each ``PlatformCredentialRequired``
+      reason on rejection/re-resolution.
+    *Do*: Execute a completion action through ``mistralai_vibe_local_harness``
+      backed by ``ProviderCredentialService``.
+    *Assert*: Every reason surfaces the owner's sign-in message (never
+      ``Invalid API key``) with the expected code, retryability, and ACP code.
+    """
+    from mistralai_vibe_local_harness.protocol import RustCompletionFailedEvent
+    from vibe.acp.exceptions import from_public_error
+    from vibe.app_server.models import PublicError, TurnErrorCode
+
+    # Prepare
+    connection = _ConnectionToken(signed_in=True, reason=reason)
+
+    async def reject_and_sign_out(target: Any, *, observed: Any, **_: Any) -> Any:
+        connection.rejected.append(observed)
+        connection.signed_in = False
+        return await connection.resolve(target)
+
+    monkeypatch.setattr(connection, "reject", reject_and_sign_out)
+    service = _service(monkeypatch, connection)
+
+    # Do
+    event = await _run_completion_against_response(
+        monkeypatch, service, _unauthorized_response()
+    )
+
+    # Assert
+    assert isinstance(event, RustCompletionFailedEvent)
+    assert event.error.code == expected_code
+    assert event.error.retryable is expected_retryable
+    assert "Invalid API key" not in event.error.message
+    turn_error_code = (
+        TurnErrorCode.CREDENTIAL_UNAVAILABLE
+        if expected_code == "model_credential_unavailable"
+        else TurnErrorCode.INVALID_API_KEY
+    )
+    acp_error = from_public_error(
+        PublicError(
+            code=turn_error_code,
+            message=event.error.message,
+            details=event.error.details,
+        )
+    )
+    assert acp_error.code == expected_acp_code
+    assert str(acp_error) == event.error.message
+
+
+@pytest.mark.asyncio
+async def test_generic_provider_api_key_mid_turn_401_keeps_invalid_api_key_wording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A third-party provider using a plain API key from the
+      environment whose completion call hits HTTP 401 mid-turn.
+    *Do*: Execute a completion action through ``mistralai_vibe_local_harness``
+      backed by ``ProviderCredentialService``.
+    *Assert*: The failure keeps the exact ``Invalid API key (from env var
+      PRIMARY_KEY)`` wording.
+    """
+    from mistralai_vibe_local_harness.protocol import RustCompletionFailedEvent
+
+    # Prepare
+    service = ProviderCredentialService(_orchestrator(_config(_provider("primary"))))
+
+    # Do
+    event = await _run_completion_against_response(
+        monkeypatch,
+        service,
+        _unauthorized_response(),
+        backend="generic",
+        provider="primary",
+        model="primary-model",
+    )
+
+    # Assert
+    assert isinstance(event, RustCompletionFailedEvent)
+    assert event.error.code == "model_unauthorized"
+    assert event.error.retryable is False
+    assert event.error.message == invalid_api_key_message("env var PRIMARY_KEY")
+
+
+@pytest.mark.asyncio
+async def test_credential_command_repeating_refused_token_mid_turn_surfaces_command_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """*Prepare*: A provider configured with a ``credential_command`` that
+      prints the same refused token again after HTTP 401.
+    *Do*: Execute a completion action through ``mistralai_vibe_local_harness``
+      backed by ``ProviderCredentialService``.
+    *Assert*: The failure surfaces the credential-command rejection wording
+      rather than ``Invalid API key``.
+    """
+    import sys
+
+    from mistralai_vibe_local_harness.protocol import RustCompletionFailedEvent
+    from vibe.app_server._credential_command import CREDENTIAL_COMMANDS
+
+    # Prepare
+    command = [sys.executable, "-c", "print('same-token')", str(tmp_path)]
+    provider = _provider("gateway", api_key_env_var="", credential_command=command)
+    service = ProviderCredentialService(_orchestrator(_config(provider)))
+
+    try:
+        # Do
+        event = await _run_completion_against_response(
+            monkeypatch,
+            service,
+            _unauthorized_response(),
+            backend="generic",
+            provider="gateway",
+            model="gateway-model",
+        )
+    finally:
+        CREDENTIAL_COMMANDS.invalidate(command)
+
+    # Assert
+    assert isinstance(event, RustCompletionFailedEvent)
+    assert event.error.code == "model_unauthorized"
+    assert event.error.retryable is False
+    assert "credential command" in event.error.message
+    assert "Invalid API key" not in event.error.message
+
+
+@pytest.mark.asyncio
+async def test_aws_bedrock_env_mid_turn_expired_token_403_surfaces_aws_message_and_acp_auth_required(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Bedrock provider using AWS environment variables whose
+      completion call hits AWS HTTP 403 ``ExpiredTokenException`` mid-turn.
+    *Do*: Execute a completion action through ``mistralai_vibe_local_harness``
+      backed by ``ProviderCredentialService``.
+    *Assert*: The failure surfaces the AWS credentials wording (never
+      ``Invalid API key``) and still maps to ACP ``-32000`` (not forbidden).
+    """
+    import httpx2
+
+    from mistralai_vibe_local_harness.protocol import RustCompletionFailedEvent
+    from vibe.acp.exceptions import UNAUTHENTICATED, from_public_error
+    from vibe.app_server.models import PublicError, TurnErrorCode
+
+    # Prepare
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-example")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    provider = ProviderConfig(
+        name="bedrock",
+        api_key_env_var="",
+        api_style="bedrock-anthropic",
+        api_base="https://bedrock-runtime.eu-west-3.amazonaws.com/anthropic",
+        region="eu-west-3",
+    )
+    service = ProviderCredentialService(_orchestrator(_config(provider)))
+    aws_403 = httpx2.Response(
+        403,
+        headers={
+            "x-amzn-ErrorType": (
+                "ExpiredTokenException:"
+                "http://internal.amazon.com/coral/com.amazon.coral.service/"
+            )
+        },
+        json={"message": "The security token included in the request is expired"},
+    )
+
+    # Do
+    event = await _run_completion_against_response(
+        monkeypatch,
+        service,
+        aws_403,
+        backend="generic",
+        provider="bedrock",
+        model="anthropic.claude-3-5-sonnet",
+        api_style="bedrock-anthropic",
+        base_url="https://bedrock-runtime.eu-west-3.amazonaws.com/anthropic",
+        region="eu-west-3",
+    )
+
+    # Assert
+    assert isinstance(event, RustCompletionFailedEvent)
+    assert event.error.code == "model_unauthorized"
+    assert event.error.retryable is False
+    assert "AWS_ACCESS_KEY_ID" in event.error.message
+    assert "Invalid API key" not in event.error.message
+    assert isinstance(event.error.details, dict)
+    assert event.error.details["reason"] == "rejected"
+    assert event.error.details["httpStatus"] == 403
+    acp_error = from_public_error(
+        PublicError(
+            code=TurnErrorCode.INVALID_API_KEY,
+            message=event.error.message,
+            details=event.error.details,
+        )
+    )
+    assert acp_error.code == UNAUTHENTICATED
+    assert str(acp_error) == event.error.message

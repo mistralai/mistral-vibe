@@ -32,6 +32,7 @@ fn creation_rejects_both_a_conversation_seed_and_initial_history() {
         crate::core::testing::config(),
         initial_history,
         Some(seed),
+        None,
     );
 
     // Assert
@@ -78,11 +79,13 @@ fn a_seed_its_model_cannot_carry_is_refused_at_creation() {
         crate::core::testing::config(),
         Vec::new(),
         Some(large_conversation_seed()),
+        None,
     );
     let refused = HarnessSession::create_with_conversation(
         small,
         Vec::new(),
         Some(large_conversation_seed()),
+        None,
     );
 
     // Assert
@@ -148,11 +151,13 @@ fn a_seed_its_compaction_model_cannot_compact_is_refused_by_its_own_field() {
         small_model_with_compaction_window(64_000),
         Vec::new(),
         Some(seed.clone()),
+        None,
     );
     let refused = HarnessSession::create_with_conversation(
         small_model_with_compaction_window(500),
         Vec::new(),
         Some(seed),
+        None,
     );
 
     // Assert

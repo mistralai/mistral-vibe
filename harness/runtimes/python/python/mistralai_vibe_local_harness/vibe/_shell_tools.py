@@ -342,7 +342,7 @@ async def _spawn_bash_command(
 ) -> SpawnedShell:
     # Off the event loop: base_env may read $VIBE_HOME/.env, and a hung
     # mount there must stall only this command, not every connection.
-    base = await asyncio.to_thread(config.host_base_environment)
+    base = await asyncio.to_thread(config.base_env)
     env = _shell_env(base, config.env)
     argv = _shell_argv(command, config, env)
     if config.command_environment == "unix":

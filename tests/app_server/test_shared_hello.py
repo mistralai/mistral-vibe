@@ -34,6 +34,7 @@ from tests.app_server._shared_servers import (
 from vibe.app_server import _shared_server
 from vibe.app_server._shared_hello import (
     BadHello,
+    ChecksOverloaded,
     HelloIntent,
     HelloPeer,
     NotAllowedReason,
@@ -538,6 +539,8 @@ class _BrokenChecks:
     async def _fail(self) -> NotAllowedReason | None:
         if self._how == "raises":
             raise OSError("the process tree cannot be read")
+        if self._how == "overloaded":
+            raise ChecksOverloaded("no check thread came free")
         await asyncio.sleep(3600)
         return None
 
@@ -573,6 +576,23 @@ async def test_a_check_that_fails_or_hangs_refuses_with_its_own_reason(
         {"vibeHello": 1, "ok": False, "error": "not_allowed", "reason": reason}
     ]
     assert time.monotonic() - started < 5
+    assert host.channel_ids == []
+
+
+@pytest.mark.parametrize("when", ["before_hello", "for_intent"])
+@pytest.mark.asyncio
+async def test_a_check_that_cannot_start_in_time_refuses_as_overloaded(
+    in_process_setup: SharedServerSetup, when: str
+) -> None:
+    """Not a reason about who the peer is: the server had too many to check."""
+    host = EchoHost()
+    checks = _BrokenChecks(when=when, how="overloaded")
+    async with _listening(in_process_setup, host, peer_checks=checks):
+        answers = await _exchange(
+            in_process_setup.endpoint.socket, hello_line(IN_PROCESS_BUILD, "connect")
+        )
+
+    assert answers == [{"vibeHello": 1, "ok": False, "error": "overloaded"}]
     assert host.channel_ids == []
 
 

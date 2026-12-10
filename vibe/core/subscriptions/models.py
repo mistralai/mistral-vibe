@@ -20,6 +20,7 @@ __all__ = [
     "SubscriptionEvent",
     "SubscriptionSource",
     "SubscriptionState",
+    "last_delivered",
 ]
 
 SubscriptionSource = Literal["github_pull_request"]
@@ -38,6 +39,19 @@ class LedgerEntry(BaseModel):
 
     outcome: LedgerOutcome
     at: float = Field(allow_inf_nan=False)
+
+
+def last_delivered(ledger: Mapping[str, LedgerEntry]) -> list[str]:
+    """The keys the latest wake-up handled: one delivery records its events
+    at one time.
+    """
+    delivered = {
+        key: entry.at for key, entry in ledger.items() if entry.outcome == "delivered"
+    }
+    if not delivered:
+        return []
+    latest = max(delivered.values())
+    return [key for key, at in delivered.items() if at == latest]
 
 
 class ArchiveOnMerge(BaseModel):
@@ -72,9 +86,15 @@ class Subscription(BaseModel):
     archive_on_merge: ArchiveOnMerge | None = None
     enabled_by: EnabledBy | None = None
     default_pending: bool = False
+    # The auto-merge default waits for a PR that is a draft: GitHub turns
+    # auto-merge on only once it is ready for review.
+    auto_merge_default_pending: bool = False
     # ISO 8601: a PR the session created takes the default only if the
     # provider created it at or after this time.
     default_created_since: str | None = None
+    # Wake-ups in a row that solved none of the problems the one before them
+    # handled, as of the latest delivery.
+    stalled_wakes: int = 0
 
     @property
     def is_evaluated(self) -> bool:

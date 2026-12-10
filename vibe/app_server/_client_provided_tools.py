@@ -22,6 +22,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import re
 from typing import Literal, Protocol
 
 from pydantic import JsonValue, ValidationError
@@ -29,6 +30,10 @@ from pydantic import JsonValue, ValidationError
 from mistralai_vibe_local_harness.protocol import (  # pyright: ignore[reportMissingImports]
     RustProvidedToolDefinition,
     RustToolGroupDefinition,
+)
+from vibe.app_server._connection_protocol import (
+    ClientToolDefaultPermission,
+    ClientToolPermissionScope,
 )
 from vibe.app_server._tool_calls import (
     ToolCall,
@@ -45,6 +50,11 @@ DEFAULT_NAMESPACE = "client"
 
 CLIENT_TOOL_TIMEOUT_SECONDS = 600.0
 """How long a call waits for the client's answer before it is a tool error."""
+
+CLIENT_TOOL_PERMISSION_TIMEOUT_SECONDS = 5.0
+"""How long a permission preflight waits for the client before failing closed."""
+
+_PERMISSION_GROUP_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
 
 # The groups Vibe registers itself; a client namespace cannot take them over.
 RESERVED_NAMESPACES = frozenset({"vibe", "ui"})
@@ -67,7 +77,12 @@ class ClientToolDeclarationError(ValueError):
 @dataclass(frozen=True, slots=True)
 class ClientToolDefinition:
     """A tool the client runs. ``model_access`` says whether the model calls it
-    directly, from code it runs, or both.
+    directly, from code it runs, or both. ``default_permission`` says whether
+    calls run on the client's own authority (``"always"``) or go through Vibe's
+    approval gate (``"ask"``). ``permission_scope`` says whether grants cover
+    the whole tool (``"tool"``) or each resolved origin (``"origin"``), and
+    ``permission_group`` optionally shares origin grants across tools in the
+    same namespace (e.g. ``"browser.read"`` or ``"browser.action"``).
     """
 
     name: str
@@ -76,6 +91,9 @@ class ClientToolDefinition:
     input_schema: Mapping[str, JsonValue] = field(default_factory=dict)
     output_schema: Mapping[str, JsonValue] | None = None
     model_access: ClientToolModelAccess = "programmatic"
+    default_permission: ClientToolDefaultPermission = "always"
+    permission_scope: ClientToolPermissionScope = "tool"
+    permission_group: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +147,24 @@ class ClientToolResult:
     error: ClientToolError | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ClientToolPermissionContext:
+    """Factual context resolved by the client before an approval prompt.
+
+    ``origin`` is the active/target page origin (validated by Vibe); ``target``
+    is a short human-readable description of what the call acts on (never a
+    typed secret value). The client never returns an allow decision here.
+    """
+
+    origin: str | None = None
+    target: str | None = None
+
+
+type ClientToolPermissionResolver = Callable[
+    [str, JsonValue, ClientToolCaller | None], Awaitable[ClientToolPermissionContext]
+]
+
+
 class ClientToolRunner(Protocol):
     async def call_tool(self, call: ClientToolCall) -> ClientToolResult: ...
 
@@ -142,6 +178,8 @@ class ClientTools:
     definitions: Sequence[ClientToolDefinition]
     runner: ClientToolRunner
     timeout: float = CLIENT_TOOL_TIMEOUT_SECONDS
+    resolve_permission: ClientToolPermissionResolver | None = None
+    permission_timeout: float = CLIENT_TOOL_PERMISSION_TIMEOUT_SECONDS
 
 
 class ClientToolExecutor:
@@ -150,6 +188,36 @@ class ClientToolExecutor:
     def __init__(self, tools: ClientTools | None = None) -> None:
         self._tools = tools
         self._groups = () if tools is None else _tool_groups(tools.definitions)
+        self._ask_routes: frozenset[str] = (
+            frozenset()
+            if tools is None
+            else frozenset(
+                f"{tool.namespace or DEFAULT_NAMESPACE}.{tool.name}"
+                for tool in tools.definitions
+                if tool.default_permission == "ask"
+            )
+        )
+        self._origin_scoped_routes: frozenset[str] = (
+            frozenset()
+            if tools is None
+            else frozenset(
+                f"{tool.namespace or DEFAULT_NAMESPACE}.{tool.name}"
+                for tool in tools.definitions
+                if tool.permission_scope == "origin"
+            )
+        )
+        self._permission_groups: dict[str, str] = (
+            {}
+            if tools is None
+            else {
+                f"{tool.namespace or DEFAULT_NAMESPACE}.{tool.name}": tool.permission_group
+                for tool in tools.definitions
+                if tool.permission_group is not None
+            }
+        )
+        self._pinned_modes: dict[
+            str, Literal["allow", "ask"] | dict[str, Literal["allow", "ask"]]
+        ] = _pinned_modes(self._groups, self._ask_routes, self._origin_scoped_routes)
 
     @property
     def groups(self) -> list[RustToolGroupDefinition]:
@@ -158,6 +226,58 @@ class ClientToolExecutor:
     @property
     def group_names(self) -> list[str]:
         return [group.name for group in self._groups]
+
+    @property
+    def ask_routes(self) -> frozenset[str]:
+        return self._ask_routes
+
+    @property
+    def origin_scoped_routes(self) -> frozenset[str]:
+        return self._origin_scoped_routes
+
+    @property
+    def permission_groups(self) -> Mapping[str, str]:
+        return self._permission_groups
+
+    async def resolve_permission(
+        self,
+        route: str,
+        arguments: Mapping[str, JsonValue],
+        caller: ClientToolCaller | None,
+    ) -> ClientToolPermissionContext:
+        """Ask the client for factual permission context (origin/target).
+
+        Fails closed (returns an empty context) on missing resolver, timeout,
+        or transport error so the server never grants an unscoped call globally.
+        """
+        tools = self._tools
+        if tools is None or tools.resolve_permission is None:
+            return ClientToolPermissionContext()
+        try:
+            async with asyncio.timeout(tools.permission_timeout):
+                return await tools.resolve_permission(route, dict(arguments), caller)
+        except TimeoutError:
+            logger.warning(
+                "Permission preflight for client tool %s timed out after %g seconds",
+                route,
+                tools.permission_timeout,
+            )
+            return ClientToolPermissionContext()
+        except Exception:
+            logger.warning(
+                "Permission preflight for client tool %s failed", route, exc_info=True
+            )
+            return ClientToolPermissionContext()
+
+    def group_modes(
+        self, group: str
+    ) -> Literal["allow", "ask"] | Mapping[str, Literal["allow", "ask"]] | None:
+        return self._pinned_modes.get(group)
+
+    def pinned_modes(
+        self,
+    ) -> Mapping[str, Literal["allow", "ask"] | Mapping[str, Literal["allow", "ask"]]]:
+        return self._pinned_modes
 
     def check_mcp_server_names(self, server_names: Iterable[str]) -> None:
         """Raise :class:`ClientToolDeclarationError` when a client namespace
@@ -254,13 +374,46 @@ def check_client_tools(tools: Sequence[ClientToolDefinition]) -> None:
 def _tool_groups(
     tools: Sequence[ClientToolDefinition],
 ) -> tuple[RustToolGroupDefinition, ...]:
+    declared_groups: dict[str, str | None] = {
+        f"{tool.namespace or DEFAULT_NAMESPACE}.{tool.name}": tool.permission_group
+        for tool in tools
+    }
     by_namespace: dict[str, list[RustProvidedToolDefinition]] = {}
     for tool in tools:
         namespace = tool.namespace or DEFAULT_NAMESPACE
+        route = f"{namespace}.{tool.name}"
         if namespace in RESERVED_NAMESPACES:
             raise ClientToolDeclarationError(
-                f"Tool {namespace}.{tool.name}: the {namespace!r} namespace is "
-                "Vibe's own"
+                f"Tool {route}: the {namespace!r} namespace is Vibe's own"
+            )
+        if tool.permission_scope == "origin" and tool.default_permission != "ask":
+            raise ClientToolDeclarationError(
+                f"Tool {route}: permission_scope='origin' requires "
+                "default_permission='ask'"
+            )
+        if tool.permission_group is not None and tool.permission_scope != "origin":
+            raise ClientToolDeclarationError(
+                f"Tool {route}: permission_group requires permission_scope='origin'"
+            )
+        if tool.permission_group is not None and (
+            not _PERMISSION_GROUP_RE.fullmatch(tool.permission_group)
+            or (
+                tool.permission_group != namespace
+                and not tool.permission_group.startswith(f"{namespace}.")
+            )
+        ):
+            raise ClientToolDeclarationError(
+                f"Tool {route}: permission_group "
+                f"{tool.permission_group!r} must stay within namespace {namespace!r}"
+            )
+        if (
+            tool.permission_group is not None
+            and tool.permission_group in declared_groups
+            and declared_groups[tool.permission_group] != tool.permission_group
+        ):
+            raise ClientToolDeclarationError(
+                f"Tool {route}: permission_group {tool.permission_group!r} "
+                "aliases a sibling tool that does not share that group"
             )
         by_namespace.setdefault(namespace, []).append(
             RustProvidedToolDefinition(
@@ -286,6 +439,32 @@ def _tool_groups(
         ) from e
 
 
+def _pinned_modes(
+    groups: Sequence[RustToolGroupDefinition],
+    ask_routes: frozenset[str],
+    origin_scoped_routes: frozenset[str] = frozenset(),
+) -> dict[str, Literal["allow", "ask"] | dict[str, Literal["allow", "ask"]]]:
+    modes: dict[str, Literal["allow", "ask"] | dict[str, Literal["allow", "ask"]]] = {}
+    for group in groups:
+        pinned: dict[str, Literal["allow", "ask"]] = {}
+        for tool in group.tools:
+            route = f"{group.name}.{tool.name}"
+            if route not in ask_routes:
+                pinned[tool.name] = "allow"
+            elif route in origin_scoped_routes:
+                # Origin-scoped client tools are pinned to "ask" (like web_fetch)
+                # so Smart Approve never auto-allows opaque args across origins,
+                # while Auto Approve bypass still applies.
+                pinned[tool.name] = "ask"
+        if not pinned:
+            continue
+        if len(pinned) == len(group.tools) and set(pinned.values()) == {"allow"}:
+            modes[group.name] = "allow"
+        else:
+            modes[group.name] = pinned
+    return modes
+
+
 def _succeeded(result: ClientToolResult) -> ToolSucceeded:
     output = result.output
     return ToolSucceeded(
@@ -296,15 +475,20 @@ def _succeeded(result: ClientToolResult) -> ToolSucceeded:
 
 
 __all__ = [
+    "CLIENT_TOOL_PERMISSION_TIMEOUT_SECONDS",
     "CLIENT_TOOL_TIMEOUT_SECONDS",
     "DEFAULT_NAMESPACE",
     "ClientToolCall",
     "ClientToolCaller",
     "ClientToolCallerResolver",
     "ClientToolDeclarationError",
+    "ClientToolDefaultPermission",
     "ClientToolDefinition",
     "ClientToolError",
     "ClientToolExecutor",
+    "ClientToolPermissionContext",
+    "ClientToolPermissionResolver",
+    "ClientToolPermissionScope",
     "ClientToolResult",
     "ClientToolRunner",
     "ClientTools",

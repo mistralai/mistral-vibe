@@ -36,14 +36,16 @@ def _wide_reply(lines: int) -> str:
 _SHIFT_UP = "\x1b[1;2A"
 _SHIFT_DOWN = "\x1b[1;2B"
 
-# Select a text line high in the viewport (0-based row 9); each Shift+Up scrolls
+# Select a text line high in the viewport (0-based row 10); each Shift+Up scrolls
 # the chat up 5 rows, moving the content -- and the highlight -- down by 5.
-_ROW = 10
+_ROW = 11
 _PRESS = f"\x1b[<0;12;{_ROW}M"
 _DRAG_MID = f"\x1b[<32;30;{_ROW}M"
 _DRAG_END = f"\x1b[<32;48;{_ROW}M"
 _RELEASE = f"\x1b[<0;48;{_ROW}m"
 _SELECT = _PRESS + _DRAG_MID + _DRAG_END + _RELEASE
+
+screen_contains = ("Copied",)
 
 timeline: Timeline = [
     "tell me a story\r",

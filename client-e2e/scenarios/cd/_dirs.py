@@ -12,7 +12,7 @@ from e2e.app_server.scenario import AppServerEvent
 
 # A fixed shallow `/tmp` path keeps the goldens checkout-independent.
 ROOT = Path("/tmp/vibe_e2e_fixtures/cd")
-for _name in ("alpha", "beta", ".hidden"):
+for _name in ("alpha/one", "alpha/two", "beta", ".hidden"):
     (ROOT / _name).mkdir(parents=True, exist_ok=True)
 (ROOT / "notes.md").write_text("notes\n", encoding="utf-8")
 # macOS resolves `/tmp` to `/private/tmp`; the client sends canonical paths.

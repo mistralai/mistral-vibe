@@ -41,7 +41,7 @@ async def test_session_credential_overrides_environment_and_keyring(
     provider = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY")
     monkeypatch.setenv("MISTRAL_API_KEY", "environment-secret")
     monkeypatch.setattr(
-        "vibe.utils.api_keys.get_api_key_from_keyring",
+        "vibe.utils.keyring_reads.get_api_key_from_keyring",
         lambda _env_var: "keyring-secret",
     )
 
@@ -60,7 +60,7 @@ async def test_missing_resolved_key_returns_typed_requirement(
     env_var = "ABSENT_PLATFORM_API_KEY"
     monkeypatch.delenv(env_var, raising=False)
     monkeypatch.setattr(
-        "vibe.utils.api_keys.get_api_key_from_keyring", lambda _env_var: None
+        "vibe.utils.keyring_reads.get_api_key_from_keyring", lambda _env_var: None
     )
 
     resolved = await ApiKeyPlatformCredentialProvider(env_var).resolve(_target())

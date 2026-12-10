@@ -44,6 +44,10 @@
       "outcome": "completed"
     },
     {
+      "outcome": "completed",
+      "sameAsProcessEnv": true
+    },
+    {
       "outcome": "env_var_error",
       "detail": ""
     },

@@ -187,6 +187,7 @@ fn late_oidc_completion_after_cancel_still_rebinds_client_mechanism() {
             event: SignInEvent::OidcCompleted {
                 cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                 stored_api_key_removal: None,
+                shell_api_key_preserved: false,
             },
         },
     );

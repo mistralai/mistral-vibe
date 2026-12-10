@@ -14,6 +14,7 @@ use crate::utils::text::wrap_hard;
 const PROMPT_TITLE: &str = "Switch to Mistral account sign-in";
 const SIGNING_IN_TITLE: &str = "Switching to Mistral account sign-in";
 const PROMPT_NOTE: &str = "Personal Vibe API keys are being deprecated. Sign in to unlock remote control and upcoming features.";
+const PAYG_PROMPT_NOTE: &str = "Sign in with your Mistral account so we can deliver remote control and other upcoming features.";
 const OPTIONS: [(&str, &str); CHOICE_COUNT] =
     [("Switch now", "Sign in with your browser or device code")];
 const PROMPT_HINTS: [Hint; 2] = [hints::SELECT, (key::ESC, action::LATER)];
@@ -28,7 +29,12 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 
 fn draw_prompt(app: &mut App, f: &mut Frame, area: Rect) {
     let inner = area.width.saturating_sub(4).max(1) as usize;
-    let note_lines = wrap_hard(PROMPT_NOTE, inner);
+    let note = if app.oidc_migration.is_payg_plan {
+        PAYG_PROMPT_NOTE
+    } else {
+        PROMPT_NOTE
+    };
+    let note_lines = wrap_hard(note, inner);
     let extra = hint_line::extra(&PROMPT_HINTS, area.width);
     // Borders (2) + title (1) + blank (1) + note + blank (1) + 1 option + blank (1) + footer (1).
     let height = (7 + note_lines.len() + OPTIONS.len()) as u16 + extra;

@@ -53,6 +53,7 @@ from vibe.app_server.smart_approve._request import (
 from vibe.core.config import ModelConfig, ProviderConfig
 from vibe.core.llm.completion import CompletionTransport
 from vibe.core.types import Backend
+from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 _PROVIDER = ProviderConfig(
     name="mistral",
@@ -302,6 +303,34 @@ def test_the_request_carries_vibe_s_user_agent_and_the_cache_affinity(
     assert headers["x-tenant"] == "acme"
     assert headers["x-affinity"] == "root-1"
     assert "vibe" in headers["user-agent"].lower()
+
+
+def test_env_headers_come_from_the_credentials_session_not_the_running_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: ``x-project-id`` read from ``PROJECT_ID``, set differently in
+        the process, the session running the call and the credential's session.
+    *Do*: Classify.
+    *Assert*: The credential's session value is sent, the static header kept.
+    """
+    completion = FakeUtilityCompletion(_SAFE).install(monkeypatch)
+    monkeypatch.setenv("PROJECT_ID", "process")
+    provider = _PROVIDER.model_copy(
+        update={"env_http_headers": {"x-project-id": "PROJECT_ID"}}
+    )
+    route = replace(
+        _route(), provider=provider, credentials=_SessionCredentials("credential")
+    )
+
+    with using_session_environment(
+        SessionEnvironment.from_client({"PROJECT_ID": "running"})
+    ):
+        asyncio.run(ModelClassifier(lambda: route, _Reports()).classify(_request()))
+
+    [request] = completion.requests
+    headers = request.config.request_headers()
+    assert headers["x-project-id"] == "credential"
+    assert headers["x-tenant"] == "acme"
 
 
 def test_the_call_is_reported_once_as_a_request_sent(
@@ -708,6 +737,14 @@ class _SignInRequired:
 
     async def reject(self, *, observed_revision: str, reason: object) -> None:
         raise AssertionError("never rejected")
+
+
+class _SessionCredentials(StaticProviderCredentials):
+    def __init__(self, project_id: str) -> None:
+        super().__init__("key")
+        self.session_environment = SessionEnvironment.from_client({
+            "PROJECT_ID": project_id
+        })
 
 
 class _CountingCredentials(StaticProviderCredentials):

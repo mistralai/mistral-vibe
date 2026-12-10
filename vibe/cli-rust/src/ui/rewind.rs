@@ -82,7 +82,7 @@ fn rows(app: &App, width: u16) -> Vec<Row> {
         rows.push(vec![(scope.description().to_owned(), theme::muted_style())]);
     }
     rows.push(Vec::new());
-    if app.rewind.step == Step::StopProcesses {
+    if matches!(app.rewind.step, Step::StopProcesses(_)) {
         rows.extend(processes(&app.rewind.processes, width));
     }
     for (index, label) in options(app).iter().enumerate() {
@@ -157,7 +157,7 @@ fn help(app: &App) -> &'static [Hint] {
     }
     match app.rewind.step {
         Step::Persistence => &[PICK, CONFIRM, hints::BACK, QUIT],
-        Step::StopProcesses => &[CONFIRM, hints::BACK, QUIT],
+        Step::StopProcesses(_) => &[CONFIRM, hints::BACK, QUIT],
         Step::Action => &[
             (key::LEFT_ESC, action::PREVIOUS),
             (key::RIGHT, action::NEXT),

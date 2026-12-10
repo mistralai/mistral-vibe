@@ -1,0 +1,11 @@
+This module is a modified port of the math renderer in OpenAI Codex
+(https://github.com/openai/codex, commit d62166e0c,
+codex-rs/tui/src/markdown_render/math), licensed under the Apache License 2.0.
+Mistral changes: split into files, edition 2021 syntax, Vibe parser wiring,
+no streaming hold-back, unrendered displays left to Markdown, list and quote
+markers accepted before a display.
+
+Upstream NOTICE:
+
+OpenAI Codex
+Copyright 2025 OpenAI

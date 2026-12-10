@@ -34,6 +34,8 @@ from pydantic import AnyUrl
 import pytest
 import respx
 
+from tests.stubs.fake_keyring import FakeWindowsKeyring
+from vibe import __version__
 from vibe.core.auth._mcp_oauth_provider import (
     RefreshAwareOAuthClientProvider,
     _ServerIssuedSecretContext,
@@ -60,7 +62,7 @@ from vibe.core.auth.mcp_oauth import (
 )
 from vibe.core.config import MCPOAuth, MCPStreamableHttp
 from vibe.core.paths import MCP_OAUTH_TOKENS_FILE
-from vibe.utils.token_store import TOKEN_STORE_ENV_VAR
+from vibe.utils.token_store import TOKEN_STORE_ENV_VAR, FileTokenStore, TokenStoreError
 
 _KEYRING_SERVICE = "ai.mistral.vibe"
 
@@ -502,6 +504,306 @@ class TestKeyringTokenStorage:
         assert not [
             r for r in caplog.records if "No OS keyring backend" in r.getMessage()
         ]
+
+    @pytest.mark.asyncio
+    async def test_tokens_too_large_for_windows_keyring_fall_back_to_file_store(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        backend = FakeWindowsKeyring()
+        keyring.set_keyring(backend)
+        storage = KeyringTokenStorage(alias="linear")
+        await storage.set_tokens(OAuthToken(access_token="small", token_type="Bearer"))
+        large = OAuthToken(
+            access_token="a" * FakeWindowsKeyring.MAX_SECRET_LENGTH,
+            token_type="Bearer",
+            refresh_token="r" * 500,
+        )
+
+        await storage.set_tokens(large)
+
+        loaded = await KeyringTokenStorage(alias="linear").get_tokens()
+        assert loaded is not None
+        assert loaded.access_token == large.access_token
+        assert loaded.refresh_token == large.refresh_token
+        assert MCP_OAUTH_TOKENS_FILE.path.is_file()
+        assert (_KEYRING_SERVICE, "mcp-oauth:linear:tokens") not in backend.store
+
+        await storage.set_tokens(
+            OAuthToken(access_token="refreshed", token_type="Bearer")
+        )
+
+        loaded = await KeyringTokenStorage(alias="linear").get_tokens()
+        assert loaded is not None and loaded.access_token == "refreshed"
+        assert not MCP_OAUTH_TOKENS_FILE.path.exists()
+
+        await storage.set_tokens(large)
+        await delete_oauth_credentials("linear")
+        assert await KeyringTokenStorage(alias="linear").get_tokens() is None
+        assert not MCP_OAUTH_TOKENS_FILE.path.exists()
+
+    @pytest.mark.asyncio
+    async def test_keyring_session_neither_reads_nor_clears_headless_file_entries(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        keyring.set_keyring(FakeWindowsKeyring())
+        storage = KeyringTokenStorage(alias="linear")
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "file")
+        await storage.set_tokens(
+            OAuthToken(access_token="headless", token_type="Bearer")
+        )
+        monkeypatch.delenv(TOKEN_STORE_ENV_VAR)
+
+        assert await storage.get_tokens() is None
+        await storage.set_tokens(
+            OAuthToken(access_token="desktop", token_type="Bearer")
+        )
+
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "file")
+        loaded = await storage.get_tokens()
+        assert loaded is not None and loaded.access_token == "headless"
+
+    @pytest.mark.asyncio
+    async def test_oversized_tokens_fail_when_the_old_keyring_entry_stays(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        backend = FakeWindowsKeyring()
+        keyring.set_keyring(backend)
+        storage = KeyringTokenStorage(alias="linear")
+        await storage.set_tokens(OAuthToken(access_token="small", token_type="Bearer"))
+
+        def _fail_delete(service: str, username: str) -> None:
+            raise keyring.errors.KeyringError("delete failed")
+
+        monkeypatch.setattr(backend, "delete_password", _fail_delete)
+
+        with pytest.raises(keyring.errors.KeyringError, match="delete failed"):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="a" * FakeWindowsKeyring.MAX_SECRET_LENGTH,
+                    token_type="Bearer",
+                )
+            )
+        assert not MCP_OAUTH_TOKENS_FILE.path.exists()
+        loaded = await storage.get_tokens()
+        assert loaded is not None and loaded.access_token == "small"
+
+    @pytest.mark.asyncio
+    async def test_oversized_tokens_keep_the_old_overflow_entry_when_the_keyring_delete_fails(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        backend = FakeWindowsKeyring()
+        keyring.set_keyring(backend)
+        storage = KeyringTokenStorage(alias="linear")
+        old = "a" * FakeWindowsKeyring.MAX_SECRET_LENGTH
+        await storage.set_tokens(OAuthToken(access_token=old, token_type="Bearer"))
+
+        def _fail_delete(service: str, username: str) -> None:
+            raise keyring.errors.KeyringError("delete failed")
+
+        monkeypatch.setattr(backend, "delete_password", _fail_delete)
+
+        with pytest.raises(keyring.errors.KeyringError, match="delete failed"):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="b" * FakeWindowsKeyring.MAX_SECRET_LENGTH,
+                    token_type="Bearer",
+                )
+            )
+        loaded = await storage.get_tokens()
+        assert loaded is not None and loaded.access_token == old
+
+    @pytest.mark.asyncio
+    async def test_oversized_tokens_keep_the_old_keyring_entry_when_the_file_write_fails(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        keyring.set_keyring(FakeWindowsKeyring())
+        storage = KeyringTokenStorage(alias="linear")
+        await storage.set_tokens(OAuthToken(access_token="small", token_type="Bearer"))
+        MCP_OAUTH_TOKENS_FILE.path.mkdir(parents=True)
+
+        with pytest.raises(MCPOAuthError):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="a" * FakeWindowsKeyring.MAX_SECRET_LENGTH,
+                    token_type="Bearer",
+                )
+            )
+        loaded = await storage.get_tokens()
+        assert loaded is not None and loaded.access_token == "small"
+
+    @pytest.mark.asyncio
+    async def test_oversized_tokens_raise_the_keyring_error_when_the_rollback_fails(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        backend = FakeWindowsKeyring()
+        keyring.set_keyring(backend)
+        storage = KeyringTokenStorage(alias="linear")
+        await storage.set_tokens(
+            OAuthToken(
+                access_token="a" * FakeWindowsKeyring.MAX_SECRET_LENGTH,
+                token_type="Bearer",
+            )
+        )
+
+        def _fail_delete(service: str, username: str) -> None:
+            raise keyring.errors.KeyringError("delete failed")
+
+        real_set = FileTokenStore.set
+        file_writes = 0
+
+        def _fail_rollback(
+            store: FileTokenStore, key: str, value: str, **kwargs: bool
+        ) -> None:
+            nonlocal file_writes
+            file_writes += 1
+            if file_writes > 1:
+                raise TokenStoreError("rollback failed")
+            real_set(store, key, value, **kwargs)
+
+        monkeypatch.setattr(backend, "delete_password", _fail_delete)
+        monkeypatch.setattr(FileTokenStore, "set", _fail_rollback)
+
+        with pytest.raises(keyring.errors.KeyringError, match="delete failed"):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="b" * FakeWindowsKeyring.MAX_SECRET_LENGTH,
+                    token_type="Bearer",
+                )
+            )
+        assert file_writes == 2
+
+    @pytest.mark.asyncio
+    async def test_delete_fails_when_the_overflow_entry_stays(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        keyring.set_keyring(FakeWindowsKeyring())
+        await KeyringTokenStorage(alias="linear").set_tokens(
+            OAuthToken(
+                access_token="a" * FakeWindowsKeyring.MAX_SECRET_LENGTH,
+                token_type="Bearer",
+            )
+        )
+        await KeyringTokenStorage(alias="github").set_tokens(
+            OAuthToken(access_token="small", token_type="Bearer")
+        )
+
+        def _fail_delete(store: FileTokenStore, key: str) -> None:
+            raise TokenStoreError("Could not remove token store file")
+
+        monkeypatch.setattr(FileTokenStore, "delete", _fail_delete)
+
+        with pytest.raises(MCPOAuthCredentialCleanupFailed, match="Could not remove"):
+            await delete_oauth_credentials("linear")
+        assert await KeyringTokenStorage(alias="linear").get_tokens() is not None
+        await delete_oauth_credentials("github")
+        assert await KeyringTokenStorage(alias="github").get_tokens() is None
+
+        def _fail_get(store: FileTokenStore, key: str, **kwargs: bool) -> None:
+            raise TokenStoreError("Could not read token store file")
+
+        monkeypatch.setattr(FileTokenStore, "get", _fail_get)
+        with pytest.raises(MCPOAuthCredentialCleanupFailed, match="Could not remove"):
+            await delete_oauth_credentials("linear")
+
+    @pytest.mark.asyncio
+    async def test_oversized_tokens_ignore_legacy_keyring_services(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        backend = FakeWindowsKeyring()
+        keyring.set_keyring(backend)
+        storage = KeyringTokenStorage(alias="linear")
+        await storage.set_tokens(OAuthToken(access_token="small", token_type="Bearer"))
+        delete_current = backend.delete_password
+
+        def _fail_legacy_delete(service: str, username: str) -> None:
+            if service != _KEYRING_SERVICE:
+                raise keyring.errors.KeyringError("legacy delete failed")
+            delete_current(service, username)
+
+        monkeypatch.setattr(backend, "delete_password", _fail_legacy_delete)
+        large = OAuthToken(
+            access_token="a" * FakeWindowsKeyring.MAX_SECRET_LENGTH, token_type="Bearer"
+        )
+
+        await storage.set_tokens(large)
+
+        loaded = await storage.get_tokens()
+        assert loaded is not None and loaded.access_token == large.access_token
+
+    @pytest.mark.asyncio
+    async def test_locked_keyring_write_does_not_fall_back_to_file_store(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+
+        def _locked(service: str, username: str, password: str) -> None:
+            raise keyring.errors.KeyringLocked("locked")
+
+        monkeypatch.setattr(keyring, "set_password", _locked)
+
+        with pytest.raises(keyring.errors.KeyringLocked):
+            await KeyringTokenStorage(alias="linear").set_tokens(
+                OAuthToken(access_token="at", token_type="Bearer")
+            )
+        assert not MCP_OAUTH_TOKENS_FILE.path.exists()
+
+    @pytest.mark.asyncio
+    async def test_forced_keyring_store_does_not_fall_back_to_file_store(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        keyring.set_keyring(FakeWindowsKeyring())
+        large = OAuthToken(
+            access_token="a" * FakeWindowsKeyring.MAX_SECRET_LENGTH, token_type="Bearer"
+        )
+        await KeyringTokenStorage(alias="linear").set_tokens(large)
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
+
+        assert await KeyringTokenStorage(alias="linear").get_tokens() is None
+        MCP_OAUTH_TOKENS_FILE.path.unlink()
+        with pytest.raises(keyring.errors.KeyringError):
+            await KeyringTokenStorage(alias="linear").set_tokens(large)
+        assert not MCP_OAUTH_TOKENS_FILE.path.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("forced_mode", "headless"), [(None, False), ("keyring", False), ("file", True)]
+    )
+    async def test_aborted_removal_restores_oversized_tokens(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        forced_mode: str | None,
+        headless: bool,
+    ) -> None:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        backend = FakeWindowsKeyring()
+        keyring.set_keyring(backend)
+        large = OAuthToken(
+            access_token="a" * FakeWindowsKeyring.MAX_SECRET_LENGTH, token_type="Bearer"
+        )
+        await KeyringTokenStorage(alias="linear").set_tokens(large)
+        if forced_mode is not None:
+            monkeypatch.setenv(TOKEN_STORE_ENV_VAR, forced_mode)
+        if headless:
+            keyring.set_keyring(keyring.backends.fail.Keyring())
+
+        backup = await snapshot_oauth_credentials("linear")
+        await delete_oauth_credentials("linear")
+        await restore_oauth_credentials("linear", backup)
+
+        monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+        keyring.set_keyring(backend)
+        loaded = await KeyringTokenStorage(alias="linear").get_tokens()
+        assert loaded is not None and loaded.access_token == large.access_token
 
     @pytest.mark.asyncio
     async def test_delete_oauth_credentials_wraps_keyring_failure(
@@ -2292,6 +2594,40 @@ class TestPerformOAuthLogin:
         assert post_route.called
         assert await KeyringTokenStorage(alias="demo").get_tokens() is None
         assert await Fingerprint.load("demo") is None
+
+    @pytest.mark.asyncio
+    async def test_the_challenge_names_vibe_as_every_session_does(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        """*Prepare*: A server that cannot be reached past the first request.
+        *Do*: Log in to it.
+        *Assert*: The `initialize` that draws the challenge names `mistral-vibe`
+            and the Vibe version, as every later MCP session does, so a server
+            keying on the client sees one client.
+        """
+        # Prepare
+        server_url = "https://mcp.example.com/mcp"
+        srv = _oauth_server(name="demo", url=server_url, scopes=["read"])
+
+        async def on_url(_url: str) -> None:
+            pass
+
+        # Do
+        async with respx.mock(assert_all_called=False) as router:
+            post_route = router.post(server_url).mock(
+                side_effect=httpx.ConnectError(
+                    "stop here", request=httpx.Request("POST", server_url)
+                )
+            )
+            with pytest.raises(MCPOAuthLoginFailed):
+                await perform_oauth_login(srv, on_url=on_url)
+
+        # Assert
+        request = post_route.calls.last.request
+        assert json.loads(request.content)["params"]["clientInfo"] == {
+            "name": "mistral-vibe",
+            "version": __version__,
+        }
 
     @pytest.mark.asyncio
     async def test_the_challenge_carries_the_headers_the_server_was_declared_with(

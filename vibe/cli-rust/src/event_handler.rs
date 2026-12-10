@@ -14,6 +14,7 @@ use crate::commands::compact;
 use crate::commands::retry;
 use crate::commands::submission;
 use crate::commands::submission::new_message_id;
+use crate::session_state::Adopt;
 use crate::startup::StartupEvent;
 use crate::transcript::local;
 use crate::utils::startup_cache;
@@ -201,6 +202,7 @@ fn apply_ready(
             return;
         }
     };
+    app.session.shell_syntax = client.shell_syntax();
     crate::terminal_notifier::configure(app, &runtime);
     let title = runtime["sessionLog"]["title"].as_str();
     let title = title.or(state.session.title.as_deref()).unwrap_or("");
@@ -320,6 +322,7 @@ fn apply_ready(
     }
     record_startup(app, &attach, is_cold_start);
     crate::shared_server::telemetry::record(app);
+    crate::resync::run_deferred(app, client);
     attach_notice(app, attach);
     crate::commands::shell::flush_pending(app, client);
     // The startup page owns the startup: held prompts wait for the session the
@@ -383,6 +386,16 @@ pub fn process_initial_prompt(app: &mut App, client: &Arc<Client>) {
     {
         message_queue::enqueue_prompt(app, client, prompt);
     }
+}
+
+/// Record a new context reading: one that drops to zero was reset (an automatic compaction),
+/// not measured.
+pub fn note_context_reading(app: &mut App, current: u64) {
+    app.session.context_unmeasured = match current {
+        0 => app.session.context_unmeasured || app.session.context_reading > 0,
+        _ => false,
+    };
+    app.session.context_reading = current;
 }
 
 /// Reduce a `runtime` value (`{runtime: {...}}`) into UI state: the startup
@@ -618,27 +631,6 @@ pub fn adopt_active_turn(app: &mut App, state: &crate::server::PublicSessionStat
     }
 }
 
-/// A snapshot with `retrying` set swaps
-/// the label in; a null one restores only when the label currently says Retrying.
-fn sync_retrying_label(app: &mut App, state: &crate::server::PublicSessionState) {
-    if !matches!(app.session.status, Status::Generating { .. }) {
-        return;
-    }
-    match state.retrying {
-        Some(_) => app
-            .view
-            .loading
-            .set_label(ui::loading::RETRYING_LOADING_STATUS),
-        None => {
-            if app.view.loading.label() == ui::loading::RETRYING_LOADING_STATUS {
-                app.view
-                    .loading
-                    .set_label(ui::loading::DEFAULT_LOADING_STATUS);
-            }
-        }
-    }
-}
-
 fn is_foreign_session_id(app: &App, params: &Value) -> bool {
     let Some(session_id) = params["sessionId"].as_str() else {
         return false;
@@ -666,7 +658,25 @@ fn is_foreign_session_notification(app: &App, event: &Notification) -> bool {
     ) {
         return is_foreign_handoff(app, &event.params);
     }
-    if !matches!(
+    is_session_event(event) && is_foreign_session_id(app, &event.params)
+}
+
+/// An event of the session a `/clear` in flight replaces, handoffs included: the
+/// screen already shows the new conversation, and a refused clear reads the session again.
+fn replaced_by_clear(app: &App, event: &Notification) -> bool {
+    let key = match event.method.as_str() {
+        notification::SESSION_COMPACTED | notification::SESSION_CONTEXT_CLEARED => "oldSessionId",
+        _ if is_session_event(event) => "sessionId",
+        _ => return false,
+    };
+    event.params[key]
+        .as_str()
+        .is_some_and(|session_id| crate::commands::clear::replaces(app, session_id))
+}
+
+/// An event addressed to one session, which only that session's view applies.
+fn is_session_event(event: &Notification) -> bool {
+    matches!(
         event.method.as_str(),
         notification::HISTORY_ENTRY_ADDED
             | notification::HISTORY_ENTRY_UPDATED
@@ -678,14 +688,18 @@ fn is_foreign_session_notification(app: &App, event: &Notification) -> bool {
             | notification::CHILD_SESSION_UPDATED
             | notification::ARTIFACTS_CREATED
             | notification::ARTIFACTS_UPDATED
-    ) {
-        return false;
-    }
-    is_foreign_session_id(app, &event.params)
+    )
 }
 
 /// Apply one notification, or return `false` when the event loop must retain it.
 pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notification) -> bool {
+    if event.method == notification::CONNECTION_RESYNC {
+        crate::resync::on_resync(app, client);
+        return true;
+    }
+    if crate::resync::intercept(app, client, event) {
+        return true;
+    }
     // Lease updates apply pre-Starting: the startup resume picker is open while
     // the engine comes up, and its locks must not miss them.
     if event.method == notification::SESSION_LEASE_UPDATED {
@@ -712,6 +726,9 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
     }
     // Queued even during startup: a resumed turn's open callbacks arrive then.
     if event.method == server_method::CALLBACK_CALL {
+        if app.departed_session(event.params["callback"]["sessionId"].as_str()) {
+            return true;
+        }
         match event.params["callback"]["detail"]["kind"].as_str() {
             Some("approval") => return approval::on_callback_call(app, &event.params),
             Some("user_input") => return question_app::on_callback_call(app, &event.params),
@@ -747,11 +764,18 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
     {
         return true;
     }
+    // The replaced session's dialogs close when the clear lands (`clear::confirmed`),
+    // or are read again with the session when it is refused.
+    if replaced_by_clear(app, event) {
+        return true;
+    }
     if is_foreign_session_notification(app, event) {
         if event.method == notification::HISTORY_ENTRY_UPDATED {
             approval::on_history_entry_updated(app, None, &event.params);
         } else if event.method == notification::HISTORY_ENTRY_ADDED {
             approval::on_history_entry_updated(app, event.params.get("entry"), &event.params);
+        } else if event.method == notification::CHILD_SESSION_UPDATED {
+            sessions_page::adopt::on_foreign_child(app, &event.params);
         }
         return true;
     }
@@ -802,36 +826,14 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         notification::SESSION_SNAPSHOT => {
             if let Some(state) = event.params.get("state") {
                 if let Ok(state) = crate::server::PublicSessionState::deserialize(state) {
-                    message_queue::reconcile_snapshot(app, client, &state);
-                    // ADR 0009: a live same-session snapshot retains the loaded
-                    // contiguous prefix and merges the page into it; a
-                    // handoff or resync still replaces it.
+                    // A handoff adopts another harness session and replaces what is shown.
                     let same_session =
                         app.session.session_id.as_deref() == Some(state.session.id.as_str());
-                    match same_session {
-                        true => app.view.transcript.load_live_snapshot(&state),
-                        false => {
-                            // A handoff or resync adopts another harness session.
-                            app.todo_tracker.seed_from_history(state.history.as_ref());
-                            sessions_page::load_history(app, &state);
-                        }
-                    }
-                    crate::worktree::adopt_state(app, &state);
-                    crate::goal::adopt(app, state.session.goal.clone(), !same_session);
-                    let turns = state.turns.as_deref();
-                    crate::goal::sync_running_turn(app, &state.session.id, turns);
-                    crate::background_work::adopt_state(app, &state);
-                    crate::loops::adopt_state(app, &state);
-                    if let Some(active) = state.active_callbacks.as_deref() {
-                        approval::reconcile_snapshot(app, &state.session.id, active);
-                    }
-                    sync_retrying_label(app, &state);
-                    app.expand_rebuilt_tools();
-                    app.subagents.seed_snapshot(state.child_sessions.clone());
-                    if !same_session {
-                        subagents::reset_views(app);
-                    }
-                    subagents::refresh(app);
+                    let mode = match same_session {
+                        true => Adopt::Live,
+                        false => Adopt::Replace,
+                    };
+                    crate::session_state::adopt(app, client, &state, mode);
                 }
             }
         }
@@ -886,9 +888,14 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             if matches!(status, Some("failed" | "interrupted")) || turn.hook_answer().is_some() {
                 app.view.transcript.finalize_tool_group();
             }
+            // A user's prompt the server skipped without echoing it was hidden by a hook.
+            if turn.skip_reason.is_some() && turn.queue_item_id.is_some() {
+                local::drop_unconfirmed_prompts(&mut app.view.transcript, turn.id.as_deref());
+            }
             app.view.transcript.settle_reasoning();
             app.view.transcript.settle_compactions(None);
             app.set_active_turn(None);
+            app.session.interrupted_turn = None;
             // The server applies held picks at every turn boundary, an auto-continued one included.
             crate::thinking_picker::turn_ended(app);
             let taking_back = app.session.taking_back;
@@ -899,40 +906,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
                     .on_turn_completed(turn.id.as_deref(), false, ctx, false);
                 return true;
             }
-            let retryable = turn
-                .failure()
-                .is_some_and(|code| RETRYABLE_ERROR_CODES.contains(&code));
-            let error_row = turn_error_message(app, &turn, retryable).map(|(message, hint)| {
-                app.terminal_notifier.set_error_message(&message);
-                let id = new_message_id();
-                local::add_command_error(
-                    &mut app.view.transcript,
-                    &id,
-                    &format!("{message}{hint}"),
-                );
-                id
-            });
-            if turn.error_code() == Some("invalid_api_key") {
-                crate::provider_key::ask_for_active_model(app);
-            }
-            // An interrupted turn can be retried too, as the marker Esc left says;
-            // one whose prompt is taken back is rewound instead.
-            if app.session.taking_back {
-                retry::cancel(app);
-            } else if retryable || status == Some("interrupted") {
-                retry::offer(app, turn.id.as_deref(), error_row.filter(|_| retryable));
-            } else {
-                retry::cancel(app);
-            }
-            // Esc already dropped it silently; another client or an approval timeout did not.
-            let dropped = match status {
-                Some("failed") => Some("the turn failed"),
-                Some("interrupted") => Some("the turn was interrupted"),
-                _ => None,
-            };
-            if dropped.is_some() {
-                crate::commands::compact_queue::drop_queued(app, client, dropped);
-            }
+            settle_turn_end(app, client, &turn);
             app.set_status(Status::Ready);
             let has_answer = turn
                 .final_answer
@@ -970,22 +944,28 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             // The turn spent usage; a rate limit may mean the allowance ran out.
             let rate_limited = turn.error_code() == Some("rate_limit");
             crate::usage_gauge::refresh(app, client, rate_limited);
+            // A hook that skipped the turn before the agent did anything blocked
+            // the message: it reports nothing of its own to the terminal.
+            let hook_skipped = status == Some("completed")
+                && turn.skip_reason.is_some()
+                && turn
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| !app.view.transcript.turn_has_agent_activity(id));
+            if interrupted {
+                app.terminal_notifier.drop_run_report();
+                app.terminal_notifier
+                    .remember_completion(crate::program_status::ProgramState::Idle);
+            } else if !hook_skipped {
+                app.terminal_notifier.record_run(context);
+            }
             if !interrupted && !app.queue.is_empty() && !app.queue.paused {
                 app.session.deferred_completion = turn
                     .queue_item_id
-                    .filter(|id| app.queue.promotion_pending(id))
-                    .map(|id| (id, context));
-            } else if app.approval.open || app.question_app.open {
-                app.terminal_notifier.remember_completion(if interrupted {
-                    crate::program_status::ProgramState::Idle
-                } else {
-                    context.program_state()
-                });
-            } else if interrupted {
-                app.terminal_notifier
-                    .remember_completion(crate::program_status::ProgramState::Idle);
-            } else if !crate::goal::quiet_turn_end(app) {
-                app.terminal_notifier.notify(context, crate::clock::now());
+                    .filter(|id| app.queue.promotion_pending(id));
+            }
+            if !interrupted {
+                crate::terminal_notifier::report_run(app);
             }
             crate::commands::compact_queue::run_queued(app, client);
         }
@@ -993,6 +973,8 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             if let Some(queue) = event.params.get("queue") {
                 message_queue::sync(app, queue);
             }
+            // A queue the server paused leaves the session idle.
+            crate::terminal_notifier::report_run(app);
             crate::commands::compact_queue::run_queued(app, client);
         }
         notification::SESSION_STATS_UPDATED => {
@@ -1000,12 +982,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
                 crate::utils::json::read(&event.params["stats"]);
             let current = stats.context_tokens;
             let max = event.params["contextWindow"].as_u64().unwrap_or(0);
-            // A reading that drops to zero was reset (an automatic compaction), not measured.
-            app.session.context_unmeasured = match current {
-                0 => app.session.context_unmeasured || app.session.context_reading > 0,
-                _ => false,
-            };
-            app.session.context_reading = current;
+            note_context_reading(app, current);
             // The context progress masks the session budget with
             // the viewed child's own context usage while a subagent is viewed.
             app.subagents.main_tokens = (current, max);
@@ -1013,6 +990,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
                 app.session.tokens = (current, max);
             }
             app.session.stats = stats;
+            app.session.stats_generation = app.session.stats_generation.wrapping_add(1);
             // The `/context` app, when open, re-reads so its estimates follow the new reading.
             crate::context_app::refresh(app, client);
         }
@@ -1085,6 +1063,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         // Narration cancels only on a narrator config change; a plain runtime
         // refresh (after resume, turn/completed, ...) does not.
         notification::RUNTIME_UPDATED => {
+            crate::resync::runtime_changed(app);
             apply_runtime_value(app, &event.params);
             notices::show_updated_config_warnings(app, &event.params);
         }
@@ -1121,6 +1100,53 @@ fn entry_finishes_reasoning(entry: &EntryHead) -> bool {
         Some("checkpoint") => entry.kind.as_deref() == Some("compaction"),
         _ => false,
     }
+}
+
+/// A turn ended, live or as read after a resync: its failure row and `/retry` offer, the provider
+/// key prompt for a turn refused for its key, and the queued `/compact` it drops.
+pub fn settle_turn_end(app: &mut App, client: &Arc<Client>, turn: &PublicTurn) {
+    settle_retry(app, turn);
+    if turn.error_code() == Some("invalid_api_key") {
+        crate::provider_key::ask_for_active_model(app);
+    }
+    drop_queued_compact(app, client, turn.status());
+}
+
+/// A turn that failed or was interrupted drops the queued `/compact`, with a notice. Esc already
+/// dropped it silently; another client or an approval timeout did not.
+fn drop_queued_compact(app: &mut App, client: &Arc<Client>, status: Option<&str>) {
+    let dropped = match status {
+        Some("failed") => "the turn failed",
+        Some("interrupted") => "the turn was interrupted",
+        _ => return,
+    };
+    crate::commands::compact_queue::drop_queued(app, client, Some(dropped));
+}
+
+/// A turn ended: mount its failure row, then offer `/retry` for a retryable failure or an
+/// interrupt (as the marker Esc left says), or drop the offer. A turn whose prompt is taken back
+/// is rewound instead.
+fn settle_retry(app: &mut App, turn: &PublicTurn) {
+    let retryable = is_retryable(turn);
+    let error_row = turn_error_message(app, turn, retryable).map(|(message, hint)| {
+        app.terminal_notifier.set_error_message(&message);
+        let id = new_message_id();
+        local::add_command_error(&mut app.view.transcript, &id, &format!("{message}{hint}"));
+        id
+    });
+    if app.session.taking_back {
+        retry::cancel(app);
+    } else if retryable || turn.status() == Some("interrupted") {
+        retry::offer(app, turn.id.as_deref(), error_row.filter(|_| retryable));
+    } else {
+        retry::cancel(app);
+    }
+}
+
+/// Whether `turn` failed with an error `/retry` may get past.
+pub fn is_retryable(turn: &PublicTurn) -> bool {
+    turn.failure()
+        .is_some_and(|code| RETRYABLE_ERROR_CODES.contains(&code))
 }
 
 /// Arm `/retry` only on these server-side errors.

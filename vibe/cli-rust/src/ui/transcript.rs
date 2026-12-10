@@ -38,8 +38,8 @@ use crate::utils::transcript_cache::QueueSpacer;
 /// Columns right of the content: a blank one, then the scrollbar's, so text never moves when it shows.
 pub const GUTTER: u16 = 2;
 
-/// Draw the transcript with `tail` blank rows after its document; return the screen row where they start.
-pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> i32 {
+/// Draw the transcript with `tail` blank rows after its document when they fit; return the screen row where they start.
+pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> {
     crate::mouse::register_region(app, area, crate::mouse::MouseTarget::Transcript);
     let queue_note = waiting::note(app);
     let paused = app.queue.header_shortcuts();
@@ -120,9 +120,16 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> i32 {
         (paused, raw, details),
         Some(area.height.saturating_sub(banner_rows)),
     )
-    .map(|layout| document_height(banner.lines(), layout, content_w).saturating_add(tail))
-    .filter(|&total| !scroll_view(total, area.height, view.scroll).overflow);
-    if let Some(total) = fitting {
+    .map(|layout| document_height(banner.lines(), layout, content_w))
+    .filter(|&document| document <= area.height)
+    // The tail takes only rows the document leaves free, so it never scrolls the transcript.
+    .map(
+        |document| match document.saturating_add(tail) <= area.height {
+            true => (document + tail, tail),
+            false => (document, 0),
+        },
+    );
+    if let Some((total, tail)) = fitting {
         // Short content flows from the top (banner top-left), no scrollbar; the queue stays at the bottom.
         view.scroll_to_entry = None;
         view.sticky_prompt = None;
@@ -185,7 +192,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> i32 {
             f,
             (content_area, top + i32::from(banner_rows)),
         );
-        return top + i32::from(total - tail + spacer.height);
+        return (tail > 0).then_some(top + i32::from(total - tail + spacer.height));
     }
 
     // Overflow: the scrollbar takes the gutter's last column.
@@ -200,7 +207,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> i32 {
         None,
     )
     .expect("an unbounded layout is cached");
-    let total = document_height(banner.lines(), content_layout, content_w).saturating_add(tail);
+    let total = document_height(banner.lines(), content_layout, content_w);
     let document_top = measure(banner.lines(), content_w).saturating_add(1);
     let pin = sticky::Geometry {
         layout: content_layout,
@@ -332,7 +339,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> i32 {
         &mut app.session_nav,
         items,
         f,
-        (content_area, top + i32::from(document_top)),
+        (content_area, top + i32::from(document_top), covered),
     );
     // Rows trimmed above moved the document up: keep a selection on its text.
     let moved = (-newly_trimmed).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
@@ -347,5 +354,5 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> i32 {
         area.height,
         scroll.position,
     );
-    top + i32::from(total - tail)
+    None
 }

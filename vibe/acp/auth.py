@@ -34,7 +34,12 @@ from vibe.setup.auth import (
     HttpBrowserSignInGateway,
     assess_auth_state,
 )
-from vibe.setup.auth._auth_mechanism import AuthMechanism, effective_cli_auth_mechanism
+from vibe.setup.auth._auth_mechanism import (
+    AuthMechanism,
+    clear_persisted_auth_mechanism,
+    effective_cli_auth_mechanism,
+    resolve_cli_auth_mechanism,
+)
 from vibe.setup.auth._oidc_config import OidcFlowPreference, oidc_enabled
 from vibe.setup.auth.api_key_persistence import (
     ProviderCredentialsPersistRequest,
@@ -294,8 +299,15 @@ class AcpAuthController:
             return False
         env_key = provider.api_key_env_var
         if self._had_initial_env_value(env_key):
-            return False
-        return uses_cli_oidc_credential(env_key)
+            resolved = resolve_cli_auth_mechanism(
+                entrypoint="acp", environ=self._initial_environment
+            )
+            return (
+                resolved.mechanism is AuthMechanism.OIDC
+                and resolved.ignore_shell_api_key
+                and uses_cli_oidc_credential(env_key, entrypoint="acp")
+            )
+        return uses_cli_oidc_credential(env_key, entrypoint="acp")
 
     async def _assess_state(self, context: OnboardingContext) -> AuthState:
         provider = context.provider
@@ -330,20 +342,22 @@ class AcpAuthController:
             )
         await self._cancel_pending_oidc()
         self._pending.clear()
-        # Clear any active CLI OIDC session even when the active provider is
-        # non-default or pinned (for example after a failed provider save or an
-        # admin console pin), because the runtime selects OIDC from the
-        # persisted mechanism whenever no process-env API key overrides it.
+        # Scope OIDC and auth_mechanism.json cleanup to first-party Mistral
+        # providers using MISTRAL_API_KEY (including custom-domain, regional,
+        # or admin-pinned Mistral providers). Generic-backend proxies and
+        # third-party providers leave Mistral's OIDC session and persisted auth
+        # mechanism untouched.
         env_key = context.provider.api_key_env_var
-        clear_oidc = not self._had_initial_env_value(
-            env_key
-        ) and uses_cli_oidc_credential(env_key)
+        active_oidc = self._uses_oidc(context)
+        is_first_party_mistral_key = (
+            context.provider.uses_mistral_connection
+            and env_key == DEFAULT_MISTRAL_API_ENV_KEY
+            and (active_oidc or not self._had_initial_env_value(env_key))
+        )
+        clear_oidc = is_first_party_mistral_key and active_oidc
         try:
             if clear_oidc:
-                try:
-                    await self._oidc.clear()
-                except OidcSetupError as exc:
-                    raise InternalError(f"Failed to sign out: {exc}") from exc
+                await self._clear_oidc()
             # Drop any leftover Vibe API key so clearing OIDC and
             # auth_mechanism.json cannot revive a stale key on rebind and
             # lock the user back into api_key mode.
@@ -351,8 +365,33 @@ class AcpAuthController:
                 self._remove_api_key(context.provider)
             except (OSError, ValueError, KeyringError) as exc:
                 raise InternalError(f"Failed to sign out: {exc}") from exc
+            # Removing a first-party Mistral API key also clears any dormant
+            # stored OIDC bundle (matching or for other OIDC settings) before
+            # deleting auth_mechanism.json (OIDC sign-out already cleared both
+            # inside ``self._oidc.clear()``). Ordering matters: if reading or
+            # clearing OIDC fails, the ``api_key`` pin stays intact so rebind
+            # cannot revive an uncleared OIDC session.
+            if is_first_party_mistral_key and not clear_oidc:
+                try:
+                    has_dormant_oidc = await self._oidc.has_any_stored_session()
+                except OidcSetupError as exc:
+                    raise InternalError(f"Failed to sign out: {exc}") from exc
+                if has_dormant_oidc:
+                    await self._clear_oidc()
+                try:
+                    await asyncio.to_thread(
+                        clear_persisted_auth_mechanism, raise_on_error=True
+                    )
+                except OSError as exc:
+                    raise InternalError(f"Failed to sign out: {exc}") from exc
         finally:
             await self._credentials_changed()
+
+    async def _clear_oidc(self) -> None:
+        try:
+            await self._oidc.clear()
+        except OidcSetupError as exc:
+            raise InternalError(f"Failed to sign out: {exc}") from exc
 
     async def _authenticate_browser(
         self, arguments: dict[str, Any]

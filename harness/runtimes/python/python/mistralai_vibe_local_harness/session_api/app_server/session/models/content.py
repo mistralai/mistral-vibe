@@ -20,7 +20,7 @@ from pydantic import (
     model_validator,
 )
 
-from ....session_values import EXPERIMENTAL
+from ....session_values import EXPERIMENTAL, _known_tags, _variant_tag
 from .base import SessionModel, read_unknown_variant, write_unknown_variant
 from .common import EncryptedValue, Uri
 
@@ -303,11 +303,7 @@ class UnknownContentBlock(SessionModel):
 
 
 def _content_block_variant(value: object) -> str | None:
-    block_type = value.get("type") if isinstance(value, dict) else getattr(value, "type", None)
-    # A missing or non-string type is malformed, not unknown: no variant accepts it.
-    if not isinstance(block_type, str):
-        return None
-    return block_type if block_type in _CONTENT_BLOCK_TYPES else "unknown"
+    return _variant_tag(value, "type", _CONTENT_BLOCK_TYPES)
 
 
 type ContentBlock = Annotated[
@@ -321,13 +317,7 @@ type ContentBlock = Annotated[
     Discriminator(_content_block_variant),
 ]
 
-# The tags of the union's variants, so a new block type is known once it joins the union.
-_CONTENT_BLOCK_TYPES: frozenset[str] = frozenset(
-    metadata.tag
-    for variant in get_args(get_args(ContentBlock.__value__)[0])
-    for metadata in variant.__metadata__
-    if isinstance(metadata, Tag) and metadata.tag != "unknown"
-)
+_CONTENT_BLOCK_TYPES = _known_tags(ContentBlock)
 
 
 # TODO: remove with the guard on UserInputCallback.message.

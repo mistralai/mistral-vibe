@@ -15,26 +15,55 @@ pub type Locks = HashMap<String, Option<HolderLabel>>;
 
 /// Watch the session leases once per process, so the locks are warm before the page opens.
 pub fn subscribe(app: &mut App, client: &Arc<Client>) {
+    watch(app, client, false);
+}
+
+/// Subscribe; a `renew` that fails keeps the locks already known rather than clear them (held
+/// sessions send no update that would bring them back). The failed subscribe also cancels the
+/// old watch on the server, so no update comes at all: the next page load subscribing again is
+/// the only way back.
+fn watch(app: &mut App, client: &Arc<Client>, renew: bool) {
     if app.sessions_page.subscribed || app.events.is_none() {
         return;
     }
     app.sessions_page.subscribed = true;
+    // Notifications recorded before this subscribe are older than its snapshot: only those that
+    // come while it is in flight may override it. A watch that ended before it does not stop
+    // this one's snapshot.
+    app.sessions_page.lease_notified.clear();
+    app.sessions_page.lease_ended = false;
+    app.sessions_page.lease_watch += 1;
+    let watch = app.sessions_page.lease_watch;
     let own_pid = client.server_pid();
     let current = app.session.session_id.clone();
     let client = client.clone();
     crate::ui_event::spawn(app, async move {
-        match client
+        let snapshot = match client
             .request(method::SESSION_LEASE_SUBSCRIBE, json!({}))
             .await
         {
-            Ok(value) => Event::Leases(held(&value, own_pid, current.as_deref())),
+            Ok(value) => Some(held(&value, own_pid, current.as_deref())),
             // A pre-lease server or replay fixture has no watch; resume stays authoritative.
             Err(error) => {
-                tracing::debug!(%error, "session lease subscribe failed");
-                Event::Leases(Locks::new())
+                tracing::debug!(%error, renew, "session lease subscribe failed");
+                (!renew).then(Locks::new)
             }
+        };
+        Event::Leases {
+            watch,
+            held: snapshot,
         }
     });
+}
+
+/// Watch again after a `connection/resync`: lease updates were dropped with the rest, so the
+/// new subscribe answer is authoritative, under any update that races it.
+pub fn resubscribe(app: &mut App, client: &Arc<Client>) {
+    if !app.sessions_page.subscribed {
+        return;
+    }
+    app.sessions_page.subscribed = false;
+    watch(app, client, true);
 }
 
 /// One `session/lease/updated` notification: the lock set follows it.

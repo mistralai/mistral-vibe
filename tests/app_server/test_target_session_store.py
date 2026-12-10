@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
+from vibe.app_server import _target_tail_reads as _tail
 from vibe.core.config.models import ProviderConfig
 from vibe.core.types import Backend
 
@@ -96,6 +99,16 @@ def test_a_subagent_on_a_mistral_provider_other_than_its_roots_gets_that_credent
     other one of two Mistral endpoints.
     """
     assert _credentials(child, root, compaction=root) == expected
+
+
+def test_a_subagent_compacting_where_its_root_ran_before_a_move_keeps_that_key() -> (
+    None
+):
+    """A subagent on another API style, spawned before its root moved to
+    another Mistral endpoint, compacts on the one it was given: it gets that
+    provider's credential, not its root's new one.
+    """
+    assert _credentials(_GATEWAY, _OTHER_MISTRAL, compaction=_MISTRAL) == "mistral"
 
 
 def test_a_subagent_gets_the_credential_of_the_mistral_provider_it_calls() -> None:
@@ -243,3 +256,494 @@ def test_an_agent_type_is_measured_against_the_endpoint_its_root_compacts_on(
 
     # Assert
     assert refused is not offered
+
+
+@pytest.mark.parametrize(
+    ("windows", "bash_path", "expected_mode"),
+    [
+        pytest.param(False, None, "unix", id="posix"),
+        pytest.param(
+            True,
+            r"C:\Program Files\Git\bin\bash.exe",
+            "git_bash",
+            id="windows-git-bash",
+        ),
+        pytest.param(True, None, "powershell", id="windows-powershell"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_target_session_binding_selects_host_command_environment(
+    windows: bool,
+    bash_path: str | None,
+    expected_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Target Session bindings match the host shell a local Session picks,
+    and forward Windows shells to ``bash`` tool execution without touching
+    non-bash file tools or POSIX execution.
+    """
+    from mistralai.vibe.harness.core import protocol as core_protocol
+    from mistralai.vibe.harness.runtime.tools.sandbox import SandboxToolRequest
+
+    from vibe.utils import platform as platform_utils
+
+    monkeypatch.setattr(platform_utils, "is_windows", lambda: windows)
+    monkeypatch.setattr(platform_utils, "get_windows_bash_path", lambda: bash_path)
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_execute(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        captured.append((operation, dict(payload)))
+        return {
+            "outcome": "succeeded",
+            "output": {"stdout": "", "stderr": "", "returncode": 0},
+        }
+
+    monkeypatch.setattr(_store.sandbox_helpers, "execute", fake_execute)
+
+    # Do
+    mode = platform_utils.host_command_environment_mode()
+    environment = _store._command_environment(mode)
+    tools = _store._HostTools(tmp_path, windows_shell=None if mode == "unix" else mode)
+    await tools.execute(
+        SandboxToolRequest(name="file_system.bash", arguments={"command": "echo hi"})
+    )
+    await tools.execute(
+        SandboxToolRequest(name="file_system.read_file", arguments={"path": "a.txt"})
+    )
+
+    # Assert
+    expected_cls = {
+        "unix": core_protocol.UnixCommandEnvironment,
+        "git_bash": core_protocol.GitBashCommandEnvironment,
+        "powershell": core_protocol.PowerShellCommandEnvironment,
+    }[expected_mode]
+    assert isinstance(environment, expected_cls)
+
+    bash_op, bash_payload = captured[0]
+    read_op, read_payload = captured[1]
+    assert bash_op == "bash"
+    assert read_op == "read_file"
+    if expected_mode == "unix":
+        assert "command_environment" not in bash_payload
+    else:
+        assert bash_payload["command_environment"] == expected_mode
+    assert "command_environment" not in read_payload
+
+
+def _cold_history_class() -> Any:
+    assert _tail.TAIL_READS is not None
+    return _tail.TAIL_READS.cold_history
+
+
+def _history_entry(index: int, role: str) -> Any:
+    from mistralai.vibe.harness.app_server.session.models.history import (
+        MessageHistoryEntry,
+    )
+
+    return MessageHistoryEntry.model_validate({
+        "id": f"m{index}",
+        "index": index,
+        "role": role,
+        "generation_status": "complete",
+        "created_at": 0,
+        "updated_at": 0,
+        "content": [{"type": "text", "text": f"hello {index}"}],
+    })
+
+
+def _write_record(path: Path, header: str, entries: list[Any]) -> list[tuple[int, int]]:
+    """Save ``entries`` as a record's history after ``header``; the byte span of each."""
+    head = f'{{"x":"{header}","history":{{"items":['.encode()
+    body = b""
+    spans = []
+    for entry in entries:
+        encoded = entry.model_dump_json(by_alias=True).encode()
+        if body:
+            body += b","
+        spans.append((len(head) + len(body), len(head) + len(body) + len(encoded)))
+        body += encoded
+    path.write_bytes(head + body + b"]}}")
+    return spans
+
+
+def _save_record_again(
+    path: Path, header: str, entries: list[Any], *, mtime_ns: int
+) -> None:
+    """Save the record as the harness saves it: a new file replaces the old one, here with the
+    old file's modification time, as a coarse clock gives a save made right after another.
+    """
+    saved = path.with_name(path.name + ".saved")
+    _write_record(saved, header, entries)
+    os.utime(saved, ns=(mtime_ns, mtime_ns))
+    os.replace(saved, path)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("none", ("m18", True)),
+        ("moved", (None, False)),
+        ("same_length", (None, False)),
+        ("deleted", (None, False)),
+    ],
+)
+@pytest.mark.target_tail_reads
+def test_a_cold_user_message_is_named_only_while_its_record_is_unchanged(
+    tmp_path: Path, change: str, expected: tuple[str | None, bool]
+) -> None:
+    """*Prepare*: A saved record read without its lock, whose entries all stayed on disk and
+        whose newest user message is among them.
+    *Do*: Leave the record, save it again (its entries moved or not) or delete it, then look
+        up its last user message.
+    *Assert*: Only the unchanged record names it; a changed or deleted one names none.
+    """
+    # Prepare
+    entries = [
+        _history_entry(i, "user" if i % 2 == 0 else "assistant") for i in range(20)
+    ]
+    path = tmp_path / "session.record.json"
+    spans = _write_record(path, "a", entries)
+    signature = _store.file_signature(path)
+    cold = _cold_history_class()(
+        path, spans, [entry.id for entry in entries], list(range(20))
+    )
+
+    # Do
+    stamp = path.stat().st_mtime_ns
+    if change == "moved":
+        _save_record_again(path, "abc", entries, mtime_ns=stamp)
+    elif change == "same_length":
+        _save_record_again(path, "b", entries, mtime_ns=stamp)
+    elif change == "deleted":
+        path.unlink()
+    found = _store._scan_saved_cold(cold, path, signature)
+
+    # Assert
+    assert found == expected
+
+
+class _RetiringCold:
+    """Cold entries read back into ``record``'s history while they are looked up."""
+
+    count = 1
+
+    def __init__(self, record: Any, user: Any) -> None:
+        self._record = record
+        self._user = user
+
+    def entries(self, start: int = 0, stop: int | None = None) -> list[Any]:
+        self._record.state.history.items.insert(0, self._user)
+        self._record.cold = None
+        raise _tail.retired_error()
+
+
+class _FailingCold:
+    count = 1
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def entries(self, start: int = 0, stop: int | None = None) -> list[Any]:
+        raise self._error
+
+
+@pytest.mark.asyncio
+@pytest.mark.target_tail_reads
+async def test_an_open_sessions_cold_user_message_is_found_once_read_back() -> None:
+    """*Prepare*: An open Session whose last user message is cold; its cold entries are read
+        back into its history while they are looked up.
+    *Do*: Look up its last user message.
+    *Assert*: It is found in the history they were read back into.
+    """
+    # Prepare
+    record = SimpleNamespace(
+        session_id="session-1",
+        state=SimpleNamespace(
+            history=SimpleNamespace(items=[_history_entry(1, "assistant")])
+        ),
+        cold=None,
+    )
+    record.cold = _RetiringCold(record, _history_entry(0, "user"))
+
+    # Do
+    found = await _store._open_last_user_message_id(cast(Any, record))
+
+    # Assert
+    assert found == "m0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError("gone"), ValueError("moved")])
+@pytest.mark.target_tail_reads
+async def test_an_open_sessions_unreadable_cold_entries_name_no_message(
+    error: Exception,
+) -> None:
+    """*Prepare*: An open Session whose last user message is cold, and whose cold entries can
+        no longer be read (the file is gone, or another holder saved over it).
+    *Do*: Look up its last user message.
+    *Assert*: It names none instead of failing.
+    """
+    # Prepare
+    record = SimpleNamespace(
+        session_id="session-1",
+        state=SimpleNamespace(
+            history=SimpleNamespace(items=[_history_entry(1, "assistant")])
+        ),
+        cold=_FailingCold(error),
+    )
+
+    # Do
+    found = await _store._open_last_user_message_id(cast(Any, record))
+
+    # Assert
+    assert found is None
+
+
+class _ColdWithANewerMessage:
+    """Cold entries holding an old user message, while a newer one lands in ``record``'s
+    history as they are read.
+    """
+
+    count = 1
+
+    def __init__(self, record: Any, old: Any, newer: Any) -> None:
+        self._record = record
+        self._old = old
+        self._newer = newer
+
+    def entries(self, start: int = 0, stop: int | None = None) -> list[Any]:
+        self._record.state.history.items.append(self._newer)
+        return [self._old]
+
+
+@pytest.mark.asyncio
+@pytest.mark.target_tail_reads
+async def test_a_user_message_sent_during_the_cold_scan_is_the_last_one() -> None:
+    """*Prepare*: An open Session whose last user message is cold, and a newer user message
+        that reaches its history while the cold entries are read.
+    *Do*: Look up its last user message.
+    *Assert*: It is the newer one, not the one the scan found on disk.
+    """
+    # Prepare
+    record = SimpleNamespace(
+        session_id="session-1",
+        state=SimpleNamespace(
+            history=SimpleNamespace(items=[_history_entry(1, "assistant")])
+        ),
+        cold=None,
+    )
+    record.cold = _ColdWithANewerMessage(
+        record, _history_entry(0, "user"), _history_entry(2, "user")
+    )
+
+    # Do
+    found = await _store._open_last_user_message_id(cast(Any, record))
+
+    # Assert
+    assert found == "m2"
+
+
+class _FailingColdWithANewerMessage:
+    """Cold entries that cannot be read, while a newer user message lands in ``record``'s
+    history as they are read.
+    """
+
+    count = 1
+
+    def __init__(
+        self, record: Any, newer: Any, error: Exception, *, read_back: bool = False
+    ) -> None:
+        self._record = record
+        self._newer = newer
+        self._error = error
+        self._read_back = read_back
+
+    def entries(self, start: int = 0, stop: int | None = None) -> list[Any]:
+        self._record.state.history.items.append(self._newer)
+        if self._read_back:
+            self._record.cold = None
+        raise self._error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_back", [False, True])
+@pytest.mark.parametrize("error", [OSError("gone"), ValueError("moved")])
+@pytest.mark.target_tail_reads
+async def test_a_user_message_sent_during_a_failed_cold_scan_is_the_last_one(
+    error: Exception, read_back: bool
+) -> None:
+    """*Prepare*: An open Session whose cold entries cannot be read, and a user message that
+        reaches its history while they are read, with or without the cold entries read back.
+    *Do*: Look up its last user message.
+    *Assert*: It is the message that reached the history, not none.
+    """
+    # Prepare
+    record = SimpleNamespace(
+        session_id="session-1",
+        state=SimpleNamespace(
+            history=SimpleNamespace(items=[_history_entry(1, "assistant")])
+        ),
+        cold=None,
+    )
+    record.cold = _FailingColdWithANewerMessage(
+        record, _history_entry(2, "user"), error, read_back=read_back
+    )
+
+    # Do
+    found = await _store._open_last_user_message_id(cast(Any, record))
+
+    # Assert
+    assert found == "m2"
+    assert (record.cold is None) == read_back
+
+
+class _ColdReadBackThenRewound:
+    """Cold entries read back into ``record``'s history while they are read, then rewound to
+    before every user message.
+    """
+
+    count = 1
+
+    def __init__(self, record: Any, user: Any) -> None:
+        self._record = record
+        self._user = user
+
+    def entries(self, start: int = 0, stop: int | None = None) -> list[Any]:
+        self._record.state.history.items.clear()
+        self._record.cold = None
+        return [self._user]
+
+
+@pytest.mark.asyncio
+@pytest.mark.target_tail_reads
+async def test_a_cold_user_message_rewound_during_the_scan_is_not_named() -> None:
+    """*Prepare*: An open Session whose last user message is cold; while the cold entries are
+        read, they are read back into its history and rewound away.
+    *Do*: Look up its last user message.
+    *Assert*: None is named: the message the scan found no longer exists.
+    """
+    # Prepare
+    record = SimpleNamespace(
+        session_id="session-1",
+        state=SimpleNamespace(
+            history=SimpleNamespace(items=[_history_entry(1, "assistant")])
+        ),
+        cold=None,
+    )
+    record.cold = _ColdReadBackThenRewound(record, _history_entry(0, "user"))
+
+    # Do
+    found = await _store._open_last_user_message_id(cast(Any, record))
+
+    # Assert
+    assert found is None
+
+
+@pytest.mark.target_tail_reads
+def test_a_summary_read_while_its_record_changed_is_not_cached() -> None:
+    """*Prepare*: A store that cached a Session's summary.
+    *Do*: Remember a summary read while the record changed.
+    *Assert*: It is answered, and the cache no longer holds the Session.
+    """
+    # Prepare
+    store = object.__new__(_store.TargetSessionStore)
+    store._snapshot_summaries = {"session": cast(Any, object())}
+    snapshot = SimpleNamespace(
+        agent_config=SimpleNamespace(completion={"model": "model"}),
+        state=SimpleNamespace(active_turn_id=None),
+    )
+
+    # Do
+    summary = store._remember_snapshot(
+        "session", cast(Any, ("signature",)), cast(Any, snapshot), None, current=False
+    )
+
+    # Assert
+    assert summary is not None
+    assert summary.running_model == "model"
+    assert "session" not in store._snapshot_summaries
+
+
+def test_a_root_is_measured_against_the_endpoint_its_move_wrote() -> None:
+    """A provider setting edited after the move does not change the endpoint
+    the root calls, so it does not change which key its subagents get; a root
+    never moved keeps the completion its workspace was bound with.
+    """
+    saved = {**_MISTRAL, "model": "root-model"}
+
+    assert _store._running_endpoint(_OTHER_MISTRAL, saved) == _OTHER_MISTRAL
+    assert _store._running_endpoint(None, saved) == saved
+
+
+def test_a_generic_provider_with_env_headers_is_refused_even_when_they_are_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.app_server._session_backend_port import SessionBackendError
+
+    monkeypatch.delenv("MISTRAL_PROJECT_ID", raising=False)
+    provider = ProviderConfig(
+        name="gateway",
+        api_base="https://gateway.example.com/v1",
+        api_key_env_var="MISTRAL_API_KEY",
+        env_http_headers={"x-project-id": "MISTRAL_PROJECT_ID"},
+    )
+    with pytest.raises(SessionBackendError, match="Extra headers"):
+        _store._endpoint(provider)
+
+
+@pytest.mark.asyncio
+async def test_mistral_target_credentials_carry_env_headers_of_the_owners_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mistralai.vibe.harness.runtime.completion import (
+        credentials as target_credentials,
+    )
+
+    from mistralai_vibe_local_harness.vibe import ProviderCredentialSnapshot
+    from vibe.utils.session_environment import SessionEnvironment
+
+    monkeypatch.setenv("MISTRAL_PROJECT_ID", "ambient-process")
+    provider = ProviderConfig(
+        name="mistral-gateway",
+        api_base="https://gateway.example.com/v1",
+        api_key_env_var="MISTRAL_API_KEY",
+        backend=Backend.MISTRAL,
+        extra_headers={"X-Static": "keep", "X-Project-Id": "fallback"},
+        env_http_headers={"x-project-id": "MISTRAL_PROJECT_ID"},
+    )
+    assert _store._endpoint(provider)["type"] == "mistral"
+
+    class _FakeOwner:
+        session_environment = SessionEnvironment.from_client({
+            "MISTRAL_PROJECT_ID": "client-project"
+        })
+
+        async def resolve(self) -> ProviderCredentialSnapshot:
+            return ProviderCredentialSnapshot(
+                token="tok",
+                headers={"X-Project-Id": "from-cred", "X-Cred": "1"},
+                revision="rev-1",
+            )
+
+        async def reject(self, **kwargs: Any) -> None:
+            del kwargs
+
+    context = cast(
+        Any,
+        SimpleNamespace(
+            config_orchestrator=SimpleNamespace(
+                config=SimpleNamespace(providers=[provider])
+            ),
+            provider_credentials=lambda _name: _FakeOwner(),
+            environment=None,
+        ),
+    )
+    snapshot = await _store._target_credentials(context, "mistral-gateway").resolve()
+    assert isinstance(snapshot, target_credentials.ProviderCredentialSnapshot)
+    assert snapshot.headers == {
+        "X-Cred": "1",
+        "X-Static": "keep",
+        "x-project-id": "client-project",
+    }

@@ -49,6 +49,10 @@ pub fn is_available(app: &App) -> bool {
 /// Selection mode owns the whole keyboard: ↑↓/jk move the highlight, Enter
 /// edits, Backspace/Ctrl+C removes, Escape exits.
 pub fn handle_selection_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
+    if key.code == KeyCode::Esc {
+        exit(app);
+        return;
+    }
     if super::mutation_in_flight(app) {
         return;
     }
@@ -58,7 +62,7 @@ pub fn handle_selection_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) 
         KeyCode::Down => select_newer(app),
         KeyCode::Char('k') if key.modifiers.is_empty() => select_older(app),
         KeyCode::Char('j') if key.modifiers.is_empty() => select_newer(app),
-        KeyCode::Enter => edit_selected(app),
+        KeyCode::Enter => edit_selected(app, client),
         KeyCode::Backspace => super::remove_selected(app, client),
         KeyCode::Char('c') if ctrl => super::remove_selected(app, client),
         KeyCode::Esc => exit(app),
@@ -102,16 +106,16 @@ pub fn select_newer(app: &mut App) {
 }
 
 /// Load the highlighted prompt into the input for editing.
-pub fn edit_selected(app: &mut App) {
+pub fn edit_selected(app: &mut App, client: &Arc<Client>) {
     let Some(position) = app.queue.selected_position() else {
         return;
     };
-    let server_message_id = &app.queue.items[position].server_message_id;
+    let server_message_id = app.queue.items[position].server_message_id.clone();
     if app
         .queue
         .items
         .iter()
-        .filter(|item| &item.server_message_id == server_message_id)
+        .filter(|item| item.server_message_id == server_message_id)
         .any(|item| item.replacing)
     {
         ui::notice::show(
@@ -128,10 +132,12 @@ pub fn edit_selected(app: &mut App) {
     let plugins = app.queue.items[position].prompt.plugins.clone();
     crate::long_paste::load_collapsed_prompt(app, text);
     crate::plugin_mention::restore(&mut app.chat_input, &plugins);
+    super::edit_hold::start(app, client, &server_message_id);
 }
 
 /// Leave edit mode back to selection, dropping any consumed-edit warning.
-pub fn end_edit(app: &mut App) {
+pub fn end_edit(app: &mut App, client: &Arc<Client>) {
+    super::edit_hold::cancel(app, client);
     let consumed_position = app.queue.consumed_edit.take().map(|edit| match edit {
         ConsumedEdit::AwaitingConfirmation { position } | ConsumedEdit::Confirmed { position } => {
             position

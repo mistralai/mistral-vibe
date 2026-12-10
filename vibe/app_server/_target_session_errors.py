@@ -3,9 +3,9 @@
 Command, background process and fork refusals become the local runtime's
 errors, whole-Session refusals become client errors, and unresumable stream cursors
 become ``SessionEventGapError``.
-Other errors, including an unknown callback ID (untyped on the target), stay
-internal errors. Imported only for target Sessions: not every accepted Harness
-release has these classes.
+Other errors stay internal errors; an unknown callback ID becomes
+``callback_not_found``. Imported only for target Sessions: not every accepted
+Harness release has these classes.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager, contextmanager
 
 from mistralai.vibe.harness.app_server.session.local_record import (
     LocalSessionEventCursorError,
+    LocalSessionProcedureError,
 )
 from mistralai.vibe.harness.app_server.session.transport import (
     SessionBackgroundProcessError,
@@ -120,6 +121,17 @@ async def target_refusals(
         ) from exc
     except SessionControlPlaneError as exc:
         raise _session_refusal(exc, session_id) from exc
+    except LocalSessionProcedureError as exc:
+        if _is_unknown_callback_error(exc):
+            raise HarnessSessionError("callback_not_found", str(exc)) from exc
+        raise
+
+
+def _is_unknown_callback_error(exc: LocalSessionProcedureError) -> bool:
+    return str(exc).startswith((
+        "Unknown local Session callback ",
+        "Local Session callback ids are UUIDs,",
+    ))
 
 
 @contextmanager

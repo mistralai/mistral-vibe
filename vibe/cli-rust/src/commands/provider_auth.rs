@@ -251,13 +251,35 @@ fn render_api_key_credential(view: &Value) -> Vec<String> {
         .unwrap_or("");
     let entries = sources(view);
     if entries.is_empty() {
-        return vec![format!("{label}: no source available")];
+        let mut lines = vec![format!("{label}: no source available")];
+        if let Some(note) = shell_ignored_note(view, &entries, &env_var) {
+            lines.push(note);
+        }
+        return lines;
     }
     let mut lines = credential_source_lines(&label, &entries, env_file_path);
-    if let Some(note) = shell_override_note(&entries, &env_var) {
+    if let Some(note) = shell_override_note(&entries, &env_var)
+        .or_else(|| shell_ignored_note(view, &entries, &env_var))
+    {
         lines.push(note);
     }
     lines
+}
+
+/// The note under the credential when CLI OIDC is active and an explicit shell
+/// API key is set in the environment but ignored (`ignore_shell_api_key=true`).
+fn shell_ignored_note(view: &Value, entries: &[Source], env_var: &str) -> Option<String> {
+    if !flag(view, "shellApiKeyIgnored") {
+        return None;
+    }
+    let has_oidc = entries.iter().any(|source| source.kind == "cli_oidc");
+    if !has_oidc && !entries.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "- **Note**: {env_var} is set in your shell but ignored \
+         (run `/logout` or set `VIBE_AUTH_MECHANISM=api_key` to use it)\\."
+    ))
 }
 
 /// The note under the credential when a key the shell exports is in use and

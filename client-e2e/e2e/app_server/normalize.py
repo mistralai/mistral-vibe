@@ -31,6 +31,7 @@ _PRIVATE_TMP = "/private/tmp/"
 
 _SWITCHES = frozenset({"session/agent/update", "session/approvalPolicy/update"})
 _QUEUE_REPLACE = "session/turn/queue/replace"
+_QUEUE_EDIT_SAVE = "session/turn/queue/edit/save"
 _CLIENT_MESSAGE_ID_KEYS = frozenset({
     "clientUserMessageId",
     "entryId",
@@ -42,8 +43,9 @@ _CLIENT_MESSAGE_ID_KEYS = frozenset({
 def normalize_requests(requests: Sequence[Request]) -> list[Request]:
     """Mask transport-generated values before comparing semantic RPC requests."""
     replacement_keys: dict[str, str] = {}
+    edit_ids: dict[str, str] = {}
     return _coalesce_switches([
-        _normalize_request(request, replacement_keys) for request in requests
+        _normalize_request(request, replacement_keys, edit_ids) for request in requests
     ])
 
 
@@ -64,11 +66,17 @@ def _coalesce_switches(requests: list[Request]) -> list[Request]:
     return coalesced
 
 
-def _normalize_request(request: Request, replacement_keys: dict[str, str]) -> Request:
+def _normalize_request(
+    request: Request, replacement_keys: dict[str, str], edit_ids: dict[str, str]
+) -> Request:
     params = _normalize_request_value(request.params)
     if key := _distinct_replacement_key(request):
         params["idempotencyKey"] = replacement_keys.setdefault(
             key, f"<replacement-idempotency-key-{len(replacement_keys) + 1}>"
+        )
+    if isinstance(edit_id := params.get("editId"), str):
+        params["editId"] = edit_ids.setdefault(
+            edit_id, f"<edit-id-{len(edit_ids) + 1}>"
         )
     # `session/start` names the harness's checkout; goldens must not. A
     # worktree run's `session/resume` or `session/continue` names the settled
@@ -118,7 +126,7 @@ def _normalize_request(request: Request, replacement_keys: dict[str, str]) -> Re
 
 
 def _distinct_replacement_key(request: Request) -> str | None:
-    if request.method != _QUEUE_REPLACE:
+    if request.method not in {_QUEUE_REPLACE, _QUEUE_EDIT_SAVE}:
         return None
     key = request.params.get("idempotencyKey")
     entries = request.params.get("entries")

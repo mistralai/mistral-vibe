@@ -258,6 +258,10 @@ class HarnessFilesManager:
         return VIBE_HOME.path / "config.toml"
 
     @property
+    def user_config_fragments_dir(self) -> Path:
+        return VIBE_HOME.path / "config.d"
+
+    @property
     def project_prompts_dirs(self) -> list[Path]:
         return [
             candidate

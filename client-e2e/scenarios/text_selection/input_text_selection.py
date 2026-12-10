@@ -7,8 +7,8 @@ env = {"SSH_TTY": "/dev/pts/0"}
 
 _TEXT = "the quick brown fox jumps over the lazy dog"
 
-# SGR row 36 is the first input row and text starts at column 3.
-_ROW = 36
+# SGR row 38 is the single input row and text starts at column 3.
+_ROW = 38
 _COL_START = 7
 _COL_MID = 20
 _COL_END = 33
@@ -20,4 +20,5 @@ _RELEASE = f"\x1b[<0;{_COL_END};{_ROW}m"
 
 _SELECT = _PRESS + _DRAG_MID + _DRAG_END + _RELEASE
 
+screen_contains = ("Copied",)
 timeline: Timeline = [_TEXT, _SELECT, take_snapshot()]

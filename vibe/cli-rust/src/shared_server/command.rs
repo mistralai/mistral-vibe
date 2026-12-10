@@ -1,10 +1,5 @@
 //! `vibe status` and `vibe stop`: no app server is started, and every build's servers answer.
 
-#[cfg(not(unix))]
-use other as platform;
-#[cfg(unix)]
-use unix as platform;
-
 pub use platform::{run_status, run_stop};
 
 /// D15: `vibe status` and `vibe stop` are commands while the shared app server is requested, or
@@ -57,8 +52,7 @@ pub fn session_options_refusal(
     ))
 }
 
-#[cfg(unix)]
-mod unix {
+mod platform {
     use std::process::ExitCode;
 
     use crate::shared_server::hello::SharedSession;
@@ -144,29 +138,5 @@ mod unix {
     fn fail(command: &str, error: &anyhow::Error) -> ExitCode {
         eprintln!("vibe {command}: {error:#}");
         ExitCode::from(1)
-    }
-}
-
-#[cfg(not(unix))]
-mod other {
-    use std::process::ExitCode;
-
-    pub async fn run_status() -> ExitCode {
-        unsupported()
-    }
-
-    pub async fn run_stop(_yes: bool, _force: bool) -> ExitCode {
-        unsupported()
-    }
-
-    pub fn registered() -> bool {
-        false
-    }
-
-    fn unsupported() -> ExitCode {
-        println!(
-            "The shared app server does not run on Windows yet: there is nothing to show or stop."
-        );
-        ExitCode::SUCCESS
     }
 }

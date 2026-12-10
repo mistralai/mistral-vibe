@@ -116,8 +116,9 @@ class ConfigSchema(BaseModel):
         """Look at each layer's raw keys once the merged config is valid.
 
         The merge reads only declared keys; a schema overrides this to say
-        what it makes of the rest. ``layers`` are (layer name, raw data) pairs
-        in stack order.
+        what it makes of the rest. ``layers`` are (name, raw data) pairs in
+        stack order, one per document each layer reads
+        (``ConfigLayer.key_check_documents``).
         """
 
     def report_load_warnings(self, warnings: Sequence[str]) -> None:

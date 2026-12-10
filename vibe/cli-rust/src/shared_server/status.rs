@@ -3,7 +3,8 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use super::hello::{ask, HelloRequest, Intent};
+use super::endpoint::ask_registered;
+use super::hello::{HelloRequest, Intent};
 use super::registry::{shared_servers, Host};
 use super::report::{
     endpoint_closed, not_taking_connections, now_ms, refusal, server_line, server_name,
@@ -32,7 +33,7 @@ pub async fn status(scope: &Scope, out: &mut dyn Write) -> io::Result<bool> {
         if index > 0 {
             writeln!(out)?;
         }
-        match ask(&entry.endpoint, &request).await {
+        match ask_registered(&entry.endpoint, entry.pid, &request).await {
             Ok(answer) if answer.ok => {
                 writeln!(out, "{}", server_line(entry, &answer, now_ms()))?;
                 if answer.sessions.is_empty() {

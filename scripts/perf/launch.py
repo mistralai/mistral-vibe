@@ -13,7 +13,7 @@ into either runtime.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import functools
 import os
@@ -49,6 +49,9 @@ PASSED_ENV = frozenset({
 })
 PASSED_ENV_PREFIXES = ("LC_", "XDG_")
 SERVER_MAIN = "from vibe.app_server.stdio import main; main()"
+BUILD_ID_MAIN = (
+    "from vibe.core.build_id import current_build_id; print(current_build_id() or '')"
+)
 DEFAULT_PYTHON = "uv run --frozen --project {vibe} python"
 
 
@@ -153,12 +156,34 @@ class Launcher:
     def vibe_dir(self) -> Path:
         return vibe_dir_of(self.tree)
 
-    def command(self) -> list[str]:
+    def python_command(self) -> list[str]:
+        """The variant's interpreter, without the ``uv run`` wrapper."""
         python = [
             part.format(vibe=self.vibe_dir, tree=self.tree)
             for part in shlex.split(self.python)
         ]
-        return [*interpreter(tuple(python)), "-c", SERVER_MAIN, "--multiplex"]
+        return list(interpreter(tuple(python)))
+
+    def command(self, flags: Sequence[str] = ("--multiplex",)) -> list[str]:
+        return [*self.python_command(), "-c", SERVER_MAIN, *flags]
+
+    def build_id(self, env: Mapping[str, str]) -> str:
+        """The build id the variant's app server computes for itself; a shared server refuses
+        to start for any other. Empty when the variant cannot tell (``vibe.core.build_id``).
+
+        ``-P``: the working folder holds a ``vibe`` package of its own, which must not shadow the
+        one the server imports.
+        """
+        out = subprocess.run(
+            [*self.python_command(), "-P", "-c", BUILD_ID_MAIN],
+            capture_output=True,
+            text=True,
+            env=dict(env),
+            cwd=self.vibe_dir,
+            timeout=120,
+            check=True,
+        )
+        return out.stdout.strip()
 
     def env(
         self,

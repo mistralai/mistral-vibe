@@ -69,11 +69,12 @@ class LocalHarnessHost:
         self._servers: WeakSet[AppServer] = WeakSet()
 
     def rebind_credentials(self, resolved: ResolvedAuthMechanism | None = None) -> None:
-        """Re-resolve CLI credential bindings across every live connection."""
-        if resolved is None:
-            from vibe.setup.auth._auth_mechanism import resolve_cli_auth_mechanism
+        """Re-resolve CLI credential bindings across every live connection.
 
-            resolved = resolve_cli_auth_mechanism()
+        When ``resolved`` is ``None``, each connection resolves against its own
+        entrypoint and session environment so interactive and ``programmatic``
+        connections never bleed into each other.
+        """
         for server in list(self._servers):
             server.rebind_cli_credentials(resolved)
         self._services.oidc_tenants.invalidate()

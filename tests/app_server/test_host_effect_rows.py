@@ -91,7 +91,7 @@ def _effects(entries: Sequence[HostRow]) -> list[tuple[str, str | None]]:
 
 
 def _entry(raw: dict[str, Any]) -> PublicEffectEntry:
-    (entry,) = project_raw_history_entry(raw, ())
+    (entry,) = project_raw_history_entry(raw, (), session_id="session-1")
     assert isinstance(entry, PublicEffectEntry)
     return entry
 

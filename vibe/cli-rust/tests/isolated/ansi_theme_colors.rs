@@ -2,7 +2,7 @@
 
 use ratatui::style::Color;
 use vibe_rs::terminal_probe::{replace_palette, Palette};
-use vibe_rs::ui::copy_light::gradient::{gradient, Gradient};
+use vibe_rs::ui::copy_light::gradient::gradient;
 use vibe_rs::ui::theme;
 
 #[test]
@@ -59,13 +59,10 @@ fn semantic_colors_match_theme_bindings() {
 }
 
 #[test]
-fn a_missing_palette_keeps_the_named_band_on_both_ansi_themes() {
-    for (name, selection, band) in [
-        ("ansi-dark", Color::LightBlue, Color::White),
-        ("ansi-light", Color::Cyan, Color::LightCyan),
-    ] {
+fn a_missing_palette_disables_the_copy_light_on_both_ansi_themes() {
+    for name in ["ansi-dark", "ansi-light"] {
         theme::prepare_active(name, name);
-        assert_eq!(gradient(), Gradient::stepped(selection, band), "{name}");
+        assert_eq!(gradient(), None, "{name}");
     }
 }
 
@@ -80,7 +77,7 @@ fn changing_theme_uses_its_own_selection_color_without_flashing_the_text() {
         ("ansi-light", Color::Cyan, [138, 190, 183]),
     ] {
         theme::set_active(name);
-        let light = gradient();
+        let light = gradient().unwrap();
         assert_eq!(theme::selection_fg(), Color::Black);
         assert_eq!(light.at(0.0), selection);
         assert_eq!(light.at(0.001), selection);
@@ -103,5 +100,5 @@ fn a_palette_reply_does_not_make_a_256_color_terminal_truecolor() {
     std::env::remove_var("COLORTERM");
     replace_palette(Palette::from_response(REX_PALETTE));
     theme::set_active("ansi-light");
-    assert_eq!(gradient(), Gradient::stepped(Color::Cyan, Color::LightCyan));
+    assert_eq!(gradient(), None);
 }

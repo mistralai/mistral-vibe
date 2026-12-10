@@ -39,7 +39,7 @@ pub(super) fn draw(
         }
         rows.push(Row::Blank(1));
         rows.push(Row::DeviceStatus(state.clone()));
-        if state.variant != SignInVariant::Success {
+        if !state.is_finishing() {
             rows.push(Row::Blank(1));
             rows.push(Row::Text("Press c to copy the link.".into()));
         }
@@ -48,7 +48,7 @@ pub(super) fn draw(
         rows.push(Row::DeviceStatus(state.clone()));
         rows.push(Row::Blank(2));
     }
-    rows.push(Row::Hint(Hint::Browser(state.variant)));
+    rows.push(Row::Hint(Hint::for_sign_in(&state)));
     let subtitle = if device.is_some() {
         "Open the link below on any device and enter the code"
     } else if state.variant == SignInVariant::Error {

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from vibe.core.paths import GLOBAL_ENV_FILE
-from vibe.utils import api_keys
+from vibe.utils import api_keys, keyring_reads
 from vibe.utils.api_keys import (
     ApiKeySource,
     credential_set,
@@ -15,6 +16,7 @@ from vibe.utils.api_keys import (
 from vibe.utils.session_environment import (
     SessionEnvironment,
     base_environ_for,
+    credential_variables,
     current_session_environment,
     fallback_cwd,
     session_environ,
@@ -138,7 +140,7 @@ def test_a_session_credential_comes_from_its_environment_then_the_current_dotenv
     # Prepare
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("OTHER_API_KEY", raising=False)
-    monkeypatch.setattr(api_keys, "get_api_key_from_keyring", lambda _name: None)
+    monkeypatch.setattr(keyring_reads, "get_api_key_from_keyring", lambda _name: None)
     dotenv = _write_dotenv("MISTRAL_API_KEY=dotenv-key\nOTHER_API_KEY=dotenv-one\n")
     environment = SessionEnvironment.from_client({"MISTRAL_API_KEY": "session-key"})
 
@@ -169,7 +171,7 @@ def test_a_credential_set_never_mixes_two_sources(
     names = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
     for name in names:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(api_keys, "get_api_key_from_keyring", lambda _name: None)
+    monkeypatch.setattr(keyring_reads, "get_api_key_from_keyring", lambda _name: None)
     _write_dotenv(
         "AWS_ACCESS_KEY_ID=file-id\n"
         "AWS_SECRET_ACCESS_KEY=file-secret\n"
@@ -217,7 +219,7 @@ async def test_a_key_only_the_process_has_is_invisible_to_a_session(
     monkeypatch.setenv("MISTRAL_API_KEY", "terminal-a")
     monkeypatch.setenv("GITHUB_TOKEN", "terminal-a-github")
     monkeypatch.delenv("HELD_API_KEY", raising=False)
-    monkeypatch.setattr(api_keys, "get_api_key_from_keyring", lambda _name: None)
+    monkeypatch.setattr(keyring_reads, "get_api_key_from_keyring", lambda _name: None)
     monkeypatch.setattr(
         _provider_auth,
         "probe_env_file",
@@ -302,7 +304,7 @@ def test_api_key_resolution_reads_the_session_then_dotenv_then_the_keyring(
     # Prepare
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setattr(
-        api_keys, "get_api_key_from_keyring", lambda _name: "keyring-key"
+        keyring_reads, "get_api_key_from_keyring", lambda _name: "keyring-key"
     )
     environment = SessionEnvironment.from_client({"PATH": "/bin"})
 
@@ -482,3 +484,21 @@ def test_the_client_folder_is_resolved_once_for_every_reader(tmp_path: Path) -> 
         folder = fallback_cwd()
 
     assert folder == (tmp_path / "client").resolve()
+
+
+def test_credential_variables_prefer_the_credentials_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MISTRAL_PROJECT_ID", "process-ambient")
+    bound = SimpleNamespace(
+        session_environment=SessionEnvironment.from_client({
+            "MISTRAL_PROJECT_ID": "client-terminal"
+        })
+    )
+    unbound = SimpleNamespace(session_environment=None)
+    other_env = SessionEnvironment.from_client({"MISTRAL_PROJECT_ID": "other-terminal"})
+
+    assert credential_variables(unbound)["MISTRAL_PROJECT_ID"] == "process-ambient"
+    with using_session_environment(other_env):
+        assert credential_variables(bound)["MISTRAL_PROJECT_ID"] == "client-terminal"
+        assert credential_variables(None)["MISTRAL_PROJECT_ID"] == "other-terminal"

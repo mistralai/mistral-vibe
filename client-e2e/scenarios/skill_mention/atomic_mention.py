@@ -13,8 +13,8 @@ _SKILLS = [
         "source": "local",
     }
 ]
-# Composer row 36, text from column 3: column 9 is the `i` of `/lint`.
-_CLICK_INSIDE = "\x1b[<0;9;36M\x1b[<0;9;36m"
+# Composer row 38, text from column 3: column 9 is the `i` of `/lint`.
+_CLICK_INSIDE = "\x1b[<0;9;38M\x1b[<0;9;38m"
 _LEFT = "\x1b[D"
 _RIGHT = "\x1b[C"
 _BACKSPACE = "\x7f"

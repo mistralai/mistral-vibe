@@ -1,10 +1,13 @@
 //! A client over a stream reaches a shared app-server and closes only its own side.
 
 use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use vibe_rs::server::{Client, RequestFailure, ServerHandle};
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -79,6 +82,43 @@ where
 async fn a_client_over_a_duplex_stream_round_trips_and_closes() {
     let (client_side, server_side) = tokio::io::duplex(64 * 1024);
     round_trip_then_close(client_side, server_side).await;
+}
+
+/// A stream with no half-close, like a Windows named pipe: shutting it down only flushes.
+struct NoHalfClose<S>(S);
+
+impl<S: AsyncRead + Unpin> AsyncRead for NoHalfClose<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for NoHalfClose<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+}
+
+#[tokio::test]
+async fn a_client_closes_a_stream_without_half_close_while_its_reader_waits() {
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    round_trip_then_close(NoHalfClose(client_side), server_side).await;
 }
 
 #[cfg(unix)]

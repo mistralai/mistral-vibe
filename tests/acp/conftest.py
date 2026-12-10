@@ -17,6 +17,20 @@ from vibe.acp.agent import SessionStarter, VibeAcpAgent
 from vibe.observability.sentry import _close_sentry, init_sentry
 
 
+@pytest.fixture(autouse=True)
+def explicit_session_update_discriminator(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Older ACP SDKs give session updates no default discriminator.
+    send = FakeClient.session_update
+
+    async def session_update(
+        self: FakeClient, session_id: str, update: Any, **kwargs: Any
+    ) -> None:
+        assert "session_update" in update.model_fields_set, type(update).__name__
+        await send(self, session_id, update, **kwargs)
+
+    monkeypatch.setattr(FakeClient, "session_update", session_update)
+
+
 def _create_acp_agent(session_starter: SessionStarter | None = None) -> VibeAcpAgent:
     agent = (
         VibeAcpAgent(session_starter=session_starter)

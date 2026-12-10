@@ -49,8 +49,8 @@ handshake = {
 
 request_methods = {"account/read"}
 
-# The input box's top border is row 35; "mistral-medium-3.5[medium]" fills columns 78-103 of 120.
-_ROW = 35
+# The input box's top border is row 37; "mistral-medium-3.5[medium]" fills columns 78-103 of 120.
+_ROW = 37
 _CLICK = f"\x1b[<0;90;{_ROW}M\x1b[<0;90;{_ROW}m"
 
 # The snapshot pins the box before the switch; the final frame must not show it.

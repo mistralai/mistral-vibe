@@ -2056,9 +2056,10 @@ def test_projects_approval_callback_with_the_same_semantic_call_detail() -> None
     assert projected.related_entry_id == "effect-action-1"
 
 
-def test_projects_unified_web_search_result() -> None:
+@pytest.mark.parametrize("tool_name", ["web_search", "vibe.web_search"])
+def test_projects_unified_web_search_result(tool_name: str) -> None:
     entry = _effect(
-        "web_search",
+        tool_name,
         {"query": "mistral ai"},
         result={
             "structured_content": {
@@ -2072,10 +2073,12 @@ def test_projects_unified_web_search_result() -> None:
         },
     )
 
+    assert unified_tool_category(entry) == "web_search"
     projected = project_unified_history_entry(entry)
 
     assert isinstance(projected, PublicEffectEntry)
     assert isinstance(projected.detail, WebSearchEffectDetail)
+    assert projected.detail.tool_name == tool_name
     assert projected.detail.input is not None
     assert projected.detail.input.query == "mistral ai"
     assert projected.detail.display.verb == "Searching"

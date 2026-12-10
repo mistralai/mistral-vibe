@@ -29,6 +29,12 @@ one process is fresh for the others. Background refreshes stop while the
 provider's quota is under ``RESERVE_RATIO`` of its limit; reads a client or
 a turn asked for may use the rest. A rate limit pauses the provider host
 until its reset time.
+
+Accounts: the pause and the quota are kept per client account (its forge
+environment, tokens included), and only while a client owns watches with it:
+a departed client's state is forgotten when it leaves, when a read on the
+forge ends (even one its caller gave up on), at each refresh pass, or, for a
+pause still running, when the pause ends. A lookup records nothing.
 """
 
 from __future__ import annotations
@@ -43,6 +49,7 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Literal
 import weakref
@@ -85,6 +92,7 @@ __all__ = [
     "PullRequestDetails",
     "Read",
     "ReadFailure",
+    "close_pull_request_cache",
     "pull_request_cache",
 ]
 
@@ -266,8 +274,13 @@ class PullRequestCache:
         self._details: dict[str, PullRequestDetails] = {}
         self._owners: dict[object, _Owner] = {}
         # A forge host's rate limit and quota, per environment: each reads
-        # with its own account.
+        # with its own account. Kept while an owner reads with it, or until
+        # its pause ends (``_forget_departed``).
         self._hosts: dict[tuple[str, _EnvironmentKey], _Host] = {}
+        # Reader threads record pauses while the loop forgets entries.
+        self._hosts_lock = threading.Lock()
+        # Forgets a departed account's pause when it ends.
+        self._forget_timer: asyncio.TimerHandle | None = None
         self._due: dict[str, _Due] = {}
         self._subscribed: frozenset[str] = frozenset()
         # Each PR's head repository as last read: an older process rewrites
@@ -360,6 +373,7 @@ class PullRequestCache:
                 self._entries.pop(external_key, None)
         if not self._details:
             self._stop_tasks()
+        self._forget_departed()
 
     def set_subscribed(self, external_keys: Iterable[str]) -> None:
         """The PRs sessions subscribe to: their reads include their activity.
@@ -388,14 +402,13 @@ class PullRequestCache:
         Returns the read, or ``None`` when it was skipped or failed.
         """
         environment = current_session_environment()
-        host = self._host(details, environment)
-        if time.time() < host.paused_until:
+        if time.time() < self._known_host(details, environment).paused_until:
             return None
         # A failure is the calling client's: other environments' owners keep
         # their own reads.
         failed_in = _FailedIn(_forge_environment_key(environment))
         read: CachedPullRequest | None = None
-        for entry in await asyncio.to_thread(
+        for entry in await self._in_forge_thread(
             self._read_and_write, {external_key: details}, {external_key: "full"}, {}
         ):
             if isinstance(entry, CachedPullRequest):
@@ -409,7 +422,7 @@ class PullRequestCache:
         """Whether the calling client's account is paused on the PR's host."""
         return (
             time.time()
-            < self._host(details, current_session_environment()).paused_until
+            < self._known_host(details, current_session_environment()).paused_until
         )
 
     async def set_auto_merge(
@@ -424,14 +437,14 @@ class PullRequestCache:
         made: :class:`RateLimitedSyncError` while the host is paused.
         """
         # The client's account: its own pause, not another client's.
-        host = self._host(details, current_session_environment())
+        environment = current_session_environment()
         ref = _github_ref(details)
         if ref is None:
             raise ForgeSyncError("Pull request without a number")
         async with self._auto_merge_locks.setdefault(external_key, asyncio.Lock()):
-            if time.time() < host.paused_until:
+            if time.time() < self._known_host(details, environment).paused_until:
                 raise RateLimitedSyncError("GitHub rate limit: try again later")
-            await asyncio.to_thread(self._set_auto_merge, details, ref, enabled)
+            await self._in_forge_thread(self._set_auto_merge, details, ref, enabled)
             return await self.read_now(external_key, details)
 
     def _set_auto_merge(
@@ -455,15 +468,22 @@ class PullRequestCache:
         That is the account in effect: the client's, as a thread copies the
         context.
         """
-        host = self._host_state(host_key, current_session_environment())
-        host.paused_until = (
+        paused_until = (
             exc.reset_at + 1.0
             if exc.reset_at is not None
             else time.time() + _RATE_LIMIT_PAUSE_SECONDS
         )
+        # Under the lock: the loop must not forget the entry between its
+        # creation and the pause.
+        with self._hosts_lock:
+            host = self._hosts.setdefault(
+                (host_key, _forge_environment_key(current_session_environment())),
+                _Host(),
+            )
+            host.paused_until = paused_until
         logger.warning(
             "Pull request reads paused after a rate limit",
-            extra={"host": host_key, "paused_until": host.paused_until},
+            extra={"host": host_key, "paused_until": paused_until},
         )
 
     async def aclose(self) -> None:
@@ -474,6 +494,10 @@ class PullRequestCache:
                     await task
         self._task = None
         self._watch_task = None
+        # After the tasks: a pass's end arms the timer again.
+        if self._forget_timer is not None:
+            self._forget_timer.cancel()
+            self._forget_timer = None
 
     # --- Bookkeeping -------------------------------------------------------
 
@@ -493,16 +517,87 @@ class PullRequestCache:
             for session_id in owner.sessions
         }
 
-    def _host(
+    def _known_host(
         self, details: PullRequestDetails, environment: SessionEnvironment | None
     ) -> _Host:
-        return self._host_state(_host_key(details), environment)
+        """The account's state on the PR's host; a blank one, not recorded,
+        when it has none: asking leaves nothing behind.
+        """
+        key = (_host_key(details), _forge_environment_key(environment))
+        return self._hosts.get(key) or _Host()
 
     def _host_state(
         self, host_key: str, environment: SessionEnvironment | None
     ) -> _Host:
+        """The account's state on the host, recorded for a read to update."""
         key = (host_key, _forge_environment_key(environment))
-        return self._hosts.setdefault(key, _Host())
+        with self._hosts_lock:
+            return self._hosts.setdefault(key, _Host())
+
+    async def _in_forge_thread[**P, R](
+        self, read: Callable[P, R], *args: P.args, **kwargs: P.kwargs
+    ) -> R:
+        """Run a read or change on the forge in a thread, in this context.
+
+        The thread may record the account's quota or pause, and runs on when
+        the caller is cancelled (a client that disconnected, the last owner's
+        release): its end, not the caller's, forgets what the accounts no
+        owner reads with left.
+        """
+        loop = asyncio.get_running_loop()
+
+        def run() -> R:
+            try:
+                return read(*args, **kwargs)
+            finally:
+                # A closed loop: the process is stopping, its state with it.
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._forget_departed)
+
+        return await asyncio.to_thread(run)
+
+    def _forget_departed(self) -> None:
+        """Forget the host state of the accounts no owner reads with.
+
+        A departed client's tokens are part of its key: they leave with it.
+        A pause still running stays until its end (the account would hit the
+        limit again at once), when a timer forgets it. The process's own
+        account (``None``) stays.
+        """
+        in_use = {None} | {
+            _forge_environment_key(owner.environment) for owner in self._owners.values()
+        }
+        now = time.time()
+        next_end: float | None = None
+        with self._hosts_lock:
+            for key, host in list(self._hosts.items()):
+                if key[1] in in_use:
+                    continue
+                if host.paused_until > now:
+                    if next_end is None or host.paused_until < next_end:
+                        next_end = host.paused_until
+                    continue
+                del self._hosts[key]
+        self._forget_at(next_end)
+
+    def _forget_at(self, when: float | None) -> None:
+        """Run ``_forget_departed`` at ``when`` (a ``time.time()``), in place
+        of the run planned before. A timer handle never keeps the loop alive,
+        and ``aclose`` cancels it.
+        """
+        if self._forget_timer is not None:
+            self._forget_timer.cancel()
+            self._forget_timer = None
+        if when is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # No loop (a synchronous caller): the next pass or release forgets it.
+            return
+        self._forget_timer = loop.call_later(
+            max(when - time.time(), 0.0), self._forget_departed
+        )
 
     def _readable_in(
         self, external_key: str, details: PullRequestDetails, now: float
@@ -511,7 +606,7 @@ class PullRequestCache:
         return [
             environment
             for environment in self._environments_of(external_key)
-            if now >= self._host(details, environment).paused_until
+            if now >= self._known_host(details, environment).paused_until
         ]
 
     def _ensure_running(self) -> None:
@@ -613,6 +708,13 @@ class PullRequestCache:
                 await asyncio.wait_for(self._wake.wait(), REFRESH_SECONDS)
 
     async def _pass(self) -> None:
+        try:
+            await self._read_due()
+        finally:
+            # An owner may have left while its PRs were read.
+            self._forget_departed()
+
+    async def _read_due(self) -> None:
         asked = self._due
         self._due = {}
         now = time.time()
@@ -701,7 +803,7 @@ class PullRequestCache:
                 continue
             known = {key: self._entries[key] for key in group if key in self._entries}
             with using_session_environment(environment):
-                group_reads, group_claimed = await asyncio.to_thread(
+                group_reads, group_claimed = await self._in_forge_thread(
                     self._refresh, group, how, known
                 )
             failed_in = _FailedIn(_forge_environment_key(environment))
@@ -765,14 +867,14 @@ class PullRequestCache:
         Not while its host is paused for that account, nor in the background
         below that account's reserve.
         """
-        if now < self._host(details, environment).paused_until:
+        if now < self._known_host(details, environment).paused_until:
             return False
         return due != "background" or self._quota_allows(details, environment)
 
     def _quota_allows(
         self, details: PullRequestDetails, environment: SessionEnvironment | None
     ) -> bool:
-        quota = self._host(details, environment).quota
+        quota = self._known_host(details, environment).quota
         if quota is None or time.time() >= quota.reset_at:
             return True
         return quota.remaining >= quota.limit * RESERVE_RATIO
@@ -1187,3 +1289,12 @@ def pull_request_cache() -> PullRequestCache:
         cache = PullRequestCache(VIBE_HOME.path / "cache" / "pull-requests")
         _CACHES[loop] = cache
     return cache
+
+
+async def close_pull_request_cache() -> None:
+    """Stop the running loop's cache, if it has one: its refreshes and its
+    timer. Its owners and entries stay for a later use on the loop.
+    """
+    cache = _CACHES.get(asyncio.get_running_loop())
+    if cache is not None:
+        await cache.aclose()

@@ -839,7 +839,8 @@ fn settings_under_which_instructions_leave_no_room_for_a_summary_are_rejected() 
                 "value": automatic_compaction_config_with_threshold(16_000).settings,
             }],
         }),
-        invalid_command(
+        invalid_configuration(
+            "settings.context.model_facts",
             "the Session's context cannot move to a model with a 16001-token context window \
              and a compaction threshold of 16000: compaction summary and required \
              continuation context cannot fit the configured token threshold",

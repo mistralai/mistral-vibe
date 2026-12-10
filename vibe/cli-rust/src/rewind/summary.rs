@@ -2,8 +2,19 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::target::Target;
 use super::{options, Step};
 use crate::app::App;
+use crate::server::PublicSessionState;
+use crate::transcript::local;
+
+/// A summary refused while background processes run: what reopens the panel to stop them.
+pub struct Refused {
+    pub target: Target,
+    pub scope: Scope,
+    /// The instructions as typed, sent again with the summary.
+    pub instructions: String,
+}
 
 /// Which side of the highlighted message a summary replaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,4 +108,31 @@ pub(super) fn edit_instructions(app: &mut App, key: &KeyEvent) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Apply a `session/rewind/summarize` answer: rebuild the history it left, or settle the
+/// status row `status_id` on why it failed.
+pub(super) fn apply(
+    app: &mut App,
+    status_id: &str,
+    old_session_id: String,
+    scope: Scope,
+    state: Result<Box<PublicSessionState>, String>,
+) {
+    app.rewind.sending = false;
+    app.compacting = false;
+    match state {
+        // The user left the session meanwhile: its summary must not pull it back.
+        Ok(_) if !app.is_session(&old_session_id) => {}
+        Ok(state) => {
+            // Up to here keeps the later turns, and the host their todo list.
+            let keeps_todos = scope == Scope::UpToHere;
+            super::done::rebuild(app, old_session_id, true, keeps_todos, *state);
+        }
+        Err(message) => {
+            let message = crate::utils::text::bounded_message(&message);
+            let text = format!("Error: {message}");
+            local::settle_status(&mut app.view.transcript, status_id, &text);
+        }
+    }
 }

@@ -109,6 +109,10 @@ HEADER = """\
 # Lowered once #95722 and #95724 landed: lane build 443228 (three reports of one head) and five
 # earlier lane attempts on main, pooled, worst median of 3 plus headroom; the two turn `fsyncs`
 # rows were raised to what main does (README, "Main moved").
+# The six `store_read_mib` rows of attach, turn and reopen were raised for the bounded reopen
+# (#95886): the history stays on disk and a record save copies the cold range; lane builds 447498,
+# 448675 and 448693 (six reports, worst of the pooled medians plus headroom). They go back to
+# their old values when the history log replaces those saves (each row's reason is in [why]).
 """
 
 

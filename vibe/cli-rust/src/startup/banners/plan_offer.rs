@@ -31,8 +31,8 @@ pub fn plan_offer(account: &Value, auth: Option<&Value>) -> Option<PlanOffer> {
 
 fn switch_key_text(url: &str, source: Option<&ActiveCredentialSource>) -> String {
     let default_action = format!(
-        "To use your plan, quit and run `vibe --setup`, then choose **Launch browser** \
-         and sign in. Or copy your [Vibe Pro API key]({url}), choose **Use an API key** \
+        "To use your plan, quit and run `vibe --setup`, then choose the recommended \
+         sign-in option. Or copy your [Vibe Pro API key]({url}), choose **Use an API key** \
          and paste it."
     );
     let Some(source) = source else {
@@ -76,8 +76,8 @@ fn switch_key_text(url: &str, source: Option<&ActiveCredentialSource>) -> String
             format!(
                 "You have Vibe Pro, but this API key ({headline_source}) does not use it.\n\n\
                  {override_subject} overrides any saved sign-in or key. Unset it \
-                 ({env_where}), then quit and run `vibe --setup` and choose \
-                 **Launch browser** to sign in — or set it directly to your \
+                 ({env_where}), then quit and run `vibe --setup` and choose the \
+                 recommended sign-in option — or set it directly to your \
                  [Vibe Pro API key]({url})."
             )
         }

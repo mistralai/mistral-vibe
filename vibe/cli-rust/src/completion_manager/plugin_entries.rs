@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::{CompletionEntry, Origin};
 use crate::app::App;
+use crate::input_modes::InputMode;
 use crate::server::{Client, PluginCatalogEntry};
 use crate::utils::fuzzy;
 
@@ -119,7 +120,7 @@ pub fn apply(app: &mut App, loaded: Loaded) {
 }
 
 /// Plugins matching the `@` query in `start..end`, best score first: only a
-/// bare word standing alone after whitespace names a plugin.
+/// bare word standing alone after whitespace names a plugin, never in a shell command.
 pub(super) fn entries(app: &App, start: usize, end: usize) -> Vec<CompletionEntry> {
     let input = &app.chat_input.input;
     let query = &input[start + 1..end];
@@ -127,7 +128,8 @@ pub(super) fn entries(app: &App, start: usize, end: usize) -> Vec<CompletionEntr
         .chars()
         .next_back()
         .is_none_or(char::is_whitespace);
-    if !alone || query.contains(['/', '\\', '"', '\'', '~']) {
+    let shell = app.chat_input.mode == InputMode::Bash;
+    if !alone || shell || query.contains(['/', '\\', '"', '\'', '~']) {
         return Vec::new();
     }
     let mut scored: Vec<(i64, CompletionEntry)> = current(app)

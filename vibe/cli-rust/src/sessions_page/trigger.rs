@@ -10,6 +10,7 @@ pub fn left_opens_now(app: &App) -> bool {
     !matches!(app.session.status, Status::Failed)
         && !crate::startup_input::ignores_input(app)
         && !super::switching(app)
+        && !crate::commands::clear::in_flight(app)
         && !app.recording_active()
         && crate::input::composer_reachable(app)
         && app.chat_input.mode == InputMode::Prompt

@@ -110,6 +110,7 @@ async def sample(  # noqa: PLR0914, PLR0915 - one sequential startup/first-use w
             "MISTRAL_API_KEY": "fixture-key" if telemetry and credentials else "",
             "TEST_FAKE_API_KEY": "fixture-key",
             "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+            "VIBE_TEST_DISABLE_KEYRING": "1",
             "VIBE_TEST_DISABLE_MODEL_PROBE": "1",
         }
         started = time.perf_counter()

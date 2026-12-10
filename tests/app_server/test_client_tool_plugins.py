@@ -789,3 +789,243 @@ async def test_client_plugin_tools_follow_the_path_the_session_opened_on(
     ]
     in_core = [group.name for group in browser.capabilities.tool_groups]
     assert in_core == ([] if opened_on_session_api else ["browser"])
+
+
+def test_client_tool_default_permission_wire_roundtrip_and_modes(
+    tmp_path: Path,
+) -> None:
+    """``defaultPermission`` defaults to ``"always"``, accepts ``"ask"``, and
+    produces per-group approval modes matching the two tiers.
+    """
+    omitted = ClientToolDefinitionParams.model_validate({
+        "namespace": "desktop",
+        "name": "open",
+        "description": "Open pane",
+        "inputSchema": {"type": "object"},
+        "outputSchema": None,
+    })
+    browser_open = ClientToolDefinitionParams.model_validate({
+        "namespace": "browser",
+        "name": "open",
+        "description": "Open browser",
+        "inputSchema": {"type": "object"},
+        "outputSchema": None,
+        "defaultPermission": "always",
+    })
+    browser_click = ClientToolDefinitionParams.model_validate({
+        "namespace": "browser",
+        "name": "click",
+        "description": "Click element",
+        "inputSchema": {"type": "object"},
+        "outputSchema": None,
+        "defaultPermission": "ask",
+    })
+    restricted_run = ClientToolDefinitionParams.model_validate({
+        "namespace": "restricted",
+        "name": "run",
+        "description": "Run action",
+        "inputSchema": {"type": "object"},
+        "outputSchema": None,
+        "defaultPermission": "ask",
+    })
+    assert omitted.default_permission == "always"
+    assert browser_click.default_permission == "ask"
+
+    builtins = tmp_path / "builtins"
+    plugins = [
+        AgentPlugin(name=name, root=str(_plugin(builtins, name)))
+        for name in ("desktop", "browser", "restricted")
+    ]
+    process = _bare_process()
+    process.configure_agent_plugins(
+        plugins, [omitted, browser_open, browser_click, restricted_run], Runner()
+    )
+    client_tools = process._client_tools
+    assert client_tools.ask_routes == frozenset({"browser.click", "restricted.run"})
+    assert client_tools.group_modes("desktop") == "allow"
+    assert client_tools.group_modes("browser") == {"open": "allow"}
+    assert client_tools.group_modes("restricted") is None
+    assert client_tools.pinned_modes() == {
+        "desktop": "allow",
+        "browser": {"open": "allow"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_client_tool_origin_scope_validation_and_resolve_permission_rpc(
+    process_services: ProcessServices, tmp_path: Path
+) -> None:
+    """``permissionScope`` and ``permissionGroup`` validate namespace isolation
+    and ``tools/resolvePermission`` round-trips factual ``(origin, target)``
+    context over the JSON-RPC connection.
+    """
+    from vibe.app_server._client_provided_tools import (
+        ClientToolDeclarationError,
+        ClientToolPermissionContext,
+    )
+    from vibe.app_server._connection_protocol import ClientInfo
+    from vibe.app_server._runtime import create_harness_server
+    from vibe.app_server.client import AppServerClient
+    from vibe.app_server.protocol import ServerRequest
+    from vibe.app_server.server import _ConnectionClientToolRunner
+    from vibe.app_server.transport import memory_transport_pair
+
+    click_param = ClientToolDefinitionParams.model_validate({
+        "namespace": "browser",
+        "name": "click",
+        "description": "Click element",
+        "inputSchema": {"type": "object"},
+        "outputSchema": None,
+        "defaultPermission": "ask",
+        "permissionScope": "origin",
+        "permissionGroup": "browser.action",
+    })
+    assert click_param.permission_scope == "origin"
+    assert click_param.permission_group == "browser.action"
+
+    with pytest.raises(ClientToolDeclarationError, match="default_permission='ask'"):
+        ClientToolExecutor(
+            ClientTools(
+                definitions=[
+                    ClientToolDefinition(
+                        namespace="browser",
+                        name="open",
+                        default_permission="always",
+                        permission_scope="origin",
+                    )
+                ],
+                runner=Runner(),
+            )
+        )
+    with pytest.raises(ClientToolDeclarationError, match="permission_scope='origin'"):
+        ClientToolExecutor(
+            ClientTools(
+                definitions=[
+                    ClientToolDefinition(
+                        namespace="browser",
+                        name="click",
+                        default_permission="ask",
+                        permission_scope="tool",
+                        permission_group="browser.action",
+                    )
+                ],
+                runner=Runner(),
+            )
+        )
+    with pytest.raises(ClientToolDeclarationError, match="within namespace"):
+        ClientToolExecutor(
+            ClientTools(
+                definitions=[
+                    ClientToolDefinition(
+                        namespace="browser",
+                        name="click",
+                        default_permission="ask",
+                        permission_scope="origin",
+                        permission_group="bash",
+                    )
+                ],
+                runner=Runner(),
+            )
+        )
+    with pytest.raises(ClientToolDeclarationError, match="aliases a sibling tool"):
+        ClientToolExecutor(
+            ClientTools(
+                definitions=[
+                    ClientToolDefinition(
+                        namespace="browser",
+                        name="read",
+                        default_permission="ask",
+                        permission_scope="origin",
+                        permission_group="browser.click",
+                    ),
+                    ClientToolDefinition(
+                        namespace="browser",
+                        name="click",
+                        default_permission="ask",
+                        permission_scope="origin",
+                        permission_group="browser.action",
+                    ),
+                ],
+                runner=Runner(),
+            )
+        )
+
+    origin_executor = ClientToolExecutor(
+        ClientTools(
+            definitions=[
+                ClientToolDefinition(
+                    namespace="browser", name="open", default_permission="always"
+                ),
+                ClientToolDefinition(
+                    namespace="browser",
+                    name="click",
+                    default_permission="ask",
+                    permission_scope="origin",
+                    permission_group="browser.action",
+                ),
+            ],
+            runner=Runner(),
+        )
+    )
+    assert origin_executor.group_modes("browser") == {"open": "allow", "click": "ask"}
+    assert origin_executor.pinned_modes() == {
+        "browser": {"open": "allow", "click": "ask"}
+    }
+
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    await client.initialize(
+        ClientInfo(name="desktop-test", version="1"),
+        ClientCapabilities(
+            client_tools=["tools/call", "tools/resolvePermission"],
+            agent_plugins=[AgentPlugin(name="browser", root=str(_plugin(tmp_path)))],
+            client_tool_definitions=[click_param],
+        ),
+    )
+    await client.notify("initialized")
+    await client.request(
+        "session/start", {"agentConfig": {"cwd": str(tmp_path), "headless": True}}
+    )
+    runner = _ConnectionClientToolRunner(server._server.session_link)
+    incoming = client.incoming()
+    seen: list[tuple[str, dict[str, object]]] = []
+
+    async def answer() -> None:
+        async for message in incoming:
+            if (
+                isinstance(message, ServerRequest)
+                and message.method == "tools/resolvePermission"
+            ):
+                seen.append((message.method, dict(message.params or {})))
+                await client.respond(
+                    message.id,
+                    {"origin": "https://github.com", "target": 'Click button "Submit"'},
+                )
+
+    answering = asyncio.create_task(answer())
+    try:
+        ctx = await asyncio.wait_for(
+            runner.resolve_permission(
+                "browser.click",
+                {"ref": "e4"},
+                ClientToolCaller(session_id="child", root_session_id="root"),
+            ),
+            2,
+        )
+    finally:
+        answering.cancel()
+        await asyncio.gather(answering, return_exceptions=True)
+        await incoming.aclose()
+        await client.close()
+
+    assert ctx == ClientToolPermissionContext(
+        origin="https://github.com", target='Click button "Submit"'
+    )
+    assert len(seen) == 1
+    assert seen[0][1]["name"] == "browser.click"
+    assert seen[0][1]["input"] == {"ref": "e4"}

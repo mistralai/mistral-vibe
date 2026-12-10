@@ -44,6 +44,7 @@ from vibe.utils.api_keys import (
     api_key_sources,
     env_file_value_in,
     env_file_values,
+    environment_api_key,
     held_process_api_key,
     uses_cli_oidc_credential,
 )
@@ -55,6 +56,7 @@ __all__ = [
     "SourceProbe",
     "active_credential_source",
     "build_provider_auth_view",
+    "exports_same_key",
     "read_provider_auth",
     "sanitize_api_base",
 ]
@@ -232,6 +234,20 @@ def _same_key(left: str, right: str) -> bool:
     )
 
 
+def exports_same_key(env_var: str, value: str) -> bool:
+    """Whether the shell exports ``value`` as ``env_var``: the session
+    environment in effect (a client's, on a shared server), else the
+    process's.
+
+    A key setup stores while the shell exports the same one is not shadowed
+    by it: unsetting the export would send the same key. A client's export
+    counts even when this process loaded the same variable from ``.env`` at
+    start (``environment_api_key``).
+    """
+    exported = environment_api_key(env_var, _environ())
+    return exported is not None and _same_key(exported, value)
+
+
 def _shadowed_sources(
     probe: SourceProbe,
     kind: ProviderCredentialSourceKind,
@@ -379,6 +395,7 @@ def build_provider_auth_view(
     env_file_probe: SourceProbe = _EMPTY_PROBE,
     keyring_probe: SourceProbe = _EMPTY_PROBE,
     cli_oidc_probe: SourceProbe | None = None,
+    shell_api_key_ignored: bool = False,
 ) -> ProviderAuthView:
     """Project one active provider into the redacted public view.
 
@@ -426,6 +443,7 @@ def build_provider_auth_view(
             str(GLOBAL_ENV_FILE.path) if kind is ProviderAuthKind.API_KEY else None
         ),
         sources=sources,
+        shell_api_key_ignored=shell_api_key_ignored and cli_oidc_probe is not None,
     )
 
 
@@ -508,6 +526,11 @@ async def read_provider_auth(
     env_file_probe, keyring_probe, cli_oidc_probe = await _probe_provider_sources(
         provider.api_key_env_var, uses_cli_oidc=uses_cli_oidc
     )
+    shell_api_key_ignored = False
+    if cli_oidc_probe is not None:
+        from vibe.setup.auth._auth_mechanism import is_shell_api_key_ignored
+
+        shell_api_key_ignored = is_shell_api_key_ignored(provider.api_key_env_var)
     return build_provider_auth_view(
         model,
         provider,
@@ -515,6 +538,7 @@ async def read_provider_auth(
         env_file_probe=env_file_probe,
         keyring_probe=keyring_probe,
         cli_oidc_probe=cli_oidc_probe,
+        shell_api_key_ignored=shell_api_key_ignored,
     )
 
 

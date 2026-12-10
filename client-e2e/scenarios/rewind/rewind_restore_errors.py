@@ -48,6 +48,6 @@ request_methods = {"session/rewind"}
 screen_rows = {
     6: "⚠ Failed to restore src/a.py: permission denied",
     8: "⚠ Failed to restore src/b.py: file is locked",
-    35: "> hi",
+    37: "> hi",
 }
 screen_excludes = ("Hi. What do you need?", "Rewind to:")

@@ -134,12 +134,22 @@ fn c_is_hinted_only_when_the_item_has_text_to_copy() {
     assert!(keys(&app).contains(&"c"), "the prompt copies");
 }
 
-/// The rows of `buffer` whose column `x` carries the cursor's band.
+/// The rows of `buffer` whose column `x` carries the cursor's band (excluding the scrollbar gutter).
 pub(crate) fn banded(buffer: &ratatui::buffer::Buffer, x: u16) -> Vec<String> {
     let band = vibe_rs::ui::theme::block_hover_bg(vibe_rs::ui::theme::background());
+    let width = buffer
+        .area
+        .width
+        .saturating_sub(vibe_rs::ui::transcript::GUTTER);
     (0..buffer.area.height)
         .filter(|&y| buffer[(x, y)].bg == band)
-        .map(|y| row(buffer, y).trim().to_owned())
+        .map(|y| {
+            (0..width)
+                .map(|col| buffer[(col, y)].symbol())
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
         .collect()
 }
 

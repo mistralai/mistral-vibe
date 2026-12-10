@@ -80,7 +80,7 @@ fn loading_a_queued_prompt_starts_a_separate_history() {
     let mut app = queued_app();
     input::handle_paste(&mut app, "draft".into());
     assert!(message_queue::enter(&mut app));
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
     assert!(!app.chat_input.restore_edit(false));
     input::handle_paste(&mut app, " edit".into());
     assert!(app.chat_input.restore_edit(false));
@@ -93,7 +93,7 @@ fn editing_a_queued_slash_message_keeps_it_a_prompt() {
     app.queue.items[0].prompt.text = "/config".into();
     assert!(message_queue::enter(&mut app));
 
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
 
     assert_eq!(app.chat_input.mode, InputMode::Prompt);
     assert_eq!(app.chat_input.input, "/config");

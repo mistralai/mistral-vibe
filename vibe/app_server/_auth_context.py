@@ -22,8 +22,8 @@ from vibe.app_server._session_config_cache import (
     SessionConfigCache,
     SessionConfigKey,
 )
+from vibe.app_server._sign_in_endpoints import build_session_orchestrator
 from vibe.core.config import VibeConfigSchema
-from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.harness_files import (
     HarnessFilesManager,
     get_harness_files_manager,
@@ -92,7 +92,9 @@ class OnboardingContextReader:
         )
 
         async def build() -> BuiltSessionConfig:
-            orchestrator = await build_default_orchestrator(harness_files=files)
+            orchestrator = await build_session_orchestrator(
+                harness_files=files, credentials=self._credentials
+            )
             pre_org_config = orchestrator.config
             org_key, tried, failure = await apply_cached_layers(
                 orchestrator,

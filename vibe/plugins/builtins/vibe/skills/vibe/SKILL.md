@@ -38,6 +38,7 @@ agents, prompts, logs, and session data live here.
 ```
 ~/.vibe/
   config.toml          # Optional user configuration, created on first saved setting
+  config.d/            # Optional read-only config fragments (*.toml), merged below config.toml
   hooks.toml           # User-level hook definitions
   .env                 # API keys and credentials (dotenv format)
   vibehistory          # Command history
@@ -156,10 +157,24 @@ Before you edit a Vibe config file, follow
 Custom prompt IDs are resolved from project-local `.vibe/prompts/` first, then
 from `~/.vibe/prompts/`, and finally from the built-in bundled prompts.
 
+### Read-only config fragments (config.d)
+
+If the user already keeps `~/.vibe/config.d/*.toml` files, they are read-only
+config fragments, merged in file-name order below `~/.vibe/config.toml` with
+the same per-field rules as the rest of the config. Anything in `config.toml`
+wins, and Vibe never writes to `config.d/`: settings saved from the UI keep
+going to `config.toml`. Outdated settings in a fragment are migrated in memory
+when loaded, with a warning asking the user to update the file by hand. Only
+the user directory is read; there is no project `.vibe/config.d/`. Do not
+suggest splitting a config into fragments and do not create files there;
+treat the directory as the user's hand-maintained setup, and edit a fragment
+only when the user explicitly asks.
+
 ### Settings Vibe does not use
 
-Vibe checks `~/.vibe/config.toml`, the trusted project `.vibe/config.toml` and
-the active agent profile for settings it does not use: a misspelt key (with the
+Vibe checks `~/.vibe/config.toml`, each `~/.vibe/config.d/*.toml` fragment, the
+trusted project `.vibe/config.toml` and the active agent profile for settings it
+does not use: a misspelt key (with the
 closest setting name), a retired setting such as `include_model_info`, or a
 setting with no effect such as `[tools.grep]`. Each one is a warning at startup
 (`Settings in your config.toml that Vibe ignores: …`, naming the file or the
@@ -183,7 +198,7 @@ active_model = "mistral-large-4-0"  # Model alias to pin; omit or set "" to foll
 # UI preferences
 theme = "auto"  # Follow terminal background, then OS light/dark preference
 disable_welcome_banner_animation = false
-disable_selection_animation = false  # Skip the light that sweeps across a copied selection
+disable_selection_animation = false  # Skip the light that sweeps across a copied selection (not shown on ANSI themes when the terminal does not report its palette)
 cursor_blink = true  # Blink the input cursor; false keeps it steady
 vim_keybindings = false  # Vim Normal and Insert modes in the prompt input
 autocopy_to_clipboard = true  # Enable automatic copying of selected text to clipboard
@@ -208,14 +223,15 @@ enable_model_catalog = true        # List the models of Mistral's model catalog 
 enable_builtin_models = true       # Offer Mistral Large 4 when the model catalog lists none; false (e.g. a self-hosted deployment that does not serve it) leaves only your [[models]] entries, and a config left with no model fails with "No models are configured"
 enable_pr_monitoring = true        # Track the PRs/MRs the session or its subagents create or check out with gh/glab, or whose branch it continues in a worktree, and keep their status fresh; ones opened by hand or by a script are not tracked
 pr_auto_fix_new_prs = false        # Vibe Desktop, with PR auto-fix offered: turn auto-fix on for each GitHub PR a session creates, or whose branch (opened by you) it continues, in its own linked git worktree, unless another session already auto-fixes it; applied once per PR, its own switch decides after
-pr_archive_on_merge_new_prs = false # Same PRs and conditions: turn "archive session after merge" on; there is no auto-merge default
+pr_auto_merge_new_prs = false      # Same PRs and conditions: turn auto-merge on at GitHub, once the PR is ready for review (a draft waits); GitHub still decides, so a repository that does not allow auto-merge keeps it off
+pr_archive_on_merge_new_prs = false # Same PRs and conditions: turn "archive session after merge" on
 system_prompt_id = "cli"          # System prompt: "cli" or custom .md filename
 enable_telemetry = true
 enable_update_checks = true       # Daily update check (uv or PyPI); prompts on next launch when a newer release exists
 enable_notifications = true
 keep_awake = false                # Prevent idle sleep while a turn runs or waits for an approval/question (caffeinate, systemd-inhibit idle lock, SetThreadExecutionState); display sleep and lid close still apply; applies at once, mid-turn too; Vibe Desktop sessions follow Desktop's own setting
 enable_system_trust_store = true   # Trust OS and bundled certificates for outbound HTTPS and update-time uv; false uses bundled only
-experimental_shared_app_server = false  # Experimental, not active yet, CLI only: the interactive vibe terminals of one install share one app server instead of starting one each. Only ~/.vibe/config.toml or the organization's config sets it (a project config or agent profile is ignored, with a warning); the CLI picks up a change one launch late. VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over config.toml for one launch, never over the organization's config
+experimental_shared_app_server = false  # Experimental, not active yet, CLI only: the interactive vibe terminals of one install share one app server instead of starting one each. Only ~/.vibe/config.toml (or a ~/.vibe/config.d fragment) or the organization's config sets it (a project config or agent profile is ignored, with a warning); the CLI picks up a change one launch late. VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over config.toml for one launch, never over the organization's config
 # client_cert = "~/certs/vibe.pem"     # mTLS: PEM client certificate presented to servers that require one (model providers, MCP servers, Mistral services); may also hold the key; env VIBE_CLIENT_CERT
 # client_key = "~/certs/vibe.key"      # PEM private key of client_cert, when client_cert does not hold it; env VIBE_CLIENT_KEY
 # client_key_passphrase = "..."        # Passphrase of an encrypted client_key; prefer env VIBE_CLIENT_KEY_PASSPHRASE; redacted from /config views
@@ -293,6 +309,11 @@ name = "llamacpp"
 api_base = "http://127.0.0.1:8080/v1"
 api_key_env_var = ""
 extra_headers = { "X-Custom-Header" = "value" }  # optional per-provider HTTP headers
+env_http_headers = { "x-project-id" = "MISTRAL_PROJECT_ID" }  # optional headers read from env vars of the
+                             # client that opened the session; unset or empty values,
+                             # and values with a line break or other than printable
+                             # ASCII, are omitted; replaces a same-named
+                             # extra_headers entry (any case)
 emits_finish_reason = false  # set false for OpenAI-compatible endpoints that end
                              # streams without a finish reason; avoids spurious
                              # "incomplete stream" errors and retries (default true)
@@ -397,8 +418,9 @@ prompt_suggestion = "local"
 # ignored with a warning, so `enabled_tools = [""]` filters nothing.
 enabled_tools = ["bash", "read_file"]
 
-# Disable specific tools after enabled_tools filtering. Web search and fetch
-# come from the web_search connector, so its tools are connector_web_search_*.
+# Disable specific tools after enabled_tools filtering. Native web search is
+# `web_search` (configured under `[tools.web_search]`); page fetching uses the
+# connector when available or falls back to local `web_fetch` (see below).
 disabled_tools = ["connector_web_search_open_url"]
 
 # Per-tool configuration. `allowlist` replaces the tool's defaults;
@@ -407,6 +429,22 @@ disabled_tools = ["connector_web_search_open_url"]
 # `allowlist_extra` of the files below it.
 [tools.bash]
 allowlist_extra = ["npm test", "uv run"]
+
+# Hardened local web_fetch configuration.
+# `source`: "auto" (connector when ready, else local), "local", "connector", or "off".
+# Disabling `connector_web_search_open_url` while `source = "auto"` disables fetch
+# across all sources unless `source = "local"` is explicitly set.
+# `denied_domains` always wins over `allowed_domains` and `allowlist`.
+[tools.web_fetch]
+source = "auto"
+permission = "ask"
+allowed_domains = []
+denied_domains = []
+private_hosts = []
+allow_loopback = false
+allowed_ports = [80, 443]
+timeout_seconds = 30
+max_download_bytes = 10_000_000
 
 [tools.git_bash]
 permission = "ask"
@@ -707,13 +745,24 @@ generate_titles = true            # Background LLM session titles; false uses th
 
 Browser sign-in lets users authenticate through the browser during onboarding.
 Signing into Mistral's default cloud console (`console.mistral.ai`) uses OIDC
-by default (including the device authorization flow over SSH / headless Linux)
-instead of minting a long-lived API key. Existing API-key setups (keys saved in
+by default on macOS and Linux (including the device authorization flow over SSH
+/ headless Linux) instead of minting a long-lived API key; on Windows, default
+sign-in temporarily uses the API-key browser flow unless
+`VIBE_CLI_OIDC_ENABLED=1` is set. Existing API-key setups (keys saved in
 the OS keyring or `$VIBE_HOME/.env`, or an explicit `MISTRAL_API_KEY` shell
 variable), third-party providers, and custom/on-prem consoles continue using
 their existing authentication unchanged; set `VIBE_CLI_OIDC_ENABLED=0` (or
 `false`/`no`/`off`) to revert default Mistral sign-in to the legacy API-key
-browser flow.
+browser flow. Interactive CLI and `vibe-acp` setup also allows choosing
+**Use an API key** directly as a fallback even while OIDC is enabled,
+persisting `api_key` in `$VIBE_HOME/auth_mechanism.json`. Every explicit OIDC sign-in (through `vibe --setup`, soft
+migration, or ACP) records `ignore_shell_api_key: true` in
+`$VIBE_HOME/auth_mechanism.json` so interactive `vibe` and `vibe-acp` stay on
+OIDC even if `MISTRAL_API_KEY` is exported in the shell now or added later for
+other tools without modifying your shell rc file; CI environments, `vibe -p`
+(`programmatic`), and one-off `VIBE_AUTH_MECHANISM=api_key` invocations
+continue to honor `MISTRAL_API_KEY`, and `/logout`, ACP sign-out, or switching
+back to an API key clears the setting.
 
 Mistral providers use default browser sign-in URLs (`console.mistral.ai` /
 `api.mistral.ai`). When `console_base_url` points to a self-hosted console and
@@ -803,11 +852,22 @@ the default. For example, `api_base = "https://api.example.com/v1"` gives
 `https://chat.example.com`. Any other `api_base`, including Mistral's regional
 `api.eu.mistral.ai` and `api.us.mistral.ai`, keeps the default.
 
+Vibe Desktop signed in to a server of its own (Isolated Private Cloud, on-prem)
+or a Connected Private Cloud organization (`chat.<tenant>.dc.mistral.ai` via
+HTTP 421) tells the app server that server's API. Its sessions then use it in
+memory, without writing `config.toml`: a Mistral provider whose `api_base` is on
+`api.mistral.ai` (or a regional host) and does not set `preserve_api_base` uses
+`https://api.<domain>/v1`, and a `vibe_base_url` that resolves to
+`https://chat.mistral.ai` uses `https://chat.<domain>`. Other hosts set in
+`config.toml` stay. Vibe CLI and Desktop on Mistral SaaS are unaffected.
+
 Interactive setup can target a Mistral-compatible deployment instead of the
 default `console.mistral.ai` / `api.mistral.ai`. The final credential is always a
-Mistral API key. On the auth-method screen pick **Launch browser**, then
-**Other** on the sign-in-target screen, and enter a login domain to complete
-browser sign-in. This sets `browser_auth_base_url` (the entered domain) and
+Mistral API key. On the auth-method screen choose the recommended sign-in option
+(**Launch browser** by default, or **Sign in with a device code** when OIDC
+device flow is active for Mistral AI), then pick **Other** on the sign-in-target
+screen and enter a login domain — **Other** always uses browser sign-in rather
+than a device code. This sets `browser_auth_base_url` (the entered domain) and
 derives `browser_auth_api_base_url` (`DOMAIN/api`). The overridden `mistral`
 provider is persisted to user config so subsequent runs reuse it, unless the
 domain is the one `console_base_url` already gives.
@@ -1055,6 +1115,7 @@ Structured-response schema:
   "hook_specific_output": {
     "tool_input": { ... },                // pre_tool only
     "prompt": "string",                   // pre_agent only
+    "hide_message": true,                 // pre_agent only, with decision == "deny"
     "additional_context": "string"        // post_tool, pre_agent and session_start only
   }
 }
@@ -1084,7 +1145,7 @@ will produce ``hook 'guard': guard: refused...`` downstream.
 
 | Hook | Effect of `decision: "deny"` |
 |---|---|
-| `pre_agent` | Block the message: the turn ends, the model never sees it, and the hook's line shows `Blocked the message: <reason>` (or the hook's `system_message`). First deny short-circuits the remaining `pre_agent` hooks. |
+| `pre_agent` | Block the message: the turn ends, the model never sees it, and the hook's line shows `Blocked the message: <reason>` (or the hook's `system_message`). The message stays in the conversation, marked blocked, unless the hook also sets `hide_message`. First deny short-circuits the remaining `pre_agent` hooks. |
 | `pre_tool` | Deny the tool call; `reason` is the tool error returned to the LLM. First deny short-circuits the remaining `pre_tool` hooks for this call. |
 | `post_tool` | Replace `tool_output_text` with `reason`. Pipeline continues; subsequent hooks see the replacement. |
 | `pre_llm` | Do not call the model: the turn ends, `reason` is its answer (what `vibe -p` prints), and the hook's line shows `Stopped the turn: <reason>` (or the hook's `system_message`). First deny short-circuits the remaining `pre_llm` hooks. |
@@ -1115,6 +1176,19 @@ Event-specific payloads:
   the user's message, for the model only. It stays in the conversation for
   the following turns. With `prompt` in the same response, the text is
   replaced first, then the context is added.
+- `hook_specific_output.hide_message` (`pre_agent`): `true` with
+  `decision: "deny"` blocks the message without a trace on screen in the CLI:
+  it leaves the conversation, the session's public history (resume, rewind,
+  fork) and the session list preview, and no `pre_agent` hook line of that
+  turn shows, the earlier hooks' included; the hiding hook's
+  `system_message` is ignored. Vibe Desktop does not support it
+  yet: it still shows the message. On the target runtime
+  (`experimental_target_runtime`) it acts as a plain deny: the message stays,
+  marked blocked, with the hook's line. Ignored without a deny, and on a turn that
+  no user's message started. The message and the hook's `reason`
+  stay in the session's files under `$VIBE_HOME/logs/session/` (its journal,
+  and the turn's `skipReason`), and the message in the CLI's input history
+  (`$VIBE_HOME/vibehistory`): hiding it does not keep a secret off disk.
 
 When a `pre_agent` hook rewrites the message or adds context, its line in the
 transcript previews what the model gets instead (one line, cut at 80
@@ -1238,6 +1312,18 @@ the session's tools. Approvals given to a subagent's prompts apply to the whole
 session. Under `--auto-approve`, a subagent's calls run without consulting
 allowlists or denylists, like the main agent's; a tool its profile sets to
 `never` stays refused.
+The model sees the name and `description` of each custom subagent from
+`~/.vibe/agents/` or `.vibe/agents/` in its system prompt, and can list every
+subagent, plugin ones included, with `agents.list_configs`. A precise
+`description` is what makes it delegate unprompted. The system prompt lists at
+most 30 subagents, by name, each description cut to 200 characters on one line,
+and leaves out a name over 100 characters; `agents.list_configs` returns them
+all, in full. The list is set when the session starts: a subagent added or
+changed later shows up in a new session. A session started with no custom or
+plugin subagent, or created before this was available, has neither the list
+nor `agents.list_configs`; start a new session to get them. An older Vibe still
+opens sessions created with the list, without it; a session it saves stays
+without it.
 To use a custom subagent, the model must spawn it by its agent type
 (`config_name`); a subagent spawned with only a name inherits the main agent's
 configuration.
@@ -1471,10 +1557,28 @@ of matching user-invocable skills, with the same scope prefix.
 ## Environment Variables
 
 - `VIBE_HOME` - Override the Vibe home directory (default: `~/.vibe`)
+- `VIBE_MUSL_THREAD_STACK_SIZE` - On musl Python interpreters, set the stack
+  size for future Python worker threads at app-server/ACP startup, before
+  workers start. Unset defaults to `1048576` bytes (1 MiB), preserving an
+  existing larger stack-size policy. Explicit values are ASCII decimal byte
+  counts: positive values of at least `32768` are honored; `0` is a no-op and
+  does not reset the existing policy. Invalid values and values Python rejects
+  when setting the policy fail startup with a stderr diagnostic. Rejection of
+  the default also fails startup; set `VIBE_MUSL_THREAD_STACK_SIZE=0` to leave
+  the existing policy unchanged. An accepted policy does not guarantee later
+  thread allocation: very large sizes or resource limits can still prevent
+  workers from starting. Non-musl interpreters ignore the variable, including
+  invalid values. Set it in the launching environment: values loaded later from
+  `$VIBE_HOME/.env` do not control this policy. No `config.toml` setting or CLI flag.
 - `VIBE_CLI_OIDC_ENABLED` - Enable OIDC sign-in for default Mistral CLI and
-  `vibe-acp` authentication (enabled by default when unset or empty). Set to
-  `0`, `false`, `no`, or `off` (case-insensitive) to disable OIDC and fall back
-  to the legacy API-key browser sign-in flow.
+  `vibe-acp` authentication (enabled by default on macOS/Linux when unset or
+  empty; disabled by default on Windows until encrypted token storage ships —
+  set e.g. `1` or `true` to enable). Set to `0`, `false`, `no`, or `off`
+  (case-insensitive) to disable OIDC and fall back to the legacy API-key
+  browser sign-in flow.
+- `VIBE_AUTH_MECHANISM` - Set to `api_key` for a one-off API-key override on
+  that invocation without changing `$VIBE_HOME/auth_mechanism.json` (useful
+  when explicit OIDC sign-in ignores an exported shell `MISTRAL_API_KEY`).
 - `VIBE_TOKEN_STORE` - Select where OIDC and MCP OAuth tokens are stored:
   `keyring` (OS keyring only), `file` (`0600` JSON files under `$VIBE_HOME`),
   or `memory` (process-local, discarded on exit). When unset (default), Vibe
@@ -1638,3 +1742,7 @@ find them.
      with the backup (`diff`) and undo your lines. Copy the backup back whole
      only when the diff holds nothing but your changes: the user or Vibe may
      have saved other settings since.
+
+Do not split a user config into `~/.vibe/config.d/` fragments on your own
+initiative, and do not edit files there unless the user explicitly asks for
+a change in a specific fragment; apply config edits to `config.toml`.

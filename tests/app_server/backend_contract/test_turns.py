@@ -1892,6 +1892,83 @@ async def test_a_queued_turn_names_its_queue_item_in_its_live_events(
     assert [turn.queue_item_id for turn in queued_ends] == [queued.id]
 
 
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["turn/start", "turn/retry"])
+async def test_an_injected_turn_runs_ahead_of_the_queue_an_interrupt_paused(
+    route: str,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: A running turn with a prompt queued behind it, interrupted:
+    the queue is paused.
+    *Do*: Retry it through ``route``: the CLI's injected ``turn/start`` or
+    ``turn/retry``.
+    *Assert*: It runs ahead of the paused queue; once it completes, the queued
+    prompt starts.
+    """
+    # Prepare
+    started = asyncio.Event()
+    release = asyncio.Event()
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_gated_mistral_response(
+                "unreachable", started=started, release=release
+            ),
+            backend_contract_mistral_response("retried"),
+            backend_contract_mistral_response("queued answer"),
+        ]
+    )
+    queued_done = asyncio.Event()
+    queued_id: list[str] = []
+
+    async def follow() -> None:
+        async for event in backend_contract_session.events():
+            if (
+                isinstance(event, TurnCompleted)
+                and event.turn.queue_item_id is not None
+                and event.turn.queue_item_id in queued_id
+            ):
+                queued_done.set()
+                return
+
+    following = asyncio.create_task(follow())
+    acting = asyncio.create_task(_drain_events(backend_contract_session.act("go")))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        queued = await backend_contract_session.enqueue("then this")
+        queued_id.append(queued.id)
+        await backend_contract_session.interrupt()
+        await acting
+        paused = (await backend_contract_session.read_turn_queue()).paused
+
+        interrupted = backend_contract_session.state.latest_turn
+        assert interrupted is not None
+
+        # Do
+        await _drain_events(
+            backend_contract_session.act("retry", injected=True)
+            if route == "turn/start"
+            else backend_contract_session.retry(interrupted.id)
+        )
+        await asyncio.wait_for(queued_done.wait(), timeout=10)
+    finally:
+        release.set()
+        following.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await following
+
+    # Assert
+    assert paused is True
+    assert [
+        entry.text
+        for entry in backend_contract_session.history
+        if isinstance(entry, PublicMessageEntry) and entry.role == "assistant"
+    ] == ["retried", "queued answer"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.both_paths
 async def test_a_prompt_sent_during_a_compaction_waits_for_it_on_the_session_api_path(

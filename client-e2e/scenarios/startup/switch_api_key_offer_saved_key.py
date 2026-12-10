@@ -31,7 +31,7 @@ handshake = {
 request_methods = {"providerAuth/read"}
 screen_contains = (
     "You have Vibe Pro, but this API key (saved MISTRAL_API_KEY from OS keyring) does not use it.",
-    "To use your plan, quit and run vibe --setup, then choose Launch browser and sign in.",
+    "To use your plan, quit and run vibe --setup, then choose the recommended sign-in option.",
 )
 screen_excludes = ("overrides any saved sign-in",)
 

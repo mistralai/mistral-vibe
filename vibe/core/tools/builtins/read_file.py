@@ -67,4 +67,5 @@ class ReadFile(BaseTool[ReadFileArgs, ReadFileResult, ReadFileConfig, ReadFileSt
             sensitive_patterns=self.config.sensitive_patterns,
             workspace=self.workspace,
             scratchpad_dir=self.scratchpad_dir,
+            saved_outputs_dir=self.saved_outputs_dir,
         )

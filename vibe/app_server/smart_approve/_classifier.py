@@ -26,6 +26,7 @@ from vibe.core.llm.completion import CompletionTransport, complete_once
 from vibe.core.types import LLMMessage, Role
 from vibe.observability.logging import logger
 from vibe.utils.http import with_user_agent
+from vibe.utils.session_environment import credential_variables
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import (
@@ -203,7 +204,10 @@ class ModelClassifier:
         )
 
     def _headers(self, route: ClassifierRoute) -> dict[str, str]:
-        headers = with_user_agent(route.provider.extra_headers, route.provider.backend)
+        headers = with_user_agent(
+            route.provider.resolved_headers(credential_variables(route.credentials)),
+            route.provider.backend,
+        )
         if affinity_id := self._reports.affinity_id():
             headers = {
                 name: value

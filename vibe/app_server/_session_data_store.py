@@ -208,12 +208,39 @@ class SessionDataStore:
         )
 
         def apply(current: SessionMetadata | None) -> SessionMetadata:
-            if current is None or base is None:
+            if current is None:
                 return metadata
             names = changed | (newly_set - current.model_fields_set)
-            return current.model_copy(
-                update={name: getattr(metadata, name) for name in names}
-            )
+            updates = {name: getattr(metadata, name) for name in names}
+            for name in ("token_usage", "context_usage"):
+                before = getattr(base, name) if base is not None else None
+                incoming = getattr(metadata, name)
+                saved = getattr(current, name)
+                if name in names and incoming is not None and saved is not None:
+                    # Known counters are one measurement; only extras use a delta.
+                    # Without a base, an unknown conflict belongs to the disk.
+                    previous = (
+                        (before.model_extra or {})
+                        if before is not None
+                        else (saved.model_extra or {})
+                        if base is None
+                        else {}
+                    )
+                    updates[name] = saved.model_copy(
+                        update={
+                            **{
+                                key: getattr(incoming, key)
+                                for key in type(incoming).model_fields
+                            },
+                            **{
+                                key: value
+                                for key, value in (incoming.model_extra or {}).items()
+                                if key not in previous
+                                or (base is not None and previous[key] != value)
+                            },
+                        }
+                    )
+            return (metadata if base is None else current).model_copy(update=updates)
 
         written = await self.update_metadata(apply, derived=derived)
         if written is None:
@@ -648,7 +675,11 @@ def _merged_raw(
         if name not in on_disk
     }
     changed = (_changed_values(current, updated) | newly_set) - set(keep)
-    return {**on_disk, **{name: dumped[name] for name in changed if name in dumped}}
+    merged = {**on_disk, **{name: dumped[name] for name in changed if name in dumped}}
+    for name in ("token_usage", "context_usage"):
+        if name in changed and getattr(updated, name) is None:
+            merged.pop(name, None)
+    return merged
 
 
 def _changed_values(before: SessionMetadata | None, after: SessionMetadata) -> set[str]:
@@ -657,11 +688,19 @@ def _changed_values(before: SessionMetadata | None, after: SessionMetadata) -> s
     if before is None:
         return set(dumped)
     previous = before.model_dump(mode="json")
-    return {
+    changed = {
         name
         for name, value in dumped.items()
         if name not in previous or previous[name] != value
     }
+    changed.update(
+        name
+        for name in ("token_usage", "context_usage")
+        if name in after.model_fields_set
+        and getattr(before, name) is not None
+        and getattr(after, name) is None
+    )
+    return changed
 
 
 def _json_line(value: Mapping[str, JsonValue]) -> str:

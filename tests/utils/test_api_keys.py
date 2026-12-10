@@ -8,7 +8,9 @@ import asyncio
 from collections.abc import Iterator
 import os
 from pathlib import Path
+import subprocess
 import sys
+import threading
 
 from dotenv import set_key, unset_key
 import keyring
@@ -260,3 +262,93 @@ def test_after_a_sign_out_harness_commands_and_hooks_lose_the_key(
     assert before == ("loaded-key", "loaded-key")
     assert os.environ[_ENV_VAR] == "loaded-key"
     assert after == ("unset", "unset")
+
+
+@pytest.fixture
+def mistral_key_loaded_from_env_file(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """``$VIBE_HOME/.env`` holds a ``MISTRAL_API_KEY`` the process loaded at start."""
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    env_file = GLOBAL_ENV_FILE.path
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    set_key(env_file, "MISTRAL_API_KEY", "cli-key")
+    load_dotenv_values(env_file)
+    try:
+        yield
+    finally:
+        os.environ.pop("MISTRAL_API_KEY", None)
+        forget_env_value_origin("MISTRAL_API_KEY")
+
+
+@pytest.fixture
+def mistral_key_from_the_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shell that started the process exports a ``MISTRAL_API_KEY``."""
+    monkeypatch.setenv("MISTRAL_API_KEY", "cli-key")
+
+
+@pytest.mark.parametrize(
+    "source", ["mistral_key_loaded_from_env_file", "mistral_key_from_the_shell"]
+)
+def test_a_desktop_session_s_children_never_get_an_ambient_mistral_key(
+    request: pytest.FixtureRequest, source: str
+) -> None:
+    """*Prepare*: ``MISTRAL_API_KEY`` is in the process environment, put there
+        by the ``.env`` loader at start or by the shell.
+    *Do*: Start a real child from a Desktop session's environment (through
+        the connection policy) and from a CLI one's.
+    *Assert*: Only the CLI session's child sees the key, as resolution only
+        lets the CLI use it.
+    """
+    # Prepare
+    request.getfixturevalue(source)
+    show = [
+        sys.executable,
+        "-c",
+        "import os; print(os.environ.get('MISTRAL_API_KEY', 'unset'))",
+    ]
+
+    def child_sees(env: dict[str, str]) -> str:
+        return subprocess.run(
+            show, env=env, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    # Do
+    with api_keys.connection_api_key_policy(allow_ambient_mistral_api_key=False):
+        by_policy = child_sees(child_process_environ())
+        shell = _shell_environment().get("MISTRAL_API_KEY")
+    cli = child_sees(child_process_environ())
+
+    # Assert
+    assert (by_policy, shell) == ("unset", None)
+    assert cli == "cli-key"
+    assert os.environ["MISTRAL_API_KEY"] == "cli-key"
+
+
+def test_the_desktop_drop_matches_the_name_whatever_its_case_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(env_names, "names_ignore_case", lambda: True)
+
+    assert env_names.without(
+        {"mistral_api_key": "a", "Mistral_Api_Key": "b", "PATH": "/bin"},
+        "MISTRAL_API_KEY",
+    ) == {"PATH": "/bin"}
+
+
+def test_a_plain_thread_reads_this_process_s_api_keys() -> None:
+    """*Prepare*: Setup holds a key in this process.
+    *Do*: Read the held key from a plain thread (no copied context).
+    *Assert*: The thread reads the held key.
+    """
+    # Prepare
+    api_keys.hold_process_api_key(_ENV_VAR, "held-key")
+    seen: list[str | None] = []
+
+    # Do
+    thread = threading.Thread(
+        target=lambda: seen.append(api_keys.held_process_api_key(_ENV_VAR))
+    )
+    thread.start()
+    thread.join()
+
+    # Assert
+    assert seen == ["held-key"]

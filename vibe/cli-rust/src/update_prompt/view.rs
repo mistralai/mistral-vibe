@@ -5,21 +5,24 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Padding, Paragraph};
 
-use super::{UpdateChoice, UpdatePromptState};
+use super::{progress_view, UpdateChoice, UpdatePromptState};
 use crate::hints::{self, action, key};
 use crate::ui::banner::petit_chat::PetitChat;
 use crate::ui::{hint_line, list_cursor, theme};
+use crate::update_notifier::progress::UpdateProgress;
 
 const TITLE: &str = "A new Vibe release is available";
 const HELP: &[hints::Hint] = &[(key::LEFT_RIGHT, action::NAVIGATE), hints::SELECT];
-const UPDATING: &str = "Updating mistral-vibe…";
 /// Gap between the two option spans.
 const OPTION_GAP: &str = "    ";
+/// The updating dialog's rows with the cat, border and padding included; a shorter terminal drops the cat.
+const UPDATING_ROWS: u16 = 16;
 
 pub fn draw<B: ratatui::backend::Backend>(
     terminal: &mut ratatui::Terminal<B>,
     state: &UpdatePromptState,
     chat: &mut PetitChat,
+    progress: &UpdateProgress,
 ) {
     let _ = terminal.draw(|frame| {
         let area = frame.area();
@@ -37,17 +40,17 @@ pub fn draw<B: ratatui::backend::Backend>(
             // While updating, the spinner replaces the options and help.
             // The grid is newline-joined rows; ratatui drops a `\n` inside one
             // `Line`, so each row needs its own.
-            lines.extend(chat.render().lines().map(|row| {
-                Line::from(Span::styled(
-                    row.to_owned(),
-                    theme::text(theme::foreground()),
-                ))
-                .centered()
-            }));
-            lines.push(Line::from("").centered());
-            lines.push(
-                Line::from(Span::styled(UPDATING, theme::text(theme::foreground()))).centered(),
-            );
+            if area.height >= UPDATING_ROWS {
+                lines.extend(chat.render().lines().map(|row| {
+                    Line::from(Span::styled(
+                        row.to_owned(),
+                        theme::text(theme::foreground()),
+                    ))
+                    .centered()
+                }));
+                lines.push(Line::from("").centered());
+            }
+            lines.extend(progress_view::lines(progress, inner.width));
         } else {
             lines.push(options(state));
             lines.push(Line::from("").centered());
@@ -61,11 +64,10 @@ pub fn draw<B: ratatui::backend::Backend>(
     });
 }
 
-/// A dialog-sized centered rect, at most 70 wide — 13 rows for the updating
-/// spinner, 11 for the options, plus the border and padding.
+/// A dialog-sized centered rect, at most 70 wide, of `UPDATING_ROWS` while updating and 11 for the options.
 fn centered(area: Rect, updating: bool) -> Rect {
     let width = 70.min(area.width);
-    let content_rows = if updating { 13 } else { 11 };
+    let content_rows = if updating { UPDATING_ROWS } else { 11 };
     let height = content_rows.min(area.height);
     Rect {
         x: area.x + (area.width - width) / 2,

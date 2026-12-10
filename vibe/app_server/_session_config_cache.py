@@ -1,10 +1,10 @@
 """Session config builds, reused while what they read is unchanged.
 
-A build reads the user and project config files, the trust store, the
-environment, the org config the process holds, and the cached experiment
-variants and model catalog. Every session read builds one, and Desktop reads
-once per sidebar query, so without reuse a single refresh repeats the same
-build several times.
+A build reads the user config file and its ``config.d`` fragments, the project
+config file, the trust store, the environment, the org config the process
+holds, and the cached experiment variants and model catalog. Every session read
+builds one, and Desktop reads once per sidebar query, so without reuse a single
+refresh repeats the same build several times.
 """
 
 from __future__ import annotations
@@ -22,16 +22,22 @@ from vibe.app_server._experiments_service import ExperimentsService
 from vibe.app_server._model_catalog_service import ModelCatalogService
 from vibe.app_server._org_config_service import OrgConfigKey, OrgConfigService
 from vibe.app_server._remote_value_service import PrincipalVersionSnapshot
+from vibe.app_server._sign_in_endpoints import sign_in_endpoints
 from vibe.core.config import VibeConfigSchema
 from vibe.core.config.admin_config import AdminConfigApplyResult
 from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.core.config.layers.fragments import list_config_fragments
 from vibe.core.config.layers.project import (
     ProjectConfigLayer,
     project_config_candidates,
 )
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.paths import EXPERIMENT_EVAL_CACHE_FILE, MODEL_CATALOG_CACHE_FILE
-from vibe.core.platform_auth import CachedPrincipal, PlatformCredentialFactory
+from vibe.core.platform_auth import (
+    ApiKeyPlatformCredentialProvider,
+    CachedPrincipal,
+    PlatformCredentialFactory,
+)
 from vibe.core.platform_auth._mistral import default_platform_credentials
 from vibe.core.telemetry.send import mistral_credential_cache_key
 from vibe.utils.io import file_signature
@@ -57,6 +63,9 @@ class SessionConfigKey:
     overrides_json: str
     org_config: bool
     user_config_hash: str
+    # The server the connection signed in to: it moves the endpoints, and its
+    # principal is not known before the first request.
+    sign_in_audience: str | None = None
     # The client environment the config is built with (a shared server):
     # clients with different ones keep their own entries instead of
     # invalidating each other's. ``""``: the process's environment.
@@ -75,12 +84,13 @@ class SessionConfigKey:
         resolved_cwd = cwd.expanduser().resolve()
         return cls(
             cwd=resolved_cwd,
-            principal=_principal_for_credentials(credentials),
+            principal=principal_for_credentials(credentials),
             sources=tuple(harness_files.sources) if harness_files is not None else (),
             trust_fingerprint=_trust_fingerprint(resolved_cwd, harness_files),
             overrides_json=json.dumps(overrides, sort_keys=True),
             org_config=org_config,
             user_config_hash=_user_config_hash(harness_files),
+            sign_in_audience=_sign_in_audience(credentials),
             environment_hash=_environment_hash(),
         )
 
@@ -576,7 +586,7 @@ def _store_key(
     if (
         key.principal is None
         and credential is not None
-        and _principal_for_credentials(credentials) == credential
+        and principal_for_credentials(credentials) == credential
     ):
         return replace(key, principal=credential)
     return key
@@ -603,12 +613,37 @@ def _entry_matches_principal(
     return principal in {key.principal, entry.credential, org_principal}
 
 
-def _principal_for_credentials(
+def principal_for_credentials(
     credentials: PlatformCredentialFactory | None,
 ) -> str | None:
     try:
         selected = (credentials or default_platform_credentials)("MISTRAL_API_KEY")
         if isinstance(selected, CachedPrincipal):
+            return selected.cached_principal()
+    except Exception:
+        return None
+    return None
+
+
+def _sign_in_audience(credentials: PlatformCredentialFactory | None) -> str | None:
+    endpoints = sign_in_endpoints(credentials)
+    return endpoints.audience if endpoints is not None else None
+
+
+def api_key_principal_for_credentials(
+    credentials: PlatformCredentialFactory | None,
+) -> str | None:
+    """``principal_for_credentials`` for an API-key credential; ``None``
+    without reading anything for any other (an OIDC session).
+
+    For a warm-up that awaits the keyring reads the loop leaves to a thread
+    (``after_keyring_reads``): only an API key's read is left to one. An OIDC
+    session's read stays on the loop, and one that fails is not cached, so
+    reading it here too would block the loop a second time.
+    """
+    try:
+        selected = (credentials or default_platform_credentials)("MISTRAL_API_KEY")
+        if isinstance(selected, ApiKeyPlatformCredentialProvider):
             return selected.cached_principal()
     except Exception:
         return None
@@ -658,6 +693,7 @@ def session_config_inputs(harness_files: HarnessFilesManager) -> Hashable:
     files = [EXPERIMENT_EVAL_CACHE_FILE.path, MODEL_CATALOG_CACHE_FILE.path]
     if "user" in harness_files.sources and harness_files.user_config is None:
         files.append(harness_files.user_config_file)
+        files.extend(_config_fragment_files(harness_files.user_config_fragments_dir))
     project_trust: bool | None = None
     if harness_files.project_source_enabled:
         candidates = project_config_candidates(harness_files.cwd or fallback_cwd())
@@ -672,6 +708,18 @@ def session_config_inputs(harness_files: HarnessFilesManager) -> Hashable:
         # the process-wide settings (TLS, log level) the process's.
         frozenset(_settings_variables().items()),
     )
+
+
+def _config_fragment_files(directory: Path) -> list[Path]:
+    """``config.d`` and every fragment the user config fragments layer reads.
+
+    The directory's own signature tells an absent directory from an unreadable
+    one, which the build reports as an error instead of reading no fragments.
+    """
+    try:
+        return [directory, *list_config_fragments(directory)]
+    except OSError:
+        return [directory]
 
 
 def _settings_variables() -> Mapping[str, str]:

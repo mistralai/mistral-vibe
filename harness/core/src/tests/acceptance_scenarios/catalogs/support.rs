@@ -5,16 +5,9 @@ use super::*;
 pub(super) fn skills_catalog(names: &[&str]) -> String {
     let entries = names
         .iter()
-        .map(|name| {
-            format!(
-                "  <skill>\n    <name>{name}</name>\n    <description>Skill {name}.</description>\n  </skill>"
-            )
-        })
+        .map(|name| format!("- {name}: Skill {name}."))
         .collect::<Vec<_>>();
-    format!(
-        "<available-skills>\n{}\n</available-skills>",
-        entries.join("\n")
-    )
+    format!("## Skill catalog\n\n{}", entries.join("\n"))
 }
 
 pub(super) fn skills(names: &[&str]) -> Vec<SkillDefinition> {
@@ -38,7 +31,7 @@ pub(super) fn catalog_config(placement: CatalogPlacement, skill_names: &[&str]) 
 /// The connector inventory of the test configuration, which names `skill`
 /// while the Session has skills.
 pub(super) fn connectors_text(with_skill_tool: bool) -> String {
-    let mut text = "### Searchable connector groups\n\n- file_system\n- self".to_string();
+    let mut text = "## Searchable connector groups\n\n- file_system\n- self".to_string();
     if with_skill_tool {
         text.push_str("\n\nHere are tools that are NOT available in `run_typescript` and `search_tool_functions`, call them directly: `skill`");
     }

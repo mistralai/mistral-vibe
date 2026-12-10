@@ -27,6 +27,17 @@ class HarnessSessionBusyError(HarnessSessionError):
         )
 
 
+class HarnessSessionExistsError(HarnessSessionError):
+    """A new Session was asked for under the ID of a stored one."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            "session_exists",
+            f"Session already exists: {session_id}",
+            details={"session_id": session_id},
+        )
+
+
 class HarnessChildSessionRequiresParentError(HarnessSessionError):
     def __init__(self, session_id: str, operation: str) -> None:
         super().__init__(
@@ -184,7 +195,7 @@ class HarnessForkEntryNotFoundError(HarnessSessionError):
 
 
 class HarnessBackgroundProcessesRunningError(HarnessSessionError):
-    """A rewind or fork refused only because background processes still run.
+    """A rewind, fork or summary refused only because background processes still run.
 
     Stopping them lets the same operation proceed, so the details name each one.
     """
@@ -387,6 +398,7 @@ __all__ = [
     "HarnessSessionBusyError",
     "HarnessSessionDeleteError",
     "HarnessSessionError",
+    "HarnessSessionExistsError",
     "HarnessSessionNotFoundError",
     "HarnessStaleTurnError",
     "HarnessSummaryConflictError",

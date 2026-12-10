@@ -337,11 +337,11 @@ def test_assess_unsupported_provider_when_custom_key_is_in_keyring(
     )
 
 
-def test_assess_oidc_session_true_recognized_as_os_keyring(tmp_path: Path) -> None:
+def test_assess_oidc_session_true_recognized_as_cli_oidc(tmp_path: Path) -> None:
     state = assess_auth_state(_mistral_provider(), environ={}, oidc_session=True)
 
     assert state == AuthState(
-        kind=AuthStateKind.OS_KEYRING,
+        kind=AuthStateKind.CLI_OIDC,
         can_use_active_provider=True,
         sign_out_available=True,
         env_key=DEFAULT_MISTRAL_API_ENV_KEY,
@@ -418,22 +418,53 @@ def test_supports_cli_oidc_provider_only_for_default_mistral_platform() -> None:
             backend=Backend.MISTRAL,
         )
     )
+    assert not supports_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base="https://[::1/v1",
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            browser_auth_base_url="https://console.mistral.ai",
+            browser_auth_api_base_url="https://console.mistral.ai/api",
+            backend=Backend.MISTRAL,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "api_base", ["https://api.eu.mistral.ai/v1", "https://api.us.mistral.ai/v1"]
+)
+def test_supports_cli_oidc_provider_allows_regional_mistral_hosts(
+    monkeypatch: pytest.MonkeyPatch, api_base: str
+) -> None:
+    regional_provider = ProviderConfig(
+        name="mistral",
+        api_base=api_base,
+        api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+        browser_auth_base_url="https://console.mistral.ai",
+        browser_auth_api_base_url="https://console.mistral.ai/api",
+        backend=Backend.MISTRAL,
+    )
+    assert supports_cli_oidc_provider(regional_provider)
+
+    # An explicit custom audience override must not silently inherit prod regional hosts.
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.custom.example")
+    assert not supports_cli_oidc_provider(regional_provider)
 
 
 @pytest.mark.parametrize(
     "api_base",
     [
-        "https://api.eu.mistral.ai/v1",
-        "https://api.us.mistral.ai/v1",
+        "https://api.ap.mistral.ai/v1",
         "https://api.acme.mistral.ai/v1",
+        "https://api.custom.example/v1",
     ],
 )
-def test_supports_cli_oidc_provider_rejects_regional_and_tenant_mistral_hosts(
+def test_supports_cli_oidc_provider_rejects_unsupported_regional_and_tenant_hosts(
     api_base: str,
 ) -> None:
-    """Regional and private-cloud Mistral hosts are not accepted by OIDC
-    ``destination_allowed()``, so ``supports_cli_oidc_provider`` must return
-    ``False`` and keep API-key setup unlocked for them.
+    """Unsupported regional and private-cloud Mistral hosts are not accepted by
+    OIDC ``destination_allowed()``, so ``supports_cli_oidc_provider`` must
+    return ``False`` and keep API-key setup unlocked for them.
     """
     assert not supports_cli_oidc_provider(
         ProviderConfig(
@@ -458,17 +489,41 @@ def test_supports_cli_oidc_provider_matches_configured_staging_audience_and_fail
         browser_auth_api_base_url="https://console.mistral.ai/api",
         backend=Backend.MISTRAL,
     )
-    # Under default prod issuer, staging host is not allowed.
+    staging_eu_provider = staging_provider.model_copy(
+        update={"api_base": "https://api.eu.globalaegis.net/v1"}
+    )
+    staging_us_provider = staging_provider.model_copy(
+        update={"api_base": "https://api.us.globalaegis.net/v1"}
+    )
+    prod_eu_provider = _mistral_provider().model_copy(
+        update={"api_base": "https://api.eu.mistral.ai/v1"}
+    )
+    prod_us_provider = _mistral_provider().model_copy(
+        update={"api_base": "https://api.us.mistral.ai/v1"}
+    )
+    # Under default prod issuer, staging hosts are not allowed.
     assert not supports_cli_oidc_provider(staging_provider)
+    assert not supports_cli_oidc_provider(staging_eu_provider)
+    assert not supports_cli_oidc_provider(staging_us_provider)
 
-    # Under staging issuer, staging host matches the staging audience.
+    # Under staging issuer, staging default and EU hosts match, while staging US
+    # and prod hosts do not.
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.globalaegis.net")
     assert supports_cli_oidc_provider(staging_provider)
+    assert supports_cli_oidc_provider(staging_eu_provider)
+    assert not supports_cli_oidc_provider(staging_us_provider)
     assert not supports_cli_oidc_provider(_mistral_provider())
+    assert not supports_cli_oidc_provider(prod_eu_provider)
+    assert not supports_cli_oidc_provider(prod_us_provider)
 
     # Invalid OIDC config fails closed rather than raising.
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
     monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
+    assert not supports_cli_oidc_provider(_mistral_provider())
+
+    # Malformed OIDC env URL fails closed rather than raising ValueError.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://[::1")
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "custom-client")
     assert not supports_cli_oidc_provider(_mistral_provider())
 
 
@@ -526,3 +581,73 @@ def test_assess_parent_export_still_beats_a_held_key(tmp_path: Path) -> None:
         sign_out_available=False,
         env_key=DEFAULT_MISTRAL_API_ENV_KEY,
     )
+
+
+def test_is_persisted_cli_oidc_provider_enforces_mechanism_flag_and_provider_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+    from vibe.setup.auth.auth_state import is_persisted_cli_oidc_provider
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    # Unpersisted -> False.
+    assert not is_persisted_cli_oidc_provider(_mistral_provider())
+
+    # Persisted api_key -> False.
+    write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+    assert not is_persisted_cli_oidc_provider(_mistral_provider())
+
+    # Persisted oidc -> True for default and supported regional Mistral
+    # platform providers without credential_command or custom console/host.
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    assert is_persisted_cli_oidc_provider(_mistral_provider())
+    assert is_persisted_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.eu.mistral.ai/v1",
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            backend=Backend.MISTRAL,
+        )
+    )
+    assert is_persisted_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.us.mistral.ai/v1",
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            backend=Backend.MISTRAL,
+        )
+    )
+    assert not is_persisted_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.mistral.ai/v1",
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            backend=Backend.MISTRAL,
+            credential_command=["print-token"],
+        )
+    )
+    assert not is_persisted_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.ap.mistral.ai/v1",
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            backend=Backend.MISTRAL,
+        )
+    )
+    assert not is_persisted_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.mistral.ai/v1",
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            browser_auth_base_url="https://console.onprem.example",
+            backend=Backend.MISTRAL,
+        )
+    )
+    assert not is_persisted_cli_oidc_provider(_generic_provider())
+
+    # VIBE_CLI_OIDC_ENABLED=0 -> False even with persisted oidc.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    assert not is_persisted_cli_oidc_provider(_mistral_provider())

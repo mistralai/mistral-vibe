@@ -103,7 +103,12 @@ pub enum HelloFailure {
     Io(std::io::Error),
     /// The endpoint is served by another user's process.
     OtherUser(u32),
+    /// Windows: the pipe's server is not the published one, or runs as another user.
+    NotOurServer(String),
     TimedOut,
+    /// Windows: every instance of the pipe stayed busy for the whole wait, so no connection was
+    /// made: a draining server whose connected clients keep the name alive, or a stuck one.
+    Busy,
     /// The server closed the connection without answering.
     Closed,
     Invalid(String),
@@ -114,7 +119,12 @@ impl std::fmt::Display for HelloFailure {
         match self {
             Self::Io(error) => write!(f, "{error}"),
             Self::OtherUser(uid) => write!(f, "the endpoint belongs to uid {uid}"),
+            Self::NotOurServer(problem) => write!(f, "{problem}"),
             Self::TimedOut => write!(f, "no answer within {}s", HELLO_TIMEOUT.as_secs()),
+            Self::Busy => write!(
+                f,
+                "every instance of its pipe stayed busy: it takes no connection"
+            ),
             Self::Closed => write!(f, "closed without answering"),
             Self::Invalid(why) => write!(f, "an answer that is not hello v1: {why}"),
         }

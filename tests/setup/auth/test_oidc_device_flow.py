@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import errno
 import os
 import time
 from typing import Any, cast
@@ -890,3 +891,45 @@ async def test_device_flow_auto_fallback_survives_session_teardown_error(
 
     assert attempt.status == "completed"
     assert len(harness.store.saved) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("err_no", "expected_detail"),
+    [
+        (
+            errno.EADDRINUSE,
+            "Port 8766 for the local sign-in callback is already in use; "
+            "close the program using it and try again",
+        ),
+        (errno.EACCES, "Could not open the local sign-in callback on port 8766"),
+    ],
+)
+async def test_device_flow_auto_fallback_bind_error_omits_device_hint(
+    harness: DeviceFlowHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    err_no: int,
+    expected_detail: str,
+) -> None:
+    monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+    harness.issuer.metadata.pop("device_authorization_endpoint")
+
+    class _FailingBindCallback(_FakeLoopbackCallback):
+        async def __aenter__(self) -> _FakeLoopbackCallback:
+            raise OSError(err_no, "secret-fallback-bind-detail")
+
+    monkeypatch.setattr(_oidc_service, "OidcCallback", _FailingBindCallback)
+
+    attempt = await harness.service.start()
+    await _wait_done(attempt)
+
+    assert attempt.flow == "browser"
+    assert attempt.status == "failed"
+    assert attempt.error_reason == "callback_bind_error"
+    assert attempt.detail is not None
+    assert attempt.detail == expected_detail
+    assert "VIBE_CLI_OIDC_FLOW=device" not in attempt.detail
+    assert "secret-fallback-bind-detail" not in attempt.detail

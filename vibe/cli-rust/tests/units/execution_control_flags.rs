@@ -115,6 +115,7 @@ fn session_start_params_without_flags_match_default_payload() {
         reasoning_effort: None,
         session_only: false,
         kind: None,
+        session_id: None,
     };
     let value: Value = serde_json::to_value(&params).unwrap();
     assert_eq!(value["agentConfig"], json!({"cwd": "/work"}));
@@ -143,6 +144,7 @@ fn headless_yolo_without_agent_is_a_session_wide_bypass() {
         reasoning_effort: None,
         session_only: false,
         kind: None,
+        session_id: None,
     };
     let value: Value = serde_json::to_value(&params).unwrap();
     assert!(value["agentConfig"].get("agent").is_none());

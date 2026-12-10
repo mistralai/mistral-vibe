@@ -42,6 +42,16 @@ pub struct StatusParams<'a> {
     pub provider: Option<&'a str>,
 }
 
+/// Server-resolved OIDC flow (`SetupStatus.oidcFlow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OidcFlow {
+    Browser,
+    Device,
+    #[serde(other)]
+    Unknown,
+}
+
 /// The wizard seed (`SetupStatusResponse`): the server's fully-resolved view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +66,10 @@ pub struct SetupStatus {
     pub has_api_key: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub oidc_enabled: bool,
+    /// Server-resolved OIDC flow (`"browser"` or `"device"`) when OIDC is
+    /// enabled; absent when OIDC is disabled or on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_flow: Option<OidcFlow>,
     /// Whether storing a Mistral API key via `setup/store-credential` is
     /// permitted under the server's auth mechanism and rollout flag: absent
     /// when the rollout flag is off or on older servers (where `oidc_enabled`
@@ -101,6 +115,10 @@ pub enum StoreOutcome {
     Completed {
         #[serde(default, rename = "cliAuthMechanism")]
         cli_auth_mechanism: Option<String>,
+        /// The shell exports this very key, so its copy shadows nothing.
+        /// Absent from an older server, which leaves the warning on.
+        #[serde(default, rename = "sameAsProcessEnv")]
+        same_as_process_env: bool,
     },
     /// The derived env var name is empty or invalid; nothing was saved
     /// (`env_var_error` — exit 1). `detail` carries the env var name.

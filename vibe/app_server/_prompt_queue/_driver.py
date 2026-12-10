@@ -10,7 +10,7 @@ Turns through ``QueueRuntime``, so it works on any runtime.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 import contextlib
 import hashlib
 import json
@@ -103,14 +103,23 @@ class PromptQueue(SessionFollowerConsumer):
         self._wait_steer_task: asyncio.Task[None] | None = None
         self._side_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
-        # Turn ends already acted on: each is acted on once.
-        self._handled_turn_ends: dict[str, None] = {}
+        # Turn ends already acted on, with their status: each is acted on once.
+        self._handled_turn_ends: dict[str, PublicTurnStatus] = {}
         # Which queued prompt started each Turn, by the prompt's user entry
         # (known before the Turn's ID) and by Turn.
         self._item_by_entry: dict[str, str] = {}
         self._item_by_turn: dict[str, str] = {}
         # The current Turn's tool calls still running, by entry ID.
         self._running_tools: dict[str, str] = {}
+        # Turns started ahead of the paused queue, and whether the user
+        # resumed the queue while each ran.
+        self._ahead_turns: dict[str, bool] = {}
+        # Client resumes so far: a Turn admitted ahead learns of one sent
+        # before its start returned.
+        self._resumes = 0
+        # Starts admitted ahead whose Turn is not known yet: like the Turns in
+        # ``_ahead_turns``, they hold the queue, even once resumed.
+        self._ahead_starts = 0
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -188,12 +197,61 @@ class PromptQueue(SessionFollowerConsumer):
             _trim(self._item_by_turn)
         return item_id
 
-    def check_turn_start(self, source: TurnStartSource) -> None:
-        """Refuse a Turn start the queued prompts must go before."""
-        if source == "queue":
+    def check_turn_start(
+        self, source: TurnStartSource, *, injected: bool = False
+    ) -> int | None:
+        """Refuse a Turn start the queued prompts must go before. For one that
+        runs ahead of a paused queue, a client's injected Turn such as
+        ``/retry`` of the Turn that paused it, the admission to pass to
+        ``starting_ahead``; otherwise ``None``.
+        """
+        if source == "queue" or not self._state.holds_items:
+            return None
+        if (
+            source == "client"
+            and injected
+            and self._state.paused
+            and self._state.promotion is None
+        ):
+            return self._resumes
+        raise _errors.prompts_pending()
+
+    def _started_ahead(self, turn_id: str, admission: int) -> None:
+        """``turn_id`` runs ahead of the paused queue, which resumes once it
+        completes. A resume sent since its admission counts as sent during it.
+        """
+        resumed = self._resumes > admission
+        ended = self._handled_turn_ends.get(turn_id)
+        if ended is None:
+            self._ahead_turns[turn_id] = resumed
+            _trim(self._ahead_turns)
             return
-        if self._state.holds_items:
-            raise _errors.prompts_pending()
+        # The follower can report the Turn's end before its start returns.
+        holds = ended is PublicTurnStatus.INTERRUPTED or (
+            ended is PublicTurnStatus.FAILED and not resumed
+        )
+        if not holds and self._state.resume():
+            self._spawn(self._publish_then_drain())
+
+    @contextlib.contextmanager
+    def starting_ahead(self, admission: int) -> Iterator[AheadStart]:
+        """Hold the queue while a start admitted ahead of it runs. Once it
+        returns or fails, a queue resumed meanwhile may start its next prompt.
+        """
+        self._ahead_starts += 1
+        try:
+            yield AheadStart(
+                lambda turn_id: self._started_ahead(turn_id, admission),
+                self._ahead_abandoned,
+            )
+        finally:
+            self._ahead_starts -= 1
+            self.schedule_drain()
+
+    def _ahead_abandoned(self, turn_id: str) -> None:
+        """The Turn admitted ahead will never run: it stops holding the queue."""
+        if self._ahead_turns.pop(turn_id, None) is not None:
+            self.schedule_drain()
 
     # -- the queue routes ------------------------------------------------------
 
@@ -340,7 +398,12 @@ class PromptQueue(SessionFollowerConsumer):
 
     async def resume(self) -> bool:
         async with self._lock:
-            return self._state.resume()
+            resumed = self._state.resume()
+        if resumed:
+            self._resumes += 1
+            for turn_id in self._ahead_turns:
+                self._ahead_turns[turn_id] = True
+        return resumed
 
     def after_change(self) -> None:
         """Once a change's response is sent: tell clients, then start the next
@@ -424,14 +487,23 @@ class PromptQueue(SessionFollowerConsumer):
             self._awaiting_turn_end = None
         if ended.turn_id in self._handled_turn_ends:
             return
-        self._handled_turn_ends[ended.turn_id] = None
-        _trim(self._handled_turn_ends)
         # No final Turn: a newer Turn replaced it in the same update, which
         # only a queued prompt does after a completed Turn.
         status = (
             ended.turn.status if ended.turn is not None else PublicTurnStatus.COMPLETED
         )
+        self._handled_turn_ends[ended.turn_id] = status
+        _trim(self._handled_turn_ends)
+        released = self._ahead_turns.pop(ended.turn_id, None)
         if status is PublicTurnStatus.COMPLETED:
+            if released is not None and self._state.resume():
+                self._spawn(self._publish_then_drain())
+                return
+            self.schedule_drain()
+            return
+        # A resume while the Turn ran outlives its failure; an interrupt is
+        # the user's latest stop and holds the queue again.
+        if status is PublicTurnStatus.FAILED and released:
             self.schedule_drain()
             return
         # At once, not in a task: a drain scheduled earlier must find it paused.
@@ -443,6 +515,15 @@ class PromptQueue(SessionFollowerConsumer):
         # no Turn end to act on. The running tool calls are read again.
         self._running_tools.clear()
         self._awaiting_turn_end = None
+        # Nor may a Turn admitted ahead that no longer runs get its end
+        # reported: it stops holding the queue, which loses only its resume on
+        # completion. A reset can also come mid-Turn, when the stream recovers.
+        active = self._runtime.active_turn_id()
+        stale = [turn_id for turn_id in self._ahead_turns if turn_id != active]
+        for turn_id in stale:
+            del self._ahead_turns[turn_id]
+        if stale:
+            self.schedule_drain()
         self._spawn(self.read_running_tools())
 
     async def read_running_tools(self) -> None:
@@ -527,8 +608,12 @@ class PromptQueue(SessionFollowerConsumer):
             # Waiting for the follower's ``turn_ended`` for the Turn we just
             # started (which pauses on failure or drains on completion).
             return "stopped"
-        if self._runtime.active_turn_id() is not None:
-            # Its Turn end drains again.
+        if (
+            self._runtime.active_turn_id() is not None
+            or self._ahead_starts
+            or self._ahead_turns
+        ):
+            # A running Turn, or one admitted ahead: its end drains again.
             return "stopped"
         if self._runtime.compacting():
             # No Turn end follows a compaction: its end wakes the drain.
@@ -626,6 +711,7 @@ class PromptQueue(SessionFollowerConsumer):
         if item.user_entry is None:
             await self._runtime.send_queued_context(item.entries)
             return None
+        from vibe.app_server._plugin_mention import is_plugin_hint_context_entry
         from vibe.app_server._skill_invocation import is_invoked_skill_context_entry
 
         context = tuple(
@@ -633,6 +719,7 @@ class PromptQueue(SessionFollowerConsumer):
             for entry in item.entries
             if not isinstance(entry, TurnUserInputEntry)
             and not is_invoked_skill_context_entry(entry)
+            and not is_plugin_hint_context_entry(entry)
         )
         if context:
             # Ahead of the prompt, as the local runtime's queue sent it; once
@@ -774,6 +861,42 @@ class PromptQueue(SessionFollowerConsumer):
         self._side_tasks.add(task)
         task.add_done_callback(self._side_tasks.discard)
         task.add_done_callback(_log_failure)
+
+
+class AheadStart:
+    """A Turn start the queue admitted ahead of it, or ``NOT_AHEAD``."""
+
+    def __init__(
+        self,
+        on_started: Callable[[str], None] | None = None,
+        on_abandoned: Callable[[str], None] | None = None,
+    ) -> None:
+        self._on_started = on_started
+        self._on_abandoned = on_abandoned
+
+    def started(self, turn_id: str) -> None:
+        if self._on_started is not None:
+            self._on_started(turn_id)
+
+    def abandoned(
+        self, turn_id: str, then: Callable[[], None] | None
+    ) -> Callable[[], None] | None:
+        """``then``, the runtime's drop of a Turn whose response is lost,
+        preceded by releasing the queue. Without ``then`` the Turn runs anyway
+        and keeps holding the queue.
+        """
+        on_abandoned = self._on_abandoned
+        if on_abandoned is None or then is None:
+            return then
+
+        def abandon() -> None:
+            on_abandoned(turn_id)
+            then()
+
+        return abandon
+
+
+NOT_AHEAD: Final = AheadStart()
 
 
 def queue_entry_id(queue_item_id: str) -> str:

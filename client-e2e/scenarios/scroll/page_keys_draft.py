@@ -8,5 +8,5 @@ from scenarios.scroll._page_keys import DRAFT_EDGE
 timeline: Timeline = DRAFT_EDGE
 
 # One page up, not two: the first PageUp and Home only edited the draft.
-screen_contains = ("YoneX", "b09")
-screen_excludes = ("b10",)
+screen_contains = ("YoneX", "b08")
+screen_excludes = ("b09",)

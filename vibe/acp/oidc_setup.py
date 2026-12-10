@@ -59,6 +59,8 @@ class OidcSetupPort(Protocol):
 
     async def has_session(self) -> bool: ...
 
+    async def has_any_stored_session(self) -> bool: ...
+
     async def close(self) -> None: ...
 
 
@@ -120,6 +122,17 @@ class AppServerOidcSetup:
         from vibe.setup.auth._oidc_runtime import has_stored_oidc_session
 
         return await asyncio.to_thread(has_stored_oidc_session)
+
+    async def has_any_stored_session(self) -> bool:
+        from vibe.setup.auth._oidc_credentials import (
+            OidcCredentialStore,
+            OidcStorageError,
+        )
+
+        try:
+            return await asyncio.to_thread(OidcCredentialStore().has_any_stored_session)
+        except OidcStorageError as exc:
+            raise OidcSetupError(str(exc)) from None
 
     async def close(self) -> None:
         pass

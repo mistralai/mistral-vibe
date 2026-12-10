@@ -332,13 +332,13 @@ fn edit_selected_loads_the_text_and_end_edit_clears_it() {
     app.queue.items = vec![item("a", "the queued text", None)];
     assert!(mq::enter(&mut app));
 
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
     assert!(app.queue.editing);
     assert_eq!(app.chat_input.input, "the queued text");
     assert_eq!(app.chat_input.cursor, app.chat_input.input.len());
     assert!(app.queue.selected.is_some(), "still selected while editing");
 
-    mq::end_edit(&mut app);
+    mq::end_edit(&mut app, &stub());
     assert!(!app.queue.editing);
     assert!(app.chat_input.input.is_empty());
 }
@@ -363,7 +363,7 @@ fn exit_after_editing_clears_the_input() {
     app.queue.items = vec![item("a", "first", None)];
     app.chat_input.input = "draft text".into();
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
 
     mq::exit(&mut app);
     assert_eq!(app.queue.selected, None);
@@ -378,7 +378,7 @@ async fn saving_an_edit_exits_selection_and_restores_the_draft() {
     app.chat_input.input = "draft text".into();
     mq::enqueue_prompt(&mut app, &client, "second".to_owned());
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &client);
 
     mq::save_edit(&mut app, &client, "second edited".to_owned().into());
     assert_eq!(app.queue.selected, None);
@@ -394,7 +394,7 @@ fn finish_consumed_edit_exits_selection_mode() {
     app.queue.items = vec![item("a", "first", None), item("b", "second", None)];
     app.chat_input.input = "draft text".into();
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
 
     mq::remove_selected(&mut app, &stub());
     assert!(mq::confirm_consumed_edit(&mut app));
@@ -409,11 +409,11 @@ fn leaving_a_consumed_edit_keeps_a_held_failure_notice() {
     let mut app = generating_app();
     app.queue.items = vec![item("a", "first", None), item("b", "second", None)];
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
     mq::remove_selected(&mut app, &stub());
     vibe_rs::notices::inline(&mut app, Severity::Error, "Failed to update queued message");
 
-    mq::end_edit(&mut app);
+    mq::end_edit(&mut app, &stub());
 
     let notice = app
         .overlays
@@ -428,7 +428,7 @@ fn finishing_a_consumed_edit_drops_its_hint() {
     let mut app = generating_app();
     app.queue.items = vec![item("a", "first", None), item("b", "second", None)];
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
     mq::remove_selected(&mut app, &stub());
     assert!(mq::confirm_consumed_edit(&mut app));
     assert!(app.overlays.notice.is_some());

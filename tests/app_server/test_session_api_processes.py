@@ -203,7 +203,7 @@ async def test_a_local_read_from_the_end_is_one_runtime_read() -> None:
 @pytest.mark.parametrize(
     ("session_id", "loaded", "code"),
     [
-        ("child-1", False, "process_unavailable"),
+        ("child-1", False, "subagent_not_loaded"),
         ("child-1", True, None),
         (SESSION_ID, False, None),
     ],

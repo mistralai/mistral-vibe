@@ -65,18 +65,21 @@ fn saved_summary(saved: Option<&SavedCredential>) -> Option<String> {
     }
 }
 
-/// Prominent post-setup warning when the parent shell already exports the
-/// provider's API key env var, which shadows whatever setup just saved.
+/// Prominent post-setup notice when the parent shell already exports the
+/// provider's API key env var: OIDC takes precedence in interactive Vibe
+/// without touching the shell env var, whereas a saved API key is shadowed.
 pub fn shell_override_exit_warning(env_var: &str, saved: Option<&SavedCredential>) -> String {
+    if matches!(saved, Some(SavedCredential::OidcSignIn)) {
+        return format!(
+            "\nInteractive Vibe will use your Mistral sign-in and leave {env_var} in your shell \
+             untouched for other tools (`vibe -p` and CI keep using {env_var}).\n"
+        );
+    }
     let enabled = std::io::stdout().is_terminal() && !crate::session_exit::no_color();
     let (yellow, reset) = if enabled {
         (sgr::YELLOW, "\x1b[0m")
     } else {
         ("", "")
-    };
-    let (target, use_target) = match saved {
-        Some(SavedCredential::OidcSignIn) => ("your saved sign-in", "it"),
-        _ => ("your saved API key", "the new key"),
     };
     let env_where = if cfg!(windows) {
         "in your system or PowerShell profile environment variables"
@@ -84,8 +87,8 @@ pub fn shell_override_exit_warning(env_var: &str, saved: Option<&SavedCredential
         "e.g. in ~/.zshrc or ~/.bashrc"
     };
     format!(
-        "\n{yellow}Warning: {env_var} is set in your shell environment and overrides {target}.{reset}\n\
-         Unset {env_var} ({env_where}) to use {use_target}.\n"
+        "\n{yellow}Warning: {env_var} is set in your shell environment and overrides your saved API key.{reset}\n\
+         Unset {env_var} ({env_where}) to use the new key.\n"
     )
 }
 

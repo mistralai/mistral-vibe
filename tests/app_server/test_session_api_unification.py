@@ -269,15 +269,20 @@ async def test_target_runtime_keeps_one_api_state_projection_stream_and_context(
     """
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
     monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true")
-    with respx.mock(using="httpcore", assert_all_called=False) as router:
-        router.get(url__regex=r"https://api\.mistral\.ai/v1/models.*").mock(
-            return_value=httpx.Response(
-                200, json={"id": "model", "max_context_length": 128_000}
+    # Target releases use HTTPX or HTTPX2 for model facts and SDK completions.
+    with (
+        respx.mock(using="httpcore", assert_all_called=False) as httpcore_router,
+        respx.mock(using="httpcore2", assert_all_called=False) as httpcore2_router,
+    ):
+        for router in (httpcore_router, httpcore2_router):
+            router.get(url__regex=r"https://api\.mistral\.ai/v1/models.*").mock(
+                return_value=httpx.Response(
+                    200, json={"id": "model", "max_context_length": 128_000}
+                )
             )
-        )
-        router.post("https://api.mistral.ai/v1/chat/completions").mock(
-            side_effect=[_sse_answer("target-sub"), _sse_answer("target-unsub")]
-        )
+            router.post("https://api.mistral.ai/v1/chat/completions").mock(
+                side_effect=[_sse_answer("target-sub"), _sse_answer("target-unsub")]
+            )
         process = HarnessProcess(services=process_services)
         monkeypatch.setattr(
             process.connector_catalog, "resolve_catalog", AsyncMock(return_value=None)

@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use vibe_rs::shared_server::key::{py_realpath, rendezvous_key, KeyFields};
-use vibe_rs::shared_server::run_dir::{self, Endpoint};
+use vibe_rs::shared_server::run_dir::{self, Rendezvous};
 
 #[test]
 fn key_matches_the_contract_test_vector() {
@@ -50,16 +50,16 @@ fn run_dir_is_the_home_one_only_on_a_local_disk_with_a_short_socket() {
     let rendezvous = "0123456789abcdef";
     let short = Path::new("/Users/ada/.vibe");
     assert_eq!(
-        run_dir::choose_run_dir(short, rendezvous, 501, true),
+        run_dir::choose_run_dir(short, rendezvous, "501", true),
         short.join("run")
     );
     assert_eq!(
-        run_dir::choose_run_dir(short, rendezvous, 501, false),
+        run_dir::choose_run_dir(short, rendezvous, "501", false),
         PathBuf::from("/tmp/vibe-501")
     );
     let long = PathBuf::from(format!("/{}", "a".repeat(80)));
     assert_eq!(
-        run_dir::choose_run_dir(&long, rendezvous, 501, true),
+        run_dir::choose_run_dir(&long, rendezvous, "501", true),
         PathBuf::from("/tmp/vibe-501")
     );
 }
@@ -120,18 +120,18 @@ fn prepare_refuses_a_loose_mode_a_symlink_a_file_and_another_owner() {
 #[test]
 fn only_one_cli_holds_the_spawn_lock() {
     let dir = tempfile::tempdir().unwrap();
-    let endpoint = Endpoint {
+    let rendezvous = Rendezvous {
         run_dir: dir.path().to_path_buf(),
         key: "k".into(),
     };
-    assert_eq!(endpoint.socket(), dir.path().join("k.sock"));
-    let first = run_dir::try_spawn_lock(&endpoint.spawn_lock()).unwrap();
+    assert_eq!(rendezvous.socket(), dir.path().join("k.sock"));
+    let first = run_dir::try_spawn_lock(&rendezvous.spawn_lock()).unwrap();
     assert!(first.is_some());
-    assert!(run_dir::try_spawn_lock(&endpoint.spawn_lock())
+    assert!(run_dir::try_spawn_lock(&rendezvous.spawn_lock())
         .unwrap()
         .is_none());
     drop(first);
-    assert!(run_dir::try_spawn_lock(&endpoint.spawn_lock())
+    assert!(run_dir::try_spawn_lock(&rendezvous.spawn_lock())
         .unwrap()
         .is_some());
 }

@@ -107,6 +107,7 @@ asyncio.run(first_use())
             "VIBE_HOME": str(home),
             "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
             "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+            "VIBE_TEST_DISABLE_KEYRING": "1",
         },
         capture_output=True,
         text=True,

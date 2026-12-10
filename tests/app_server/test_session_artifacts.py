@@ -1232,7 +1232,9 @@ def _artifact_adapter(
         permissions=cast(
             Any,
             SimpleNamespace(
-                store=PermissionStore(), follow_widened_roots=lambda _roots: None
+                store=PermissionStore(),
+                follow_widened_roots=lambda _roots: None,
+                read_saved_outputs=lambda _directory: None,
             ),
         ),
         mcp_catalog=ResolvedMCPCatalog(revision="test", servers=()),

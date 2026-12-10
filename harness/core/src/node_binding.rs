@@ -22,12 +22,15 @@ impl NodeHarnessEngine {
         }
     }
 
+    /// `token_usage_json`, when given, is the session's committed token usage
+    /// so far; Core counts later replies on top of it.
     #[napi_derive::napi]
     pub fn create(
         &self,
         config_json: String,
         initial_history_json: String,
         conversation_json: Option<String>,
+        token_usage_json: Option<String>,
     ) -> AsyncTask<CreateSessionTask> {
         AsyncTask::new(CreateSessionTask {
             engine: Arc::clone(&self.engine),
@@ -35,6 +38,7 @@ impl NodeHarnessEngine {
                 config_json,
                 initial_history_json,
                 conversation_json,
+                token_usage_json,
             },
         })
     }
@@ -169,6 +173,7 @@ enum SessionSource {
         config_json: String,
         initial_history_json: String,
         conversation_json: Option<String>,
+        token_usage_json: Option<String>,
     },
     Restore {
         config_json: String,
@@ -192,6 +197,7 @@ impl Task for CreateSessionTask {
                 config_json,
                 initial_history_json,
                 conversation_json,
+                token_usage_json,
             } => {
                 let config = serde_json::from_str(config_json)
                     .map_err(|error| node_error(format!("invalid harness config JSON: {error}")))?;
@@ -207,8 +213,16 @@ impl Task for CreateSessionTask {
                         })
                     })
                     .transpose()?;
+                let token_usage = token_usage_json
+                    .as_deref()
+                    .map(|value| {
+                        serde_json::from_str(value).map_err(|error| {
+                            node_error(format!("invalid token usage JSON: {error}"))
+                        })
+                    })
+                    .transpose()?;
                 self.engine
-                    .create_with_conversation(config, initial_history, conversation)
+                    .create_with_conversation(config, initial_history, conversation, token_usage)
                     .map_err(|error| node_error(error.to_string()))
             }
             SessionSource::Restore {

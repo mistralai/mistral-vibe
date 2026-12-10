@@ -7,6 +7,7 @@ attached session of a client declaring ``idleSessionRelease`` after
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -727,8 +728,9 @@ async def test_target_runtime_idle_release_unlocks_stage_two_unload(
     created_managers: list[Any] = []
 
     def short_idle_manager(*args: Any, **kwargs: Any) -> Any:
-        kwargs.setdefault(
-            "residency_policy", LocalSessionResidencyPolicy(idle_timeout_seconds=0.05)
+        policy = kwargs.get("residency_policy") or LocalSessionResidencyPolicy()
+        kwargs["residency_policy"] = dataclasses.replace(
+            policy, idle_timeout_seconds=0.05
         )
         manager = real_manager_cls(*args, **kwargs)
         created_managers.append(manager)
@@ -738,9 +740,14 @@ async def test_target_runtime_idle_release_unlocks_stage_two_unload(
         _target_session_store, "LocalSessionManager", short_idle_manager
     )
 
-    with respx.mock(
-        using="httpcore", assert_all_mocked=False, assert_all_called=False
-    ) as router:
+    # The target reads its model facts with HTTPX, and sends completions through
+    # the Mistral SDK on HTTPX2: each transport needs its own mocker.
+    with (
+        respx.mock(
+            using="httpcore", assert_all_mocked=False, assert_all_called=False
+        ) as router,
+        respx.mock(assert_all_called=False) as completions,
+    ):
         router.get(f"{MISTRAL_BASE_URL}{CONNECTORS_BOOTSTRAP_PATH}").mock(
             return_value=httpx.Response(200, json={"connectors": []})
         )
@@ -754,7 +761,7 @@ async def test_target_runtime_idle_release_unlocks_stage_two_unload(
                 },
             )
         )
-        router.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}").mock(
+        completions.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}").mock(
             side_effect=lambda _request: _sse("Target done")
         )
 
