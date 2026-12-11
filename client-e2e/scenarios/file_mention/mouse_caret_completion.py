@@ -6,8 +6,8 @@ from e2e.app_server.events import paste
 from e2e.app_server.scenario import Timeline
 
 _TEXT = "@README.md @data/fixture.j"
-_CLICK = "\x1b[<0;13;36M\x1b[<0;13;36m"
-_DRAG = "\x1b[<0;41;36M\x1b[<32;13;36M\x1b[<0;13;36m"
+_CLICK = "\x1b[<0;13;38M\x1b[<0;13;38m"
+_DRAG = "\x1b[<0;41;38M\x1b[<32;13;38M\x1b[<0;13;38m"
 
 expected_clipboard = "@README.md ! @data/fixture.j"
 

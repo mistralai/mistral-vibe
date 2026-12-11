@@ -4,7 +4,7 @@ set -Eeuo pipefail
 readonly IMAGE='quay.io/pypa/musllinux_1_2_x86_64@sha256:dc96c1f69b8a6241bcc8175a8d89b1caf0dccf959ff111a2272c42747af38350'
 readonly UV_SHA256='1bc4be1be0a000f893b0d1db97906cf392b63fa22fda9a0ecf33d0d4bbb4bc9a'
 readonly RUSTUP_SHA256='e6599a1c7be58a2d8eaca66a80e0dc006d87bbcf780a58b7343d6e14c1605cb2'
-output=dist
+output=
 qualification=
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -15,16 +15,23 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown musl build option: $1" >&2; exit 1 ;;
   esac
 done
+if [[ -n "$output" && -n "$qualification" ]]; then
+  echo '--out-dir and --qualification-dir are mutually exclusive.' >&2
+  exit 1
+fi
 project="$(pwd)"
 source_root="$(dirname "$project")"
 if [[ "$(uname -m)" != x86_64 ]]; then echo 'Musl release builds require an x86_64 host.' >&2; exit 1; fi
-mkdir -p "$output"
-output="$(cd "$output" && pwd)"
-mounts=(--volume "$source_root:$source_root" --volume "$output:/output")
+mounts=(--volume "$source_root:$source_root")
 if [[ -n "$qualification" ]]; then
   mkdir -p "$qualification"
   qualification="$(cd "$qualification" && pwd)"
   mounts+=(--volume "$qualification:/qualification")
+else
+  output="${output:-dist}"
+  mkdir -p "$output"
+  output="$(cd "$output" && pwd)"
+  mounts+=(--volume "$output:/output")
 fi
 
 docker run --rm -i --platform linux/amd64 \
@@ -54,19 +61,19 @@ rustup default "$rust_channel"
 export CARGO_BUILD_FLAGS='--no-default-features'
 export MATURIN_PEP517_ARGS='--target x86_64-unknown-linux-musl --compatibility musllinux_1_2'
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$PWD=. --remap-path-prefix=/root/.cargo=.cargo"
-uv build --wheel --python /opt/python/cp312-cp312/bin/python --out-dir /output
-wheels=(/output/*-cp312-abi3-musllinux_1_2_x86_64.whl)
-[[ ${#wheels[@]} -eq 1 && -f "${wheels[0]}" ]]
-for version in 312 313 314; do
-  environment="$tools/smoke-$version"
-  uv venv --python "/opt/python/cp$version-cp$version/bin/python" "$environment"
-  UV_CACHE_DIR="$tools/cache-$version" uv pip install --python "$environment/bin/python" --only-binary :all: "${wheels[0]}"
-  "$environment/bin/python" scripts/ci/validate-combined-wheel.py
-  "$environment/bin/vibe" --version
-done
-if [[ -n "$QUALIFICATION" ]]; then
+if [[ -z "$QUALIFICATION" ]]; then
+  uv build --wheel --python /opt/python/cp312-cp312/bin/python --out-dir /output
+  wheels=(/output/*-cp312-abi3-musllinux_1_2_x86_64.whl)
+  [[ ${#wheels[@]} -eq 1 && -f "${wheels[0]}" ]]
+  for version in 312 313 314; do
+    environment="$tools/smoke-$version"
+    uv venv --python "/opt/python/cp$version-cp$version/bin/python" "$environment"
+    UV_CACHE_DIR="$tools/cache-$version" uv pip install --python "$environment/bin/python" --only-binary :all: "${wheels[0]}"
+    "$environment/bin/python" scripts/ci/validate-combined-wheel.py
+    "$environment/bin/vibe" --version
+  done
+else
   cp "$tools/bin/uv" /qualification/uv
-  # Source installation is an additional case, not a replacement for the checkout wheel.
   uv build --sdist --out-dir /qualification/sdist
   uv build --wheel --python /opt/python/cp312-cp312/bin/python /qualification/sdist/*.tar.gz --out-dir /qualification/sdist-wheel
   mkdir -p "$tools/python-runtimes"

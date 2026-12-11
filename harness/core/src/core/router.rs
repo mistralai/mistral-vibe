@@ -170,12 +170,14 @@ pub(crate) fn reduce(
             action_id,
             call_id,
             result,
+            duration_ms,
         } => dispatch(
             state,
             TurnEvent::Tool {
                 action_id,
                 call_id,
                 report: ReportedToolResult::Succeeded(result),
+                reported_duration_ms: duration_ms,
             },
             determinism,
         ),
@@ -183,12 +185,14 @@ pub(crate) fn reduce(
             action_id,
             call_id,
             result,
+            duration_ms,
         } => dispatch(
             state,
             TurnEvent::Tool {
                 action_id,
                 call_id,
                 report: ReportedToolResult::Failed(result),
+                reported_duration_ms: duration_ms,
             },
             determinism,
         ),
@@ -234,6 +238,7 @@ pub(crate) fn normalize_command(state: &HarnessState, command: &mut HarnessComma
         action_id,
         call_id,
         result,
+        duration_ms,
     } = command
     else {
         return;
@@ -284,6 +289,7 @@ pub(crate) fn normalize_command(state: &HarnessState, command: &mut HarnessComma
                 details: Value::Null,
             },
         },
+        duration_ms: *duration_ms,
     };
 }
 

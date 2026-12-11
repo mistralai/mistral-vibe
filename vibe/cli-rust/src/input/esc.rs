@@ -100,7 +100,7 @@ pub fn run(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         Step::CancelReverseSearch => _ = reverse_search::cancel(app),
         Step::CancelRecording => app.cancel_recording(),
         Step::QueueSelection => message_queue::handle_selection_key(app, client, key),
-        Step::EndQueueEdit => message_queue::end_edit(app),
+        Step::EndQueueEdit => message_queue::end_edit(app, client),
         Step::ShowMainChat => {
             app.overlays.last_escape = None;
             subagents::show_main_chat(app, true);

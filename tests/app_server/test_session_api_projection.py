@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+import random
 from typing import Any, Literal, cast
 
 from pydantic import JsonValue
@@ -28,7 +29,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     ToolResultHistoryEntry,
     UnknownHistoryEntry,
 )
-from vibe.app_server import _session_api_projection
+from vibe.app_server import _session_api_projection, _unified_history_projection
 from vibe.app_server._approval_timeout import approval_timeout_reason
 from vibe.app_server._session_api_projection import (
     ApiHistoryProjection,
@@ -285,7 +286,11 @@ def _projected_at_once(
         )
         raw = _session_api_projection._raw_entry(entry, SESSION_ID, result, None)
         if raw is not None:
-            history.extend(project_raw_history_entry(raw, tuple(display_roots)))
+            history.extend(
+                project_raw_history_entry(
+                    raw, tuple(display_roots), session_id=SESSION_ID
+                )
+            )
     return _without_sources(history)
 
 
@@ -567,6 +572,123 @@ def test_a_failed_target_call_keeps_the_details_of_its_error(
     assert error["details"] == details
 
 
+@pytest.mark.parametrize(
+    ("tool_kind", "expected"),
+    [
+        pytest.param("connector", "channel_not_found", id="a connector's tool"),
+        pytest.param("mcp", "channel_not_found", id="an MCP server's tool"),
+        pytest.param("builtin", None, id="a built-in tool"),
+    ],
+)
+def test_a_failed_target_provided_tool_call_shows_its_error_as_output(
+    tool_kind: Literal["connector", "mcp", "builtin"], expected: str | None
+) -> None:
+    """*Prepare*: A target call of a tool of each kind, whose result is only
+        an error, as the target runtime records a failed provided tool.
+    *Do*: Project the call.
+    *Assert*: An MCP or connector call's output text is the error's text, as
+        on the local runtime; a built-in call's has none.
+    """
+    # Prepare
+    call = ToolCallHistoryEntry(
+        **_base("effect-slack:call", 1),
+        tool_call_id="call-slack",
+        tool_kind=tool_kind,
+        name="connector_slack.slack_read_thread",
+        arguments={"channel_id": "C0"},
+    )
+    result = ToolResultHistoryEntry(
+        **_base("effect-slack:result", 2),
+        tool_call_id="call-slack",
+        name="connector_slack.slack_read_thread",
+        error=ProtocolError(
+            code="mcp_tool_execution_failed", message="channel_not_found"
+        ),
+    )
+
+    # Do
+    effect = _session_api_projection._raw_effect(call, SESSION_ID, result)
+
+    # Assert
+    state = effect["state"]
+    assert isinstance(state, dict)
+    assert state["status"] == "failed"
+    assert state.get("outputText") == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "stdout", "display"),
+    [
+        pytest.param(
+            "ls /missing",
+            "",
+            {"success": False, "verb": "Ran", "message": "ls /missing"},
+            id="a command",
+        ),
+        pytest.param(
+            "grep -c needle /etc/hosts",
+            "0\n",
+            {"success": False, "verb": "Ran", "message": "grep -c needle /etc/hosts"},
+            id="a grep the shell projection does not parse",
+        ),
+        pytest.param(
+            "grep -rn needle src",
+            "",
+            {"success": True, "verb": "Searched", "message": "needle (0 matches)"},
+            id="a grep that matched nothing",
+        ),
+    ],
+)
+def test_a_target_command_that_exits_non_zero_completes_as_on_a_local_session(
+    command: str, stdout: str, display: dict[str, object]
+) -> None:
+    """*Prepare*: A target ``bash`` call whose command exited with 1, which the
+        target runtime fails with ``command_failed`` beside its output.
+    *Do*: Reset a projection from it.
+    *Assert*: It completes with the local runtime's shell display, which reads
+        the exit code, and keeps its output, with no error.
+    """
+    # Prepare
+    stderr = "" if stdout or "grep -rn" in command else "ls: /missing: No such file\n"
+    entries: list[HistoryEntry] = [
+        ToolCallHistoryEntry(
+            **_base("bash-1:call", 2),
+            tool_call_id="call-bash",
+            tool_kind="builtin",
+            name="file_system.bash",
+            arguments={"command": command},
+        ),
+        ToolResultHistoryEntry.model_validate({
+            **_base("bash-1:result", 3),
+            "tool_call_id": "call-bash",
+            "name": "file_system.bash",
+            "result": {
+                "command": command,
+                "stdout": stdout,
+                "stderr": stderr,
+                "returncode": 1,
+                "was_truncated": False,
+            },
+            "error": {
+                "code": "command_failed",
+                "message": "Command failed. Return code: 1",
+                "retryable": False,
+                "details": {"command": command, "returncode": 1},
+            },
+        }),
+    ]
+
+    # Do
+    entry = _public(_projection(entries), "bash-1")
+
+    # Assert
+    state = entry["state"]
+    assert state["status"] == "completed"
+    assert "error" not in state
+    assert {key: state["display"][key] for key in display} == display
+    assert state["outputText"] == stdout + stderr
+
+
 def test_a_skill_invocation_adds_its_message_and_skill_effect() -> None:
     """*Prepare*: An empty projection.
     *Do*: Apply the user message that invokes the lint skill.
@@ -733,6 +855,46 @@ def test_a_settled_question_whose_result_holds_no_answer_shows_as_cancelled(
     assert callback.state == CancelledCallbackState(
         reason="The answer to this question could not be read"
     )
+
+
+def test_a_live_resolution_does_not_settle_an_unshown_question() -> None:
+    """*Prepare*: A question the model asked with a request no client can
+        show, resolved as one that could not be delivered.
+    *Do*: Settle it in a live projection, as its resolution does.
+    *Assert*: The live history is the one a reopen reads: no unreadable
+        notice under the question's ID.
+    """
+    # Prepare
+    call = _question_call().model_copy(update={"arguments": {"questions": []}})
+    entries: list[HistoryEntry] = [call, _question_result()]
+    projection = _projection(entries)
+    callback_id = "user-input-turn-1-question-1"
+    settled: dict[str, Any] = {
+        "type": "callback",
+        "id": callback_id,
+        "callbackId": callback_id,
+        "sessionId": SESSION_ID,
+        "turnId": "turn-1",
+        "createdAt": 10,
+        "updatedAt": 11,
+        "generationStatus": "completed",
+        "relatedEntryId": "effect-question",
+        "inputEntryId": None,
+        "title": "User input required",
+        "detail": {
+            "kind": "user_input",
+            "request": {"questions": []},
+            "relatedEntryId": "effect-question",
+        },
+        "state": {"status": "cancelled", "reason": "Nobody answered"},
+    }
+
+    # Do
+    projection.settle_question("turn-1", "question-1", settled)
+
+    # Assert
+    assert projection.history == _projection(entries).history
+    assert callback_id not in [entry.id for entry in projection.history]
 
 
 def test_questions_of_two_turns_under_one_reused_call_id_keep_their_own_ids() -> None:
@@ -2149,3 +2311,266 @@ def test_runtime_notice_data_skips_non_runtime_notices(
     )
 
     assert runtime_notice_data(entry) is None
+
+
+def test_a_tool_search_notice_shows_as_the_local_runtimes_tool_search_row() -> None:
+    """*Prepare*: A user message, then the target runtime's tool search notice.
+    *Do*: Project the history.
+    *Assert*: The notice shows as the settled ``search_tool_functions`` row the
+        local runtime records, answering the user message, without the query.
+    """
+    # Prepare
+    message = MessageHistoryEntry(
+        **_base("user-1", 0), role="user", content=[TextContentBlock(text="find it")]
+    )
+    notice = NoticeHistoryEntry(
+        **_base("history:turn-1:tool-discovery:call-1", 1),
+        level="info",
+        notice_kind="tool_discovery",
+        message="Searched for relevant tools",
+        details={"mode": "best_match", "tool_count": 3, "connector_notice_count": 1},
+    )
+
+    projection = ApiHistoryProjection(SESSION_ID, [ROOT], inputs_from_history=True)
+
+    # Do
+    projection.reset([message, notice])
+    entry = _public(projection, notice.id)
+
+    # Assert
+    assert entry["type"] == "effect"
+    assert entry["inputEntryId"] == "user-1"
+    assert entry["title"] == "Searching for relevant tools"
+    assert entry["detail"]["toolName"] == "search_tool_functions"
+    assert entry["detail"]["input"] == {"mode": "best_match"}
+    assert entry["detail"]["display"]["settledMessage"] == "for relevant tools"
+    assert entry["state"]["status"] == "completed"
+    assert entry["state"]["output"] == {
+        "mode": "best_match",
+        "toolCount": 3,
+        "connectorNoticeCount": 1,
+    }
+    assert entry["state"]["display"]["message"] == "for relevant tools"
+
+
+_TOOL_NAMES = [
+    "ui.ask_user_question",
+    "bash",
+    "read_file",
+    "write_file",
+    "edit",
+    "run_typescript",
+    "todo",
+    "vibe.send_to_session",
+    "vibe.request_answer",
+    "vibe.start_session",
+    "agents.spawn",
+    "mcp_docs.search",
+    "connector_github.list_issues",
+    "a_tool_added_later",
+]
+_SAMPLES_PER_TOOL = 60
+
+
+def _any_json(rng: random.Random, depth: int = 0) -> JsonValue:
+    """A JSON value of any shape, weighted towards the shapes tools take."""
+    kind = rng.choice(
+        ["null", "bool", "int", "str", "list", "object", "object"]
+        if depth < 3
+        else ["null", "bool", "int", "str"]
+    )
+    match kind:
+        case "null":
+            return None
+        case "bool":
+            return rng.random() < 0.5
+        case "int":
+            return rng.choice([-1, 0, 1, 2, 10**12])
+        case "str":
+            return rng.choice(["", "x", "Ship it?", "/work/src/app.py", "é" * 30])
+        case "list":
+            return [_any_json(rng, depth + 1) for _ in range(rng.randint(0, 3))]
+        case _:
+            keys = [
+                "questions",
+                "question",
+                "options",
+                "label",
+                "footerNote",
+                "header",
+                "command",
+                "path",
+                "code",
+                "message",
+                "content",
+                "structured_content",
+                "answers",
+                "session_id",
+                "type",
+            ]
+            return {
+                rng.choice(keys): _any_json(rng, depth + 1)
+                for _ in range(rng.randint(0, 4))
+            }
+
+
+def _random_call(rng: random.Random, tool: str, index: int) -> list[HistoryEntry]:
+    """A call to ``tool`` with any arguments, and any result the Runtime can
+    give back for it, rejected or not.
+    """
+    call_id = f"call-{index}"
+    call = ToolCallHistoryEntry(
+        **_base(f"effect-{index}:call", 2 * index),
+        tool_call_id=call_id,
+        tool_kind="client" if tool.startswith("ui.") else "local",
+        name=tool,
+        arguments=_any_json(rng),
+    )
+    rejected = rng.random() < 0.5
+    annotations: dict[str, JsonValue] = {}
+    if rng.random() < 0.3:
+        annotations["vibe.effect"] = _any_json(rng)
+    result = ToolResultHistoryEntry(
+        **_base(f"effect-{index}:result", 2 * index + 1),
+        tool_call_id=call_id,
+        name=tool,
+        result=None if rejected else _any_json(rng),
+        error=(
+            ProtocolError(
+                code="invalid_tool_call",
+                message="tool arguments do not satisfy the declared input schema",
+            )
+            if rejected
+            else None
+        ),
+        annotations=annotations,
+    )
+    return [call, result]
+
+
+@pytest.mark.parametrize("tool", _TOOL_NAMES)
+def test_no_call_or_result_fails_a_history_read_or_its_live_events(tool: str) -> None:
+    """*Prepare*: Calls to ``tool`` with arbitrary arguments, results and
+        annotations, rejected by the Runtime or not.
+    *Do*: Reset a projection from all of them, and apply them one by one as the
+        events of a live stream.
+    *Assert*: Neither raises, both give the same public history, and a call
+        the Runtime rejected never shows as a question to the user.
+    """
+    # Prepare
+    rng = random.Random(f"{tool}-totality")
+    entries = [
+        entry
+        for index in range(_SAMPLES_PER_TOOL)
+        for entry in _random_call(rng, tool, index)
+    ]
+    rejected = {
+        entry.tool_call_id
+        for entry in entries
+        if isinstance(entry, ToolResultHistoryEntry) and entry.error is not None
+    }
+
+    # Do
+    read = _projection(entries).history
+    live = ApiHistoryProjection(SESSION_ID, [ROOT])
+    live.reset([])
+    for entry in entries:
+        live.apply(HistoryEntryAddedEvent(entry=entry))
+
+    # Assert
+    assert live.history == read
+    asked = {
+        entry.callback_id for entry in read if isinstance(entry, PublicCallbackEntry)
+    }
+    assert (
+        not {
+            _session_api_projection.question_callback_id("turn-1", call_id)
+            for call_id in rejected
+        }
+        & asked
+    )
+
+
+def test_an_entry_that_cannot_be_projected_shows_as_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Turn whose tool call meets a projection that fails, as a
+        bug or an entry an older build wrote could make it.
+    *Do*: Reset a projection from the Turn, then apply the call's result again
+        as a live event.
+    *Assert*: Both give the rest of the Turn as before, and the call's place
+        holds a warning notice under its ID that names it unreadable.
+    """
+    # Prepare
+    project = _unified_history_projection.project_history_entry
+
+    def failing(value: object, display_roots: Sequence[Path]) -> PublicHistoryEntry:
+        if isinstance(value, dict) and value.get("id") == "effect-read":
+            raise RuntimeError("a projection bug")
+        return project(value, display_roots)
+
+    monkeypatch.setattr(_unified_history_projection, "project_history_entry", failing)
+    entries: list[HistoryEntry] = [
+        _skill_message(),
+        _assistant("Reading", generating=False, updated_at=11),
+        _tool_call(),
+        _completed_result(),
+    ]
+
+    # Do
+    projection = _projection(entries)
+    read = projection.history
+    projection.apply(HistoryEntryCompletedEvent(entry=_completed_result()))
+
+    # Assert
+    assert projection.history == read
+    assert [entry.id for entry in read][-2:] == ["assistant-1", "effect-read"]
+    assert _public(projection, "effect-read") == {
+        "type": "notice",
+        "id": "effect-read",
+        "sessionId": SESSION_ID,
+        "turnId": "turn-1",
+        "inputEntryId": None,
+        "createdAt": 12,
+        "updatedAt": 30,
+        "generationStatus": "completed",
+        "relatedEntryId": None,
+        "level": "warning",
+        "message": "This entry could not be shown.",
+        "detail": {"kind": "unreadable_entry", "entryType": "effect"},
+    }
+
+
+@pytest.mark.parametrize(
+    "code", ["invalid_tool_call", "tool_arguments_contract_mismatch"]
+)
+def test_a_question_call_refused_for_a_key_the_schema_lacks_shows_no_question(
+    code: str,
+) -> None:
+    """*Prepare*: A question call whose questions are well formed but which
+        carries a key the tool's schema does not have, so the Runtime refused
+        it, though a question request would read it.
+    *Do*: Reset a projection from the call and its refusal.
+    *Assert*: The history shows the call's effect and no question to the user.
+    """
+    # Prepare
+    entries: list[HistoryEntry] = [
+        _question_call().model_copy(
+            update={"arguments": {**_QUESTION_REQUEST, "title": "Not in the schema"}}
+        ),
+        _question_result().model_copy(
+            update={
+                "result": None,
+                "error": ProtocolError(
+                    code=code,
+                    message="tool arguments do not satisfy the declared input schema",
+                ),
+            }
+        ),
+    ]
+
+    # Do
+    history = _projection(entries).history
+
+    # Assert
+    assert [entry.id for entry in history] == ["effect-question"]

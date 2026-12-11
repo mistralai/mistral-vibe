@@ -21,7 +21,7 @@ use ratatui::Frame;
 use self::snake::Snake;
 use super::rng::Rng;
 use super::theme;
-use crate::app::{App, Status};
+use crate::app::App;
 
 /// Default label; `reasoning` entries swap it for `THINKING_LOADING_STATUS`.
 pub const DEFAULT_LOADING_STATUS: &str = "Generating";
@@ -33,6 +33,8 @@ pub const RETRYING_LOADING_STATUS: &str = "Retrying";
 pub const COMMAND_LOADING_STATUS: &str = "Loading";
 /// The loader of a session the Sessions page is opening.
 pub const OPENING_SESSION_STATUS: &str = "Opening session";
+/// The loader of a `/clear` the server is still settling.
+pub const CLEARING_STATUS: &str = "Starting a new conversation";
 pub const RELOADING_STATUS: &str = "Reloading";
 pub const SHELL_LOADING_STATUS: &str = "Running command";
 /// Still glyph for later work: an agent waiting on its background work.
@@ -199,20 +201,16 @@ impl LoadingAnim {
 }
 
 pub fn draw(app: &App, f: &mut Frame, area: Rect) {
-    // Keep the normal top padding; startup uses the last rows to sit against the input.
     // A viewed child shows its own status, never the main session's startup failure.
-    if area.height < 2 || (app.subagents.viewed_child().is_none() && failure::draw(app, f, area)) {
+    if area.height == 0 || (app.subagents.viewed_child().is_none() && failure::draw(app, f, area)) {
         return;
     }
     let Some(spans) = line::spans(app, area.width) else {
         return;
     };
     let rows = wrap::rows(spans, area.width);
-    let height = (rows.len() as u16).min(area.height - 1);
-    let top = match matches!(app.session.status, Status::Starting | Status::Failed) {
-        true => area.bottom() - height,
-        false => area.y + 1,
-    };
+    let height = (rows.len() as u16).min(area.height);
+    let top = area.bottom() - height;
     for (y, row) in (top..).zip(rows).take(usize::from(height)) {
         f.render_widget(
             row,

@@ -8,12 +8,19 @@ import types
 from typing import Literal, NoReturn
 
 import keyring
+from keyring.backend import KeyringBackend
+import keyring.backends.chainer
+import keyring.backends.fail
+import keyring.backends.macOS
+import keyring.backends.null
 from keyring.backends.SecretService import Keyring as SecretServiceKeyring
 from keyring.errors import KeyringError, NoKeyringError, PasswordDeleteError
 import pytest
 
+from tests.stubs.fake_keyring import FakeWindowsCredentialError, FakeWindowsKeyring
 import vibe.utils.keyring as keyring_utils
 from vibe.utils.keyring import (
+    KeyringSecretTooLargeError,
     delete_api_key_from_keyring,
     get_api_key_from_keyring,
     keyring_read_failure,
@@ -584,6 +591,68 @@ def test_set_converts_backend_import_error_to_keyring_error(
     monkeypatch.setattr(keyring, "set_password", _raise_unloadable_backend)
     with pytest.raises(KeyringError):
         set_api_key_in_keyring("CUSTOM_API_KEY", "new-key")
+
+
+def test_set_converts_windows_credential_error_to_keyring_error() -> None:
+    keyring.set_keyring(FakeWindowsKeyring())
+    oversized = "x" * (FakeWindowsKeyring.MAX_SECRET_LENGTH + 1)
+
+    with pytest.raises(KeyringSecretTooLargeError, match="1783"):
+        set_api_key_in_keyring("CUSTOM_API_KEY", oversized)
+
+
+def test_set_reraises_windows_errors_from_other_calls_than_credwrite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = FakeWindowsKeyring()
+    keyring.set_keyring(backend)
+
+    def _fail(service: str, username: str, password: str) -> None:
+        raise FakeWindowsCredentialError(1783, "RegSetValueEx", "bad data")
+
+    monkeypatch.setattr(backend, "set_password", _fail)
+
+    with pytest.raises(FakeWindowsCredentialError):
+        set_api_key_in_keyring("CUSTOM_API_KEY", "new-key")
+
+
+def test_delete_converts_windows_credential_error_to_keyring_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = FakeWindowsKeyring()
+    keyring.set_keyring(backend)
+
+    def _fail(service: str, username: str) -> None:
+        raise FakeWindowsCredentialError(5, "CredDelete", "Access is denied.")
+
+    monkeypatch.setattr(backend, "delete_password", _fail)
+
+    with pytest.raises(KeyringError, match="Access is denied"):
+        delete_api_key_from_keyring("CUSTOM_API_KEY")
+
+
+@pytest.mark.parametrize("method", ["get_password", "set_password", "delete_password"])
+def test_windows_credread_errors_become_keyring_errors(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    backend = FakeWindowsKeyring()
+    keyring.set_keyring(backend)
+
+    def _fail(*args: str) -> None:
+        raise FakeWindowsCredentialError(1312, "CredRead", "No logon session.")
+
+    monkeypatch.setattr(backend, method, _fail)
+    calls = {
+        "get_password": lambda: keyring_utils.read_keyring_secret(
+            _CURRENT_SERVICE, "CUSTOM_API_KEY"
+        ),
+        "set_password": lambda: set_api_key_in_keyring("CUSTOM_API_KEY", "new-key"),
+        "delete_password": lambda: delete_api_key_from_keyring("CUSTOM_API_KEY"),
+    }
+
+    with pytest.raises(KeyringError, match="No logon session") as exc_info:
+        calls[method]()
+    assert not isinstance(exc_info.value, KeyringSecretTooLargeError)
 
 
 def test_delete_converts_backend_import_error_to_keyring_error(
@@ -1252,3 +1321,77 @@ def test_linux_read_treats_an_unloadable_keyring_backend_as_no_keyring(
     monkeypatch.setattr(keyring, "get_keyring", _missing_backend)
 
     assert get_api_key_from_keyring("MISTRAL_API_KEY") is None
+
+
+# Taken at import, before the autouse fixture pins it to False for each test.
+_real_should_use_macos_security = keyring_utils._should_use_macos_security
+
+
+def _simulate_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(keyring_utils.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        keyring_utils, "_should_use_macos_security", _real_should_use_macos_security
+    )
+    monkeypatch.delenv("PYTHON_KEYRING_BACKEND", raising=False)
+
+
+def test_macos_uses_security_when_no_keyring_backend_was_chosen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _simulate_macos(monkeypatch)
+    monkeypatch.setattr(keyring.core, "_keyring_backend", None)
+
+    assert keyring_utils._should_use_macos_security() is True
+
+
+@pytest.mark.parametrize(
+    "backend_class",
+    [
+        keyring.backends.macOS.Keyring,
+        keyring.backends.chainer.ChainerBackend,
+        keyring.backends.null.Keyring,
+        keyring.backends.fail.Keyring,
+    ],
+)
+def test_macos_uses_security_with_a_backend_shipped_with_keyring(
+    monkeypatch: pytest.MonkeyPatch, backend_class: type[KeyringBackend]
+) -> None:
+    _simulate_macos(monkeypatch)
+    keyring.set_keyring(backend_class())
+
+    assert keyring_utils._should_use_macos_security() is True
+
+
+def test_macos_keeps_security_after_keyring_loads_the_env_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Many developers export this to silence keyring prompts in pip and Poetry.
+    _simulate_macos(monkeypatch)
+    monkeypatch.setattr(keyring.core, "_keyring_backend", None)
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+
+    assert keyring_utils._should_use_macos_security() is True
+    keyring.get_keyring()
+    assert keyring_utils._should_use_macos_security() is True
+
+
+def test_macos_installed_backend_keeps_every_operation_off_the_real_keychain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.stubs.fake_keyring import FakeKeyring
+
+    def _run(args: list[str], **kwargs: object) -> NoReturn:
+        raise AssertionError(f"reached the real Keychain: {args[:2]}")
+
+    _simulate_macos(monkeypatch)
+    monkeypatch.setattr(keyring_utils.subprocess, "run", _run)
+    fake = FakeKeyring()
+    keyring.set_keyring(fake)
+
+    set_api_key_in_keyring("MISTRAL_API_KEY", "fake-key")
+    keyring_utils.clear_api_key_keyring_cache()
+    assert get_api_key_from_keyring("MISTRAL_API_KEY") == "fake-key"
+    delete_api_key_from_keyring("MISTRAL_API_KEY")
+
+    assert fake.store == {}
+    assert (_CURRENT_SERVICE, "MISTRAL_API_KEY") in fake.reads

@@ -18,15 +18,10 @@ pub struct GateInputs<'a> {
     pub requested: bool,
     pub stdin_tty: bool,
     pub stdout_tty: bool,
-    /// Windows keeps a private server until the named-pipe client ships (P9b).
-    pub windows: bool,
 }
 
 /// The build id to share under, or why this launch stays private (a debug log, never a line).
 pub fn shared_build(inputs: &GateInputs) -> Result<String, &'static str> {
-    if inputs.windows {
-        return Err("windows");
-    }
     if !inputs.requested {
         return Err("flag_off");
     }
@@ -59,11 +54,33 @@ pub fn shared_build_from_process(stdin_tty: bool) -> Result<String, &'static str
         &env,
         crate::utils::startup_cache::SharedAppServerFlag::load(),
     );
-    shared_build(&GateInputs {
+    let build = shared_build(&GateInputs {
         env: &env,
         requested,
         stdin_tty,
         stdout_tty: std::io::stdout().is_terminal(),
-        windows: cfg!(windows),
-    })
+    })?;
+    refuse_elevated(process_is_elevated())?;
+    Ok(build)
+}
+
+/// An elevated CLI never connects to a shared server (the contract's "Endpoint"): a server that
+/// is not elevated would run its sessions, and an elevated one would run every other CLI's as
+/// administrator. Elevation that cannot be read counts as elevated.
+pub fn refuse_elevated(elevated: std::io::Result<bool>) -> Result<(), &'static str> {
+    match elevated {
+        Ok(false) => Ok(()),
+        _ => Err("elevated"),
+    }
+}
+
+#[cfg(windows)]
+fn process_is_elevated() -> std::io::Result<bool> {
+    super::win::token_is_elevated()
+}
+
+/// POSIX has no elevated token to refuse: root runs as its own uid, with its own key.
+#[cfg(unix)]
+fn process_is_elevated() -> std::io::Result<bool> {
+    Ok(false)
 }

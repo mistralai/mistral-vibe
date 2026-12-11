@@ -624,10 +624,13 @@ def test_todo_is_routed_to_the_name_its_permission_is_configured_under() -> None
         f"{VIBE_TOOL_GROUP}.set_pr_auto_fix": "set_pr_auto_fix",
         f"{VIBE_TOOL_GROUP}.set_pr_archive_on_merge": "set_pr_archive_on_merge",
         f"{VIBE_TOOL_GROUP}.set_pr_auto_merge": "set_pr_auto_merge",
+        f"{VIBE_TOOL_GROUP}.web_fetch": "web_fetch",
+        f"{VIBE_TOOL_GROUP}.web_search": "web_search",
     }
     assert VIBE_PROVIDED_TOOL_MODES == {
         TODO_TOOL_NAME: "ask",
         CRON_TOOL_NAME: "ask",
+        "web_search": "ask",
         "list_sessions": "ask",
         "read_session": "ask",
         "rename_session": "ask",
@@ -647,6 +650,7 @@ def test_todo_is_routed_to_the_name_its_permission_is_configured_under() -> None
         "set_pr_auto_fix": "ask",
         "set_pr_archive_on_merge": "ask",
         "set_pr_auto_merge": "ask",
+        "web_fetch": "ask",
     }
 
 

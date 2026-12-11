@@ -146,6 +146,9 @@ pub fn remove_selected(app: &mut App, client: &Arc<Client>) {
 
 /// Whether Ctrl+C removes a prompt shown as queued; the loading hint shares it.
 pub fn has_removable(app: &App) -> bool {
+    if app.queue.editing || app.queue.edit_hold.is_some() {
+        return false;
+    }
     crate::commands::compact_queue::is_queued(app)
         || app
             .queue

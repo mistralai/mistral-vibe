@@ -50,7 +50,6 @@ change to a Session no open holds. Per call, as one host serves every channel.
 
 type LocalOnlyOperation = Literal[
     "Moving a Session to another folder",
-    "Rewinding a Session into a new Session",
     "Switching agents",
     "Changing an open Session's turn limit (max_turns)",
 ]
@@ -71,10 +70,6 @@ class RuntimeContextCapabilities:
     subagents: bool = True
     declared_tool_groups: bool = True
     core_preflight: bool = True
-    # Vibe's tools that move the Session to another folder: ``enter_worktree``
-    # moves it during a Turn, which the target runtime does only between Turns,
-    # and the project tools move it to a project, which a target Session refuses.
-    agent_moves: bool = True
     # The ``cron`` tool: its loops fire their Turns as scheduled prompts.
     scheduled_prompts: bool = True
     # The ``compact_context`` tool: the Session compacts when its Turn ends.
@@ -83,15 +78,13 @@ class RuntimeContextCapabilities:
 
 LOCAL_CONTEXT_CAPABILITIES = RuntimeContextCapabilities()
 TARGET_CONTEXT_CAPABILITIES = RuntimeContextCapabilities(
-    plugins=False,
+    plugins=True,
     skills=True,
     large_skills=False,
     foreign_hooks=True,
     declared_tool_groups=True,
-    core_preflight=False,
-    agent_moves=False,
     scheduled_prompts=True,
-    agent_compaction=False,
+    agent_compaction=True,
 )
 
 
@@ -120,6 +113,8 @@ class OpenRequest:
     title: str | None = None
     """A new Session's title from ``session/start``: the start renames it
     after the open, but the target runtime reads its state at the open."""
+    session_id: str | None = None
+    """A new Session's ID from ``session/start``; the host mints one without it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,13 +180,9 @@ class RuntimeHost(Protocol):
         """Read a Session through its runtime, for one no adapter here holds open."""
         ...
 
-    async def read_preview(
-        self,
-        params: HarnessSessionReadParams,
-        *,
-        resuming_owner: JsonValue = None,
-        resuming_session_ids: Collection[str] | None = None,
-    ) -> HarnessSessionReadResult: ...
+    async def started_by_session_id(self, session_id: str) -> str | None:
+        """The Session whose attached start started ``session_id``, or None."""
+        ...
 
     async def delete(
         self, session_id: str, *, owner: object | None = None
@@ -215,7 +206,12 @@ class RuntimeHost(Protocol):
         ...
 
     async def check_summarizable(
-        self, session_id: str, entry_id: str, *, scope: Any
+        self,
+        session_id: str,
+        entry_id: str,
+        *,
+        scope: Any,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> Any: ...
 
     async def summarize(
@@ -227,6 +223,7 @@ class RuntimeHost(Protocol):
         summary: str,
         message: str,
         expected_last_entry_id: str | None,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> Any: ...
 
     def turn_limit(self, session_id: str) -> int | None:
@@ -235,6 +232,8 @@ class RuntimeHost(Protocol):
         Session's context, which a replacement reuses.
         """
         ...
+
+    async def rewrite_session_plugins(self, session_id: str, requested: Any) -> Any: ...
 
 
 def sessions_dir(storage_root: str) -> Path:
@@ -261,7 +260,7 @@ def stored_session_id(storage_root: str, short_id: str) -> str:
             shorten_session_id(folder.name),
             shorten_session_id(folder.name, from_end=True),
         }
-        and ((folder / "CURRENT").is_file() or (folder / TARGET_JOURNAL).is_file())
+        and _saved(folder)
     ]
     if len(matches) > 1:
         raise SessionBackendError(
@@ -269,6 +268,20 @@ def stored_session_id(storage_root: str, short_id: str) -> str:
             f"Unified session ID is ambiguous: {short_id}",
         )
     return matches[0] if matches else short_id
+
+
+def session_folder_exists(storage_root: str, session_id: str) -> bool:
+    """Whether a Session folder exists under ``session_id``, on either runtime.
+
+    A saved Session has one, and an unsaved one leaves none, so a new Session
+    may take ``session_id`` only when this is false. The local harness refuses
+    a start on the same rule.
+    """
+    return (sessions_dir(storage_root) / session_id).exists()
+
+
+def _saved(folder: Path) -> bool:
+    return (folder / "CURRENT").is_file() or (folder / TARGET_JOURNAL).is_file()
 
 
 def target_unsupported(
@@ -297,6 +310,7 @@ __all__ = [
     "RuntimeHost",
     "RuntimeType",
     "context_capabilities",
+    "session_folder_exists",
     "sessions_dir",
     "target_unsupported",
 ]

@@ -7,7 +7,8 @@
         "name": "vibe-app-server",
         "version": "0.0.0-eval"
       },
-      "cliAuthMechanism": "api_key"
+      "cliAuthMechanism": "api_key",
+      "shellCommandSyntax": "posix"
     },
     "setup/status": {
       "provider": {
@@ -557,6 +558,14 @@
     "session/turn/queue/replace": {
       "queueItemId": "00000000-0000-4000-8000-000000000003"
     },
+    "session/turn/queue/edit/start": {
+      "queueItemId": "00000000-0000-4000-8000-000000000003"
+    },
+    "session/turn/queue/edit/save": {
+      "queueItemId": "00000000-0000-4000-8000-000000000003"
+    },
+    "session/turn/queue/edit/cancel": {},
+    "session/turn/queue/edit/abandon": {},
     "turn/start": {
       "lastEventId": 0,
       "turn": {

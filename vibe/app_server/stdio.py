@@ -35,14 +35,19 @@ async def serve_stdio(
     end_on_sigterm: bool = False,
     tune_gc: bool = False,
     startup_started_at: float | None = None,
+    configure_stack: bool = True,
 ) -> None:
     """``end_on_sigterm``: SIGTERM ends the input as its end does; the process
     exits once serving has wound down. ``tune_gc``: freeze the loaded modules
     out of garbage collection and collect less often. Both for the process's
-    own server only.
+    own server only. ``configure_stack`` is false when the console entry point
+    already applied the launching environment before loading dotenv values.
     """
+    from vibe._thread_stack import configure_thread_stack
     from vibe.app_server.transport import StdioJsonRpcTransport
 
+    if configure_stack:
+        configure_thread_stack()
     transport: JsonRpcTransport = (
         StdioJsonRpcTransport.from_standard_streams()
         if reader is None or writer is None
@@ -86,6 +91,7 @@ async def _serve(
     from vibe._experimental_harness import require_experimental_harness
     from vibe.app_server._process_services import ProcessServices, StartupTiming
     from vibe.app_server._serving import serve_with
+    from vibe.utils.api_keys import process_keyring_reads
 
     require_experimental_harness()
 
@@ -111,13 +117,14 @@ async def _serve(
     services = ProcessServices.create(startup_timing=startup_timing)
     try:
         services.worktrees.schedule_startup_sweep()
-        await serve_with(
-            transport,
-            services,
-            multiplex=multiplex,
-            additional_builtin_plugin_roots=additional_builtin_plugin_roots,
-            agent_socket=agent_socket,
-        )
+        with process_keyring_reads().off_loop(on_read=services.config_changes.publish):
+            await serve_with(
+                transport,
+                services,
+                multiplex=multiplex,
+                additional_builtin_plugin_roots=additional_builtin_plugin_roots,
+                agent_socket=agent_socket,
+            )
     finally:
         await services.close()
 
@@ -205,6 +212,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     started_at = time.monotonic()
     _scrub_internal_malloc_env()
     args = parse_arguments(argv)
+    from vibe._thread_stack import configure_thread_stack
+
+    try:
+        configure_thread_stack()
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     from vibe.core.paths import bootstrap_vibe_home
 
     if args.shared:
@@ -263,6 +277,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         asyncio.run(
             serve_stdio(
                 multiplex=args.multiplex,
+                configure_stack=False,
                 additional_builtin_plugin_roots=_builtin_plugin_roots(args),
                 agent_socket=agent_socket,
                 end_on_sigterm=True,

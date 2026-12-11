@@ -41,6 +41,7 @@ UI conventions for `vibe/cli-rust/`. Every screen follows them so the TUI reads 
 ## Mouse
 
 - Every clickable list is an `OptionList<R>`: route its press, drag and release through `mouse::option_gesture` (it keeps text selection working inside the bottom app) or `OptionList::mouse`, and add it to `mouse::option_list` so it gets the wheel, scrollbar and hover. Never hit-test rows by hand.
+- A click may drift up to two cells on its option between press and release (trackpads, touch taps) and still clicks; a longer drag, or one that leaves the option, selects text.
 - The click rule `R` is part of the list's type and comes from the item's per-item actions, the keys that act on the highlighted item. Navigation, search, Esc and whole-list keys (`r` refresh or reload, Tab switching the save target) do not count.
   - One action, choosing the item (tool approval, questions, `/theme`, subagents, config choices, the remote project picker): `SingleAction`, one click confirms. A click yields the option index.
   - Several actions (`/model` and `/thinking`: Enter or `s`; `/resume`: Enter or `d`; `/mcp` and `/plugins`: Enter, `d` or `e`; `/config`: Enter or Ctrl+R): `MultiAction`, a click highlights and a click on the highlight does what Enter does. A click yields `Click::Highlight` or `Click::Confirm`; a highlight click moves like an arrow key (`/resume` previews).

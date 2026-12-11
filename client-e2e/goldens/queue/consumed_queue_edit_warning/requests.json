@@ -68,6 +68,14 @@
   }
  },
  {
+  "method": "session/turn/queue/edit/start",
+  "params": {
+   "editId": "<edit-id-1>",
+   "queueItemId": "00000000-0000-4000-8000-000000000003-2",
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
   "method": "feedback/shouldShow",
   "params": {
    "pendingUserMessages": 1,

@@ -8,16 +8,21 @@ from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
+import tomllib
 from unittest.mock import AsyncMock
 
 from git import Repo
 import httpx2
 import pytest
+import tomli_w
 
 from tests.stubs.fake_utility_completion import FakeUtilityCompletion
+from tests.stubs.process_services import FakeModelCatalogServer, FakeOrgConfigServer
 from vibe.app_server._connection_protocol import (
+    ClientAccount,
     ClientCapabilities,
     ClientInfo,
+    InitializeParams,
     PlatformCredentialsCapability,
     PlatformCredentialsResolveParams,
     PlatformCredentialsSnapshot,
@@ -1054,13 +1059,20 @@ async def test_app_server_accepts_the_desktop_id_token_capability(
     [
         "https://console.mistral.ai/api/vibe/account-context",
         "https://chat.mistral.ai/api/vibe/managed-config",
+        "https://api.eu.mistral.ai/v1",
+        "https://api.eu.mistral.ai:443/v1",
+        "https://API.EU.MISTRAL.AI/v1",
+        "https://api.us.mistral.ai/v1",
+        "https://api.us.mistral.ai:443/v1",
+        "https://API.US.MISTRAL.AI/v1",
     ],
 )
 async def test_desktop_id_token_reaches_the_registered_web_origins(
     base_url: str,
 ) -> None:
-    # Desktop lends the token for the API audience only; chat and console
-    # accept that same token, so the server asks for it and sends it there.
+    # Desktop lends the token for the API audience only; chat, console, and
+    # registered regional APIs accept that same token, so the server asks for
+    # it and sends it there.
     requests: list[PlatformCredentialsResolveParams] = []
     token = _id_token()
     provider = ConnectionPlatformCredentialProvider(
@@ -1077,11 +1089,48 @@ async def test_desktop_id_token_reaches_the_registered_web_origins(
 
 
 @pytest.mark.asyncio
-async def test_desktop_id_token_of_another_issuer_never_reaches_a_web_origin() -> None:
+async def test_desktop_staging_id_token_reaches_staging_eu_regional_api() -> None:
     def part(value: Mapping[str, object]) -> str:
         return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
 
     claims = {"iss": "https://auth.globalaegis.net", "aud": "desktop", "sub": "user"}
+    staging_token = f"{part({'alg': 'RS256'})}.{part(claims)}.signature"
+    requests: list[PlatformCredentialsResolveParams] = []
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(staging_token, requests),
+        kind="oidc_id_token",
+        tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
+    )
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget("https://api.eu.globalaegis.net/v1")
+    )
+
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["Authorization"] == f"Bearer {staging_token}"
+    assert [request.audience for request in requests] == ["https://api.globalaegis.net"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "foreign_issuer"),
+    [
+        (
+            "https://chat.mistral.ai/api/vibe/managed-config",
+            "https://auth.globalaegis.net",
+        ),
+        ("https://api.eu.mistral.ai/v1", "https://auth.globalaegis.net"),
+        ("https://api.us.mistral.ai/v1", "https://auth.globalaegis.net"),
+        ("https://api.eu.globalaegis.net/v1", "https://auth.mistral.ai"),
+    ],
+)
+async def test_desktop_id_token_of_another_issuer_never_reaches_a_web_origin(
+    base_url: str, foreign_issuer: str
+) -> None:
+    def part(value: Mapping[str, object]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+    claims = {"iss": foreign_issuer, "aud": "desktop", "sub": "user"}
     foreign = f"{part({'alg': 'RS256'})}.{part(claims)}.signature"
     provider = ConnectionPlatformCredentialProvider(
         _id_token_resolver(foreign),
@@ -1089,15 +1138,28 @@ async def test_desktop_id_token_of_another_issuer_never_reaches_a_web_origin() -
         tenants=OidcTenantResolver(AsyncMock(side_effect=AssertionError)),
     )
 
-    resolved = await provider.resolve(
-        PlatformCredentialTarget("https://chat.mistral.ai/api/vibe/managed-config")
-    )
+    resolved = await provider.resolve(PlatformCredentialTarget(base_url))
 
     assert resolved == PlatformCredentialRequired(reason="invalid")
 
 
 @pytest.mark.asyncio
-async def test_desktop_token_never_reaches_an_unregistered_origin() -> None:
+@pytest.mark.parametrize(
+    ("base_url", "expected_audience"),
+    [
+        ("https://chat.example.com/x", "https://chat.example.com"),
+        ("https://api.ap.mistral.ai/v1", "https://api.ap.mistral.ai"),
+        ("https://api.us.globalaegis.net/v1", "https://api.us.globalaegis.net"),
+        ("https://api.acme.mistral.ai/v1", "https://api.acme.mistral.ai"),
+        ("https://api.eu.mistral.ai:8443/v1", "https://api.eu.mistral.ai:8443"),
+        ("https://api.us.mistral.ai:8443/v1", "https://api.us.mistral.ai:8443"),
+        ("http://api.eu.mistral.ai/v1", "http://api.eu.mistral.ai"),
+        ("http://api.us.mistral.ai/v1", "http://api.us.mistral.ai"),
+    ],
+)
+async def test_desktop_token_never_reaches_an_unregistered_origin(
+    base_url: str, expected_audience: str
+) -> None:
     requests: list[PlatformCredentialsResolveParams] = []
     provider = ConnectionPlatformCredentialProvider(
         _id_token_resolver(_id_token(), requests),
@@ -1105,10 +1167,10 @@ async def test_desktop_token_never_reaches_an_unregistered_origin() -> None:
         tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
     )
 
-    await provider.resolve(PlatformCredentialTarget("https://chat.example.com/x"))
+    await provider.resolve(PlatformCredentialTarget(base_url))
 
     # Asked for its own origin, which Desktop refuses: nothing is redirected.
-    assert [request.audience for request in requests] == ["https://chat.example.com"]
+    assert [request.audience for request in requests] == [expected_audience]
 
 
 @pytest.mark.asyncio
@@ -2439,3 +2501,439 @@ async def test_desktop_fast_concurrent_resolve_during_reject_does_not_drop_new_r
     )
     assert stale == r3
     assert len(requests) == calls_before_stale
+
+
+_SERVER_AUDIENCE = "https://api.acme.example"
+
+
+@pytest.mark.asyncio
+async def test_desktop_id_token_reaches_the_signed_in_servers_chat_host() -> None:
+    # The org config is on the server's chat host, which takes the token
+    # Desktop holds for the server's API, as chat.mistral.ai does for Mistral's.
+    requests: list[PlatformCredentialsResolveParams] = []
+    token = _id_token()
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(token, requests),
+        kind="oidc_id_token",
+        audience=_SERVER_AUDIENCE,
+        tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
+    )
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget("https://chat.acme.example/api/vibe/managed-config")
+    )
+
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["Authorization"] == f"Bearer {token}"
+    assert [request.audience for request in requests] == [_SERVER_AUDIENCE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    ["https://api.acme.example/v1/chat/completions", "https://chat.acme.example/x"],
+    ids=["api", "chat"],
+)
+async def test_the_signed_in_server_is_asked_for_as_desktop_spelled_it(
+    url: str,
+) -> None:
+    # Desktop lends its token for its exact audience string only, trailing
+    # slash included.
+    audience = f"{_SERVER_AUDIENCE}/"
+    requests: list[PlatformCredentialsResolveParams] = []
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(_id_token(), requests),
+        kind="oidc_id_token",
+        audience=audience,
+        tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
+    )
+
+    await provider.resolve(PlatformCredentialTarget(url))
+
+    assert [request.audience for request in requests] == [audience]
+
+
+@pytest.mark.asyncio
+async def test_a_signed_in_server_lends_nothing_to_another_host() -> None:
+    requests: list[PlatformCredentialsResolveParams] = []
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(_id_token(), requests),
+        kind="oidc_id_token",
+        audience=_SERVER_AUDIENCE,
+        tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
+    )
+
+    await provider.resolve(PlatformCredentialTarget("https://console.acme.example/x"))
+
+    # Only the server's chat host maps to its API: anything else is asked for
+    # its own origin, which Desktop refuses.
+    assert [request.audience for request in requests] == [
+        "https://console.acme.example"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "account",
+    [None, ClientAccount(organization_id="org-1", workspace_id="ws-1", user_id="u-1")],
+    ids=["own-channel", "account-lending"],
+)
+async def test_a_desktop_session_on_its_signed_in_server_calls_that_server(
+    account: ClientAccount | None,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    org_server: FakeOrgConfigServer,
+    model_catalog_server: FakeModelCatalogServer,
+    config_dir: Path,
+) -> None:
+    """A Desktop signed in to a Private Cloud or on-prem server names its API.
+    The session's model and org-config calls go to that server, and the
+    shared ``config.toml``, still on Mistral's endpoints, is left as it is.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(
+        process_services.oidc_tenants,
+        "_discover",
+        AsyncMock(return_value=OidcTenant("org-1", "ws-1")),
+    )
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["enable_model_catalog"] = True
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    before = config_file.read_bytes()
+    org_server.serve("")
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    token = _id_token()
+    audiences: list[str] = []
+
+    async def broker() -> None:
+        # As Desktop does: a token for its server's API, nothing else.
+        async for message in client.incoming():
+            if not isinstance(message, ServerRequest):
+                continue
+            if message.method != "platformCredentials/resolve":
+                continue
+            params = PlatformCredentialsResolveParams.model_validate(message.params)
+            audiences.append(params.audience)
+            await client.respond(
+                message.id,
+                PlatformCredentialsSnapshot(
+                    status="ready",
+                    kind="oidc_id_token",
+                    token=token,
+                    audience=params.audience,
+                    expires_at=2_000_000_000_000,
+                    revision="desktop-id-1",
+                )
+                if params.audience == _SERVER_AUDIENCE
+                else PlatformCredentialsUnavailable(
+                    status="unavailable", reason="invalid"
+                ),
+            )
+
+    broker_task: asyncio.Task[None] | None = None
+    session_id: str | None = None
+    try:
+        await client.request(
+            "initialize",
+            InitializeParams(
+                client_info=ClientInfo(
+                    name="desktop-test", version="1", entrypoint="desktop"
+                ),
+                capabilities=ClientCapabilities(
+                    platform_credentials=PlatformCredentialsCapability(
+                        version=1, kind="oidc_id_token", audience=_SERVER_AUDIENCE
+                    )
+                ),
+                account=account,
+            ),
+        )
+        await client.notify("initialized")
+        broker_task = asyncio.create_task(broker())
+
+        started = validate_wire(
+            SessionStartResponse,
+            await client.request("session/start", SessionStartParams()),
+        )
+        session_id = started.state.session.id
+        async with asyncio.timeout(10):
+            while not model_catalog_server.api_bases:
+                await asyncio.sleep(0.01)
+
+        assert org_server.base_urls
+        assert set(org_server.base_urls) == {"https://chat.acme.example"}
+        assert set(model_catalog_server.api_bases) == {f"{_SERVER_AUDIENCE}/v1"}
+        assert audiences
+        assert set(audiences) == {_SERVER_AUDIENCE}
+        assert config_file.read_bytes() == before
+    finally:
+        if session_id is not None:
+            with suppress(Exception):
+                await client.request(
+                    "session/stop", SessionStopParams(session_id=session_id)
+                )
+        await client.close()
+        if broker_task is not None:
+            broker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await broker_task
+
+
+@pytest.mark.asyncio
+async def test_connected_private_cloud_lends_saas_token_to_tenant_and_console_with_one_principal() -> (
+    None
+):
+    """A Connected Private Cloud connection (signed in on auth.mistral.ai,
+    moved to chat.<tenant>.dc.mistral.ai) asks Desktop for the tenant API
+    audience on api.<tenant> and chat.<tenant>, keeps console.mistral.ai on
+    https://api.mistral.ai, discovers the tenant once against the tenant API,
+    and preserves one stable principal across both.
+    """
+    tenant_audience = "https://api.te-compute.dc.mistral.ai"
+    requests: list[PlatformCredentialsResolveParams] = []
+    discoveries: list[str] = []
+
+    async def discover(audience: str, _token: str, _workspace_id: str) -> OidcTenant:
+        discoveries.append(audience)
+        return (
+            OidcTenant("pc-org-1")
+            if audience == tenant_audience
+            else OidcTenant("saas-org-1")
+        )
+
+    token = _id_token()
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(token, requests),
+        kind="oidc_id_token",
+        audience=tenant_audience,
+        tenants=OidcTenantResolver(discover),
+    )
+
+    api_snap = await provider.resolve(
+        PlatformCredentialTarget("https://api.te-compute.dc.mistral.ai/v1/models")
+    )
+    chat_snap = await provider.resolve(
+        PlatformCredentialTarget(
+            "https://chat.te-compute.dc.mistral.ai/api/v1/code/managed-config"
+        )
+    )
+    console_snap = await provider.resolve(
+        PlatformCredentialTarget("https://console.mistral.ai/api/vibe/whoami")
+    )
+
+    assert isinstance(api_snap, PlatformCredentialSnapshot)
+    assert isinstance(chat_snap, PlatformCredentialSnapshot)
+    assert isinstance(console_snap, PlatformCredentialSnapshot)
+    assert [request.audience for request in requests] == [
+        tenant_audience,
+        tenant_audience,
+        "https://api.mistral.ai",
+    ]
+    assert discoveries == [tenant_audience]
+    assert api_snap.headers["x-external-organization-id"] == "pc-org-1"
+    assert console_snap.headers["x-external-organization-id"] == "pc-org-1"
+    assert api_snap.principal is not None
+    assert chat_snap.principal == api_snap.principal
+    assert console_snap.principal == api_snap.principal
+    assert provider.cached_principal() == api_snap.principal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://api.mistral.ai/v1/chat/completions",
+        "https://api.eu.mistral.ai/v1/chat/completions",
+        "https://chat.mistral.ai/api/v1/code/managed-config",
+    ],
+    ids=["public-api", "eu-regional-api", "public-chat"],
+)
+async def test_connected_private_cloud_blocks_public_mistral_api_and_chat_targets(
+    base_url: str,
+) -> None:
+    """When signed in to a dedicated server, Mistral's public API, regional API,
+    and public chat hosts fail closed without asking Desktop, even though
+    Desktop still allows https://api.mistral.ai for console.mistral.ai.
+    """
+    tenant_audience = "https://api.te-compute.dc.mistral.ai"
+    requests: list[PlatformCredentialsResolveParams] = []
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(_id_token(), requests),
+        kind="oidc_id_token",
+        audience=tenant_audience,
+        tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
+    )
+
+    resolved = await provider.resolve(PlatformCredentialTarget(base_url))
+
+    assert resolved == PlatformCredentialRequired(reason="invalid")
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_staging_custom_home_server_allows_own_hosts_and_blocks_prod_mistral() -> (
+    None
+):
+    """Signing in to staging (https://chat.globalaegis.net) as a custom home
+    server still reaches its own registered API, chat, and regional origins
+    while blocking Mistral's production API and chat hosts.
+    """
+    staging_audience = "https://api.globalaegis.net"
+
+    def part(value: Mapping[str, object]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+    claims = {"iss": "https://auth.globalaegis.net", "aud": "desktop", "sub": "user"}
+    staging_token = f"{part({'alg': 'RS256'})}.{part(claims)}.signature"
+    requests: list[PlatformCredentialsResolveParams] = []
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(staging_token, requests),
+        kind="oidc_id_token",
+        audience=staging_audience,
+        tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
+    )
+
+    for allowed_url in (
+        "https://api.globalaegis.net/v1/models",
+        "https://chat.globalaegis.net/api/v1/code/managed-config",
+        "https://api.eu.globalaegis.net/v1/models",
+    ):
+        resolved = await provider.resolve(PlatformCredentialTarget(allowed_url))
+        assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert [request.audience for request in requests] == [
+        staging_audience,
+        staging_audience,
+        staging_audience,
+    ]
+
+    requests.clear()
+    for blocked_url in (
+        "https://api.mistral.ai/v1/chat/completions",
+        "https://chat.mistral.ai/api/v1/code/managed-config",
+    ):
+        resolved = await provider.resolve(PlatformCredentialTarget(blocked_url))
+        assert resolved == PlatformCredentialRequired(reason="invalid")
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_connected_private_cloud_worktree_naming_routes_to_tenant_api(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices, tmp_path: Path
+) -> None:
+    """Worktree naming and the fast-model probe on a Connected Private Cloud
+    session route to api.<tenant>.dc.mistral.ai/v1 rather than leaking the
+    user's first prompt to Mistral's public api.mistral.ai.
+    """
+    tenant_audience = "https://api.te-compute.dc.mistral.ai"
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(
+        process_services.oidc_tenants,
+        "_discover",
+        AsyncMock(return_value=OidcTenant("org-1", "ws-1")),
+    )
+    completion = FakeUtilityCompletion("pong", "repair-oauth-redirect").install(
+        monkeypatch
+    )
+    monkeypatch.setattr(model_probe, "_probe", _REAL_PROBE)
+    monkeypatch.setattr(
+        model_probe.MODEL_AVAILABILITY, "_source", model_probe.CompletionProbeSource()
+    )
+    repo = Repo.init(tmp_path, initial_branch="main")
+    repo.config_writer().set_value("user", "name", "Tester").release()
+    repo.config_writer().set_value("user", "email", "t@example.com").release()
+    (tmp_path / "file.txt").write_text("hello\n")
+    repo.index.add(["file.txt"])
+    repo.index.commit("initial")
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    token = _id_token()
+    audiences: list[str] = []
+
+    async def broker() -> None:
+        async for message in client.incoming():
+            if not isinstance(message, ServerRequest):
+                continue
+            if message.method != "platformCredentials/resolve":
+                continue
+            params = PlatformCredentialsResolveParams.model_validate(message.params)
+            audiences.append(params.audience)
+            await client.respond(
+                message.id,
+                PlatformCredentialsSnapshot(
+                    status="ready",
+                    kind="oidc_id_token",
+                    token=token,
+                    audience=params.audience,
+                    expires_at=2_000_000_000_000,
+                    revision="desktop-id-1",
+                )
+                if params.audience in {tenant_audience, "https://api.mistral.ai"}
+                else PlatformCredentialsUnavailable(
+                    status="unavailable", reason="invalid"
+                ),
+            )
+
+    broker_task: asyncio.Task[None] | None = None
+    session_id: str | None = None
+    try:
+        await client.initialize(
+            ClientInfo(name="desktop-test", version="1", entrypoint="desktop"),
+            ClientCapabilities(
+                platform_credentials=PlatformCredentialsCapability(
+                    version=1, kind="oidc_id_token", audience=tenant_audience
+                )
+            ),
+        )
+        await client.notify("initialized")
+        broker_task = asyncio.create_task(broker())
+
+        started = validate_wire(
+            SessionStartResponse,
+            await client.request(
+                "session/start",
+                SessionStartParams(
+                    agent_config=SessionOptions(
+                        cwd=str(tmp_path),
+                        workspace_roots=[str(tmp_path)],
+                        agent="smart-approve",
+                        worktree=AutoWorktreeInput(prompt="fix the oauth redirect"),
+                    )
+                ),
+            ),
+        )
+        session_id = started.state.session.id
+        async with asyncio.timeout(5):
+            while len(completion.requests) < 2:
+                await asyncio.sleep(0.01)
+
+        calls = {
+            request.metadata.get("call_type") if request.metadata else None: request
+            for request in completion.requests
+        }
+        assert set(calls) == {"model_probe", "worktree_title"}
+        for request in calls.values():
+            assert request.config.base_url == f"{tenant_audience}/v1"
+            assert request.credential.headers["Authorization"] == f"Bearer {token}"
+        assert set(audiences) == {tenant_audience}
+    finally:
+        if session_id is not None:
+            with suppress(Exception):
+                await client.request(
+                    "session/stop", SessionStopParams(session_id=session_id)
+                )
+        await client.close()
+        if broker_task is not None:
+            broker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await broker_task

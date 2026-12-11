@@ -4,11 +4,13 @@ use std::process::Stdio;
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::watch;
 
 use super::cache::{UpdateCache, UpdateCacheRepository};
 use super::gateway::{
     default_gateway_message, Update, UpdateGateway, UpdateGatewayError, UpdateSource,
 };
+use super::progress::UpdateProgress;
 use super::version::parse_version;
 use crate::utils::tls::apply_uv_tls_trust;
 
@@ -20,7 +22,7 @@ const UPDATE_COMMANDS: [&str; 2] = ["uv tool upgrade mistral-vibe", "brew upgrad
 
 /// The package the evidence words must name, so another line of the captured
 /// output cannot pose as an upgrade.
-const PROJECT_PACKAGE: &str = "mistral-vibe";
+pub(super) const PROJECT_PACKAGE: &str = "mistral-vibe";
 
 /// A newer version the gateway or the cache reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,10 +268,17 @@ pub fn mark_update_as_dismissed<R: UpdateCacheRepository>(repository: &R, versio
 /// `terminate` is set, the running command is asked to stop gently and the
 /// remaining ones are skipped.
 pub async fn do_update(
-    terminate: &tokio::sync::watch::Receiver<bool>,
+    terminate: &watch::Receiver<bool>,
+    progress: &watch::Sender<UpdateProgress>,
 ) -> Vec<UpdateCommandOutcome> {
     run_update_commands(UPDATE_COMMANDS, |command| {
-        spawn_update_command(command.to_owned(), terminate.clone())
+        progress.send_if_modified(|current| current.start(command));
+        let run = spawn_update_command(command.to_owned(), terminate.clone(), progress.clone());
+        async move {
+            let outcome = run.await;
+            progress.send_if_modified(|current| current.finish(outcome.succeeded));
+            outcome
+        }
     })
     .await
 }
@@ -445,7 +454,8 @@ pub fn plain_output_env(command: &mut Command) -> &mut Command {
 /// child's environment and cancellation.
 pub async fn spawn_update_command(
     command: String,
-    mut terminate: tokio::sync::watch::Receiver<bool>,
+    mut terminate: watch::Receiver<bool>,
+    progress: watch::Sender<UpdateProgress>,
 ) -> UpdateCommandOutcome {
     // Once cancellation was requested, no further command is started. The
     // borrow also marks the current value seen, so `changed()` below fires
@@ -492,7 +502,7 @@ pub async fn spawn_update_command(
             };
         }
     };
-    wait_update_command(command, child, &mut terminate).await
+    wait_update_command(command, child, &mut terminate, progress).await
 }
 
 /// Wait out one spawned update command, draining its pipes and honoring a
@@ -503,10 +513,16 @@ pub async fn spawn_update_command(
 async fn wait_update_command(
     command: String,
     mut child: tokio::process::Child,
-    terminate: &mut tokio::sync::watch::Receiver<bool>,
+    terminate: &mut watch::Receiver<bool>,
+    progress: watch::Sender<UpdateProgress>,
 ) -> UpdateCommandOutcome {
-    let stdout = crate::work::spawn_daemon(read_pipe(child.stdout.take(), terminate.clone()));
-    let stderr = crate::work::spawn_daemon(read_pipe(child.stderr.take(), terminate.clone()));
+    let stdout = crate::work::spawn_daemon(read_pipe(
+        child.stdout.take(),
+        terminate.clone(),
+        progress.clone(),
+    ));
+    let stderr =
+        crate::work::spawn_daemon(read_pipe(child.stderr.take(), terminate.clone(), progress));
     let status = tokio::select! {
         status = child.wait() => status,
         changed = terminate.changed() => {
@@ -546,9 +562,11 @@ async fn wait_update_command(
 /// bounded by `TERMINATED_PIPE_DRAIN` and whatever was read so far is kept.
 async fn read_pipe<P: tokio::io::AsyncRead + Unpin>(
     pipe: Option<P>,
-    mut terminate: tokio::sync::watch::Receiver<bool>,
+    mut terminate: watch::Receiver<bool>,
+    progress: watch::Sender<UpdateProgress>,
 ) -> Vec<u8> {
     let mut buffer = Vec::new();
+    let mut reported = 0;
     let Some(mut pipe) = pipe else { return buffer };
     // A fresh clone reports the current value as a change; mark it seen so
     // `changed()` only fires on a real request.
@@ -580,10 +598,30 @@ async fn read_pipe<P: tokio::io::AsyncRead + Unpin>(
         };
         match read {
             Some(Ok(0)) | Some(Err(_)) | None => break,
-            Some(Ok(n)) => buffer.extend_from_slice(&chunk[..n]),
+            Some(Ok(n)) => {
+                let scanned = buffer.len();
+                buffer.extend_from_slice(&chunk[..n]);
+                report_lines(&buffer, scanned, &mut reported, &progress);
+            }
         }
     }
     buffer
+}
+
+/// Feed the progress every line ending in the bytes read from `scanned` on, `\r` redraws included.
+fn report_lines(
+    buffer: &[u8],
+    scanned: usize,
+    reported: &mut usize,
+    progress: &watch::Sender<UpdateProgress>,
+) {
+    for (end, byte) in buffer.iter().enumerate().skip(scanned) {
+        if matches!(byte, b'\n' | b'\r') {
+            let line = String::from_utf8_lossy(&buffer[*reported..end]);
+            progress.send_if_modified(|current| current.observe(&line));
+            *reported = end + 1;
+        }
+    }
 }
 
 /// How long a terminated command's pipes are still drained for the outcome

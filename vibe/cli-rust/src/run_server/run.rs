@@ -62,6 +62,7 @@ impl RunSpec {
             session: params
                 .resume_session_id
                 .map_or(HeadlessSession::New, HeadlessSession::Resume),
+            session_id: None,
             output: OutputFormat::Silent,
             max_turns: params.max_turns,
             max_price: params.max_price,

@@ -84,10 +84,38 @@ fn settings_still_count_the_catalogs_when_checking_room_for_a_summary() {
             {"type": "capabilities", "value": {"skills": large.capabilities.skills}},
             {"type": "settings", "value": settings},
         ]}),
-        invalid_command(
+        invalid_configuration(
+            "settings.context",
             "the Session's instructions do not fit the new settings: the instructions would \
              take about 12033 tokens and leave no room for a compaction summary under the \
              compaction threshold of 24000",
+        ),
+    );
+}
+
+/// *Prepare*: A finished Turn with catalogs as instructions and no skills.
+/// *Do*: In one reconfiguration, add a skills catalog of about 30,000 tokens
+/// and automatic compaction at 24,000 tokens.
+/// *Assert*: Core refuses it on the threshold and names that setting, so a
+/// Runtime can tell the user which setting to change.
+#[test]
+fn a_catalog_larger_than_the_threshold_refuses_the_reconfiguration() {
+    // Prepare
+    let large = large_catalog_config(30_000);
+    let settings = settings_with_threshold(&large, 24_000);
+    let mut runtime = SynchronousRuntime::new(catalog_config(CatalogPlacement::Instructions, &[]));
+    run_turn(&mut runtime, "first", "hello", "hi");
+
+    // Do / Assert
+    runtime.reject(
+        json!({"type": "reconfigure", "changes": [
+            {"type": "capabilities", "value": {"skills": large.capabilities.skills}},
+            {"type": "settings", "value": settings},
+        ]}),
+        invalid_configuration(
+            "settings.context.model_facts.compaction_threshold",
+            "token threshold cannot fit the generated system prompt, tool catalog, and \
+             compaction prompt",
         ),
     );
 }

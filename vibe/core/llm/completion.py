@@ -7,10 +7,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from vibe.core.config.models import MissingAPIKeyError
 from vibe.core.llm.reasoning import profile_thinking, written_reasoning_levels
 from vibe.core.types import FileImageSource, InlineImageSource, LLMMessage, Role
 from vibe.utils.api_keys import resolve_api_key
 from vibe.utils.http import harness_client_certificate
+from vibe.utils.keyring_reads import traced_after_keyring_reads
+from vibe.utils.session_environment import credential_variables
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -120,11 +123,23 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
     )
 
     if credentials is None:
-        token = (
-            resolve_api_key(provider.api_key_env_var)
-            if provider.api_key_env_var
-            else None
-        )
+        # Sends the key: a keyring read the event loop left to a thread is
+        # awaited, never taken for a missing key. A keyring read of this call's
+        # that failed, or is still running after the wait, fails the call
+        # rather than send it without its key.
+        env_var = provider.api_key_env_var
+        token: str | None = None
+        if env_var:
+            token, wait = await traced_after_keyring_reads(
+                lambda: resolve_api_key(env_var)
+            )
+            if token is None and (problem := wait.problem(env_var)) is not None:
+                unread = str(
+                    MissingAPIKeyError(env_var, provider.name, keyring_error=problem)
+                )
+                raise UtilityCompletionError(
+                    unread, status=None, rejection=None, explanation=unread
+                )
         credential = ProviderCredentialSnapshot(
             token=token, headers={}, revision=provider.name
         )
@@ -143,7 +158,9 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
         emits_finish_reason=provider.emits_finish_reason,
         tool_result_images=provider.sends_tool_result_images,
         extra_headers=dict(
-            provider.extra_headers if extra_headers is None else extra_headers
+            provider.resolved_headers(credential_variables(credentials))
+            if extra_headers is None
+            else extra_headers
         ),
         project_id=provider.project_id,
         region=provider.region,

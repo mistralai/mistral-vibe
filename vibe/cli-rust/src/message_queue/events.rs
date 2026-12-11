@@ -43,6 +43,13 @@ pub enum QueueEvent {
         queue_item_id: String,
         accepted: Option<bool>,
     },
+    EditStarted {
+        edit_id: String,
+        accepted: bool,
+    },
+    EditCancelled {
+        edit_id: String,
+    },
 }
 
 /// Returns the session for a deferred feedback check when a late enqueue answer
@@ -74,17 +81,20 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                 settle_completion(app);
                 return Some(session_id);
             }
-            if app
-                .queue
-                .items
-                .iter()
-                .filter(|item| item.server_message_id == server_message_id)
-                .any(|item| !item.sent)
+            super::edit_hold::start_if_editing(app, client, &server_message_id);
+            if !super::edit_hold::holds_group(app, &server_message_id)
+                && app
+                    .queue
+                    .items
+                    .iter()
+                    .filter(|item| item.server_message_id == server_message_id)
+                    .any(|item| !item.sent)
             {
                 replacement::replace_group(app, client, &server_message_id);
             }
         }
         QueueEvent::Rejected { message_id, error } => {
+            super::edit_hold::clear_for_group(app, &message_id);
             let head = app
                 .queue
                 .items
@@ -178,28 +188,25 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             queue_item_id,
             accepted,
         } => super::steering::settled(app, client, &queue_item_id, accepted),
+        QueueEvent::EditStarted { edit_id, accepted } => {
+            super::edit_hold::started(app, client, &edit_id, accepted);
+        }
+        QueueEvent::EditCancelled { edit_id } => {
+            super::edit_hold::cancelled(app, client, &edit_id);
+        }
     }
     settle_completion(app);
     None
 }
 
 pub(super) fn settle_completion(app: &mut App) {
-    let Some((queue_item_id, _)) = &app.session.deferred_completion else {
-        return;
-    };
-    if app.queue.promotion_pending(queue_item_id) {
-        return;
+    if let Some(queue_item_id) = &app.session.deferred_completion {
+        if app.queue.promotion_pending(queue_item_id) {
+            return;
+        }
+        app.session.deferred_completion = None;
     }
-    let (_, context) = app.session.deferred_completion.take().unwrap();
-    if !app.queue.is_empty() || !matches!(app.session.status, Status::Ready) {
-        return;
-    }
-    if app.approval.open || app.question_app.open {
-        app.terminal_notifier
-            .remember_completion(context.program_state());
-    } else {
-        app.terminal_notifier.notify(context, crate::clock::now());
-    }
+    crate::terminal_notifier::report_run(app);
 }
 
 fn show_replacement_error(app: &mut App, reason: Option<&str>) {
@@ -217,6 +224,7 @@ pub(super) fn consume_group(
     server_message_id: &str,
     delivered: &[String],
 ) {
+    super::edit_hold::clear_for_group(app, server_message_id);
     app.queue.remember_consumed(server_message_id.to_owned());
     let mut delivered = delivered.to_vec();
     for item in app
@@ -253,6 +261,7 @@ pub(super) fn consume_group(
 /// turn, so only their queued styling clears and their mentions are
 /// reported. Unsent ones are left to the replace that owns them.
 pub(super) fn retire_group(app: &mut App, server_message_id: &str) {
+    super::edit_hold::clear_for_group(app, server_message_id);
     let mut message_ids = Vec::new();
     while let Some(index) = app
         .queue

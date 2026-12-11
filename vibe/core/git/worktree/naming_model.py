@@ -68,6 +68,12 @@ async def _complete(
     orchestrator = await build_default_orchestrator(
         harness_files=get_harness_files_manager().for_session(cwd)
     )
+    resolved_credentials = None if credentials is None else credentials(orchestrator)
+    if (
+        resolved_credentials is not None
+        and resolved_credentials.prepare_config is not None
+    ):
+        await resolved_credentials.prepare_config(orchestrator)
     content = await run_utility_completion(
         config=orchestrator.config,
         system_prompt=UtilityPrompt.WORKTREE_NAME.read(),
@@ -83,6 +89,6 @@ async def _complete(
         skip_if_no_key=True,
         call_type="worktree_title",
         launch_context=launch_context,
-        credentials=None if credentials is None else credentials(orchestrator),
+        credentials=resolved_credentials,
     )
     return content or None

@@ -35,8 +35,8 @@ expected_actions = [Action("open_url", _LISTED_URL)]
 screen_contains = ("● 2 PRs",)
 screen_excludes = ("Pull Requests",)
 
-# The window opens right under the rail: its border, then the latest PR, then the older one.
-_OLDER_ROW = RAIL_ROW + 3
+# The 2-PR window takes rows 36..39 (border, latest PR, older PR, border).
+_OLDER_ROW = RAIL_ROW + 2
 _ROW_CLICK = f"\x1b[<0;10;{_OLDER_ROW}M\x1b[<0;10;{_OLDER_ROW}m"
 
 # A row has several actions (Enter, `c`, `f`): the first click highlights, the second opens.

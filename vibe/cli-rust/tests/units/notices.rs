@@ -7,6 +7,7 @@ use vibe_rs::server::{HistoryEntry, MessageContent};
 use vibe_rs::utils::text::{MESSAGE_MAX_CHARS, MESSAGE_TRUNCATION_MARKER};
 
 fn clear(app: &mut App) {
+    app.view.transcript.clear();
     let state = json!({"eventId": 1, "session": {"id": "s2"}, "history": []});
     vibe_rs::commands::clear::apply_cleared(app, &serde_json::from_value(state).unwrap());
 }

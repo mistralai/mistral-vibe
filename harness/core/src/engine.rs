@@ -76,9 +76,14 @@ impl HarnessEngine {
         config: HarnessConfig,
         initial_history: Vec<crate::core::Message>,
         conversation: Option<crate::core::ConversationSeed>,
+        token_usage: Option<crate::core::CommittedTokenUsage>,
     ) -> Result<SessionHandle, RestoreError> {
-        let session =
-            HarnessSession::create_with_conversation(config, initial_history, conversation)?;
+        let session = HarnessSession::create_with_conversation(
+            config,
+            initial_history,
+            conversation,
+            token_usage,
+        )?;
         Ok(self.insert(session)?)
     }
 

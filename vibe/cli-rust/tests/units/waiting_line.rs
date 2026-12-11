@@ -149,8 +149,8 @@ fn a_shortened_waiting_line_keeps_its_typing_note() {
     );
 }
 
-#[test]
-fn the_steer_placeholder_hides_while_keys_go_to_the_queue_or_reverse_search() {
+#[tokio::test]
+async fn the_steer_placeholder_hides_while_keys_go_to_the_queue_or_reverse_search() {
     let waiting = || waiting_app(vec![wait_entry("running")], json!([]), json!([]));
     let mut selecting = waiting();
     selecting.queue.items = vec![queued("m1", "queued prompt")];

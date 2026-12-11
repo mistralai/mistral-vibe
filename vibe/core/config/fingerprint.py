@@ -31,7 +31,11 @@ def open_fingerprinted_file(path: Path) -> Iterator[tuple[IO[bytes], str]]:
 
 def create_file_fingerprint(file: IO) -> str:
     """Return an opaque token representing the current state of a file."""
-    stat = os.fstat(file.fileno())
+    return create_stat_fingerprint(os.fstat(file.fileno()))
+
+
+def create_stat_fingerprint(stat: os.stat_result) -> str:
+    """``create_file_fingerprint`` of a file from its ``stat``, without opening it."""
     return f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
 
 

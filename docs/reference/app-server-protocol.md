@@ -61,11 +61,25 @@ passive catalogue, history, config-schema and workspace-trust operations.
 `setup/submit-choices` operate without an attached session; the server owns
 credential persistence. `setup/store-credential` stores a provider's key in the
 system keyring, else `~/.vibe/.env`; its optional `cwd` names the directory whose
-config (organization config included) defines the provider. `setup/load-credential`
+config (organization config included) defines the provider. A `completed`
+response carries `sameAsProcessEnv: true` when the session's environment (the
+client's on a shared server, else the parent's) exports the very key it stored
+(omitted otherwise): the shell's copy then shadows nothing, and the setup wizard
+skips its "set in your shell environment" exit warning. `setup/load-credential`
 stores nothing: it makes a key another process already stored usable in this one.
 Each model in a config view carries `missingApiKey` (`provider`, `envVar`) when its
 provider's key cannot be found.
 Opening a session transfers the connection to `AppServerSession`.
+
+The `initialize` response's `shellCommandSyntax` names how the shell running
+`session/shellCommand` reads quotes: `posix` (any `$SHELL` on macOS and Linux,
+read as POSIX sh even for fish, nu or pwsh; Git Bash on Windows) or `cmd`
+(cmd.exe, when Windows has no Git Bash). The CLI quotes the paths it inserts into
+a `!` command for it; older servers omit the field. Clients must ignore values
+they don't know, so later values stay compatible.
+
+Known gap: under `cmd` a double-quoted path does not reach cmd.exe intact yet,
+since the spawn escapes its quotes (VIBE-7011).
 
 A client that shows each turn's todo list inside the turn sends
 `initialize.capabilities.todoPlan: true`. Sessions it opens then carry a
@@ -197,7 +211,11 @@ client `turn/start`, with the queue item's user entry ID as its message entry
 ID. While the queue holds items, paused or not, every other turn start is
 refused with `turn_queue_pending`: a client `turn/start`, a scheduled loop, a
 goal continuation, and a message from another session that would start a
-turn. A session whose channel closes while its queue holds a prompt that can
+turn. One exception: a client's injected `turn/start` (`/retry`, `turn/retry`)
+runs ahead of a paused queue. The queue resumes once that turn completes and
+stays paused when it fails or is interrupted; a `session/turn/queue/resume`
+sent while it runs outlives its failure, not an interrupt. A session whose
+channel closes while its queue holds a prompt that can
 run stays open with no channel and runs it; it stops once the queue is empty
 or paused. A queued prompt whose start is refused, because a compaction or a
 move holds the session, is tried again with backoff; the queue pauses after
@@ -279,7 +297,11 @@ settles, and `session/compact` returns `conflict` until such a replacement or
 delete finishes. A delete finishes even if its request is cancelled.
 
 Rewind can
-explicitly truncate in place or create a fork. `session/rewind/summarize`
+explicitly truncate in place or create a fork. Running background processes
+refuse `session/rewind` with a `CONFLICT` whose data `reason` is
+`background_processes_running` and whose `details.processes` gives each one's
+`command`, unless its `stopBackgroundProcesses` is set: they are then stopped
+first. `session/rewind/summarize`
 replaces one side of a user message with a summary, in place, guided by
 optional `extraInstructions` as for `session/compact`. Its required `scope`
 says which side: `"from_here"` truncates at the message like an in-place
@@ -289,7 +311,10 @@ app server writes the summary with the compaction model before it cuts
 anything. The checkpoint's `details` always hold `entryId`, `summary` and
 `scope`; the model reads the summary in place of the dropped turns. It restores
 no files and refuses the cut (`CONFLICT`) if the conversation changed while
-the summary was written.
+the summary was written. Running background processes refuse it the same way,
+before the summary is written, unless its `stopBackgroundProcesses` is set:
+they are then stopped right before the cut, and the model hears of each stop.
+Target-runtime sessions stop none: running processes refuse their summary.
 Clear/context replacement may
 return a new session. Every such mutation returns authoritative replacement
 state. Handoffs contain old identity, replacement state, watermark and log
@@ -489,16 +514,34 @@ Tool implementations share the Harness `ProvidedToolExecutor` contract:
 Both reach the same provided-tool discovery, approval, hooks and history path.
 A local MCP subprocess is still an `mcpServer`, not a `client` tool.
 
-Desktop advertises `capabilities.clientTools: ["tools/call"]`,
+Desktop advertises `capabilities.clientTools: ["tools/call", "tools/resolvePermission"]`,
 `capabilities.agentPlugins: [{name, root}]` and
-`capabilities.clientToolDefinitions: [{namespace, name, description, inputSchema, outputSchema}]`.
-The client supplies the tool definitions and implementation. Its bundled Plugins
+`capabilities.clientToolDefinitions: [{namespace, name, description, inputSchema, outputSchema, defaultPermission?, permissionScope?, permissionGroup?}]`.
+`defaultPermission` is `"always"` (default when omitted, so the tool runs on the
+client's own authority without prompting) or `"ask"` (routes through Vibe's
+session approval gate — prompts under Ask, honors Auto Approve and per-tool
+session/permanent grants, and consults Smart Approve on the target runtime and
+local direct path; on the local Session API path, where declared tools share
+`declared_tool_mode="ask"`, `"ask"` tools prompt directly). `permissionScope` is `"tool"` (default) or `"origin"` (requires
+`defaultPermission: "ask"`, pins the tool to `"ask"` so Smart Approve never
+auto-allows opaque arguments across origins while Auto Approve still honors
+bypass, scopes session and permanent grants to the verified `http(s)` origin
+resolved via `tools/resolvePermission`, and never grants globally when an origin
+cannot be resolved). `permissionGroup` (requires `permissionScope: "origin"`)
+optionally names a shared grant key within the same namespace (for example
+`"browser.read"` or `"browser.action"`). The client
+supplies the tool definitions and implementation. Its bundled Plugins
 supply portable guidance and determine which tools belong to a pinned session;
 they do not declare client tools as MCP servers or carry a `tools.json` proxy.
 
 Client execution sends **`tools/call`** `{callId, name, input, toolCallId, caller}`.
 The client returns `{output?, annotations?, error?}`; `error` has
 `{message, code?, details?}`. Cancellation sends **`tools/cancel`** `{callId}`.
+When a client advertises `"tools/resolvePermission"` and declares a tool with
+`permissionScope: "origin"`, Vibe sends **`tools/resolvePermission`**
+`{name, input, caller}` before prompting and expects `{origin?, target?}`
+(factual origin and optional short target description; failures or non-HTTP(S)
+origins fail closed to an unscoped one-time prompt).
 The server allows a call only when its namespace names a Plugin declared by
 the client at initialization and that Plugin is enabled with built-in scope in
 the caller's live, pinned session. The advertised `root` remains required by the
@@ -1008,6 +1051,15 @@ message, that the working directory changed and that earlier paths name the
 previous one. A session no process holds keeps the note in `meta.json` until
 its next turn.
 
+`session/start` takes an optional `sessionId`, a hyphenated UUID in any case that
+the caller picks to resume the session by later; the server keeps it lowercase.
+Without it the server mints one. A start under the ID of a session either
+runtime saved fails with `conflict` (`harnessCode` `session_exists`), and one
+under the ID of a session open anywhere with `conflict` (`session_busy`). A
+session folder left without a save, such as by an interrupted delete, counts as
+saved here, though `session/resume` cannot open it.
+`session/resume` reads a full UUID in any case as its lowercase form.
+
 `session/start` takes an optional `startedBySessionId`: the session that started
 this one to hand it `firstTurn`, and `hops`, the `session/spawn` request's, which
 `firstTurn` carries with or without a starter. The session keeps the starter, `/clear` included, and
@@ -1237,9 +1289,10 @@ client renders those lists and never filters them by its own rules.
   `subagent` or `unavailable`.
 - On a Session of the experimental target runtime, switching the agent and
   choosing `smart-approve` are refused with `NOT_IMPLEMENTED` and `data.reason` `target_runtime_unsupported`,
-  and a model of another provider, one the conversation does not fit, or, on a
-  Session saved without its provider record, a model setting for a model other
-  than the one it runs, with `INVALID_PARAMS`; see section 5.3 of
+  a model whose provider a target Session cannot run, one the conversation does
+  not fit, or, on a Session saved without its provider record, a model setting
+  for a model other than the one it runs, with `INVALID_PARAMS`; a model of
+  another provider applies from the next Turn, as on a local Session; see section 5.3 of
   `agents/harness/harness/docs/vibe-cli-app-server-migration.md`.
 - Compatibility with clients from before the split: a policy name sent as
   `agentConfig.agent` or `agentName` selects that policy, and
@@ -1716,7 +1769,7 @@ This section describes the shared app server of
 [0023](../adr/0023-shared-app-server.md). It is being built behind
 `experimental_shared_app_server`, off by default. Its value is, in this order:
 the organization's config, then `VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1|0`, then
-the user's `config.toml`, then off. The variable overrides the user's config,
+the user's `config.toml` (or its `config.d` fragments), then off. The variable overrides the user's config,
 never the organization's. `vibe-rs` decides before any app server runs. It
 reads the variable from its own environment at launch, and the organization's
 and the user's values from the startup cache, which the app server last wrote.
@@ -1741,8 +1794,8 @@ Every other run and client keeps a private server over stdio: `vibe -p`,
 `--prompt-file`, `vibe mcp`, `vibe config`, `vibe run-server`, `--setup`,
 `--agent-socket`, `--worktree` (in milestone 1), a launch with no API key (the
 setup wizard runs on a private server, and so does the session it opens),
-`vibe-acp`, Desktop. On Windows, every run keeps a private server until the
-named-pipe client ships (VIBE-6428, P9b).
+`vibe-acp`, Desktop. On Windows, an elevated CLI keeps a private server too
+(see [Endpoint](#endpoint)).
 
 If the shared server cannot be started or reached, the CLI uses a private server
 and says why in one line.
@@ -1981,7 +2034,10 @@ Errors are `{"vibeHello":1,"ok":false,"error":...}`:
 - `bad_hello`, with a `message`, when the first line is not a hello or names an
   unknown `intent`;
 - `build_mismatch`, for `connect` only, with the server's `build`;
-- `not_allowed`, with a `reason`, when the access checks below refuse the peer.
+- `not_allowed`, with a `reason`, when the access checks below refuse the peer;
+- `overloaded` when the server could not start the peer's access checks in
+  time, because too many other peers were being checked (see below). It says
+  nothing about who the peer is; the client uses a private server.
 
 `status` and `stop` answer any build. A client shows a `state` value it does not
 know as is: values are only ever added.
@@ -2014,6 +2070,15 @@ A check that cannot be completed, or that does not end within 5 seconds, fails
 with its own reason: a process tree or POSIX session the server cannot read
 gives `started_by_a_session`, and an executable it cannot read gives
 `not_vibe_cli`. The server logs the cause.
+
+The server runs at most 4 checks at once. A check that would start while 4
+run, as when several CLIs start together, waits for its turn, behind at most 64
+other checks and for at most 4 seconds, within that check's 5 seconds. Each
+connection runs two checks (2 before the hello, 3 after it), and each may wait
+so: a connection may wait up to 8 seconds in all, still well within the
+client's wait for the answer. When the queue is full, or a wait runs out, the
+server answers the hello error `overloaded` instead of `not_allowed`, and
+closes the connection.
 
 These checks are not a security boundary against a process of the same user: a
 command can leave the server's process tree. They do not cover, for example:
@@ -2266,7 +2331,10 @@ one shadows from a copy of it. The field is omitted otherwise; the key itself
 never leaves the server. The source right after the in-use one is the one a
 model call sends once the in-use source is gone.
 
-The ambient-key guard (`_ambient_mistral_api_key_allowed`) still applies.
+The ambient-key guard (`_ambient_mistral_api_key_allowed`) still applies, to
+resolution and to children alike: the commands, background processes and hooks
+of a session it rejects (Desktop) get no `MISTRAL_API_KEY` from the shell, from
+`$VIBE_HOME/.env` or from setup.
 A session never reads the process environment for a credential. Setup and
 sign-in update the stored credential (`.env`, keyring or OIDC store) and notify
 every connection that subscribed with `config/subscribe`, through
@@ -2287,8 +2355,9 @@ process-wide settings below:
 - every non-`VIBE_*` variable, such as `PATH`, `HOME` and the proxy and TLS
   variables.
 
-Of the `VIBE_CLI_OIDC_*` variables, only `VIBE_CLI_OIDC_MIGRATION_ENABLED` is
-read per client: the OIDC soft-migration offer reads it, and the CI variables
+Of the `VIBE_CLI_OIDC_*` variables, only `VIBE_CLI_OIDC_MIGRATION_ENABLED` and
+`VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG` are read per client: the OIDC
+soft-migration offer reads them, `VIBE_AUTH_MECHANISM`, and the CI variables
 (`CI`, `GITHUB_ACTIONS`, ...), from the calling connection's `environment.vars`.
 Every other one is process-wide and comes from the process that started the
 server: `VIBE_CLI_OIDC_ENABLED` and the OIDC configuration
@@ -2400,7 +2469,9 @@ while the connection is open.
   sends SIGTERM to the pid of that registry entry, and SIGKILL 10 s later if the
   lock is still held. Without `--force`, such a server is reported and left
   running. It never picks a process by name. This fallback exists on macOS and
-  Linux only in this milestone.
+  Linux only in this milestone: on Windows, `vibe status` and `vibe stop` reach
+  the server over the pipe its registry entry names (with the client's checks),
+  and `--force` names the pid to end instead of ending it.
 
 ## Reconnect, shutdown and security
 

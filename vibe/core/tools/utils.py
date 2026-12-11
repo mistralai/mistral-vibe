@@ -283,6 +283,30 @@ def is_path_within_workdir(
     return workspace.allows(resolved)
 
 
+# A glob, brace, ``$`` or ``..`` may name, or climb to, a file beyond the folder.
+_UNSAFE_SAVED_OUTPUT_CHARS = frozenset("*?[]{}$")
+
+
+def is_saved_output_path(
+    path_str: str, cwd: Path, saved_outputs_dir: Path | None
+) -> bool:
+    """Whether a literal path names a file in this session's saved tool outputs.
+
+    Links are followed first, so one pointing out of the folder is not in it.
+    """
+    if (
+        saved_outputs_dir is None
+        or _UNSAFE_SAVED_OUTPUT_CHARS & set(path_str)
+        or ".." in re.split(r"[\\/]", path_str)
+    ):
+        return False
+    try:
+        resolved = _make_absolute(path_str, cwd).resolve()
+        return resolved.is_relative_to(saved_outputs_dir.resolve())
+    except (ValueError, OSError):
+        return False
+
+
 def resolve_file_tool_permission(
     path_str: str,
     *,
@@ -293,10 +317,13 @@ def resolve_file_tool_permission(
     sensitive_patterns: list[str],
     workspace: Workspace | None = None,
     scratchpad_dir: Path | None = None,
+    saved_outputs_dir: Path | None = None,
 ) -> PermissionContext | None:
     """Resolve permission for a file-based tool invocation.
 
     Checks scratchpad, then allowlist/denylist, then sensitive patterns, then workdir boundary.
+    A read tool passes ``saved_outputs_dir``: the session's saved tool outputs
+    are then inside the boundary.
     Returns PermissionContext with granular required_permissions when applicable.
     """
     workspace = workspace or ambient_workspace()
@@ -330,7 +357,9 @@ def resolve_file_tool_permission(
             )
         )
 
-    if not is_path_within_workdir(path_str, workspace=workspace):
+    if not is_path_within_workdir(
+        path_str, workspace=workspace
+    ) and not is_saved_output_path(path_str, cwd, saved_outputs_dir):
         if config_permission == ToolPermission.NEVER:
             return PermissionContext(permission=ToolPermission.NEVER)
         resolved = str(file_path.resolve())

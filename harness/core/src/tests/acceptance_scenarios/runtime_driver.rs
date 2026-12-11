@@ -364,6 +364,20 @@ impl SynchronousRuntime {
         }
     }
 
+    /// Creates Core with a starting Session usage, as a Runtime does when it
+    /// continues a Session whose earlier usage it kept.
+    pub(super) fn new_with_token_usage(config: HarnessConfig, token_usage: Value) -> Self {
+        let mut runtime = Self::new(config.clone());
+        runtime.session = HarnessSession::create_with_conversation(
+            config,
+            Vec::new(),
+            None,
+            Some(serde_json::from_value(token_usage).expect("token usage decodes")),
+        )
+        .expect("runtime session creates");
+        runtime
+    }
+
     pub(super) fn checkpoint_value(&self) -> Value {
         serde_json::to_value(self.session.checkpoint().expect("Core checkpoints"))
             .expect("Core checkpoint serializes")
@@ -390,6 +404,7 @@ impl SynchronousRuntime {
             config,
             Vec::new(),
             Some(serde_json::from_value(seed).expect("conversation seed decodes")),
+            None,
         )
         .expect("conversation imports");
         runtime

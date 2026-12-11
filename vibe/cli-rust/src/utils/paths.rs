@@ -13,8 +13,15 @@ pub fn vibe_home() -> Option<PathBuf> {
 }
 
 /// Why running in `path` is not recommended,
-/// or `None` when it is safe. Same check over an injected home for testability.
+/// or `None` when it is safe. Same check over an injected home for testability. Paths
+/// also match through symlinks: the physical cwd under a symlinked home (`/home` ->
+/// `/var/home`) still names the home.
 pub fn dangerous_directory_reason_at(path: &Path, home: &Path) -> Option<String> {
+    reason_as_written(path, home)
+        .or_else(|| reason_as_written(&path.canonicalize().ok()?, &home.canonicalize().ok()?))
+}
+
+fn reason_as_written(path: &Path, home: &Path) -> Option<String> {
     let dangerous = [
         (home.to_path_buf(), "home directory"),
         (home.join("Documents"), "Documents folder"),
@@ -36,11 +43,17 @@ pub fn dangerous_directory_reason_at(path: &Path, home: &Path) -> Option<String>
         .map(|(_, description)| format!("You are in the {description}"))
 }
 
-/// The dangerous-directory check over the resolved cwd and `$HOME`.
+/// Whether `path` is a filesystem root, as written or resolved: `/`, or a drive root
+/// such as `C:\` on Windows.
+pub fn is_filesystem_root(path: &Path) -> bool {
+    let root = |path: &Path| path.has_root() && path.parent().is_none();
+    root(path) || path.canonicalize().is_ok_and(|path| root(&path))
+}
+
+/// The dangerous-directory check over the resolved cwd and the user home (`$HOME`, else `USERPROFILE`).
 pub fn dangerous_directory_reason() -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    dangerous_directory_reason_at(&cwd, &home)
+    dangerous_directory_reason_at(&cwd, &user_home()?)
 }
 
 /// Replace a leading `$HOME` with `~`.

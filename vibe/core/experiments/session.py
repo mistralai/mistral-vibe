@@ -122,7 +122,7 @@ async def resolve_plan_attributes(
     """
     if not experiments_allowed(config):
         # The `vibe` launcher reads this cache without the config, so opting out must drop it.
-        clear_cached_eval_responses()
+        await asyncio.to_thread(clear_cached_eval_responses)
     if not config.enable_telemetry:
         return None, None
     return await _fetch_plan_attributes(

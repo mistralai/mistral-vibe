@@ -142,6 +142,10 @@ _GLM_5 = KnownModel(
 # The Mistral API lists the same window with image input for GLM 5.3 Flash, which
 # takes the same efforts as GLM 5.3. Its -eu id is a separate model with the same facts.
 _GLM_5_3_FLASH = replace(_GLM_5, input_modalities=TEXT_AND_IMAGE)
+# A deployment limit, not a model fact: Vibe Code Free's own GLM 5.3 Flash deployment,
+# served as -vibe-free, caps its window at 262,144 tokens (its models-config route and
+# vLLM max-model-len). It takes images and the same efforts.
+_GLM_5_3_FLASH_VIBE_FREE = replace(_GLM_5_3_FLASH, context_window=262_144)
 # The Mistral API lists this window and image input for DeepSeek V4.1 Flash, and
 # takes the efforts none, low, high, xhigh and max.
 _DEEPSEEK_V4_1_FLASH = KnownModel(
@@ -177,6 +181,7 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
         _GLM_5,
     ),
     (("zai-glm-5-3-flash", "zai-glm-5-3-flash-eu"), _GLM_5_3_FLASH),
+    (("zai-glm-5-3-flash-vibe-free",), _GLM_5_3_FLASH_VIBE_FREE),
     (("deepseek-v4-1-flash-1017",), _DEEPSEEK_V4_1_FLASH),
     (_claude("claude-haiku-5-5"), _claude_model(can_turn_off=True)),
     (
@@ -271,6 +276,27 @@ def binds_thinking_blocks(model: str) -> bool:
     """Whether the model takes Anthropic's `thinking.block_binding` field."""
     name = model.rsplit("/", 1)[-1].lower()
     return any(fnmatchcase(name, pattern) for pattern in _BINDS_THINKING_BLOCKS)
+
+
+# Anthropic's Opus 4.7+, Sonnet 5+, Haiku 5.5, and Fable models refuse any
+# non-default `top_p` with HTTP 400, whether thinking is enabled or not.
+_REJECTS_TOP_P = _claude(
+    "claude-haiku-5-5",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-fable-5-1",
+    "claude-fable-5",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+)
+
+
+def rejects_top_p(model: str) -> bool:
+    """Whether the model refuses `top_p` with HTTP 400."""
+    name = model.rsplit("/", 1)[-1].lower()
+    return any(fnmatchcase(name, pattern) for pattern in _REJECTS_TOP_P)
 
 
 def find_known_model(

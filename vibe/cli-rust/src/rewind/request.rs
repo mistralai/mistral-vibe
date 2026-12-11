@@ -5,9 +5,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::summary::Refused;
 use super::Event;
 use crate::app::App;
-use crate::server::{method, Client, PublicSessionState};
+use crate::server::{method, Client, PublicSessionState, RpcError};
 
 /// Ask whether rewinding to `messages[index]` would restore files; the panel
 /// opens on the answer.
@@ -42,13 +43,24 @@ pub(super) fn select(
     });
 }
 
-/// Send the rewind the panel chose.
-pub(super) fn confirm(app: &mut App, client: &Arc<Client>, inplace: bool) {
+/// Send the rewind the panel chose once no turn runs, stopping background processes first when
+/// asked.
+pub(super) fn confirm(app: &mut App, client: &Arc<Client>, inplace: bool, stop_processes: bool) {
+    if super::busy(app) {
+        return super::wait_for_the_job(app, "rewind");
+    }
     let Some(entry_id) = app.rewind.entry_id.clone() else {
         return;
     };
     let restore_files = app.rewind.restore_files;
-    app.rewind.sending = rewind(app, client, entry_id, restore_files, inplace, false);
+    app.rewind.sending = rewind(
+        app,
+        client,
+        entry_id,
+        restore_files,
+        inplace,
+        stop_processes,
+    );
 }
 
 /// Send a rewind to the user message `entry_id`, stopping background processes first when asked.
@@ -76,28 +88,50 @@ pub(super) fn rewind(
         }
         match client.request_err(method::SESSION_REWIND, params).await {
             Ok(result) => done(result, entry_id, session_id, inplace),
-            Err(error) => match super::stop::running_commands(&error) {
-                Some(commands) => Event::ProcessesRunning {
-                    entry_id,
-                    inplace,
-                    commands,
-                    message: error.message,
-                },
-                None => Event::Failed(error.message),
-            },
+            Err(error) => rewind_refused(error, entry_id, inplace, stop_processes),
         }
     });
     true
 }
 
-/// Summarize one side of the highlighted message, with a status row until the answer.
-pub(super) fn summarize(app: &mut App, client: &Arc<Client>, scope: super::summary::Scope) {
-    let (Some(entry_id), Some(session_id)) =
-        (app.rewind.entry_id.clone(), app.session.session_id.clone())
-    else {
+/// A refused rewind: the offer to stop the processes it names, or a failure once it stopped them.
+fn rewind_refused(error: RpcError, entry_id: String, inplace: bool, stop_processes: bool) -> Event {
+    match super::stop::running_commands(&error) {
+        Some(commands) if !stop_processes => Event::ProcessesRunning {
+            entry_id,
+            inplace,
+            commands,
+            message: error.message,
+        },
+        _ => Event::Failed(error.message),
+    }
+}
+
+/// Summarize one side of the highlighted message once no turn runs, with a status row until the
+/// answer, stopping background processes first when asked.
+pub(super) fn summarize(
+    app: &mut App,
+    client: &Arc<Client>,
+    scope: super::summary::Scope,
+    stop_processes: bool,
+) {
+    if super::busy(app) {
+        return super::wait_for_the_job(app, "summarize");
+    }
+    let (Some(target), Some(session_id)) = (
+        super::target::Target::highlighted(app),
+        app.session.session_id.clone(),
+    ) else {
         return;
     };
+    let entry_id = target.entry_id.clone();
     let instructions = app.rewind.instructions.trim().to_owned();
+    // What reopens the panel on a refusal for running processes.
+    let refused = Refused {
+        target,
+        scope,
+        instructions: app.rewind.instructions.clone(),
+    };
     super::quit(app);
     // The panel stays shut until the answer, as for a rewind: it could send another cut.
     app.rewind.sending = true;
@@ -111,20 +145,27 @@ pub(super) fn summarize(app: &mut App, client: &Arc<Client>, scope: super::summa
     );
     let client = client.clone();
     crate::ui_event::spawn(app, async move {
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "sessionId": session_id.clone(),
             "entryId": entry_id,
             "scope": scope.wire(),
             "extraInstructions": instructions,
         });
-        let state = client
+        if stop_processes {
+            params["stopBackgroundProcesses"] = true.into();
+        }
+        let state = match client
             .request_err(method::SESSION_REWIND_SUMMARIZE, params)
             .await
-            .map_err(|error| error.message)
-            .and_then(|mut result| {
+        {
+            Ok(mut result) => {
                 serde_json::from_value::<Box<PublicSessionState>>(result["state"].take())
                     .map_err(|_| "Summary returned no session state.".to_owned())
-            });
+            }
+            Err(error) => {
+                return summary_refused(error, status_id, session_id, refused, stop_processes);
+            }
+        };
         Event::Summarized {
             status_id,
             old_session_id: session_id,
@@ -132,6 +173,32 @@ pub(super) fn summarize(app: &mut App, client: &Arc<Client>, scope: super::summa
             state,
         }
     });
+}
+
+/// A refused summary: the offer to stop the processes it names, or a failure once it stopped
+/// them.
+fn summary_refused(
+    error: RpcError,
+    status_id: String,
+    old_session_id: String,
+    refused: Refused,
+    stop_processes: bool,
+) -> Event {
+    match super::stop::running_commands(&error) {
+        Some(commands) if !stop_processes => Event::SummaryProcessesRunning {
+            status_id,
+            old_session_id,
+            refused: Box::new(refused),
+            commands,
+            message: error.message,
+        },
+        _ => Event::Summarized {
+            status_id,
+            old_session_id,
+            scope: refused.scope,
+            state: Err(error.message),
+        },
+    }
 }
 
 #[derive(Deserialize)]

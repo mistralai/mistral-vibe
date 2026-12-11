@@ -11,7 +11,7 @@ pub fn is_active(app: &App) -> bool {
 }
 
 pub fn mutation_in_flight(app: &App) -> bool {
-    app.queue.any_replacement_in_flight() || is_active(app)
+    app.queue.any_replacement_in_flight() || is_active(app) || super::edit_hold::is_blocking(app)
 }
 
 pub fn defer_prompt(app: &mut App, prompt: Prompt) -> bool {
@@ -28,6 +28,7 @@ pub fn can_steer(app: &App) -> bool {
     !app.queue.paused
         && app.queue.selected.is_none()
         && app.queue.steering.is_none()
+        && !super::edit_hold::is_blocking(app)
         && matches!(app.session.status, Status::Generating { .. })
         && app.session.active_turn_id.is_some()
         && app

@@ -46,6 +46,7 @@ pub fn start_params(
         reasoning_effort: options.thinking.clone(),
         session_only: options.model.is_some() || options.thinking.is_some(),
         kind: None,
+        session_id: options.session_id.clone(),
     }
 }
 

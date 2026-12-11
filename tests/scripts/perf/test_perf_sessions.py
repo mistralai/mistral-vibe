@@ -730,3 +730,69 @@ def test_a_small_sessions_run_completes_every_turn(tmp_path: Path) -> None:
             "app_server",
             "vibe-background",
         }
+
+
+@pytest.mark.skipif(
+    os.environ.get("VIBE_PERF_SMOKE") != "1" or sys.platform == "win32",
+    reason="starts a real shared app server for about a minute; set VIBE_PERF_SMOKE=1",
+)
+@pytest.mark.timeout(300)
+def test_a_small_run_over_the_shared_socket_completes_every_turn(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "sessions.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.perf",
+            "sessions",
+            "run",
+            str(VIBE_DIR),
+            "--transport",
+            "shared-socket",
+            "--scenarios",
+            "idle,busy,churn",
+            "--idle-counts",
+            "1,3",
+            "--sessions",
+            "3",
+            "--busy-counts",
+            "1,3",
+            "--rounds",
+            "2",
+            "--probe-turns",
+            "3",
+            "--churn",
+            "1",
+            "--tools",
+            "--out",
+            str(out),
+            "--python",
+            sys.executable,
+            "--lock",
+            str(tmp_path / "lock"),
+        ],
+        cwd=VIBE_DIR,
+        capture_output=True,
+        text=True,
+        timeout=280,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr[-4000:]
+    report = json.loads(out.read_text())
+    assert report["spec"]["transport"] == "shared-socket"
+    scenarios = report["scenarios"]
+    steps = [
+        *(s["probe"] for s in scenarios["idle"]["steps"]),
+        *scenarios["busy"]["steps"],
+    ]
+    assert all(s["failed_turns"] == 0 for s in steps)
+    assert all(s["tool_turnaround_ms"]["n"] > 0 for s in steps)
+    assert all(not s["model_errors"] for s in steps)
+    for scenario in scenarios.values():
+        assert set(scenario["after_close"]["processes_by_kind"]) <= {
+            "app_server",
+            "vibe-background",
+        }

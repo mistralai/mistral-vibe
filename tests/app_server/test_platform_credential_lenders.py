@@ -161,6 +161,7 @@ async def _open(
     kind: PlatformCredentialsKind = "oauth_access_token",
     lifetime: PlatformCredentialsLifetime = "connection",
     left_turn_session: str | None = None,
+    audience: str | None = None,
 ) -> _Channel:
     client_transport, server_transport = memory_transport_pair()
     process = HarnessProcess(services=services)
@@ -179,7 +180,7 @@ async def _open(
             ),
             capabilities=ClientCapabilities(
                 platform_credentials=PlatformCredentialsCapability(
-                    version=1, kind=kind, lifetime=lifetime
+                    version=1, kind=kind, lifetime=lifetime, audience=audience
                 )
                 if lends
                 else None
@@ -503,6 +504,37 @@ async def test_a_session_whose_chat_closed_borrows_from_the_durable_lender(
         resolved = await resolution
         assert isinstance(resolved, PlatformCredentialSnapshot)
         assert resolved.headers == {"Authorization": "Bearer catalogue-token"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    ["https://api.acme.example/v1", "https://chat.acme.example/api/vibe/x"],
+    ids=["api", "chat"],
+)
+async def test_a_lender_opened_before_the_sign_in_is_asked_for_the_session_s_server(
+    url: str, process_services: ProcessServices
+) -> None:
+    # The catalogue channel was opened before Desktop signed in to its server,
+    # so it names no audience; the session that borrows it knows the server.
+    audience = "https://api.acme.example/"
+    async with _desktop_channels(process_services) as channels:
+        catalogue = await _open(
+            channels, process_services, _ALICE, kind="oidc_id_token", lifetime="process"
+        )
+        chat = await _open(
+            channels, process_services, _ALICE, kind="oidc_id_token", audience=audience
+        )
+        await _closed(chat)
+
+        resolution = asyncio.create_task(
+            chat.credentials().resolve(PlatformCredentialTarget(url))
+        )
+        request = await catalogue.next_resolve()
+        resolution.cancel()
+
+        assert isinstance(request.params, Mapping)
+        assert request.params["audience"] == audience
 
 
 @pytest.mark.asyncio
@@ -950,3 +982,44 @@ async def test_delayed_rejection_correlates_with_exact_lender_after_rotation(
         assert isinstance(replaced, PlatformCredentialSnapshot)
         assert replaced.headers == {"Authorization": "Bearer token-a-refreshed"}
         assert await lender_b.asked_nothing()
+
+
+@pytest.mark.asyncio
+async def test_borrowed_lender_still_blocks_public_mistral_api_on_private_cloud_session(
+    process_services: ProcessServices,
+) -> None:
+    """A Connected Private Cloud session borrowing from a pre-sign-in lender
+    (which declared no audience) still refuses Mistral's public API and chat
+    hosts while allowing console.mistral.ai.
+    """
+    tenant_audience = "https://api.te-compute.dc.mistral.ai"
+    async with _desktop_channels(process_services) as channels:
+        parked = await _open(
+            channels,
+            process_services,
+            _CAROL,
+            kind="oidc_id_token",
+            audience=tenant_audience,
+        )
+        lender = await _open(channels, process_services, _CAROL, kind="oidc_id_token")
+        await parked.settle(channels)
+        await _closed(parked)
+
+        assert await parked.credentials().resolve(
+            PlatformCredentialTarget("https://api.mistral.ai/v1/chat/completions")
+        ) == PlatformCredentialRequired(reason="invalid")
+        assert await parked.credentials().resolve(
+            PlatformCredentialTarget(
+                "https://chat.mistral.ai/api/v1/code/managed-config"
+            )
+        ) == PlatformCredentialRequired(reason="invalid")
+        assert await lender.asked_nothing()
+
+        console = asyncio.create_task(
+            parked.credentials().resolve(
+                PlatformCredentialTarget("https://console.mistral.ai/api/vibe/whoami")
+            )
+        )
+        await lender.lend_id_token("carol")
+        resolved = await console
+        assert isinstance(resolved, PlatformCredentialSnapshot)

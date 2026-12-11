@@ -105,7 +105,7 @@ async def test_unified_runtime_states_and_passes_vibes_bash_timeouts(
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
     monkeypatch.setattr(
-        "vibe.app_server._runtime._command_environment_mode", lambda: profile
+        "vibe.app_server._runtime.host_command_environment_mode", lambda: profile
     )
     process = runtime_module.HarnessProcess(services=process_services)
     try:
@@ -195,3 +195,93 @@ def test_every_shell_tool_config_declares_both_timeouts_and_passes_them_to_core(
     assert bash_timeout == RustBashTimeoutSettings(
         default_seconds=300, max_seconds=1_800
     )
+
+
+@pytest.mark.parametrize(
+    ("config_tools", "profile_tools", "expected"),
+    [
+        (None, None, (120, 300)),
+        ({"default_timeout": 60}, None, (60, 300)),
+        ({"default_timeout": 300, "max_timeout_seconds": 1_200}, None, (300, 1_200)),
+        (None, {"default_timeout": 45, "max_timeout_seconds": 90}, (45, 90)),
+    ],
+)
+@pytest.mark.asyncio
+async def test_target_session_and_subagents_apply_bash_timeouts(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_tools: dict[str, object] | None,
+    profile_tools: dict[str, object] | None,
+    expected: tuple[int, int],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A target Session with `[tools.bash]` unset, set in `config.toml`,
+    or overridden by the active agent profile, plus a declared subagent type.
+    *Do*: Build the target `AgentConfig` and resolve both a generic and a named
+    subagent definition from it.
+    *Assert*: The root `AgentConfig` and both subagent definitions carry the
+    exact `BashTimeout(default_seconds, max_seconds)` matching local Sessions.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai.vibe.harness.app_server.session import BashTimeout
+    from mistralai.vibe.harness.runtime.agents.configuration import (
+        resolve_child_definition,
+    )
+    from mistralai.vibe.harness.runtime.session.definition import SessionDefinition
+
+    from vibe.app_server._target_session_store import _agent_config
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
+
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    if config_tools is not None:
+        config.setdefault("tools", {})["bash"] = config_tools
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+    agents_dir = config_dir / "agents"
+    agents_dir.mkdir(exist_ok=True)
+    (agents_dir / "helper.toml").write_text(
+        'display_name = "Helper"\ndescription = "Helper subagent"\nagent_type = "subagent"\n',
+        encoding="utf-8",
+    )
+    agent_name: str | None = None
+    if profile_tools is not None:
+        agent_name = "custom-timeouts"
+        (agents_dir / f"{agent_name}.toml").write_text(
+            tomli_w.dumps({
+                "display_name": "Custom",
+                "description": "Custom bash timeouts",
+                "tools": {"bash": profile_tools},
+            }),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "vibe.app_server._runtime.host_command_environment_mode", lambda: "unix"
+    )
+    process = runtime_module.HarnessProcess(services=process_services)
+    try:
+        context = await process.build_unified_session_context(
+            SessionOptions(cwd=str(tmp_path), agent=agent_name)
+        )
+        derivation = context.derive(UnifiedSessionSettings())
+
+        # Do
+        agent_config, _ = _agent_config(
+            context, derivation.session_config, workdir=str(tmp_path)
+        )
+    finally:
+        await process.close()
+
+    parent = SessionDefinition(session_id="root", agent_config=agent_config)
+    generic_child = resolve_child_definition(parent, None)
+    named_child = resolve_child_definition(parent, "helper")
+
+    # Assert
+    expected_timeout = BashTimeout(default_seconds=expected[0], max_seconds=expected[1])
+    assert agent_config.bash_timeout == expected_timeout
+    assert generic_child.agent_config.bash_timeout == expected_timeout
+    assert named_child.agent_config.bash_timeout == expected_timeout

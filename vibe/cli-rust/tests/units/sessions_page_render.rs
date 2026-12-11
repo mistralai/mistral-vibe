@@ -289,8 +289,26 @@ fn the_preview_shows_facts_and_drops_the_conversation_when_too_short() {
     );
 }
 
-/// The current session's preview names the model the composer shows, not the
-/// default its listed row falls back to before a turn pins the pick.
+#[test]
+fn an_unpinned_session_shows_the_default_and_a_reported_model_takes_precedence() {
+    for model in [None, Some("Saved model")] {
+        for effort in [None, Some("high")] {
+            let mut saved = session(2, "Saved work", "/w/dashboard");
+            saved.model = model.map(str::to_owned);
+            saved.reasoning_effort = effort.map(str::to_owned);
+            let mut app = page(vec![saved], false);
+            app.model_picker.default_display_name = "Mistral Large 4".into();
+            let text = rows(&draw(&mut app, 180, 30)).join("\n");
+            let expected = model.unwrap_or("Mistral Large 4 (default)");
+            assert!(text.contains("Model"), "{text}");
+            assert!(text.contains(expected), "{expected} is shown:\n{text}");
+            assert_eq!(text.contains("high reasoning"), effort.is_some(), "{text}");
+            assert_eq!(text.contains("(default)"), model.is_none(), "{text}");
+        }
+    }
+}
+
+/// The current session's preview names the live model, not an unknown saved pick.
 #[test]
 fn the_current_session_preview_names_the_live_model() {
     let mut sessions = hostile();

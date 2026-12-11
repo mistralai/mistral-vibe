@@ -7,7 +7,7 @@ from e2e.app_server.scenario import Timeline, take_snapshot
 env = {"SSH_TTY": "/dev/pts/0"}
 
 # Select a wide mid-transcript row.
-_ROW = 20
+_ROW = 21
 _COL_START = 12
 _COL_MID = 30
 _COL_END = 48
@@ -21,7 +21,7 @@ _SELECT = _PRESS + _DRAG_MID + _DRAG_END + _RELEASE
 _WHEEL_UP = "\x1b[<64;60;20M"
 _WHEEL_DOWN = "\x1b[<65;60;20M"
 
-_EDGE_ROW = 24
+_EDGE_ROW = 25
 _EDGE_PRESS = f"\x1b[<0;{_COL_START};{_EDGE_ROW}M"
 _EDGE_DRAG = f"\x1b[<32;120;{_EDGE_ROW}M"
 _EDGE_RELEASE = f"\x1b[<0;120;{_EDGE_ROW}m"

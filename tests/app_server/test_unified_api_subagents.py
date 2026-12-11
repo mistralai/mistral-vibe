@@ -1014,6 +1014,8 @@ async def test_child_delivery_uses_the_existing_consent_and_credential_gate(
     )
     await _flush_child_telemetry(adapter)
     await client.aclose()
+    # A send that finished during the close leaves its set only on the next loop pass.
+    await asyncio.sleep(0)
     assert client._pending_tasks == set()
     assert post.call_count == int(enabled and credential)
     if enabled and credential:

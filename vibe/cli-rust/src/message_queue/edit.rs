@@ -6,7 +6,8 @@ use crate::app::App;
 use crate::server::Client;
 use crate::transcript::local;
 
-use super::replacement::replace_group;
+use super::edit_hold::{self, SaveAction};
+use super::replacement::{replace_group, replace_group_with_edit};
 use super::requests::enqueue_prompt;
 use super::Prompt;
 
@@ -41,5 +42,13 @@ pub fn replace_selected(app: &mut App, client: &Arc<Client>, prompt: impl Into<P
         }
         return;
     }
-    replace_group(app, client, &server_message_id);
+    match edit_hold::take_for_save(app, &server_message_id) {
+        SaveAction::WaitForStart => {}
+        SaveAction::SaveWithEdit(hold) => {
+            replace_group_with_edit(app, client, &server_message_id, Some(hold));
+        }
+        SaveAction::ReplaceWithoutEdit => {
+            replace_group(app, client, &server_message_id);
+        }
+    }
 }

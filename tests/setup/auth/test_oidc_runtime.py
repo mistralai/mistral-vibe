@@ -51,7 +51,7 @@ def test_oidc_ignores_every_api_key_source(monkeypatch, tokens):
         "MISTRAL_API_KEY", "env-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
     )
     monkeypatch.setattr(
-        "vibe.utils.api_keys.get_api_key_from_keyring",
+        "vibe.utils.keyring_reads.get_api_key_from_keyring",
         lambda _: pytest.fail("API keyring read"),
     )
     try:

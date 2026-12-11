@@ -43,6 +43,14 @@ class _SecretServiceLockedError(KeyringLocked):
     pass
 
 
+class KeyringSecretTooLargeError(KeyringError):
+    pass
+
+
+_WINDOWS_ERROR_BAD_STUB_DATA = 1783
+_WINDOWS_CREDENTIAL_FUNCTIONS = frozenset({"CredRead", "CredWrite", "CredDelete"})
+
+
 _cache_lock = Lock()
 _api_key_cache: dict[str, str | None | _ReadFailure] = {}
 _read_locks: dict[str, Lock] = {}
@@ -61,7 +69,19 @@ def _is_keyring_disabled() -> bool:
 
 
 def _should_use_macos_security() -> bool:
-    return sys.platform == "darwin"
+    return sys.platform == "darwin" and not _has_installed_keyring_backend()
+
+
+def _has_installed_keyring_backend() -> bool:
+    # A backend class from outside the keyring package, installed with
+    # keyring.set_keyring by a test or script (a fake, a mock), must win:
+    # /usr/bin/security would read, write and delete the user's real Keychain
+    # items behind its back. keyring's own backends do not count, even null or
+    # fail: keyring loads them itself from a user's PYTHON_KEYRING_BACKEND or
+    # keyringrc once anything calls get_keyring. To keep a script off the
+    # Keychain without a fake backend, set VIBE_TEST_DISABLE_KEYRING=1.
+    backend = getattr(keyring.core, "_keyring_backend", None)
+    return backend is not None and not type(backend).__module__.startswith("keyring.")
 
 
 _SECURITY_ERR_ITEM_NOT_FOUND = 44
@@ -105,6 +125,20 @@ def _delete_macos_password(service: str, username: str) -> None:
         raise KeyringError("Can't delete password in macOS Keychain") from exc
 
 
+def _raise_windows_credential_error(exc: Exception, action: str) -> None:
+    # keyring maps only "not found"; other win32cred pywintypes.error escape as is.
+    funcname = getattr(exc, "funcname", None)
+    if funcname not in _WINDOWS_CREDENTIAL_FUNCTIONS:
+        return
+    # CredWrite fails with 1783 for a secret over 2560 bytes.
+    too_large = (
+        funcname == "CredWrite"
+        and getattr(exc, "winerror", None) == _WINDOWS_ERROR_BAD_STUB_DATA
+    )
+    error = KeyringSecretTooLargeError if too_large else KeyringError
+    raise error(f"Can't {action} Windows Credential Manager: {exc}") from exc
+
+
 def _set_password(
     service: str, username: str, password: str, *, allow_any_app: bool = True
 ) -> None:
@@ -113,6 +147,9 @@ def _set_password(
             keyring.set_password(service, username, password)
         except ImportError as exc:
             raise NoKeyringError("Can't load keyring backend") from exc
+        except Exception as exc:
+            _raise_windows_credential_error(exc, "store password in")
+            raise
         return
 
     try:
@@ -194,6 +231,9 @@ def _get_password(service: str, username: str) -> str | None:
         return keyring.get_password(service, username)
     except ImportError as exc:
         raise NoKeyringError("Can't load keyring backend") from exc
+    except Exception as exc:
+        _raise_windows_credential_error(exc, "get password from")
+        raise
 
 
 def _delete_password(service: str, username: str) -> None:
@@ -207,13 +247,17 @@ def _delete_password(service: str, username: str) -> None:
         keyring.delete_password(service, username)
     except ImportError as exc:
         raise NoKeyringError("Can't load keyring backend") from exc
+    except Exception as exc:
+        _raise_windows_credential_error(exc, "delete password in")
+        raise
 
 
 def read_keyring_secret(service: str, username: str) -> str | None:
     """Read a secret for ``(service, username)`` using Vibe's OS keyring backend.
 
     On macOS, routes through ``/usr/bin/security`` with a bounded timeout so
-    items are not pinned to a single Python binary's ``cdhash`` ACL. On Linux,
+    items are not pinned to a single Python binary's ``cdhash`` ACL, unless a
+    test or script installed its own backend with ``keyring.set_keyring``. On Linux,
     checks Secret Service availability without unlocking an empty collection.
     """
     if _is_keyring_disabled():
@@ -332,6 +376,33 @@ def get_api_key_from_keyring(
             return _value(_api_key_cache.setdefault(env_key, result))
 
 
+def cached_keyring_answer(env_key: str) -> tuple[str | None, bool]:
+    """What ``get_api_key_from_keyring`` would answer from its cache alone,
+    and whether it would read the keyring first: nothing is cached for
+    ``env_key`` yet, or its cached failure has expired. Never reads the keyring.
+    """
+    if not env_key or _is_keyring_disabled():
+        return None, False
+    with _cache_lock:
+        if env_key not in _api_key_cache:
+            return None, True
+        cached = _api_key_cache[env_key]
+    if isinstance(cached, _ReadFailure):
+        return None, _is_expired(cached)
+    return cached, False
+
+
+def remember_keyring_read_failure(env_key: str, error: Exception) -> None:
+    """Cache a read that raised outside ``KeyringError`` (a broken backend) as
+    ``get_api_key_from_keyring`` caches a ``KeyringError``: its reason is named
+    (``keyring_read_failure``), and the keyring is read again once
+    ``READ_FAILURE_TTL_SECONDS`` have passed. An answer cached meanwhile stands.
+    """
+    failure = _ReadFailure(str(error) or type(error).__name__, time.monotonic())
+    with _cache_lock:
+        _api_key_cache.setdefault(env_key, failure)
+
+
 def keyring_read_failure(env_key: str) -> str | None:
     with _cache_lock:
         _drop_expired_failure(env_key)
@@ -430,7 +501,9 @@ def set_api_key_in_keyring(env_key: str, api_key: str) -> None:
     remember_api_key_in_keyring_cache(env_key, api_key)
 
 
-def delete_api_key_from_keyring(env_key: str) -> None:
+def delete_api_key_from_keyring(
+    env_key: str, *, search_legacy_services: bool = True
+) -> None:
     if _is_keyring_disabled():
         forget_api_key_in_keyring_cache(env_key)
         return
@@ -438,8 +511,9 @@ def delete_api_key_from_keyring(env_key: str) -> None:
     missing_error: PasswordDeleteError | None = None
     operation_error: KeyringError | None = None
     delete_succeeded = False
+    legacy = _LEGACY_KEYRING_SERVICES if search_legacy_services else ()
     try:
-        for service in (_KEYRING_SERVICE, *_LEGACY_KEYRING_SERVICES):
+        for service in (_KEYRING_SERVICE, *legacy):
             try:
                 _delete_password(service, env_key)
                 delete_succeeded = True

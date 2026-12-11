@@ -506,6 +506,13 @@ impl Transcript {
         self.next_rev += 1;
     }
 
+    /// Whether any row belongs to `turn_id`.
+    pub fn has_turn(&self, turn_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|stored| stored.raw["turnId"].as_str() == Some(turn_id))
+    }
+
     /// The `turn_id` rows the server settled as output the model never kept.
     pub fn discarded_ids(&self, turn_id: &str) -> Vec<String> {
         self.entries
@@ -918,6 +925,18 @@ impl Transcript {
                     msg.role == "assistant" && !msg.text("").trim().is_empty()
                 }
                 _ => false,
+            })
+    }
+
+    /// Whether the agent did anything in `turn_id`. Messages count only from
+    /// the assistant and notices never do; any other entry, an unknown kind
+    /// included, counts as the agent's.
+    pub fn turn_has_agent_activity(&self, turn_id: &str) -> bool {
+        self.turn_entries(turn_id)
+            .any(|stored| match &stored.typed {
+                HistoryEntry::Message(msg) => msg.role == "assistant",
+                HistoryEntry::Notice(_) => false,
+                _ => true,
             })
     }
 

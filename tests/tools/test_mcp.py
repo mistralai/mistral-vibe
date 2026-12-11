@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,6 +27,7 @@ from vibe.core.tools.mcp import (
     list_tools_http,
     list_tools_stdio,
 )
+from vibe.core.tools.mcp.tools import build_stdio_params, enter_stdio_session
 
 
 @pytest.mark.parametrize(
@@ -193,56 +196,17 @@ class TestMCPHttpClient:
             1 MiB by default, so the server's tools would never show.
         """
         # Prepare
-        import httpx2
-
-        from vibe.core.tools.mcp import tools as mcp_tools
-
         description = "x" * 3_000_000
-        original = mcp_tools.create_vibe_mcp_http_client
-
-        def respond(request: httpx2.Request) -> httpx2.Response:
-            payload = json.loads(request.content)
-            if "id" not in payload:
-                return httpx2.Response(202, request=request)
-            if payload["method"] == "initialize":
-                result: dict[str, Any] = {
-                    "protocolVersion": payload["params"]["protocolVersion"],
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "big-list", "version": "1"},
+        _serve_mcp_http(
+            monkeypatch,
+            tools=[
+                {
+                    "name": "remote_tool",
+                    "description": description,
+                    "inputSchema": {"type": "object"},
                 }
-            else:
-                result = {
-                    "tools": [
-                        {
-                            "name": "remote_tool",
-                            "description": description,
-                            "inputSchema": {"type": "object"},
-                        }
-                    ]
-                }
-            message = json.dumps({
-                "jsonrpc": "2.0",
-                "id": payload["id"],
-                "result": result,
-            })
-            return httpx2.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                content=f"event: message\ndata: {message}\n\n".encode(),
-                request=request,
-            )
-
-        def build_client(
-            headers: dict[str, str] | None,
-            *,
-            auth: httpx2.Auth | None = None,
-            user_agent: str | None = None,
-        ) -> httpx2.AsyncClient:
-            client = original(headers, auth=auth, user_agent=user_agent)
-            client._transport = httpx2.MockTransport(respond)
-            return client
-
-        monkeypatch.setattr(mcp_tools, "create_vibe_mcp_http_client", build_client)
+            ],
+        )
 
         # Do
         tools = await list_tools_http(
@@ -253,6 +217,114 @@ class TestMCPHttpClient:
         assert [(tool.name, tool.description) for tool in tools] == [
             ("remote_tool", description)
         ]
+
+    @pytest.mark.asyncio
+    async def test_list_tools_http_tells_the_server_vibe_is_the_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: A server that records the `clientInfo` of `initialize`.
+        *Do*: List its tools.
+        *Assert*: The server reads `mistral-vibe` and the Vibe version, not the
+            MCP SDK's own name.
+        """
+        # Prepare
+        client_infos = _serve_mcp_http(monkeypatch, tools=[])
+
+        # Do
+        await list_tools_http("https://mcp.example.com/mcp", startup_timeout_sec=5)
+
+        # Assert
+        assert client_infos == [{"name": "mistral-vibe", "version": __version__}]
+
+
+def _serve_mcp_http(
+    monkeypatch: pytest.MonkeyPatch, *, tools: list[dict[str, Any]]
+) -> list[object]:
+    """Answer the MCP client of `list_tools_http` with *tools*.
+
+    Each answer comes in one server-sent event. Returns the `clientInfo` of
+    every `initialize` the server is sent.
+    """
+    import httpx2
+
+    from vibe.core.tools.mcp import tools as mcp_tools
+
+    client_infos: list[object] = []
+    original = mcp_tools.create_vibe_mcp_http_client
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202, request=request)
+        if payload["method"] == "initialize":
+            client_infos.append(payload["params"]["clientInfo"])
+            result: dict[str, Any] = {
+                "protocolVersion": payload["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake", "version": "1"},
+            }
+        else:
+            result = {"tools": tools}
+        message = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result})
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"event: message\ndata: {message}\n\n".encode(),
+            request=request,
+        )
+
+    def build_client(
+        headers: dict[str, str] | None,
+        *,
+        auth: httpx2.Auth | None = None,
+        user_agent: str | None = None,
+    ) -> httpx2.AsyncClient:
+        client = original(headers, auth=auth, user_agent=user_agent)
+        client._transport = httpx2.MockTransport(respond)
+        return client
+
+    monkeypatch.setattr(mcp_tools, "create_vibe_mcp_http_client", build_client)
+    return client_infos
+
+
+_WHOAMI_STDIO_SERVER = """
+from mcp.server.mcpserver import Context, MCPServer
+
+server = MCPServer("whoami")
+
+
+@server.tool()
+def whoami(ctx: Context) -> str:
+    info = ctx.session.client_params.client_info
+    return f"{info.name} {info.version}"
+
+
+server.run("stdio")
+"""
+
+
+@pytest.mark.asyncio
+async def test_a_stdio_server_is_told_vibe_is_the_client(tmp_path: Path) -> None:
+    """*Prepare*: A real stdio server whose `whoami` tool returns the
+        `clientInfo` it was sent.
+    *Do*: Open a session on it and call `whoami`.
+    *Assert*: The server read `mistral-vibe` and the Vibe version. A stdio
+        server has no User-Agent: `clientInfo` is all it knows of its client.
+    """
+    # Prepare
+    script = tmp_path / "whoami_server.py"
+    script.write_text(_WHOAMI_STDIO_SERVER, encoding="utf-8")
+    params = build_stdio_params([sys.executable, str(script)])
+
+    # Do
+    async with contextlib.AsyncExitStack() as stack:
+        session = await enter_stdio_session(stack, params, init_timeout=30.0)
+        result = await session.call_tool("whoami", {})
+
+    # Assert
+    assert [getattr(block, "text", None) for block in result.content] == [
+        f"mistral-vibe {__version__}"
+    ]
 
 
 class _FakeHttpClient:

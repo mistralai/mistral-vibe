@@ -23,6 +23,10 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
     ContextMessage,
 )
+from vibe.app_server._plugin_mention import (
+    is_plugin_hint_context_entry,
+    plugin_hint_block_meta,
+)
 from vibe.app_server._skill_invocation import (
     invoked_skill_block_meta,
     is_invoked_skill_context_entry,
@@ -66,28 +70,36 @@ def with_block_meta(block: ContentBlock, meta: dict[str, JsonValue]) -> ContentB
     return block.model_copy(update={"meta": {**(block.meta or {}), **meta}})
 
 
-def invoked_skill_context_message(entry: object) -> ContextMessage | None:
-    """Convert a queued invoked-skill context entry into a target ``ContextMessage``."""
-    if not is_invoked_skill_context_entry(entry):
-        return None
-    annotations = getattr(entry, "annotations", None)
-    display = getattr(annotations, "vibe_user_display_content", None)
-    meta = invoked_skill_block_meta(skill_invocation_display_names(display)[0])
-    blocks = [
-        with_block_meta(
-            ContentBlockAdapter.validate_python(
-                block.model_dump(mode="json", by_alias=True)
-            ),
-            meta,
+def _context_message(entry: object, meta: dict[str, JsonValue]) -> ContextMessage:
+    return ContextMessage(
+        content=[
+            with_block_meta(
+                ContentBlockAdapter.validate_python(
+                    block.model_dump(mode="json", by_alias=True)
+                ),
+                meta,
+            )
+            for block in getattr(entry, "content", ())
+        ]
+    )
+
+
+def hidden_target_context_message(entry: object) -> ContextMessage | None:
+    """Convert a queued invoked-skill or plugin-hint context entry to ``ContextMessage``."""
+    if is_invoked_skill_context_entry(entry):
+        annotations = getattr(entry, "annotations", None)
+        display = getattr(annotations, "vibe_user_display_content", None)
+        return _context_message(
+            entry, invoked_skill_block_meta(skill_invocation_display_names(display)[0])
         )
-        for block in getattr(entry, "content", ())
-    ]
-    return ContextMessage(content=blocks)
+    if is_plugin_hint_context_entry(entry):
+        return _context_message(entry, plugin_hint_block_meta())
+    return None
 
 
 __all__ = [
     "display_from_blocks",
-    "invoked_skill_context_message",
+    "hidden_target_context_message",
     "with_block_meta",
     "with_display_content",
 ]

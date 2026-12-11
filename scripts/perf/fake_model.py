@@ -11,7 +11,8 @@ A turn without a marker (a scheduled loop's prompt) plays the ``loop`` plan when
 offers tools, else (a title, a compaction) a short answer. Tool names come from the request's ``tools`` list.
 
 Latency, lengths and pacing come from a RNG seeded with (seed, marker, round), so runs compare.
-``speed`` divides every delay (store generation runs fast). Streamed text carries stamps
+``speed`` divides every delay (store generation runs fast). The work pass sends two acknowledged
+chunks per text kind rather than pacing individual words. Text carries stamps
 ``PERFTS{<unix time>}`` every 20 words so a driver can measure stream delivery latency.
 
 Log, one JSON object per line, each with ``kind`` and ``t`` (unix time):
@@ -33,6 +34,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -45,6 +48,8 @@ from typing import Any, TextIO
 from scripts.perf.workload import marker as make_marker, parse_marker, plan
 
 JsonObject = dict[str, Any]
+TextAck = Callable[[str, str, bool], AbstractAsyncContextManager[None]]
+TextAckFor = Callable[[str | None, bool], TextAck | None]
 
 WORDS = (
     "the session reads the repository and runs a few commands while other sessions "
@@ -101,10 +106,18 @@ def turn_state(body: JsonObject) -> tuple[str | None, str, int, str | None, int]
 
 
 class FakeModel:
-    def __init__(self, log: TextIO, seed: int, speed: float = 1.0) -> None:
+    def __init__(
+        self,
+        log: TextIO,
+        seed: int,
+        speed: float = 1.0,
+        *,
+        text_ack_for: TextAckFor | None = None,
+    ) -> None:
         self.log_file = log
         self.seed = seed
         self.speed = speed
+        self.text_ack_for = text_ack_for
         self.sequence = 0
 
     def log(self, **record: Any) -> None:
@@ -181,6 +194,7 @@ class FakeModel:
             marker=marker,
             round=round_,
             rng=self.rng(marker or f"unmarked-{len(messages)}", round_),
+            has_tools=bool(tools),
             event=_Events(
                 f"chatcmpl-perf-{request_id}",
                 int(time.time()),
@@ -232,15 +246,31 @@ class FakeModel:
         count = max(1, int(seconds * words_per_s))
         reasoning = int(count * REASONING_SHARE)
         start = time.perf_counter()
+        pending: list[str] = []
         for index in range(count):
             word = rng.choice(WORDS)
             word += ".\n\n" if index % PARAGRAPH_WORDS == PARAGRAPH_WORDS - 1 else " "
             if index >= reasoning and index % STAMP_EVERY == STAMP_EVERY // 2:
                 word += f"PERFTS{{{time.time():.4f}}} "
             key = "reasoning_content" if index < reasoning else "content"
+            # Draw pacing jitter in both modes so the generated words stay identical.
+            delay = (
+                start + (index + 1) / words_per_s * rng.uniform(0.7, 1.3) / self.speed
+            )
+            if self.text_ack_for is not None:
+                pending.append(word)
+                if index + 1 in {reasoning, count}:
+                    await _send_text(
+                        writer,
+                        event,
+                        key,
+                        "".join(pending),
+                        self.text_ack_for(request.role, request.has_tools),
+                    )
+                    pending.clear()
+                continue
             await _chunk(writer, event.chunk({key: word}))
-            pace = (index + 1) / words_per_s * rng.uniform(0.7, 1.3) / self.speed
-            delay = start + pace - time.perf_counter()
+            delay -= time.perf_counter()
             if delay > 0:
                 await asyncio.sleep(delay)
         finish = "stop"
@@ -336,6 +366,7 @@ class _Request:
     marker: str | None
     round: int
     rng: random.Random
+    has_tools: bool
     event: _Events
 
 
@@ -377,18 +408,40 @@ async def _send_json(
     await writer.drain()
 
 
+async def _send_text(
+    writer: asyncio.StreamWriter,
+    event: _Events,
+    key: str,
+    text: str,
+    ack: TextAck | None,
+) -> None:
+    if ack is None:
+        await _chunk(writer, event.chunk({key: text}))
+        return
+    split = len(text) // 2
+    for append, part in enumerate((text[:split], text[split:])):
+        async with ack(key, part, bool(append)):
+            await _chunk(writer, event.chunk({key: part}))
+
+
 async def _chunk(writer: asyncio.StreamWriter, payload: bytes) -> None:
     writer.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
     await writer.drain()
 
 
 async def serve(
-    host: str, port: int, log_path: Path, seed: int, *, speed: float = 1.0
+    host: str,
+    port: int,
+    log_path: Path,
+    seed: int,
+    *,
+    speed: float = 1.0,
+    text_ack_for: TextAckFor | None = None,
 ) -> asyncio.Server:
     """Start the fake model on ``host:port`` (0 picks a free port); the caller closes the server."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = log_path.open("a", buffering=1)
-    model = FakeModel(log, seed, speed)
+    model = FakeModel(log, seed, speed, text_ack_for=text_ack_for)
     server = await asyncio.start_server(model.handle, host, port, backlog=512)
     bound = server.sockets[0].getsockname()[1]
     model.log(kind="listening", port=bound, seed=seed)
@@ -402,6 +455,7 @@ async def serve_on(
     seed: int,
     *,
     speed: float = 1.0,
+    text_ack_for: TextAckFor | None = None,
     attempts: int = 5,
     delay_s: float = 1.0,
 ) -> asyncio.Server:
@@ -413,7 +467,9 @@ async def serve_on(
     """
     for attempt in range(1, attempts + 1):
         try:
-            return await serve(host, port, log_path, seed, speed=speed)
+            return await serve(
+                host, port, log_path, seed, speed=speed, text_ack_for=text_ack_for
+            )
         except OSError as error:
             if error.errno != errno.EADDRINUSE:
                 raise

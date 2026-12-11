@@ -110,6 +110,8 @@ class AppServer:
     client_info: JsonObject = field(default_factory=lambda: dict(CLIENT_INFO))
     account: JsonObject = field(default_factory=lambda: dict(ACCOUNT))
     capabilities: JsonObject = field(default_factory=lambda: dict(CAPABILITIES))
+    initialize_params: JsonObject = field(default_factory=dict)
+    """Added to every channel's ``initialize`` params (the shared server's ``environment``)."""
     stdout_bytes: int = 0
     """Every byte read from the server's stdout, framed or not."""
     notifications: Counter[str] = field(default_factory=Counter)
@@ -235,6 +237,7 @@ class AppServer:
                 "clientInfo": self.client_info,
                 "account": self.account,
                 "capabilities": capabilities,
+                **self.initialize_params,
             },
             kind="initialize",
             timeout=timeout,
@@ -308,26 +311,30 @@ class AppServer:
                 if closed is not None:
                     closed.set()
                 continue
-            if "id" in message and "method" not in message:
-                future = self._pending.pop((channel, message["id"]), None)
-                if future is not None and not future.done():
-                    future.set_result(message)
-                continue
-            if "id" in message:
-                task = asyncio.create_task(self._answer(channel, message))
-                self._answers.add(task)
-                task.add_done_callback(self._answers.discard)
-                continue
-            method = str(message.get("method"))
-            params = message.get("params") or {}
-            if "method" in message:
-                self.notifications[method] += 1
-                self.notification_bytes[method] += len(line)
-            for handler in self.on_notification:
-                handler(channel, method, params)
+            self._receive(channel, message, len(line))
         for future in self._pending.values():
             if not future.done():
                 future.set_exception(ConnectionError("app server exited"))
+
+    def _receive(self, channel: str, message: JsonObject, size: int) -> None:
+        """Route one JSON-RPC message of ``channel``, ``size`` bytes on the wire."""
+        if "id" in message and "method" not in message:
+            future = self._pending.pop((channel, message["id"]), None)
+            if future is not None and not future.done():
+                future.set_result(message)
+            return
+        if "id" in message:
+            task = asyncio.create_task(self._answer(channel, message))
+            self._answers.add(task)
+            task.add_done_callback(self._answers.discard)
+            return
+        method = str(message.get("method"))
+        params = message.get("params") or {}
+        if "method" in message:
+            self.notifications[method] += 1
+            self.notification_bytes[method] += size
+        for handler in self.on_notification:
+            handler(channel, method, params)
 
     async def _answer(self, channel: str, message: JsonObject) -> None:
         """Answer server-to-client calls: approve tool calls, refuse everything else.

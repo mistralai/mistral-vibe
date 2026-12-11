@@ -9,8 +9,8 @@ __all__ = ["handshake"]
 
 request_methods = ("session/backgroundProcess/output",)
 
-# The second task is row 37 of the window (1-based SGR coordinates).
-_CLICK = "\x1b[<0;10;37M\x1b[<0;10;37m"
+# The second task is row 38 of the window (1-based SGR coordinates).
+_CLICK = "\x1b[<0;10;38M\x1b[<0;10;38m"
 
 timeline: Timeline = [*SETUP, CTRL_X, "b", _CLICK, _CLICK]
 

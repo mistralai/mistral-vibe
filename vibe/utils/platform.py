@@ -11,7 +11,7 @@ import platform
 import shutil
 import sys
 import threading
-from typing import Final
+from typing import Final, Literal
 
 from vibe.utils.session_environment import fallback_cwd
 
@@ -319,6 +319,18 @@ def get_windows_bash_path() -> str | None:
                 return str(path)
 
     return None
+
+
+type CommandEnvironmentMode = Literal["unix", "git_bash", "powershell"]
+
+
+def host_command_environment_mode() -> CommandEnvironmentMode:
+    """The command environment mode a host Session picks on this platform."""
+    if not is_windows():
+        return "unix"
+    if get_windows_bash_path() is not None:
+        return "git_bash"
+    return "powershell"
 
 
 def _is_cmd_executable(path: str) -> bool:

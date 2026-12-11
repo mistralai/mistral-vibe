@@ -7,8 +7,8 @@ use vibe_rs::program_status::{encode_report, BlockedKind, ProgramState};
 use vibe_rs::server::notification;
 use vibe_rs::terminal_notifier::{NotificationContext, TerminalNotifier};
 
-use crate::common::entries::effect;
-use crate::support::notify;
+use crate::common::entries::{assistant, effect, msg, notice, unknown, user};
+use crate::support::{notify, queued, stub};
 
 fn notifier() -> TerminalNotifier {
     let mut notifier = TerminalNotifier::default();
@@ -134,6 +134,225 @@ fn completed_failed_and_interrupted_turns_report_distinct_states() {
                 }
             ))
         );
+    }
+}
+
+#[test]
+fn a_turn_a_hook_skipped_before_any_agent_activity_settles_idle_without_a_bell() {
+    let mut app = App {
+        terminal_notifier: notifier(),
+        ..Default::default()
+    };
+    app.terminal_notifier.set_focus(false);
+    app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    // What a real deny leaves in the turn, plus what a loop prompt or a
+    // context input brings to it before the hooks run.
+    for entry in [
+        notice("loop-1", "scheduled_loop_fired"),
+        msg("context-1", "context", "Context"),
+        notice("hook-1", "hook_run_started"),
+        notice("hook-2", "hook_completed"),
+        notice("hook-3", "hook_run_completed"),
+        user("message-1", "hi").completed(),
+    ] {
+        notify(
+            &mut app,
+            notification::HISTORY_ENTRY_ADDED,
+            entry.turn("t1").wrapped(),
+        );
+    }
+    notify(
+        &mut app,
+        notification::TURN_COMPLETED,
+        json!({"turn":{"id":"t1","status":"completed","skipReason":"Blocked by policy"}}),
+    );
+    assert_eq!(
+        vibe_rs::terminal_notifier::take_program_report(&mut app),
+        Some(encode_report(ProgramState::Idle, ""))
+    );
+    assert!(!app.terminal_notifier.take_bell());
+    assert_eq!(vibe_rs::terminal_notifier::title(&app), "Vibe");
+}
+
+#[test]
+fn a_queued_prompt_a_hook_skips_reports_the_answer_before_it() {
+    let mut app = App {
+        terminal_notifier: notifier(),
+        ..Default::default()
+    };
+    app.terminal_notifier.set_focus(false);
+    app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    app.queue.items.push(queued("message-2", "next"));
+    notify(
+        &mut app,
+        notification::TURN_COMPLETED,
+        json!({"turn":{"id":"t1","status":"completed"}}),
+    );
+    assert!(!app.terminal_notifier.take_bell());
+    app.queue.items.clear();
+    app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    notify(
+        &mut app,
+        notification::TURN_COMPLETED,
+        json!({"turn":{"id":"t2","status":"completed","skipReason":"Blocked by policy"}}),
+    );
+    assert_eq!(
+        vibe_rs::terminal_notifier::take_program_report(&mut app),
+        Some(encode_report(ProgramState::Done, "Vibe"))
+    );
+    assert!(app.terminal_notifier.take_bell());
+}
+
+#[test]
+fn a_queue_the_server_pauses_reports_the_answer_and_leaves_nothing_for_later() {
+    let mut app = App {
+        terminal_notifier: notifier(),
+        ..Default::default()
+    };
+    app.terminal_notifier.set_focus(false);
+    app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    app.queue.items.push(queued("message-2", "next"));
+    notify(
+        &mut app,
+        notification::TURN_COMPLETED,
+        json!({"turn":{"id":"t1","status":"completed"}}),
+    );
+    assert!(!app.terminal_notifier.take_bell());
+    notify(
+        &mut app,
+        notification::TURN_QUEUE_UPDATED,
+        json!({"queue":{"paused":true,"items":[]}}),
+    );
+    assert_eq!(
+        vibe_rs::terminal_notifier::take_program_report(&mut app),
+        Some(encode_report(ProgramState::Done, "Vibe"))
+    );
+    assert!(app.terminal_notifier.take_bell());
+    app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    notify(
+        &mut app,
+        notification::TURN_COMPLETED,
+        json!({"turn":{"id":"t3","status":"completed","skipReason":"Blocked by policy"}}),
+    );
+    assert_eq!(
+        vibe_rs::terminal_notifier::take_program_report(&mut app),
+        Some(encode_report(ProgramState::Idle, ""))
+    );
+    assert!(!app.terminal_notifier.take_bell());
+}
+
+#[tokio::test]
+async fn removing_the_queued_prompt_reports_the_answer_and_leaves_nothing_for_later() {
+    let mut app = App {
+        terminal_notifier: notifier(),
+        ..Default::default()
+    };
+    app.session.session_id = Some("session".into());
+    app.terminal_notifier.set_focus(false);
+    app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    app.queue.items.push(queued("message-2", "next"));
+    let entry = user("message-2", "next")
+        .completed()
+        .local()
+        .set("pending", true);
+    app.view.transcript.add(&entry.wrapped());
+    notify(
+        &mut app,
+        notification::TURN_COMPLETED,
+        json!({"turn":{"id":"t1","status":"completed"}}),
+    );
+    assert!(!app.terminal_notifier.take_bell());
+    assert!(vibe_rs::message_queue::pop_last(&mut app, &stub()));
+    assert_eq!(
+        vibe_rs::terminal_notifier::take_program_report(&mut app),
+        Some(encode_report(ProgramState::Done, "Vibe"))
+    );
+    assert!(app.terminal_notifier.take_bell());
+    app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    notify(
+        &mut app,
+        notification::TURN_COMPLETED,
+        json!({"turn":{"id":"t3","status":"completed","skipReason":"Blocked by policy"}}),
+    );
+    assert_eq!(
+        vibe_rs::terminal_notifier::take_program_report(&mut app),
+        Some(encode_report(ProgramState::Idle, ""))
+    );
+    assert!(!app.terminal_notifier.take_bell());
+}
+
+#[test]
+fn a_turn_a_hook_skips_keeps_the_message_of_a_goal_that_stopped_in_it() {
+    let mut app = App {
+        terminal_notifier: notifier(),
+        ..Default::default()
+    };
+    app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    app.terminal_notifier.notify(
+        NotificationContext::Goal {
+            message: "Goal blocked",
+            complete: false,
+        },
+        vibe_rs::clock::now(),
+    );
+    notify(
+        &mut app,
+        notification::TURN_COMPLETED,
+        json!({"turn":{"id":"t1","status":"completed","skipReason":"Blocked by policy"}}),
+    );
+    assert_eq!(
+        vibe_rs::terminal_notifier::take_program_report(&mut app),
+        Some(encode_report(ProgramState::Error, "Goal blocked"))
+    );
+}
+
+#[test]
+fn a_turn_a_hook_stopped_after_agent_activity_still_reports_done() {
+    // An answer, a call, and an entry type this client does not know.
+    for entry in [
+        assistant("answer-1", "Done."),
+        effect("call-1", "bash", "completed"),
+        unknown("future-1", "future_kind"),
+    ] {
+        let mut app = App {
+            terminal_notifier: notifier(),
+            ..Default::default()
+        };
+        app.terminal_notifier.set_focus(false);
+        app.set_status(Status::Generating {
+            since: vibe_rs::clock::now(),
+        });
+        notify(
+            &mut app,
+            notification::HISTORY_ENTRY_ADDED,
+            entry.turn("t1").wrapped(),
+        );
+        notify(
+            &mut app,
+            notification::TURN_COMPLETED,
+            json!({"turn":{"id":"t1","status":"completed","skipReason":"Budget reached"}}),
+        );
+        assert_eq!(
+            vibe_rs::terminal_notifier::take_program_report(&mut app),
+            Some(encode_report(ProgramState::Done, "Vibe"))
+        );
+        assert!(app.terminal_notifier.take_bell());
     }
 }
 

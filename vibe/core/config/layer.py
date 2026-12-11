@@ -166,6 +166,28 @@ class ConfigLayer[S: BaseModel](ABC):
         """
         del lower
 
+    def key_check_documents(
+        self, data: dict[str, Any]
+    ) -> Sequence[tuple[str, dict[str, Any]]]:
+        """The documents the schema checks for keys it does not use, as
+        ``(name, data)``; ``data`` is what this layer loaded.
+
+        The loaded data under the layer's name by default. A layer merged from
+        several files returns each file as ``<layer name>:<file name>``: the
+        merge keeps only declared keys, so a misspelt one is only seen there.
+        """
+        return ((self.name, data),)
+
+    def merge_documents(self, data: dict[str, Any]) -> Sequence[dict[str, Any]]:
+        """The documents the builder merges for this layer, lowest priority
+        first; ``data`` is what this layer loaded.
+
+        The loaded data by default. A layer merged from several files returns
+        each file, so the schema prepares each one before the merge and a later
+        file wins the way a higher layer would.
+        """
+        return (data,)
+
     async def _check_trust(self) -> bool:
         """Resolve whether this layer should be trusted.
 

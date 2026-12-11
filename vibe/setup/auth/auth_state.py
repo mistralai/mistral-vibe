@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum, auto
 import os
@@ -23,6 +23,7 @@ class AuthStateKind(StrEnum):
     VIBE_HOME_ENV_FILE = auto()
     PROCESS_ENV = auto()
     UNSUPPORTED_PROVIDER = auto()
+    CLI_OIDC = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,11 +64,9 @@ def _auth_state(
     )
 
 
-def supports_cli_oidc_provider(provider: ProviderConfig) -> bool:
-    """Whether ``provider`` targets a first-party Mistral platform host that
-    CLI OIDC can authenticate against (never a generic backend, custom env
-    var, custom/on-prem console, or non-audience Mistral host such as regional
-    or tenant endpoints).
+def _has_cli_oidc_provider_shape(provider: ProviderConfig) -> bool:
+    """Whether ``provider`` is a first-party Mistral provider using the default
+    API key variable and default Mistral console URLs.
     """
     if (
         provider.backend != Backend.MISTRAL
@@ -75,15 +74,25 @@ def supports_cli_oidc_provider(provider: ProviderConfig) -> bool:
         or provider.browser_auth_allow_origin_rewrite
     ):
         return False
-    if provider.browser_auth_base_url and resolve_browser_auth_urls(
-        provider.browser_auth_base_url, provider.browser_auth_api_base_url
-    ) != (
-        DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
-        DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
-    ):
-        return False
-    import httpx2
+    return not (
+        provider.browser_auth_base_url
+        and resolve_browser_auth_urls(
+            provider.browser_auth_base_url, provider.browser_auth_api_base_url
+        )
+        != (
+            DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
+            DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
+        )
+    )
 
+
+def supports_cli_oidc_provider(provider: ProviderConfig) -> bool:
+    """Whether ``provider`` targets a first-party Mistral platform host that
+    CLI OIDC can authenticate against (never a generic backend, custom env
+    var, custom/on-prem console, or unsupported regional/tenant endpoint).
+    """
+    if not _has_cli_oidc_provider_shape(provider):
+        return False
     from vibe.setup.auth._cli_oidc_platform_credentials import destination_allowed
     from vibe.setup.auth._oidc_config import OidcConfig, OidcError
 
@@ -91,8 +100,131 @@ def supports_cli_oidc_provider(provider: ProviderConfig) -> bool:
         return destination_allowed(
             OidcConfig.from_env(require_flag=False), provider.api_base
         )
-    except (OidcError, ValueError, httpx2.InvalidURL):
+    except (OidcError, ValueError):
         return False
+
+
+def is_persisted_cli_oidc_provider(provider: ProviderConfig) -> bool:
+    """Whether ``provider`` is an OIDC-supported Mistral platform provider
+    whose persisted CLI auth mechanism is OIDC and CLI OIDC is enabled.
+    """
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+    )
+    from vibe.setup.auth._oidc_config import oidc_enabled
+
+    return (
+        provider.uses_mistral_connection
+        and oidc_enabled()
+        and read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        and supports_cli_oidc_provider(provider)
+    )
+
+
+def _targets_default_cli_oidc_destination(provider: ProviderConfig) -> bool:
+    """Whether ``provider`` targets the default Mistral OIDC audience, one of
+    its registered regional API origins, or one of its registered web origins
+    (independent of ``VIBE_CLI_OIDC_*`` env overrides that may be invalid).
+    """
+    from vibe.setup.auth._cli_oidc_platform_credentials import destination_allowed
+    from vibe.setup.auth._oidc_config import (
+        _CLI_REGISTRATIONS,
+        _DEFAULT_ISSUER,
+        OidcConfig,
+    )
+
+    registration = _CLI_REGISTRATIONS[_DEFAULT_ISSUER]
+    default_config = OidcConfig(
+        issuer=_DEFAULT_ISSUER,
+        client_id=registration.client_id,
+        audience=registration.audience,
+        redirect_uri="http://127.0.0.1:8766/callback",
+    )
+    try:
+        return destination_allowed(default_config, provider.api_base)
+    except ValueError:
+        return False
+
+
+def _is_persisted_default_cli_oidc_provider(provider: ProviderConfig) -> bool:
+    """Whether ``provider`` is a persisted CLI OIDC provider targeting the
+    default Mistral OIDC destination (independent of ``VIBE_CLI_OIDC_*`` env
+    overrides).
+    """
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+    )
+    from vibe.setup.auth._oidc_config import oidc_enabled
+
+    return (
+        provider.uses_mistral_connection
+        and oidc_enabled()
+        and read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        and _has_cli_oidc_provider_shape(provider)
+        and _targets_default_cli_oidc_destination(provider)
+    )
+
+
+def require_cli_oidc_tokens(
+    provider: ProviderConfig,
+    env_key: str,
+    *,
+    read_tokens: Callable[[], object | None] | None = None,
+) -> None:
+    """Require stored CLI OIDC tokens for ``provider``, distinguishing an
+    unreadable credential store and invalid OIDC configuration from an expired
+    or missing CLI OIDC sign-in.
+    """
+    from vibe.core.config.models import MissingAPIKeyError
+    from vibe.setup.auth._auth_mechanism import is_shell_api_key_ignored
+    from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+    from vibe.setup.auth._oidc_credentials import OidcStorageError
+    from vibe.setup.auth._oidc_runtime import read_stored_oidc_tokens
+
+    reader = read_tokens or read_stored_oidc_tokens
+    try:
+        stored = reader()
+    except OidcStorageError as exc:
+        if is_persisted_cli_oidc_provider(provider):
+            raise MissingAPIKeyError(
+                env_key,
+                provider.name,
+                oidc_unreadable=str(exc) or type(exc).__name__,
+                shell_api_key_ignored=is_shell_api_key_ignored(env_key),
+            ) from exc
+        raise MissingAPIKeyError(env_key, provider.name) from exc
+    except OidcError as exc:
+        if is_persisted_cli_oidc_provider(provider):
+            raise MissingAPIKeyError(
+                env_key,
+                provider.name,
+                oidc_config_error=str(exc) or type(exc).__name__,
+                shell_api_key_ignored=is_shell_api_key_ignored(env_key),
+            ) from exc
+        config_invalid = False
+        try:
+            OidcConfig.from_env(require_flag=False)
+        except OidcError:
+            config_invalid = True
+        if config_invalid and _is_persisted_default_cli_oidc_provider(provider):
+            raise MissingAPIKeyError(
+                env_key,
+                provider.name,
+                oidc_config_error=str(exc) or type(exc).__name__,
+                shell_api_key_ignored=is_shell_api_key_ignored(env_key),
+            ) from exc
+        raise MissingAPIKeyError(env_key, provider.name) from exc
+    if stored is not None:
+        return
+    oidc_expired = is_persisted_cli_oidc_provider(provider)
+    raise MissingAPIKeyError(
+        env_key,
+        provider.name,
+        oidc_expired=oidc_expired,
+        shell_api_key_ignored=oidc_expired and is_shell_api_key_ignored(env_key),
+    )
 
 
 def assess_auth_state(
@@ -109,10 +241,8 @@ def assess_auth_state(
         )
 
     if oidc_session is not None:
-        # OIDC sessions live in the OS keyring and report as ``os_keyring`` so
-        # existing ACP client schemas accept the status without a protocol bump.
         return _auth_state(
-            AuthStateKind.OS_KEYRING if oidc_session else AuthStateKind.SIGNED_OUT,
+            AuthStateKind.CLI_OIDC if oidc_session else AuthStateKind.SIGNED_OUT,
             can_use_active_provider=oidc_session,
             sign_out_available=oidc_session,
             env_key=env_key,
@@ -157,5 +287,7 @@ __all__ = [
     "AuthState",
     "AuthStateKind",
     "assess_auth_state",
+    "is_persisted_cli_oidc_provider",
+    "require_cli_oidc_tokens",
     "supports_cli_oidc_provider",
 ]

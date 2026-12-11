@@ -12,9 +12,9 @@ from e2e.app_server.events import (
 from e2e.app_server.scenario import Timeline, take_snapshot
 
 _PROMPT = "delegate the investigation"
-_HOVER_CHILD = "\x1b[<35;10;37M"
-_PRESS_CHILD = "\x1b[<0;10;37M"
-_RELEASE_CHILD = "\x1b[<0;10;37m"
+_HOVER_CHILD = "\x1b[<35;10;38M"
+_PRESS_CHILD = "\x1b[<0;10;38M"
+_RELEASE_CHILD = "\x1b[<0;10;38m"
 
 timeline: Timeline = [
     f"{_PROMPT}\r",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -9,13 +10,24 @@ import pytest
 
 from mistralai_vibe_local_harness.vibe._session_api_entries import convert_history_entry
 from mistralai_vibe_local_harness.vibe._session_api_state import HistoryIndex
+from vibe.app_server import _unified_history_projection
+from vibe.app_server._patch import apply_json_patch, make_json_patch
 from vibe.app_server._session_api_projection import ApiHistoryProjection
 from vibe.app_server._session_projection import HistoryProjections
-from vibe.app_server._unified_history_projection import project_raw_history_entry
+from vibe.app_server._unified_history_projection import (
+    project_callback_entry,
+    project_raw_history_entry,
+    validate_callback_entry,
+)
 from vibe.app_server.models import (
     CompletedEffectState,
     FailedEffectState,
+    PublicCallbackEntry,
     PublicEffectEntry,
+    PublicHistoryEntry,
+    PublicNoticeEntry,
+    UnreadableEntryNoticeDetail,
+    validate_history_entry,
 )
 
 OUTPUT = "first line\nsecond line"
@@ -56,7 +68,9 @@ def _output() -> dict[str, Any]:
 
 
 def _project(state: dict[str, Any]) -> PublicEffectEntry:
-    (entry,) = project_raw_history_entry(_connector_effect(state), (Path("/work"),))
+    (entry,) = project_raw_history_entry(
+        _connector_effect(state), (Path("/work"),), session_id="session-1"
+    )
     assert isinstance(entry, PublicEffectEntry)
     return entry
 
@@ -161,9 +175,164 @@ def test_a_subagent_result_with_an_outcome_added_later_does_not_fail_the_read() 
     *Assert*: The failure shows and the unknown result shows nothing.
     """
     history = HistoryProjections().project(
-        [_agent_result("result-1", "failed"), _agent_result("result-2", "paused")], ()
+        [_agent_result("result-1", "failed"), _agent_result("result-2", "paused")],
+        (),
+        session_id="session-1",
     )
 
     assert [(entry.type, entry.id) for entry in history] == [
         ("agent_result", "result-1")
     ]
+
+
+def _question_callback(request: object) -> dict[str, Any]:
+    return {
+        "type": "callback",
+        "id": "user-input-1",
+        "callbackId": "user-input-1",
+        "sessionId": "session-1",
+        "turnId": "turn-1",
+        "createdAt": 1,
+        "updatedAt": 2,
+        "generationStatus": "in_progress",
+        "relatedEntryId": None,
+        "inputEntryId": None,
+        "title": "User input required",
+        "detail": {"kind": "user_input", "request": request},
+        "state": {"status": "open"},
+    }
+
+
+@pytest.mark.parametrize(
+    "read", [validate_callback_entry, lambda raw: project_callback_entry(raw, [])]
+)
+def test_a_callback_whose_request_cannot_be_read_is_left_out(
+    read: Callable[[object], PublicCallbackEntry | None],
+) -> None:
+    """*Prepare*: Two open questions, one with a request this build reads and
+        one whose question has a single option, as an older build or a looser
+        schema could have stored it.
+    *Do*: Read each as an open callback.
+    *Assert*: The first reads, and the second is left out instead of failing
+        the read of every open callback.
+    """
+    # Prepare
+    valid = {
+        "questions": [
+            {"question": "Ok?", "options": [{"label": "Yes"}, {"label": "No"}]}
+        ]
+    }
+    one_option = {"questions": [{"question": "Ok?", "options": [{"label": "Yes"}]}]}
+
+    # Do
+    readable = read(_question_callback(valid))
+    unreadable = read(_question_callback(one_option))
+
+    # Assert
+    assert readable is not None
+    assert readable.callback_id == "user-input-1"
+    assert unreadable is None
+
+
+@pytest.mark.parametrize("generation", ["in_progress", "completed"])
+def test_an_entry_that_cannot_be_projected_keeps_its_place_and_status(
+    generation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Two raw entries without an ID whose projection fails.
+    *Do*: Project each.
+    *Assert*: Each becomes an unreadable notice with an ID of its own and its
+        entry's generation status, so a later update of it still applies.
+    """
+
+    # Prepare
+    def failing(value: object, display_roots: object) -> PublicHistoryEntry:
+        raise RuntimeError("a projection bug")
+
+    monkeypatch.setattr(_unified_history_projection, "project_history_entry", failing)
+    first = {"type": "effect", "generationStatus": generation}
+    second = {**first, "title": "another"}
+
+    # Do
+    [one] = project_raw_history_entry(first, [], session_id="session-1")
+    [other] = project_raw_history_entry(second, [], session_id="session-1")
+
+    # Assert
+    assert isinstance(one, PublicNoticeEntry)
+    assert one.detail == UnreadableEntryNoticeDetail(entry_type="effect")
+    assert one.generation_status == generation
+    assert one.session_id == "session-1"
+    assert one.id != other.id
+    assert one.id == project_raw_history_entry(first, [], session_id="s")[0].id
+
+
+def test_an_unreadable_entry_is_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """*Prepare*: An entry whose projection fails, as every read projects it again.
+    *Do*: Project it three times.
+    *Assert*: It is reported once, grouped by its kind and type, and the same
+        ID in another Session is reported too.
+    """
+
+    # Prepare
+    def failing(value: object, display_roots: object) -> PublicHistoryEntry:
+        raise RuntimeError("a projection bug")
+
+    reported: list[list[str] | None] = []
+    monkeypatch.setattr(_unified_history_projection, "project_history_entry", failing)
+    monkeypatch.setattr(_unified_history_projection, "_REPORTED_UNREADABLE", set())
+    monkeypatch.setattr(
+        _unified_history_projection,
+        "capture_cli_exception",
+        lambda exc, *, tags, fingerprint=None: reported.append(fingerprint),
+    )
+
+    # Do
+    for _ in range(3):
+        project_raw_history_entry(
+            {"type": "effect", "id": "effect-1"}, [], session_id="session-1"
+        )
+    project_raw_history_entry(
+        {"type": "effect", "id": "effect-1", "sessionId": "session-2"},
+        [],
+        session_id="session-2",
+    )
+
+    # Assert
+    assert (
+        reported
+        == [["history.unreadable", "history_entry", "effect", "RuntimeError"]] * 2
+    )
+
+
+def test_a_live_update_turns_an_unreadable_generating_entry_into_its_entry() -> None:
+    """*Prepare*: A generating entry a client holds as an unreadable notice,
+        and the same entry once it reads.
+    *Do*: Apply the update between them as a client does: a JSON patch on the
+        entry it holds, then the entry checked again.
+    *Assert*: The client holds the readable entry.
+    """
+    # Prepare
+    [effect] = project_raw_history_entry(
+        _connector_effect({"status": "running", "outputText": ""})
+        | {"generationStatus": "in_progress"},
+        [],
+        session_id="session-1",
+    )
+    notice = PublicNoticeEntry(
+        id=effect.id,
+        session_id=effect.session_id,
+        turn_id=effect.turn_id,
+        created_at=effect.created_at,
+        updated_at=effect.updated_at,
+        generation_status=effect.generation_status,
+        level="warning",
+        message="This entry could not be shown.",
+        detail=UnreadableEntryNoticeDetail(entry_type="effect"),
+    )
+    held = notice.model_dump(mode="json", by_alias=True)
+
+    # Do
+    patch = make_json_patch(held, effect.model_dump(mode="json", by_alias=True))
+    updated = validate_history_entry(apply_json_patch(held, patch))
+
+    # Assert
+    assert updated == effect

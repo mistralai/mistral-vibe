@@ -521,7 +521,7 @@ impl ProgramExecution {
         action_id: &str,
         hook_binding_ids: Vec<String>,
         result: ToolResult,
-        now_unix_ms: u64,
+        duration_ms: Option<u64>,
         turn_id: &str,
     ) -> Result<Action, CoreError> {
         let operation = self
@@ -531,7 +531,7 @@ impl ProgramExecution {
             .ok_or_else(|| CoreError::invariant("program tool operation was not found"))?;
         Ok(operation
             .external
-            .await_post_hook(hook_binding_ids, result, now_unix_ms, turn_id))
+            .await_post_hook(hook_binding_ids, result, duration_ms, turn_id))
     }
 
     /// Settles the operation whose current stage waits for `action_id`, and

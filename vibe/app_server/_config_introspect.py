@@ -121,6 +121,7 @@ def telemetry_setting_view(
 
 
 PR_AUTO_FIX_DEFAULT_FIELD = "pr_auto_fix_new_prs"
+PR_AUTO_MERGE_DEFAULT_FIELD = "pr_auto_merge_new_prs"
 PR_ARCHIVE_DEFAULT_FIELD = "pr_archive_on_merge_new_prs"
 
 
@@ -138,9 +139,9 @@ def pr_automation_defaults_view(
 
     return PrAutomationDefaultsView(
         available=config.enable_pr_monitoring
-        and config.experimental_enable_pr_auto_fix
-        and not config.experimental_target_runtime,
+        and config.experimental_enable_pr_auto_fix,
         auto_fix=setting(PR_AUTO_FIX_DEFAULT_FIELD),
+        auto_merge=setting(PR_AUTO_MERGE_DEFAULT_FIELD),
         archive_on_merge=setting(PR_ARCHIVE_DEFAULT_FIELD),
     )
 

@@ -32,6 +32,7 @@ from vibe.core.tools.builtins._shell_permission_analysis import (
     shell_arguments,
     shell_read_commands,
 )
+from vibe.core.tools.builtins._shell_read_allowlist import shell_line_writes_nothing
 from vibe.core.tools.permissions import (
     PermissionContext,
     PermissionScope,
@@ -41,6 +42,7 @@ from vibe.core.tools.utils import (
     DEFAULT_SENSITIVE_PATTERNS,
     ambient_workspace,
     is_path_within_workdir,
+    is_saved_output_path,
     is_stream_device_path,
     matches_sensitive_pattern,
     names_a_link,
@@ -259,6 +261,7 @@ def _collect_outside_paths(
     *,
     workspace: Workspace | None = None,
     scratchpad_dir: Path | None = None,
+    saved_outputs_dir: Path | None = None,
     grep_pattern_may_be_omitted: bool = False,
 ) -> dict[str, str]:
     """Collect canonical paths referenced outside the workdir.
@@ -315,8 +318,10 @@ def _collect_outside_paths(
                 resolved = resolve_tool_path(path_token, cwd)
                 # From the workdir, the token is checked as the shell runs it.
                 probe = path_token if cwd == workspace.cwd else str(resolved)
-                if is_within_workdir(probe) or is_scratchpad_path(
-                    probe, scratchpad_dir=scratchpad_dir
+                if (
+                    is_within_workdir(probe)
+                    or is_scratchpad_path(probe, scratchpad_dir=scratchpad_dir)
+                    or is_saved_output_path(path_token, cwd, saved_outputs_dir)
                 ):
                     continue
                 paths.setdefault(str(resolved), path_token)
@@ -1181,6 +1186,10 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
             command_parts,
             workspace=self.workspace,
             scratchpad_dir=self.scratchpad_dir,
+            # Only a line that writes nothing may read the saved outputs unasked.
+            saved_outputs_dir=self.saved_outputs_dir
+            if shell_line_writes_nothing(args.command)
+            else None,
             grep_pattern_may_be_omitted=analysis.requires_approval,
         )
         sensitive_files = _collect_sensitive_files(

@@ -18,6 +18,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustAssistantMessageCommittedObservation,
     RustCompletedTurn,
     RustCompletionDiscardCause,
+    RustContentBlock,
     RustContextCompactedObservation,
     RustContextCompactionFailedObservation,
     RustDispatchActionDirective,
@@ -128,6 +129,10 @@ SMART_APPROVE_META_KEY = "smart_approve"
 HOOK_ORIGINAL_TEXT_META_KEY = "vibe.hookOriginalText"
 HOOK_CONTEXT_META_KEY = "vibe.hookContext"
 OMIT_FROM_CUT_META_KEY = "core.omitFromCut"
+# _meta key on the skip reason of a pre_agent hook that hid the message it blocked,
+# set to that hook's name: public history drops the message, and the pre_agent
+# hooks' lines of its Turn, instead of keeping the message as skipped.
+HOOK_HIDE_MESSAGE_META_KEY = "vibe.hookHideMessage"
 # Marks what Vibe injects for the model alone, such as a goal note or a goal
 # continuation's message: it is neither shown nor taken as the user's request.
 INJECTED_META_KEY = "vibe.injected"
@@ -726,20 +731,27 @@ class SessionProjector:
                 )
                 # Only a pre_agent_turn skip drops the user message: a skipped
                 # model call (pre_llm_call) ends a Turn the Core keeps.
+                hiding_hook: str | None = None
                 if (
                     observation.stop_reason == "skipped"
                     and observation.turn_id not in model_call_skipped
                 ):
-                    entries = _with_skipped_user_message(
-                        entries, observation.turn_id, observed_at
-                    )
+                    hiding_hook = message_hiding_hook(observation.output)
+                    if hiding_hook is not None:
+                        entries, preview = _without_hidden_message(
+                            entries, observation.turn_id, preview
+                        )
+                    else:
+                        entries = _with_skipped_user_message(
+                            entries, observation.turn_id, observed_at
+                        )
                 latest_turn = CompletedPublicTurn(
                     id=observation.turn_id,
                     session_id=state.session.id,
                     queue_item_id=_turn_queue_item_id(latest_turn, observation.turn_id),
-                    input_entry_id=_active_input_entry_id(
-                        latest_turn, observation.turn_id
-                    ),
+                    input_entry_id=None
+                    if hiding_hook is not None
+                    else _active_input_entry_id(latest_turn, observation.turn_id),
                     started_at=started_at,
                     completed_at=observed_at,
                     stop_reason=_completed_stop_reason(observation),
@@ -2368,16 +2380,70 @@ type PublicDiscardCause = Literal["failure", "steer", "interrupt", "retry"]
 SKIPPED_USER_MESSAGE_OUTCOME: JsonObject = {"type": "discarded", "cause": "skipped"}
 
 
+def _is_turn_start_user_message(entry: JsonObject, turn_id: str) -> bool:
+    return (
+        entry.get("type") == "message"
+        and entry.get("role") == "user"
+        and entry.get("turnId") == turn_id
+        and entry.get("source") == "turn_start"
+    )
+
+
+def message_hiding_hook(output: Sequence[RustContentBlock]) -> str | None:
+    """The pre_agent hook that skipped the Turn and hid the message it blocked."""
+    for part in output:
+        if isinstance(part, RustTextContentBlock):
+            name = (part.meta or {}).get(HOOK_HIDE_MESSAGE_META_KEY)
+            if isinstance(name, str):
+                return name
+    return None
+
+
+def _is_pre_agent_hook_line(entry: JsonObject, turn_id: str) -> bool:
+    # The CLI drops the same lines live (``drop_unconfirmed_prompts`` in
+    # cli-rust ``transcript/local.rs``): no notification removes an entry.
+    detail = entry.get("detail")
+    return (
+        entry.get("type") == "notice"
+        and entry.get("turnId") == turn_id
+        and isinstance(detail, dict)
+        and detail.get("kind") == "hook_completed"
+        and detail.get("scope") == "pre_agent"
+    )
+
+
+def _without_hidden_message(
+    entries: EditableHistory, turn_id: str, preview: str
+) -> tuple[EditableHistory, str]:
+    """``entries`` without the user message a hook hid, nor the lines earlier
+    pre_agent hooks left on it, and the session preview, taken from the next user
+    message when the hidden one gave it.
+    """
+    hidden = [
+        entry
+        for entry in _from_turn(entries, turn_id)
+        if _is_turn_start_user_message(entry, turn_id)
+    ]
+    kept = filter_entries(
+        entries,
+        lambda entry: (
+            not (
+                _is_turn_start_user_message(entry, turn_id)
+                or _is_pre_agent_hook_line(entry, turn_id)
+            )
+        ),
+        Scope(turn_id=turn_id),
+    )
+    if hidden and preview == first_user_message_preview(hidden):
+        preview = first_user_message_preview(kept)
+    return kept, preview
+
+
 def _with_skipped_user_message(
     entries: Sequence[JsonObject], turn_id: str, observed_at: int
 ) -> list[JsonObject] | HistoryEntries:
     def skipped(entry: JsonObject) -> JsonObject:
-        if (
-            entry.get("type") == "message"
-            and entry.get("role") == "user"
-            and entry.get("turnId") == turn_id
-            and entry.get("source") == "turn_start"
-        ):
+        if _is_turn_start_user_message(entry, turn_id):
             return cast(
                 JsonObject,
                 {

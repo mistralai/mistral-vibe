@@ -18,6 +18,8 @@ from tests.app_server.backend_contract.conftest import (
     BackendContractConnection,
     connect_backend_contract_host,
     read_session,
+    refused,
+    until_idle,
 )
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.models import (
@@ -32,6 +34,7 @@ from vibe.app_server.protocol import (
     BackgroundProcessStopParams,
     BackgroundProcessStopResponse,
     ClientCapabilities,
+    ProtocolError,
     ProtocolErrorCode,
     SessionOptions,
 )
@@ -253,3 +256,88 @@ async def test_an_unknown_process_is_not_found(
         await connection.client.request(method, params)
 
     assert exc_info.value.error.code is ProtocolErrorCode.NOT_FOUND
+
+
+async def test_a_stop_for_a_subagent_that_is_not_loaded_is_a_conflict(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    process_services: ProcessServices,
+    session_api_path: bool,
+) -> None:
+    """A subagent's process, after its root Session was reopened, so the subagent
+    is not loaded: on the Session API path the stop fails with ``CONFLICT``
+    (``harnessCode`` ``subagent_not_loaded``); the direct path answers the status
+    the subagent stored.
+    """
+
+    # Prepare
+    def respond(request: httpx.Request) -> httpx.Response:
+        messages = json.dumps(json.loads(request.content).get("messages", []))
+        if '"role": "tool"' in messages:
+            return backend_contract_mistral_response("Done.")
+        if "Start it for me" not in messages:
+            return _run_typescript(
+                backend_contract_mistral_response,
+                "tools.agents.spawn({name: 'helper', instructions: 'Do as asked.', "
+                "message: 'Start it for me'})",
+            )
+        return _run_typescript(
+            backend_contract_mistral_response,
+            f"tools.process.start({{command: {json.dumps(_COMMAND)}}})",
+        )
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    options = SessionOptions(cwd=str(tmp_path), auto_approve=True)
+    first = await connect_backend_contract_host(
+        session_options=options,
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    session = await first.host.open_session()
+    try:
+        _ = [event async for event in session.act("run the build in a subagent")]
+        [subagent_id] = [
+            entry.detail.child_session_id
+            for entry in session.history
+            if isinstance(entry, PublicEffectEntry)
+            and isinstance(entry.detail, SubagentEffectDetail)
+        ]
+        assert subagent_id is not None
+        async with asyncio.timeout(10):
+            while not (processes := await _processes(first, subagent_id)):
+                await asyncio.sleep(0.05)
+        # A Turn cut off by the close would load the subagent again.
+        await until_idle(first.client, subagent_id)
+    finally:
+        await session.close()
+        await first.host.close()
+    second = await connect_backend_contract_host(
+        session_options=options,
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    resumed = await second.host.resume_session(session.session_id)
+
+    # Do
+    try:
+        stop = second.client.request(
+            "session/backgroundProcess/stop",
+            BackgroundProcessStopParams(
+                session_id=subagent_id, process_id=processes[0].process_id
+            ),
+        )
+        answer: object = await (refused(stop) if session_api_path else stop)
+    finally:
+        await resumed.close()
+        await second.host.close()
+
+    # Assert
+    if session_api_path:
+        assert isinstance(answer, ProtocolError)
+        assert answer.code is ProtocolErrorCode.CONFLICT
+        assert isinstance(answer.data, dict)
+        assert answer.data["harnessCode"] == "subagent_not_loaded"
+    else:
+        stopped = BackgroundProcessStopResponse.model_validate(answer)
+        assert stopped.status == "stopped"

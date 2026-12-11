@@ -4,7 +4,7 @@ import builtins
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import Annotated, Final, Literal, Self, get_args
+from typing import Annotated, Final, Literal, Self, TypeAliasType, get_args
 
 from pydantic import (
     BaseModel,
@@ -280,6 +280,62 @@ def refuse_known_original(value: dict[str, object], known_tags: frozenset[str], 
             raise ValueError(f"{original!r} is a known {tag}")
 
 
+def _known_tags(union: TypeAliasType) -> frozenset[str]:
+    """The tags of a tagged union's variants, ``unknown`` aside, so a new variant is known once it
+    joins the union. ``union`` is a ``type`` alias of ``Annotated[A | B | ..., Discriminator]``."""
+    return frozenset(
+        metadata.tag
+        for variant in get_args(get_args(union.__value__)[0])
+        for metadata in variant.__metadata__
+        if isinstance(metadata, Tag) and metadata.tag != "unknown"
+    )
+
+
+def _is_read_fallback(value: dict[str, object], key: str) -> bool:
+    """Whether ``value`` is already a reader fallback's fields, as built in Python or stored by an
+    older reader: it has an ``original_<key>``, in either spelling, and its ``key`` is ``unknown``
+    or missing."""
+    has_original = not original_tag_keys(key).isdisjoint(value)
+    return has_original and value.get(key, "unknown") == "unknown"
+
+
+def _read_raw_variant(value: object, key: str, known: frozenset[str]) -> object:
+    """The fields of a reader fallback that keeps a wire object whole, for an object whose ``key``
+    (its ``type`` or ``outcome``) this reader does not know.
+
+    The object goes to ``raw`` and its ``key`` to ``original_<key>``. An object already in that
+    shape, with an ``original_<key>`` and the ``key`` ``unknown``, is returned as it is, unless it
+    names one of ``known``. A wire object whose own ``key`` is ``unknown`` and that has no
+    ``original_<key>`` is wrapped.
+    """
+    if not isinstance(value, dict):
+        return value
+    if _is_read_fallback(value, key):
+        refuse_known_original(value, known, key)
+        return value
+    return {f"original_{key}": value.get(key), "raw": value}
+
+
+def _write_raw_variant(
+    raw: dict[str, JsonValue], key: str, original_tag: str
+) -> dict[str, JsonValue]:
+    """The wire object of a reader fallback built by ``_read_raw_variant``: the object as it came.
+
+    ``unknown`` is only this reader's name for it. A stored or relayed copy keeps the real
+    ``key``, so that a reader that knows it reads it.
+    """
+    return {key: original_tag, **{name: item for name, item in raw.items() if name != key}}
+
+
+def _variant_tag(value: object, key: str, known: frozenset[str]) -> str | None:
+    """The tag of the union variant that reads ``value``: its ``key`` if known, else ``unknown``."""
+    tag = value.get(key) if isinstance(value, dict) else getattr(value, key, None)
+    # A missing or non-string tag is malformed, not unknown: no variant accepts it.
+    if not isinstance(tag, str):
+        return None
+    return tag if tag in known else "unknown"
+
+
 class UnknownTermination(SessionModel):
     """A termination whose outcome was added after your SDK version.
 
@@ -297,34 +353,15 @@ class UnknownTermination(SessionModel):
     @model_validator(mode="before")
     @classmethod
     def wrap_wire_termination(cls, value: object) -> object:
-        """Read a termination off the wire, where it carries its own outcome and fields.
-
-        A termination that already has this model's shape, with an original outcome and the
-        outcome ``unknown``, is read as it is, unless that outcome is a known one.
-        """
-        if not isinstance(value, dict):
-            return value
-        has_original = "original_outcome" in value or "originalOutcome" in value
-        if has_original and value.get("outcome", "unknown") == "unknown":
-            refuse_known_original(value, _TERMINATION_OUTCOMES, "outcome")
-            return value
-        return {"original_outcome": value.get("outcome"), "raw": value}
+        return _read_raw_variant(value, "outcome", _TERMINATION_OUTCOMES)
 
     @model_serializer
     def write_wire_termination(self) -> dict[str, JsonValue]:
-        """The termination as it came on the wire, with its real outcome."""
-        return {
-            "outcome": self.original_outcome,
-            **{key: item for key, item in self.raw.items() if key != "outcome"},
-        }
+        return _write_raw_variant(self.raw, "outcome", self.original_outcome)
 
 
 def _termination_variant(value: object) -> str | None:
-    outcome = value.get("outcome") if isinstance(value, dict) else getattr(value, "outcome", None)
-    # A missing or non-string outcome is malformed, not unknown: no variant accepts it.
-    if not isinstance(outcome, str):
-        return None
-    return outcome if outcome in _TERMINATION_OUTCOMES else "unknown"
+    return _variant_tag(value, "outcome", _TERMINATION_OUTCOMES)
 
 
 type Termination = Annotated[
@@ -335,13 +372,7 @@ type Termination = Annotated[
     Discriminator(_termination_variant),
 ]
 
-# The tags of the union's variants, so a new outcome is known once it joins the union.
-_TERMINATION_OUTCOMES: frozenset[str] = frozenset(
-    metadata.tag
-    for variant in get_args(get_args(Termination.__value__)[0])
-    for metadata in variant.__metadata__
-    if isinstance(metadata, Tag) and metadata.tag != "unknown"
-)
+_TERMINATION_OUTCOMES = _known_tags(Termination)
 
 
 # The largest Turn count a forked child may ask for, the u32 limit of Core's schema.

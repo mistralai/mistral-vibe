@@ -789,13 +789,25 @@ class TestWebFetchPermissions:
     def test_url_without_scheme(self):
         wf = self._make_webfetch()
         result = wf.resolve_permission(WebFetchArgs(url="github.com/anthropics"))
-        assert isinstance(result, PermissionContext)
-        rp = result.required_permissions[0]
-        assert rp.invocation_pattern == "https://github.com"
+        assert result is None
 
     def test_url_with_port(self):
-        wf = self._make_webfetch()
-        result = wf.resolve_permission(WebFetchArgs(url="http://localhost:8080/api"))
+        wf_default = self._make_webfetch()
+        denied = wf_default.resolve_permission(
+            WebFetchArgs(url="http://localhost:8080/api")
+        )
+        assert isinstance(denied, PermissionContext)
+        assert denied.permission is ToolPermission.NEVER
+
+        wf_allowed = WebFetch(
+            config_getter=lambda: WebFetchConfig(
+                allow_loopback=True, allowed_ports=[80, 443, 8080]
+            ),
+            state=BaseToolState(),
+        )
+        result = wf_allowed.resolve_permission(
+            WebFetchArgs(url="http://localhost:8080/api")
+        )
         assert isinstance(result, PermissionContext)
         rp = result.required_permissions[0]
         assert rp.invocation_pattern == "http://localhost:8080"
@@ -803,9 +815,7 @@ class TestWebFetchPermissions:
     def test_url_without_scheme_with_port(self):
         wf = self._make_webfetch()
         result = wf.resolve_permission(WebFetchArgs(url="example.com:3000/path"))
-        assert isinstance(result, PermissionContext)
-        rp = result.required_permissions[0]
-        assert rp.invocation_pattern == "https://example.com:3000"
+        assert result is None
 
     def test_different_domains_not_covered(self):
         rules = [
@@ -854,9 +864,7 @@ class TestWebFetchPermissions:
     def test_double_slash_url(self):
         wf = self._make_webfetch()
         result = wf.resolve_permission(WebFetchArgs(url="//cdn.example.com/lib.js"))
-        assert isinstance(result, PermissionContext)
-        rp = result.required_permissions[0]
-        assert rp.invocation_pattern == "https://cdn.example.com"
+        assert result is None
 
     def test_config_permission_always_honored(self):
         wf = WebFetch(

@@ -463,8 +463,27 @@ def project_unified_history_entry(
     projected = _project_call(detail.effect, display_roots)
     if projected is None:
         return entry
+    effect_detail = projected.detail
+    if (
+        isinstance(effect_detail, WebFetchEffectDetail)
+        and effect_detail.input is not None
+    ):
+        # Approval prompts must always show the full URL including query string,
+        # never truncated to the domain alone.
+        full_url = effect_detail.input.url
+        effect_detail = effect_detail.model_copy(
+            update={
+                "display": effect_detail.display.model_copy(
+                    update={
+                        "summary": f"Fetching: {full_url}",
+                        "message": full_url,
+                        "settled_message": full_url,
+                    }
+                )
+            }
+        )
     return entry.model_copy(
-        update={"detail": detail.model_copy(update={"effect": projected.detail})}
+        update={"detail": detail.model_copy(update={"effect": effect_detail})}
     )
 
 
@@ -2609,7 +2628,9 @@ _CALL_PROJECTORS: dict[str, Callable[[GenericEffectDetail], _ProjectedCall]] = {
     "connector_web_search.web_search": _project_connector_web_search,
     "connector_web_search.open_url": _project_connector_open_url,
     "web_search": _project_web_search,
+    "vibe.web_search": _project_web_search,
     "web_fetch": _project_web_fetch,
+    "vibe.web_fetch": _project_web_fetch,
     "todo": _project_todo,
     "vibe.todo": _project_todo,
     "vibe.cron": _project_cron,
@@ -2639,7 +2660,9 @@ _TOOL_CATEGORIES: dict[str, UnifiedToolCategory] = {
     "connector_web_search.web_search": "web_search",
     "connector_web_search.open_url": "web_fetch",
     "web_search": "web_search",
+    "vibe.web_search": "web_search",
     "web_fetch": "web_fetch",
+    "vibe.web_fetch": "web_fetch",
     "grep": "file_search",
     "todo": "todo",
     "vibe.todo": "todo",

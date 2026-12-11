@@ -14,12 +14,16 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessSessionError,
     HarnessSessionNotFoundError,
 )
+from vibe.app_server._config_errors import core_refusal_error
 from vibe.app_server._error_message_cap import bounded_error_message
 from vibe.app_server._session_backend_port import SESSION_NOT_FOUND, SessionBackendError
 from vibe.app_server.protocol import ProtocolErrorCode
 
 
-async def harness_call[ResultT](operation: Awaitable[ResultT]) -> ResultT:
+async def harness_call[ResultT](
+    operation: Awaitable[ResultT], *, model: str | None = None
+) -> ResultT:
+    """``model`` is the alias a threshold refusal's warning names."""
     try:
         return await operation
     except HarnessSessionNotFoundError as exc:
@@ -31,6 +35,9 @@ async def harness_call[ResultT](operation: Awaitable[ResultT]) -> ResultT:
     except HarnessSessionError as exc:
         raise_session_backend_error(exc)
     except ValueError as exc:
+        error = core_refusal_error(exc, model)
+        if error is not None:
+            raise SessionBackendError.user_config(error) from exc
         raise SessionBackendError(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
 
 
@@ -119,7 +126,9 @@ def raise_session_backend_error(exc: HarnessSessionError) -> Never:
         "fork_entry_required": ProtocolErrorCode.CONFLICT,
         "plugin_rewrite_busy": ProtocolErrorCode.CONFLICT,
         "session_busy": ProtocolErrorCode.CONFLICT,
+        "session_exists": ProtocolErrorCode.CONFLICT,
         "store_requires_newer_writer": ProtocolErrorCode.CONFLICT,
+        "subagent_not_loaded": ProtocolErrorCode.CONFLICT,
         "turn_conflict": ProtocolErrorCode.CONFLICT,
         "turn_queue_pending": ProtocolErrorCode.CONFLICT,
         "unfinished_work_migration": ProtocolErrorCode.CONFLICT,

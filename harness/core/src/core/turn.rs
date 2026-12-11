@@ -105,6 +105,8 @@ pub(crate) enum TurnEvent {
         action_id: String,
         call_id: String,
         report: ReportedToolResult,
+        /// How long the tool ran, when the Runtime measured it.
+        reported_duration_ms: Option<u64>,
     },
     Filesystem {
         action_id: String,
@@ -251,7 +253,15 @@ pub(crate) fn dispatch(
             action_id,
             call_id,
             report,
-        } => finish_pending_tool(state, action_id, call_id, report, determinism),
+            reported_duration_ms,
+        } => finish_pending_tool(
+            state,
+            action_id,
+            call_id,
+            report,
+            reported_duration_ms,
+            determinism,
+        ),
         TurnEvent::Filesystem { action_id, result } => {
             finish_pending_filesystem(state, action_id, result)
         }
@@ -414,6 +424,7 @@ fn finish_pending_tool(
     action_id: String,
     call_id: String,
     report: ReportedToolResult,
+    reported_duration_ms: Option<u64>,
     determinism: DeterminismContext,
 ) -> Result<Outcome, CoreError> {
     if !state.pending_tool_call_matches(&action_id, &call_id) {
@@ -439,7 +450,14 @@ fn finish_pending_tool(
         return Err(invalid_state(state));
     };
     let tools = state.tool_context()?;
-    let resolution = finish_tool_batch_action(tools, batch, &action_id, result, determinism)?;
+    let resolution = finish_tool_batch_action(
+        tools,
+        batch,
+        &action_id,
+        result,
+        reported_duration_ms,
+        determinism,
+    )?;
     apply_tool_batch_transition(state, resolution)
 }
 

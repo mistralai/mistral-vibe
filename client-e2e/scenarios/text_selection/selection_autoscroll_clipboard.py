@@ -23,7 +23,7 @@ timeline: Timeline = [
     user_msg("select across scrolling"),
     assistant_msg(_wide_reply(30)),
     turn_completed(),
-    "\x1b[<0;12;24M",
+    "\x1b[<0;12;27M",
     "\x1b[<32;120;1M",
     "\x1b[<0;120;15m",
 ]

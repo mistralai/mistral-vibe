@@ -33,6 +33,7 @@ APPROVAL_POLICY_LAYER = "approval-policy"
 _SHELL_TIMEOUT_KEYS = ("default_timeout", "max_timeout_seconds")
 _LAYER_DESCRIPTIONS = {
     "user-toml": "your config.toml",
+    "user-fragments-toml": "your config.d",
     "user-supplied": "the user config",
     "project-toml": "the project's config.toml",
     "environment": "the VIBE_* environment",

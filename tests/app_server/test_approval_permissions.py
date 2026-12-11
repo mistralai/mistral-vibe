@@ -22,6 +22,8 @@ from vibe.app_server.models import (
     ApprovalGate,
     GenericEffectDetail,
     GrantScopeKind,
+    WebSearchEffectDetail,
+    WebSearchEffectInput,
 )
 from vibe.core.tools.builtins.bash import command_session_pattern
 from vibe.core.tools.models import ApprovedRule
@@ -682,6 +684,47 @@ def test_an_unscoped_provided_tool_grant_names_the_tool_as_the_prompt_shows_it()
     )
 
     assert _scopes(detail) == [(GrantScopeKind.TOOL, "Create issue")]
+
+
+def test_web_search_tool_grant_uses_stable_noun_instead_of_per_call_summary() -> None:
+    detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=WebSearchEffectDetail(
+                tool_name="vibe.web_search",
+                input=WebSearchEffectInput(query="latest release of Python 3.13"),
+                display=EffectCallDisplay(
+                    summary="Searching the web: 'latest release of Python 3.13'",
+                    status_text="Searching the web",
+                ),
+            ),
+            gate=ApprovalGate.ASK,
+        ),
+        home=_HOME,
+    )
+
+    assert _scopes(detail, _SESSION) == [(GrantScopeKind.TOOL, "web search")]
+    assert _scopes(detail, _ALWAYS) == [(GrantScopeKind.TOOL, "web search")]
+    assert grant_scope_text(detail.grant_scopes[_SESSION]) == "every web search call"
+    assert grant_scope_text(detail.grant_scopes[_ALWAYS]) == "every web search call"
+
+
+def test_unprojected_vibe_web_search_tool_grant_uses_web_search_subject() -> None:
+    detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=GenericEffectDetail(
+                tool_name="vibe.web_search",
+                display=EffectCallDisplay(
+                    summary="Searching the web: 'query'",
+                    status_text="Searching the web",
+                ),
+            ),
+            gate=ApprovalGate.ASK,
+        ),
+        home=_HOME,
+    )
+
+    assert _scopes(detail, _ALWAYS) == [(GrantScopeKind.TOOL, "web search")]
+    assert grant_scope_text(detail.grant_scopes[_ALWAYS]) == "every web search call"
 
 
 @pytest.mark.parametrize(

@@ -48,11 +48,14 @@ The sandbox half:
 
 The tools half. A ``ToolDefinition`` is ``{"namespace": str, "name": str,
 "description": str, "inputSchema": object, "outputSchema": object | null,
-"modelAccess": "direct" | "programmatic" | "both"}``; ``namespace`` defaults
-to ``client`` and ``modelAccess`` to ``programmatic``, which lets the model
-call the tool only from code it runs. A namespace cannot be Vibe's own nor
-the name of one of the session's MCP servers, and a ``namespace.name`` is
-declared once; otherwise the run cannot start, as a usage error.
+"modelAccess": "direct" | "programmatic" | "both",
+"defaultPermission": "always" | "ask"}``; ``namespace`` defaults to
+``client``, ``modelAccess`` to ``programmatic`` (which lets the model call the
+tool only from code it runs), and ``defaultPermission`` to ``always`` (use
+``ask`` to route calls through Vibe's approval gate). A namespace cannot be
+Vibe's own nor the name of one of the session's MCP servers, and a
+``namespace.name`` is declared once; otherwise the run cannot start, as a
+usage error.
 
 ``tools/call``, once per call of a tool, carrying its ``client_tool`` payload:
     ``{"callbackId": str, "name": str, "input": JSON, "toolCallId": str,
@@ -114,6 +117,7 @@ from vibe.app_server._client_provided_tools import (
     DEFAULT_NAMESPACE,
     ClientToolCall,
     ClientToolDeclarationError,
+    ClientToolDefaultPermission,
     ClientToolDefinition,
     ClientToolError,
     ClientToolModelAccess,
@@ -240,6 +244,7 @@ class _Tool(_Reply):
     input_schema: dict[str, JsonValue] = Field(default_factory=dict)
     output_schema: dict[str, JsonValue] | None = None
     model_access: ClientToolModelAccess = "programmatic"
+    default_permission: ClientToolDefaultPermission = "always"
 
     def definition(self) -> ClientToolDefinition:
         return ClientToolDefinition(
@@ -249,6 +254,7 @@ class _Tool(_Reply):
             input_schema=self.input_schema,
             output_schema=self.output_schema,
             model_access=self.model_access,
+            default_permission=self.default_permission,
         )
 
 

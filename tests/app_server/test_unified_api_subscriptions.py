@@ -31,6 +31,7 @@ from vibe.app_server._session_subscriptions import (
     read_stored_subscriptions,
 )
 from vibe.app_server._subscription_index import subscription_index
+from vibe.app_server._wake_entry import wake_turns_since_user
 from vibe.app_server.events import HistoryEntryAdded, TurnCompleted, TurnStarted
 from vibe.app_server.models import PublicMessageEntry, TextContentBlock
 from vibe.app_server.protocol import (
@@ -231,7 +232,7 @@ async def test_a_failed_check_wakes_the_session_once(
         budget_read, _ = await adapter._recent_user_messages(50)
 
     # Assert
-    assert subscriptions_module.wake_turns_since_user(budget_read) == (1, True)
+    assert wake_turns_since_user(budget_read) == (1, True)
     assert calls_after_wake == calls_before_event + 1
     assert "A CI check failed" in model.inputs[-1]
     assert len(model.inputs) == calls_after_wake

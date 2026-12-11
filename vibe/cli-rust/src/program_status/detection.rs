@@ -20,7 +20,7 @@ impl Detection {
     }
 
     pub fn query(&self) -> Option<Instant> {
-        if !super::supported() {
+        if !super::probe_supported() {
             return None;
         }
         let mut out = std::io::stdout().lock();

@@ -2,6 +2,7 @@
 
 use super::CompletionEntry;
 use crate::app::App;
+use crate::input_modes::InputMode;
 
 const FILE_MATCH_LIMIT: usize = 100;
 
@@ -40,6 +41,13 @@ pub(super) fn unquoted(query: &str) -> &str {
     query.strip_prefix(QUOTES).unwrap_or(query)
 }
 
+/// Whether the `@` query in `start..end` already names the highlighted entry.
+pub(super) fn names_selected(app: &App, start: usize, end: usize) -> bool {
+    let typed = unquoted(&app.chat_input.input[start + 1..end]).replace('\\', "/");
+    let entry = app.completion.entries.get(app.completion.selected);
+    entry.is_some_and(|entry| entry.label.strip_prefix('@') == Some(typed.as_str()))
+}
+
 /// Replace `start..end` with the mention for `label`. Tab on a folder other
 /// than the typed one leaves the caret inside it and returns true: the popup
 /// stays open on its entries.
@@ -63,14 +71,23 @@ pub(super) fn insert(app: &mut App, label: &str, start: usize, end: usize, desce
         super::input_changed(app);
         return true;
     }
-    let mut text = mention.clone();
+    // A shell command gets the raw path: the shell would read `@` literally.
+    let bash = app.chat_input.mode == InputMode::Bash;
+    let mut text = if bash {
+        crate::shell_syntax::quote_path(path, app.session.shell_syntax)
+    } else {
+        mention
+    };
+    let mention_end = start + text.len();
     if !is_dir {
         text.push(' ');
     }
     app.chat_input.input.replace_range(start..end, &text);
     app.chat_input.cursor = start + text.len();
     app.chat_input.sync_mentions_at(start);
-    app.chat_input.add_mention(start, start + mention.len());
+    if !bash {
+        app.chat_input.add_mention(start, mention_end);
+    }
     false
 }
 

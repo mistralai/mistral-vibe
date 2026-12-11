@@ -8,11 +8,30 @@ import pytest
 
 from vibe import __version__
 from vibe.utils.http import (
+    MCP_CLIENT_NAME,
     VibeAsyncHTTPClient,
     get_server_url_from_api_base,
     get_user_agent,
     with_user_agent,
 )
+
+
+def test_vibe_and_the_harness_send_mcp_servers_one_client_name() -> None:
+    """*Prepare*: The combined install, where the Harness ships in `mistral-vibe`.
+    *Do*: Read the MCP client name of vibe and the one the Harness sends.
+    *Assert*: They match, so a server sees one client whichever opens the session.
+        Versions are not compared: the Harness reads the installed dist-info,
+        stale in a venv not synced since the last version bump. Each tree's wire
+        tests check the version it sends.
+    """
+    # Prepare
+    from mistralai_vibe_local_harness.vibe import _mcp_transport
+
+    # Do
+    harness_name, _ = _mcp_transport._vibe_distribution()
+
+    # Assert
+    assert MCP_CLIENT_NAME == harness_name
 
 
 @pytest.mark.parametrize(

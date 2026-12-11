@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
+use super::endpoint::SharedEndpoint;
+use super::run_dir::Rendezvous;
 use super::{elect, environment, host_ids, key, run_dir, spawn};
 use super::{ConnectReport, FallbackReason, Outcome};
 use crate::clock;
@@ -25,8 +27,8 @@ pub struct SharedConnection {
 pub struct Attempted {
     pub connection: Option<SharedConnection>,
     pub report: ConnectReport,
-    /// The socket a later hello `status` asks for the working sessions.
-    pub socket: Option<PathBuf>,
+    /// The endpoint a later hello `status` asks for the working sessions.
+    pub endpoint: Option<SharedEndpoint>,
 }
 
 /// Connect to the shared server of `build`, starting it if needed; never fails, it falls back.
@@ -35,18 +37,18 @@ pub async fn connect(launch: &Launch, build: &str, cwd: &str) -> Attempted {
     let result = connect_inner(launch, build, cwd).await;
     let wait_ms = clock::real_now().duration_since(started).as_millis() as u64;
     match result {
-        Ok((connection, outcome, socket)) => {
+        Ok((connection, outcome, endpoint)) => {
             tracing::info!(
                 ?outcome,
                 wait_ms,
                 build,
-                socket = %socket.display(),
+                endpoint = %endpoint.path().display(),
                 "connected to the shared app server"
             );
             Attempted {
                 connection: Some(connection),
                 report: ConnectReport { outcome, wait_ms },
-                socket: Some(socket),
+                endpoint: Some(endpoint),
             }
         }
         Err(reason) => {
@@ -62,7 +64,7 @@ pub async fn connect(launch: &Launch, build: &str, cwd: &str) -> Attempted {
                     outcome: Outcome::Fallback(reason),
                     wait_ms,
                 },
-                socket: None,
+                endpoint: None,
             }
         }
     }
@@ -72,31 +74,29 @@ async fn connect_inner(
     launch: &Launch,
     build: &str,
     cwd: &str,
-) -> Result<(SharedConnection, Outcome, PathBuf), FallbackReason> {
-    // SAFETY: geteuid has no preconditions.
-    let euid = unsafe { libc::geteuid() };
+) -> Result<(SharedConnection, Outcome, SharedEndpoint), FallbackReason> {
     let vibe_home = resolved_vibe_home()
         .ok_or_else(|| FallbackReason::RunDirRejected("no Vibe home".into()))?;
-    let endpoint = endpoint_for(build, &vibe_home, euid);
-    run_dir::prepare(&endpoint.run_dir, &vibe_home, euid)
-        .map_err(FallbackReason::RunDirRejected)?;
+    let rendezvous = prepare_rendezvous(build, &vibe_home)?;
+    let address = rendezvous.address(&vibe_home);
     // A source checkout's `uv run` resolves its project from its folder; an install needs none.
     let spawn_cwd = match std::env::var_os("VIBE_APP_SERVER_CWD") {
         Some(_) => launch
             .cwd
             .clone()
-            .unwrap_or_else(|| endpoint.run_dir.clone()),
-        None => endpoint.run_dir.clone(),
+            .unwrap_or_else(|| rendezvous.run_dir.clone()),
+        None => rendezvous.run_dir.clone(),
     };
     let environment = environment::current(cwd);
     let deadline = clock::real_now() + elect::SPAWN_DEADLINE;
     let election = elect::Election {
-        endpoint: &endpoint,
+        rendezvous: &rendezvous,
+        address: &address,
         build,
         spawn: spawn::SpawnParams {
             launch,
             build,
-            run_dir: &endpoint.run_dir,
+            run_dir: &rendezvous.run_dir,
             vibe_home: &vibe_home,
             cwd: &spawn_cwd,
         },
@@ -128,7 +128,7 @@ async fn connect_inner(
                     crash_rx,
                     server_version,
                 };
-                return Ok((connection, outcome, endpoint.socket()));
+                return Ok((connection, outcome, address));
             }
             // `ok`, then the end of the stream: the server started draining, so start a new one,
             // though not forever when each one closes (a crash on `initialize`, say). Past the
@@ -156,22 +156,48 @@ async fn connect_inner(
     }
 }
 
-/// The key and run directory of `build` for this user and Vibe home (already resolved).
-pub fn endpoint_for(build: &str, vibe_home: &Path, euid: u32) -> run_dir::Endpoint {
+/// This user's rendezvous for `build`, its run directory created (and checked on POSIX).
+#[cfg(unix)]
+fn prepare_rendezvous(build: &str, vibe_home: &Path) -> Result<Rendezvous, FallbackReason> {
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let rendezvous = rendezvous_for(build, vibe_home, &euid.to_string());
+    run_dir::prepare(&rendezvous.run_dir, vibe_home, euid)
+        .map_err(FallbackReason::RunDirRejected)?;
+    Ok(rendezvous)
+}
+
+/// This user's rendezvous for `build`, its run directory created owner-only if missing.
+#[cfg(windows)]
+fn prepare_rendezvous(build: &str, vibe_home: &Path) -> Result<Rendezvous, FallbackReason> {
+    let sid = super::win::current_user_sid().map_err(|error| {
+        FallbackReason::RunDirRejected(format!("this user's SID cannot be read: {error}"))
+    })?;
+    let rendezvous = rendezvous_for(build, vibe_home, &sid);
+    run_dir::prepare_windows(&rendezvous.run_dir, &sid).map_err(FallbackReason::RunDirRejected)?;
+    Ok(rendezvous)
+}
+
+/// The rendezvous key and run directory of `build` for `user` and this Vibe home (already
+/// resolved). `user` is the effective uid in decimal on POSIX, the token user's SID on Windows.
+pub fn rendezvous_for(build: &str, vibe_home: &Path, user: &str) -> Rendezvous {
     let key = key::rendezvous_key(&key::KeyFields {
-        user: &euid.to_string(),
+        user,
         vibe_home: &vibe_home.to_string_lossy(),
         build,
         machine_id: &host_ids::machine_id(),
         boot_id: &host_ids::boot_id(),
         mount_namespace: &key::mount_namespace(),
     });
-    let local = run_dir::is_local_fs(vibe_home);
-    let run_dir = run_dir::choose_run_dir(vibe_home, &key, euid, local);
-    run_dir::Endpoint { run_dir, key }
+    #[cfg(unix)]
+    let run_dir = run_dir::choose_run_dir(vibe_home, &key, user, run_dir::is_local_fs(vibe_home));
+    #[cfg(windows)]
+    let run_dir = run_dir::windows_run_dir(vibe_home);
+    Rendezvous { run_dir, key }
 }
 
 /// `VIBE_HOME` resolved as the server resolves it (`Path.resolve`, Python's `realpath`).
+#[cfg(unix)]
 pub fn resolved_vibe_home() -> Option<PathBuf> {
     let home = crate::utils::paths::expand_tilde(&crate::utils::paths::vibe_home()?);
     // Only a relative home needs the working directory, which may be gone or unreadable.
@@ -181,6 +207,18 @@ pub fn resolved_vibe_home() -> Option<PathBuf> {
         std::env::current_dir().ok()?
     };
     Some(key::py_realpath(&home, &cwd))
+}
+
+/// `VIBE_HOME` resolved as the server resolves it: Python's `realpath` on Windows calls
+/// `GetFinalPathNameByHandleW`, as `canonicalize` does, on the longest part that exists, then
+/// drops the `\\?\` prefix and appends the rest.
+#[cfg(windows)]
+pub fn resolved_vibe_home() -> Option<PathBuf> {
+    let home = crate::utils::paths::expand_tilde(&crate::utils::paths::vibe_home()?);
+    let absolute = std::path::absolute(&home).ok()?;
+    Some(super::endpoint::realpath_nonstrict(&absolute, |path| {
+        std::fs::canonicalize(path)
+    }))
 }
 
 /// Whether `initialize` failed because the connection ended, not because the server refused it.

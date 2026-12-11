@@ -1,6 +1,6 @@
 """Ordered public events emitted for one Session."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from pydantic import (
     ConfigDict,
@@ -18,7 +18,7 @@ from pydantic import (
 )
 from pydantic_core import ErrorDetails
 
-from ....session_values import EXPERIMENTAL
+from ....session_values import EXPERIMENTAL, _read_raw_variant, _variant_tag, _write_raw_variant
 from .base import SessionModel
 from .callbacks import CallbackOutcome, SessionCallback
 from .common import (
@@ -429,29 +429,10 @@ type EventPayload = SessionEvent
 SessionEventAdapter: TypeAdapter[SessionEvent] = TypeAdapter(SessionEvent)
 EventPayloadAdapter = SessionEventAdapter
 
-_KNOWN_EVENT_PAYLOAD_TYPES = frozenset(
-    {
-        "history_entry_added",
-        "history_entry_patched",
-        "history_entry_patched_encrypted",
-        "history_entry_completed",
-        "history_rewound",
-        "tool_call_arguments_appended",
-        "turn_started",
-        "turn_updated",
-        "turn_terminated",
-        "background_processes_updated",
-        "session_updated",
-        "session_usage_updated",
-        "session_retry_updated",
-        "session_terminated",
-        "callback_opened",
-        "callback_resolved",
-        "prompt_suggested",
-        "artifact_created",
-        "notice",
-        "error",
-    }
+# The types of the union's variants, so a new event type is known once it joins the union.
+_KNOWN_EVENT_PAYLOAD_TYPES: frozenset[str] = frozenset(
+    get_args(variant.model_fields["type"].annotation)[0]
+    for variant in get_args(get_args(SessionEvent.__value__)[0])
 )
 
 
@@ -483,35 +464,18 @@ class UnknownEventPayload(SessionModel):
     @model_validator(mode="before")
     @classmethod
     def wrap_wire_payload(cls, value: object) -> object:
-        """Read a payload off the wire, where it carries its own type and fields.
-
-        A payload that already has this model's shape, with an original type and the type
-        ``unknown``, is read as it is. A wire payload whose own type is ``unknown`` is wrapped.
-        """
-        if not isinstance(value, dict):
-            return value
-        has_original_type = "original_type" in value or "originalType" in value
-        if has_original_type and value.get("type", "unknown") == "unknown":
-            return value
-        return {"original_type": value.get("type"), "raw": value}
+        # No type is refused: a payload of a known type whose value is newer (a status, a kind)
+        # is kept here too, and its raw holds the fields.
+        return _read_raw_variant(value, "type", frozenset())
 
     @model_serializer
     def write_wire_payload(self) -> dict[str, JsonValue]:
-        """The payload as it came on the wire, with its real type.
-
-        ``unknown`` is only this reader's name for it. A stored or relayed copy keeps the real
-        type, so that a reader that knows the type reads it.
-        """
-        return {
-            "type": self.original_type,
-            **{key: item for key, item in self.raw.items() if key != "type"},
-        }
+        return _write_raw_variant(self.raw, "type", self.original_type)
 
 
 def _classify_client_payload(value: object) -> str:
-    payload_type = value.get("type") if isinstance(value, dict) else getattr(value, "type", None)
     # A missing or non-string type is malformed, not unknown: the known union rejects it.
-    if isinstance(payload_type, str) and payload_type not in _KNOWN_EVENT_PAYLOAD_TYPES:
+    if _variant_tag(value, "type", _KNOWN_EVENT_PAYLOAD_TYPES) == "unknown":
         return "unknown"
     return "known"
 

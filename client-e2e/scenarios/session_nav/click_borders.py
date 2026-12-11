@@ -17,9 +17,9 @@ timeline: Timeline = [
     *worked_turn(),
     _CTRL_X,
     _click(5, 13),  # the answer
-    _click(5, 35),  # the input box's title row, off the model and the mode
+    _click(5, 37),  # the input box's title row, off the model and the mode
     _click(5, 39),  # its hint row
     take_snapshot("kept"),
-    _click(5, 36),  # the prompt's text
+    _click(5, 38),  # the prompt's text
 ]
 screen_excludes = ("Esc leave",)

@@ -674,16 +674,9 @@ class RuntimeSessionFeed:
     ) -> None:
         roots = self._display_roots()
         for raw in _turn_entries(raw_entries, turn_id):
-            try:
-                projected = project_raw_history_entry(raw, roots)
-            except Exception:
-                logger.warning(
-                    "The Session follower could not project an entry",
-                    extra={"session_id": follower.session_id},
-                    exc_info=True,
-                )
-                continue
-            follower.report_entries(projected)
+            follower.report_entries(
+                project_raw_history_entry(raw, roots, session_id=follower.session_id)
+            )
 
     async def history_rewound(self) -> None:
         """Nothing to do: the update that removes entries says so."""
@@ -799,16 +792,9 @@ class RuntimeSessionFeed:
                 changed.append(cast(Mapping[str, Any], raw))
         roots = self._display_roots()
         for raw in changed:
-            try:
-                projected = project_raw_history_entry(raw, roots)
-            except Exception:
-                logger.warning(
-                    "The Session follower could not project an entry",
-                    extra={"session_id": follower.session_id},
-                    exc_info=True,
-                )
-                continue
-            follower.report_entries(projected)
+            follower.report_entries(
+                project_raw_history_entry(raw, roots, session_id=follower.session_id)
+            )
         return reset
 
     def _update_turn(

@@ -23,6 +23,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.transport impor
     SessionConfigRejectedError,
     SessionTurnConflictError,
 )
+from vibe.app_server._config_errors import CORE_COMPACTION_THRESHOLD
 from vibe.app_server._provided_tools import USER_QUESTION
 from vibe.app_server._tool_bridge import (
     INTERRUPTED,
@@ -755,6 +756,89 @@ async def test_sync_raises_when_required_tools_or_no_drop_refused(
 
     with pytest.raises(SessionConfigRejectedError):
         await bridge.sync(drop_refused=drop_refused)
+    await bridge.close()
+
+
+class _CoreRefusal(ValueError):
+    """Core's refusal as the local runtime raises it, ``field`` naming the setting."""
+
+    def __init__(self, message: str, field: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+def _threshold_bridge(client_groups: list[str]) -> SessionToolBridge:
+    """A bridge whose runtime refuses group ``bad`` as a tool group, group
+    ``ctx`` on Core's instructions room and group ``big`` on Core's compaction
+    threshold; Vibe's own tools fit.
+    """
+    ports = Ports()
+
+    async def write_tools(tools: Sequence[ToolDefinition]) -> bool:
+        namespaces = {t.namespace for t in tools}
+        if "bad" in namespaces:
+            raise SessionConfigRejectedError("bad group", code="invalid_tools")
+        if "ctx" in namespaces:
+            refusal = _CoreRefusal("refused", "settings.context")
+            raise SessionConfigRejectedError("ctx", code="invalid_tools") from refusal
+        if "big" in namespaces:
+            refusal = _CoreRefusal("refused", CORE_COMPACTION_THRESHOLD)
+            raise SessionConfigRejectedError("big", code="invalid_tools") from refusal
+        return True
+
+    bridge = SessionToolBridge(
+        root_session_id=ROOT,
+        write_tools=write_tools,
+        answer=ports.answer,
+        run=ports.run,
+        owns=lambda namespace: True,
+    )
+    bridge.declare([_tool("todo", "vibe"), *(_tool("act", ns) for ns in client_groups)])
+    return bridge
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_groups", [["big"], ["bad", "big"]])
+async def test_sync_raises_when_core_refuses_the_threshold(
+    client_groups: list[str],
+) -> None:
+    """*Prepare*: A runtime that refuses ``big`` on Core's compaction threshold.
+    *Do*: Sync with ``raise_threshold_refusal``, as the session's open does.
+    *Assert*: The threshold refusal propagates instead of dropping ``big``: the
+    user fixes the threshold in the configuration.
+    """
+    bridge = _threshold_bridge(client_groups)
+
+    with pytest.raises(SessionConfigRejectedError, match="^big$"):
+        await bridge.sync(
+            drop_refused=frozenset(client_groups), raise_threshold_refusal=True
+        )
+    await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_after_open_drops_a_group_over_the_threshold() -> None:
+    """*Prepare*: A runtime that refuses ``big`` on Core's compaction threshold.
+    *Do*: Sync without ``raise_threshold_refusal``, as a sync after the open does.
+    *Assert*: ``big`` is dropped and Vibe's tools are still written.
+    """
+    bridge = _threshold_bridge(["big"])
+
+    assert await bridge.sync(drop_refused=frozenset({"big"})) == ("big",)
+    await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_at_open_drops_a_group_core_refuses_for_another_setting() -> None:
+    """*Prepare*: A runtime that refuses ``ctx`` on Core's instructions room.
+    *Do*: Sync with ``raise_threshold_refusal``, as the session's open does.
+    *Assert*: ``ctx`` is dropped as before: only the threshold refusal is raised.
+    """
+    bridge = _threshold_bridge(["ctx"])
+
+    assert await bridge.sync(
+        drop_refused=frozenset({"ctx"}), raise_threshold_refusal=True
+    ) == ("ctx",)
     await bridge.close()
 
 

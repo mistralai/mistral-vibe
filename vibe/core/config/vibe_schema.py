@@ -128,7 +128,7 @@ from vibe.observability.logging import logger
 from vibe.permissions import OutsideWorkdirPolicy
 from vibe.utils.api_keys import resolve_api_key
 from vibe.utils.http import ClientCertificate
-from vibe.utils.keyring import keyring_read_failure
+from vibe.utils.io import decode_bom_or_utf8
 
 # Every shell tool scopes a grant with ``build_session_pattern``, which appends
 # " *" to mean "any arguments". Allowlists are matched by prefix equality rather
@@ -306,8 +306,7 @@ def get_persisted_config() -> dict[str, Any]:
     if file is None:
         return {}
     try:
-        with file.open("rb") as f:
-            return tomllib.load(f)
+        return tomllib.loads(decode_bom_or_utf8(file.read_bytes()))
     except FileNotFoundError:
         return {}
     except tomllib.TOMLDecodeError as e:
@@ -617,6 +616,7 @@ _VIBE_BOT_LOCAL_TOOL_KEYS: frozenset[str] = frozenset({
 })
 _VIBE_BOT_LOCAL_TOOL_LAYERS: frozenset[str] = frozenset({
     "default",
+    "user-fragments-toml",
     "user-toml",
     "user-supplied",
 })
@@ -624,6 +624,7 @@ _VIBE_BOT_LOCAL_TOOL_LAYERS: frozenset[str] = frozenset({
 # this machine: never a repository, a session's overrides, or a remote layer.
 _VIBE_BOT_CEILING_LAYERS: frozenset[str] = frozenset({
     "default",
+    "user-fragments-toml",
     "user-toml",
     "user-supplied",
     "admin",
@@ -1375,6 +1376,15 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             " Needs experimental_enable_pr_auto_fix."
         ),
     )
+    pr_auto_merge_new_prs: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Turn auto-merge on at GitHub for the same new pull requests as"
+            " pr_auto_fix_new_prs, independently of it. A draft waits until it"
+            " is ready for review. GitHub decides: a repository that does not"
+            " allow auto-merge keeps it off. Needs experimental_enable_pr_auto_fix."
+        ),
+    )
     experimental_local_runtime_session_api: Annotated[bool, WithReplaceMerge()] = Field(
         default=True,
         description=(
@@ -1935,14 +1945,25 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         api_key_env = provider.api_key_env_var
         if not api_key_env:
             return
-        from vibe.utils.api_keys import has_provider_credential, provider_uses_cli_oidc
+        from vibe.utils.api_keys import (
+            has_provider_credential,
+            keyring_read_problem,
+            provider_uses_cli_oidc,
+        )
 
+        if provider_uses_cli_oidc(provider):
+            # Defensive parity for direct callers of this public method:
+            # ``app_server._runtime._require_active_provider_credential`` handles
+            # ``uses_mistral_connection`` providers ahead of calling here.
+            from vibe.setup.auth.auth_state import require_cli_oidc_tokens
+
+            require_cli_oidc_tokens(provider, api_key_env)
+            return
         if not has_provider_credential(provider):
-            use_oidc = provider_uses_cli_oidc(provider)
             raise MissingAPIKeyError(
                 api_key_env,
                 provider.name,
-                keyring_error=None if use_oidc else keyring_read_failure(api_key_env),
+                keyring_error=keyring_read_problem(api_key_env),
             )
 
     def get_mistral_provider(self) -> ProviderConfig | None:

@@ -12,16 +12,23 @@ In selection mode:
 - Up and Down move between queued prompts.
 - Backspace or Ctrl+C removes the selected prompt through
   `session/turn/queue/remove`.
-- Enter loads the selected prompt into the input for editing.
+- Enter loads the selected prompt into the input for editing and acquires a
+  server-side edit hold via `session/turn/queue/edit/start`, preventing the
+  server from promoting or wait-steering the item while the user edits it.
 - Escape exits queue mode and restores the original draft.
 
-Submitting an edit calls `session/turn/queue/replace`. The server
-keeps the prompt's queue ID and FIFO position. Saving the edit also
+Submitting an edit calls `session/turn/queue/edit/save` when an edit hold is
+active (falling back to `session/turn/queue/replace` when the backend does not
+support edit holds or the item had no server id yet). The server keeps the
+prompt's queue ID and FIFO position, releases the hold, and drains the queue if
+the previous turn already finished. Saving the edit also
 exits queue selection mode entirely: the highlight, edit state, and
 consumed-edit state are cleared and the pre-queue draft is restored,
 so the normal bindings resume — a later empty Enter steers the running
-turn and Escape interrupts it. Escape while editing still discards
-the edit and returns to selection with its controls hint. Shell
+turn and Escape interrupts it. Escape while editing discards
+the edit, releases the hold via `session/turn/queue/edit/cancel`, and returns
+to selection with its controls hint. Switching sessions abandons any active
+hold via `session/turn/queue/edit/abandon`. Shell
 commands and slash commands are never present because the app-server
 queue accepts user turns only.
 

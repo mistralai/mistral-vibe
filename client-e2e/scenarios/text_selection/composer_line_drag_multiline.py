@@ -7,8 +7,8 @@ from e2e.app_server.scenario import Timeline
 env = {"SSH_TTY": "/dev/pts/0"}
 expected_clipboard = "hello world\nbar baz"
 
-_PRESS = "\x1b[<0;6;36M\x1b[<0;6;36m"
-_DRAG = "\x1b[<0;6;36M\x1b[<32;6;37M\x1b[<0;6;37m"
+_PRESS = "\x1b[<0;6;37M\x1b[<0;6;37m"
+_DRAG = "\x1b[<0;6;37M\x1b[<32;6;38M\x1b[<0;6;38m"
 
 # Ctrl+J inserts the newline without submitting.
 timeline: Timeline = ["hello world\nbar baz", f"{_PRESS}{_PRESS}{_DRAG}"]

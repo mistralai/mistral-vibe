@@ -4,6 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use vibe_rs::update_notifier::gateway::{configure_tls_trust, PyPIUpdateGateway, UpdateGateway};
+use vibe_rs::update_notifier::progress::UpdateProgress;
 use vibe_rs::update_notifier::update::spawn_update_command;
 use vibe_rs::update_notifier::uv_oracle::{certificate_hint, UvOracleGateway};
 use vibe_rs::utils::tls::uv_command_hint;
@@ -20,10 +21,18 @@ fn user_uv_env(system_certs: Option<&str>, native_tls: Option<&str>) {
     }
 }
 
+fn progress() -> tokio::sync::watch::Sender<UpdateProgress> {
+    tokio::sync::watch::channel(UpdateProgress::default()).0
+}
+
 async fn uv_system_certs_seen() -> String {
     let (_, terminate) = tokio::sync::watch::channel(false);
-    let outcome =
-        spawn_update_command("echo \"${UV_SYSTEM_CERTS-unset}\"".to_owned(), terminate).await;
+    let outcome = spawn_update_command(
+        "echo \"${UV_SYSTEM_CERTS-unset}\"".to_owned(),
+        terminate,
+        progress(),
+    )
+    .await;
     assert!(outcome.succeeded);
     outcome.output
 }

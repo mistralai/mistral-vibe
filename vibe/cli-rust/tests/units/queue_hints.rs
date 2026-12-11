@@ -29,18 +29,18 @@ fn keys(app: &App) -> Vec<&'static str> {
         .collect()
 }
 
-#[test]
-fn selection_hints_last_exactly_as_long_as_the_selection() {
+#[tokio::test]
+async fn selection_hints_last_exactly_as_long_as_the_selection() {
     let mut app = busy_app(&["a", "b"]);
     assert!(mq::mode_hints(&app).is_none());
 
     assert!(mq::enter(&mut app));
     assert_eq!(keys(&app), ["↑↓/jk", "Enter", "Backspace/Ctrl+C", "Esc"]);
 
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
     assert_eq!(keys(&app), ["Enter", "Esc"]);
 
-    mq::end_edit(&mut app);
+    mq::end_edit(&mut app, &stub());
     assert_eq!(keys(&app), ["↑↓/jk", "Enter", "Backspace/Ctrl+C", "Esc"]);
 
     select_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -51,7 +51,7 @@ fn selection_hints_last_exactly_as_long_as_the_selection() {
 async fn a_consumed_edit_hints_submit_as_new() {
     let mut app = busy_app(&["a", "b"]);
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
     mq::remove_selected(&mut app, &stub());
     let hints = mq::mode_hints(&app).expect("still editing");
     assert_eq!(
@@ -95,7 +95,7 @@ async fn ctrl_c_and_backspace_remove_the_highlighted_prompt_but_delete_does_not(
 async fn esc_on_a_focused_list_returns_to_the_input_and_keeps_the_edit() {
     let mut app = busy_app(&["a", "b"]);
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
     app.subagents.list.focused = true;
 
     press(&mut app, KeyCode::Esc);
@@ -108,11 +108,11 @@ async fn esc_on_a_focused_list_returns_to_the_input_and_keeps_the_edit() {
     );
 }
 
-#[test]
-fn esc_in_a_subagent_view_returns_to_main_and_keeps_the_edit() {
+#[tokio::test]
+async fn esc_in_a_subagent_view_returns_to_main_and_keeps_the_edit() {
     let mut app = busy_app(&["a", "b"]);
     assert!(mq::enter(&mut app));
-    mq::edit_selected(&mut app);
+    mq::edit_selected(&mut app, &stub());
     app.subagents.viewed_subagent_id = Some("child".into());
 
     press(&mut app, KeyCode::Esc);

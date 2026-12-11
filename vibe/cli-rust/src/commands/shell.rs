@@ -54,6 +54,7 @@ fn start(app: &mut App, client: &Arc<Client>, command: String) {
     app.session.shell_started_at = Some(crate::clock::now());
     app.session.shell_request_started = false;
     app.session.shell_rpc_completed = false;
+    app.session.shell_entry_left_out = false;
     app.session.shell_interrupt_requested = false;
     app.view
         .loading

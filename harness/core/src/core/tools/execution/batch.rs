@@ -574,6 +574,7 @@ pub(crate) fn finish_tool_batch_action(
     mut batch: ToolBatch,
     action_id: &str,
     result: ToolResult,
+    reported_duration_ms: Option<u64>,
     determinism: DeterminismContext,
 ) -> Result<ToolBatchTransition, CoreError> {
     let execution_index = batch
@@ -607,13 +608,15 @@ pub(crate) fn finish_tool_batch_action(
     let mut program_calls = Vec::new();
     match &mut execution.state {
         ToolExecutionState::Direct(pending) => {
+            let duration_ms =
+                pending.result_duration_ms(reported_duration_ms, determinism.time_unix_ms);
             let post_hook_binding_ids = tools
                 .hook_binding_ids(HookPoint::PostToolCall, Some(&pending.call.hook_tool_key()));
             if !post_hook_binding_ids.is_empty() {
                 effects.push(pending.await_post_hook(
                     post_hook_binding_ids,
                     result,
-                    determinism.time_unix_ms,
+                    duration_ms,
                     tools.turn_id,
                 ));
             } else {
@@ -622,7 +625,7 @@ pub(crate) fn finish_tool_batch_action(
                     &execution.call,
                     LargeOutputSource::Direct {
                         call: pending.call.clone(),
-                        duration_ms: pending.run_duration_ms(determinism.time_unix_ms),
+                        duration_ms,
                     },
                     result,
                     false,
@@ -639,6 +642,7 @@ pub(crate) fn finish_tool_batch_action(
                 ProgramInput::ToolResult {
                     action_id: action_id.to_string(),
                     result,
+                    reported_duration_ms,
                 },
                 determinism,
                 &mut effects,

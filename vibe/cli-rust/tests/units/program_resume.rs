@@ -205,6 +205,7 @@ fn current_target_follows_session_persistence_and_cwd() {
     app.session.start_model = StartModel {
         model: Some("devstral".into()),
         thinking: None,
+        session_id: None,
     };
 
     assert!(current_target(&app).is_none());
@@ -389,4 +390,26 @@ fn current_target_preserves_yolo_for_resumed_session_bypass() {
             cwd: Some("/repo".into()),
         })
     );
+}
+
+#[test]
+fn current_target_keeps_session_id_only_for_the_launch_session() {
+    let launch = "0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a";
+    let mut app = App::default();
+    app.session.invocation = Invocation::new("vibe");
+    app.session.start_model = StartModel {
+        session_id: Some(launch.into()),
+        ..StartModel::default()
+    };
+    app.set_session_id(launch.into());
+    app.set_status(Status::Ready);
+    app.session.session_log_enabled = true;
+    let argv = |app: &App| current_target(app).unwrap().argv;
+
+    let unsaved_launch = argv(&app);
+    app.set_session_id("sess-after-clear".into());
+    let unsaved_other = argv(&app);
+
+    assert_eq!(unsaved_launch, vec!["vibe", "--session-id", launch]);
+    assert_eq!(unsaved_other, vec!["vibe"]);
 }

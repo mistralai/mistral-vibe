@@ -15,7 +15,7 @@ _PROMPT = "delegate the investigation"
 
 screen_contains = ("◐ 1 agent",)
 screen_excludes = ("Main conversation", "s 1 agent")
-screen_cursor = (35, 2)
+screen_cursor = (37, 2)
 
 timeline: Timeline = [
     f"{_PROMPT}\r",

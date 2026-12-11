@@ -229,6 +229,7 @@ from vibe.core.utils.signals import waking_loop_on_signals
 from vibe.observability.logging import logger
 from vibe.observability.sentry import capture_sentry_exception, set_sentry_tags
 from vibe.questions import UserAnswer, UserQuestionRequest, UserQuestionResult
+from vibe.setup.auth.auth_state import AuthStateKind
 from vibe.setup.auth.browser_sign_in import BrowserOpener
 from vibe.setup.auth.onboarding_context import OnboardingContext
 from vibe.user_content import UserDisplayContent, UserResource
@@ -319,6 +320,12 @@ def _handler_errors(acp_method: str) -> Iterator[None]:
         yield
     except AppServerConnectionClosed as exc:
         raise SessionEndedError from exc
+    except AppServerResponseError as exc:
+        reply = from_app_server_error(exc.error)
+        if isinstance(reply, InternalError):
+            _report_unexpected_error(exc, acp_method)
+            raise
+        raise reply from exc
     except Exception as exc:
         _report_unexpected_error(exc, acp_method)
         raise
@@ -1716,7 +1723,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 report = await self._auth.status_report()
                 result = {
                     "authenticated": report.state.can_use_active_provider,
-                    "authState": report.state.kind.value,
+                    "authState": self._wire_auth_state(report.state.kind).value,
                     "signOutAvailable": report.state.sign_out_available,
                     "customDomain": report.custom_domain,
                     "customDomainLocked": report.custom_domain_locked,
@@ -1978,7 +1985,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         # repeat blocking OS keyring reads.
         from vibe.setup.auth._auth_mechanism import resolve_cli_auth_mechanism
 
-        resolved = await asyncio.to_thread(resolve_cli_auth_mechanism)
+        resolved = await asyncio.to_thread(resolve_cli_auth_mechanism, entrypoint="acp")
         self._harness_host.rebind_credentials(resolved)
 
     async def _load_onboarding_context(self) -> OnboardingContext:
@@ -2222,6 +2229,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         return ConnectorsListResponse.from_state(
             state, client_can_connect=self._client_meta_flag("connectors-connect")
         )
+
+    # Opted into at initialize, like `connectors-connect`: older clients decode
+    # `authState` against a closed enum and would reject `cli_oidc`.
+    def _wire_auth_state(self, kind: AuthStateKind) -> AuthStateKind:
+        if kind is AuthStateKind.CLI_OIDC and not self._client_meta_flag(
+            "auth-status-cli-oidc"
+        ):
+            return AuthStateKind.OS_KEYRING
+        return kind
 
     def _connectors_resource(self, session_id: str) -> MCPResource:
         return self._get_session(session_id).app_server.resources.mcp

@@ -112,6 +112,17 @@ def _readable_skill_pins(raw: Any) -> Any:
     return pins
 
 
+class UsageSnapshot(BaseModel):
+    """The last measured usage saved by the app server, compatible both ways."""
+
+    model_config = ConfigDict(extra="allow")
+
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
+
+
 class SessionMetadata(BaseModel):
     """The app server's ``meta.json``, written by ``_session_data_store``.
 
@@ -171,6 +182,14 @@ class SessionMetadata(BaseModel):
     # opens, so a resume after the switch changed records the new path. ``None``
     # for sessions written before this field existed.
     runtime_path: Literal["session_api", "direct"] | None = None
+    # Last saved measurements, not crash-current usage. Older or unmeasured
+    # sessions omit them; a fork takes its own runtime's measurements.
+    token_usage: UsageSnapshot | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    context_usage: UsageSnapshot | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # The context size the gauge last showed on the Session API path. Where the
     # Session API reports none (see ``_harness_usage``), the runtime's own state
     # keeps its reading; a reopened session starts from this one to keep it too.
@@ -185,6 +204,11 @@ class SessionMetadata(BaseModel):
     context_tokens_position: int | None = None
     # The session's runtime, fixed at creation; ``None`` (older sessions) is local.
     runtime: Literal["local", "target"] | None = None
+    # The preview of the session's first user message, already cut for display,
+    # which a target Session shows as its preview (its runtime's own is the last
+    # reply). ``None`` until the app server has seen that message, and for older
+    # sessions.
+    first_prompt_preview: str | None = None
     import_provenance: dict[str, JsonValue] | None = None
     created_worktree: WorktreeContext | None = None
     # The project the session was started in, written once; None for unstamped sessions.

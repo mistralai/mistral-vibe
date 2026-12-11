@@ -90,7 +90,8 @@ async fn update_command_inherits_dotenv_proxy_settings() {
     } else {
         "printf '%s' \"$VIBE_TEST_PROXY_SETTING\"".to_owned()
     };
-    let outcome = vibe_rs::update_notifier::update::spawn_update_command(probe, rx).await;
+    let progress = tokio::sync::watch::channel(Default::default()).0;
+    let outcome = vibe_rs::update_notifier::update::spawn_update_command(probe, rx, progress).await;
     assert!(outcome.succeeded, "probe failed: {}", outcome.output);
     assert_eq!(outcome.output.trim(), "http://proxy.internal:8080");
 

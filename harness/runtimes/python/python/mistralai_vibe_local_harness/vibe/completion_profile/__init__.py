@@ -54,7 +54,12 @@ from .formats import (
     is_context_overflow,
     read_usage,
 )
-from .known_models import KNOWN_MODELS, binds_thinking_blocks, find_known_model
+from .known_models import (
+    KNOWN_MODELS,
+    binds_thinking_blocks,
+    find_known_model,
+    rejects_top_p,
+)
 from .reasoning import (
     MIN_THINKING_BUDGET_TOKENS,
     REASONING_ALIASES,
@@ -217,6 +222,7 @@ __all__ = [
     "read_timeout_seconds",
     "read_usage",
     "reasoning_wire_value",
+    "rejects_top_p",
     "request_reasoning",
     "should_retry_stall",
     "stall_message",

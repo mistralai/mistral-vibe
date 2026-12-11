@@ -14,6 +14,7 @@ from vibe.core.config.layers.admin import AdminConfigLayer
 from vibe.core.config.layers.agent_profile import AgentProfileLayer
 from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.environment import EnvironmentLayer
+from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
 from vibe.core.config.layers.growthbook import GrowthbookLayer
 from vibe.core.config.layers.model_catalog import ModelCatalogLayer
 from vibe.core.config.layers.overrides import OverridesLayer
@@ -33,7 +34,8 @@ async def build_default_orchestrator(
     """Build the CLI ConfigOrchestrator with the standard layer stack.
 
     Priority order (lowest to highest): schema defaults, the model catalog,
-    GrowthBook experiments, user TOML, project TOML, VIBE_* env vars, runtime
+    GrowthBook experiments, read-only user config fragments
+    (``config.d/*.toml``), user TOML, project TOML, VIBE_* env vars, runtime
     overrides, agent profile overrides, enforced admin config. The agent-profile
     slot ships empty and is
     filled in place by AgentManager; the admin layer stays on top so an enforced
@@ -48,6 +50,15 @@ async def build_default_orchestrator(
     """
     manager = harness_files or get_harness_files_manager()
     user_layer = _user_layer(manager) if "user" in manager.sources else None
+    # A supplied user config stands in for the whole on-disk user config, so
+    # disk fragments ride along only with the file-backed user layer.
+    fragments_layer = (
+        UserConfigFragmentsLayer(
+            path=manager.user_config_fragments_dir, schema=VibeConfigSchema
+        )
+        if isinstance(user_layer, UserConfigLayer)
+        else None
+    )
     project_layer = project_config_layer(manager)
     override_layer = OverridesLayer(data=data or {})
 
@@ -65,6 +76,8 @@ async def build_default_orchestrator(
         # Filled at runtime from the cached or fetched model catalog.
         ModelCatalogLayer(),
         GrowthbookLayer(),
+        # Read-only split-out user config; config.toml above it refines it.
+        *([fragments_layer] if fragments_layer is not None else []),
         *([user_layer] if user_layer is not None else []),
         *([project_layer] if project_layer is not None else []),
         # A client's own ``VIBE_*`` variables on a shared server, except the
@@ -149,14 +162,24 @@ async def build_user_config_orchestrator() -> ConfigOrchestrator[VibeConfigSchem
     """
     manager = get_harness_files_manager()
     user_layer = UserConfigLayer(path=manager.user_config_file)
-    # Single-layer view: a project-defined ``local`` is invisible here, so a
+    # Defaults and fragments ride along so a sparse entry refining a built-in
+    # or fragment model validates as in the full stack; writes keep targeting
+    # config.toml.
+    layers: list[ConfigLayer[RawConfig]] = [
+        DefaultConfigLayer(schema=VibeConfigSchema),
+        UserConfigFragmentsLayer(
+            path=manager.user_config_fragments_dir, schema=VibeConfigSchema
+        ),
+        user_layer,
+    ]
+    # User-scope view: a project-defined ``local`` is invisible here, so a
     # sparse user entry may still get stamped. Harmless — a higher complete
     # entry wins the merge — and the full stack migrates with cross-file
     # visibility at startup.
     admin_layer = AdminConfigLayer()
-    await migrate_config_layers([user_layer])
+    await migrate_config_layers(layers)
     return await ConfigOrchestrator.create(
         schema=VibeConfigSchema,
-        layers=[user_layer, admin_layer],
+        layers=[*layers, admin_layer],
         default_layer_resolver=lambda: user_layer,
     )

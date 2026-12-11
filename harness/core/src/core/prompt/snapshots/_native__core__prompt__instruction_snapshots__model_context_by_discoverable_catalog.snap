@@ -1,6 +1,5 @@
 ---
 source: src/core/prompt/instruction_snapshots.rs
-assertion_line: 295
 expression: "Value::Object(snapshot)"
 ---
 {
@@ -51,7 +50,7 @@ expression: "Value::Object(snapshot)"
         "",
         "system",
         "",
-        "### Searchable connector groups",
+        "## Searchable connector groups",
         "",
         "- self",
         "- calendar"
@@ -127,7 +126,7 @@ expression: "Value::Object(snapshot)"
         "",
         "system",
         "",
-        "### Searchable connector groups",
+        "## Searchable connector groups",
         "",
         "- self",
         "- drive"
@@ -170,7 +169,7 @@ expression: "Value::Object(snapshot)"
         "",
         "system",
         "",
-        "### Searchable connector groups",
+        "## Searchable connector groups",
         "",
         "- self"
       ]
@@ -207,7 +206,7 @@ expression: "Value::Object(snapshot)"
         "",
         "system",
         "",
-        "### Searchable connector groups",
+        "## Searchable connector groups",
         "",
         "- file_system",
         "- self"

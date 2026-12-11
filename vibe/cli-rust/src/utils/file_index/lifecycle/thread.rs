@@ -10,7 +10,7 @@ use notify::{Config as WatcherConfig, Event, RecommendedWatcher, RecursiveMode, 
 use tokio::sync::watch;
 
 use super::super::metrics::{report_batch, report_started};
-use super::super::{apply_events_tracked, ignore_matcher, rebuild_index};
+use super::super::{apply_events_tracked, feeds_index, ignore_matcher, rebuild_index};
 use crate::work::Work;
 
 /// How long a drained burst waits for its next event before the thread gets a
@@ -40,7 +40,9 @@ pub(super) fn run_thread(
     let (event_tx, event_rx) = mpsc::channel();
     let Ok(mut watcher) = RecommendedWatcher::new(
         move |event| {
-            let _ = event_tx.send(event);
+            if feeds_index(&event) {
+                let _ = event_tx.send(event);
+            }
         },
         // The index never descends symlinks; following them on inotify can revisit the same dirs forever.
         WatcherConfig::default().with_follow_symlinks(false),

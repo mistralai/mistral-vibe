@@ -17,6 +17,7 @@ const MAX_EAGER_DETAIL_LINES: usize = 2_048;
 pub(super) fn window(
     effect: &ApprovalEffect,
     preview: Option<&FileEditEffectOutput>,
+    reason: Option<&str>,
     width: u16,
     start: usize,
     count: usize,
@@ -43,12 +44,30 @@ pub(super) fn window(
             false,
             width,
         ),
+        "web_fetch" => push_web_fetch(&mut rows, &effect.input, width),
         "todo" => push_todo(&mut rows, &effect.input, width),
         "file_write" => push_file_write(&mut rows, &effect.input, width),
         "file_edit" => edit::push(&mut rows, &effect.input, preview, width),
         _ => push_generic_fields(&mut rows, &effect.input, width),
     }
+    if let Some(note) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        push_wrapped(&mut rows, note, width, theme::text(theme::warning()));
+    }
     rows.finish()
+}
+
+fn push_web_fetch(rows: &mut Builder, input: &Value, width: u16) {
+    if let Some(url) = input.get("url").and_then(Value::as_str) {
+        push_wrapped(
+            rows,
+            &format!("URL: {url}"),
+            width,
+            theme::text(theme::foreground()),
+        );
+    }
+    if let Some(timeout) = input.get("timeout").and_then(Value::as_u64) {
+        push_description(rows, &format!("timeout: {timeout}s"), width);
+    }
 }
 
 fn push_file_write(rows: &mut Builder, input: &Value, width: u16) {

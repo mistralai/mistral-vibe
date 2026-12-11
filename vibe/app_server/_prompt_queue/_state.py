@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 from uuid import uuid4
 
+from vibe.app_server._plugin_mention import is_plugin_hint_context_entry
 from vibe.app_server._prompt_queue import _errors
 from vibe.app_server._skill_invocation import is_invoked_skill_context_entry
 from vibe.app_server.models import (
@@ -454,14 +455,21 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
         return True
 
     def context_delivered(self, queue_item_id: str) -> InFlight | None:
-        """The promoted item's context reached the model: keep only its user
-        entry, so a retried start does not send the context again.
+        """The promoted item's plain context reached the model: drop it so a
+        retried start does not send it again, while keeping invoked-skill
+        context that travels with the prompt's start.
         """
         promotion = self._promotion
         if promotion is None or promotion.item.id != queue_item_id:
             return None
+        from vibe.app_server._skill_invocation import is_invoked_skill_context_entry
+
         item = promotion.item
-        entries = tuple(e for e in item.entries if isinstance(e, TurnUserInputEntry))
+        entries = tuple(
+            e
+            for e in item.entries
+            if isinstance(e, TurnUserInputEntry) or is_invoked_skill_context_entry(e)
+        )
         self._promotion = replace(promotion, item=replace(item, entries=entries))
         return self._promotion
 
@@ -486,7 +494,9 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
         self._reject_edit_conflict(queue_item_id)
         item = self.require(queue_item_id)
         if any(
-            entry.role == "context" and not is_invoked_skill_context_entry(entry)
+            entry.role == "context"
+            and not is_invoked_skill_context_entry(entry)
+            and not is_plugin_hint_context_entry(entry)
             for entry in item.entries
         ):
             raise _errors.not_steerable(

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import (  # pyright: ignore[reportMissingImports]
         ToolApprovalMode,
     )
+    from vibe.core.config import VibeConfigSchema
 
 from vibe.app_server._compact_context import (
     COMPACT_CONTEXT_TOOL_DESCRIPTION,
@@ -202,6 +203,18 @@ from vibe.app_server.protocol import (
     SessionPeerRestoreResponse,
     SessionPeerSendResponse,
 )
+from vibe.app_server.web_tools import (
+    WEB_FETCH_TOOL_DESCRIPTION,
+    WEB_FETCH_TOOL_NAME,
+    WEB_SEARCH_TOOL_NAME,
+    WebFetchError,
+    WebSearchError,
+    WebSearchExecutor,
+    format_web_search_model_text,
+    resolved_web_fetch_config,
+    run_web_fetch,
+    web_search_tool_description,
+)
 from vibe.core.loop import LoopError
 from vibe.core.tools.builtins.todo import (
     Todo,
@@ -212,6 +225,13 @@ from vibe.core.tools.builtins.todo import (
     read_todos,
     write_todos,
 )
+from vibe.core.tools.builtins.web_fetch import (
+    WebFetchArgs,
+    WebFetchConfig,
+    WebFetchResult,
+)
+from vibe.core.tools.builtins.web_search import WebSearchArgs, WebSearchResult
+from vibe.core.tools.models import ToolPermission
 from vibe.core.utils.matching import name_matches
 from vibe.observability.logging import logger
 
@@ -248,6 +268,8 @@ VIBE_PROVIDED_TOOL_NAMES = {
         SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
     ),
     f"{VIBE_TOOL_GROUP}.{SET_PR_AUTO_MERGE_TOOL_NAME}": SET_PR_AUTO_MERGE_TOOL_NAME,
+    f"{VIBE_TOOL_GROUP}.{WEB_FETCH_TOOL_NAME}": WEB_FETCH_TOOL_NAME,
+    f"{VIBE_TOOL_GROUP}.{WEB_SEARCH_TOOL_NAME}": WEB_SEARCH_TOOL_NAME,
 }
 
 _PULL_REQUEST_TOOL_NAMES = frozenset({
@@ -256,8 +278,10 @@ _PULL_REQUEST_TOOL_NAMES = frozenset({
     SET_PR_AUTO_MERGE_TOOL_NAME,
 })
 
-# "ask" routes through Vibe's permission resolver. Cron defaults to allowed there,
-# while explicit config and session permission overrides still take precedence.
+# "ask" routes through Vibe's permission resolver. Cron and web_search default to
+# allowed there, while explicit config and session permission overrides still take
+# precedence (and configured "ask" prompts the user directly rather than going
+# through Smart Approve).
 # Archiving or restoring sessions keeps the resolver's default: ask. Listing,
 # reading, marking sessions seen, renaming and pinning sessions default to
 # allowed there.
@@ -268,6 +292,7 @@ _PULL_REQUEST_TOOL_NAMES = frozenset({
 VIBE_PROVIDED_TOOL_MODES: dict[str, ToolApprovalMode] = {
     TODO_TOOL_NAME: "ask",
     CRON_TOOL_NAME: "ask",
+    WEB_SEARCH_TOOL_NAME: "ask",
     LIST_SESSIONS_TOOL_NAME: "ask",
     READ_SESSION_TOOL_NAME: "ask",
     RENAME_SESSION_TOOL_NAME: "ask",
@@ -298,6 +323,16 @@ VIBE_PROVIDED_TOOL_MODES: dict[str, ToolApprovalMode] = {
     # The resolver asks on a pull request someone else opened, every time, and
     # remembers no answer.
     SET_PR_AUTO_MERGE_TOOL_NAME: "ask",
+    # Local web_fetch makes outbound requests from the user's machine/network:
+    # always gated by Vibe's URL_PATTERN resolver, never by Smart Approve.
+    WEB_FETCH_TOOL_NAME: "ask",
+}
+
+# Provided tools explicitly excluded from Smart Approve on the Session API path.
+# Kept narrowly scoped so other vibe.* tools continue using Smart Approve normally.
+VIBE_SMART_APPROVE_EXCLUDED_MODES: dict[str, ToolApprovalMode] = {
+    WEB_FETCH_TOOL_NAME: "ask",
+    WEB_SEARCH_TOOL_NAME: "ask",
 }
 
 
@@ -318,6 +353,8 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
     projects: bool = False,
     pull_request_tools: bool = False,
     cron: bool = True,
+    web_fetch: bool = False,
+    web_search: bool = False,
 ) -> list[RustToolGroupDefinition]:
     # Todo follows the legacy roster, so a tool switched off in config stays off here
     # too. The scratchpad has no catalogue entry to be filtered out of, so it reads
@@ -359,6 +396,21 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
                 exposure="direct",
             )
         )
+    tools.extend(
+        _web_fetch_tools(
+            offered=web_fetch,
+            available_tools=available_tools,
+            enabled_tools=enabled_tools,
+            disabled_tools=disabled_tools,
+        )
+    )
+    tools.extend(
+        _web_search_tools(
+            offered=web_search,
+            enabled_tools=enabled_tools,
+            disabled_tools=disabled_tools,
+        )
+    )
     if session_spawn is not None and start_session_offered(
         enabled_tools=enabled_tools, disabled_tools=disabled_tools
     ):
@@ -536,6 +588,131 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
     ]
 
 
+LEGACY_WEB_SEARCH_TOOL_NAME = "connector_web_search_web_search"
+LEGACY_WEB_SEARCH_ROUTE_NAME = "connector_web_search.web_search"
+_WEB_SEARCH_FILTER_NAMES = (
+    WEB_SEARCH_TOOL_NAME,
+    LEGACY_WEB_SEARCH_TOOL_NAME,
+    LEGACY_WEB_SEARCH_ROUTE_NAME,
+)
+
+
+def web_search_disabled_by_connector_config(config: VibeConfigSchema) -> bool:
+    """Whether ``[[connectors]]`` opts out of the legacy ``web_search`` tool."""
+    return any(
+        connector.name == WEB_SEARCH_TOOL_NAME
+        and (connector.disabled or WEB_SEARCH_TOOL_NAME in connector.disabled_tools)
+        for connector in config.connectors
+    )
+
+
+def _configured_permission(entry: object) -> ToolPermission | None:
+    if not isinstance(entry, Mapping):
+        return None
+    raw = entry.get("permission")
+    if isinstance(raw, ToolPermission):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return ToolPermission(raw.lower())
+        except ValueError:
+            return None
+    return None
+
+
+def has_explicit_web_search_permission(config: VibeConfigSchema) -> bool:
+    """Whether ``[tools.web_search]`` explicitly sets a ``permission``."""
+    return _configured_permission(config.tools.get(WEB_SEARCH_TOOL_NAME)) is not None
+
+
+def has_explicit_web_search_config(config: VibeConfigSchema) -> bool:
+    """Whether ``[tools.web_search]`` explicitly opts in via ``permission`` or ``model``."""
+    entry = config.tools.get(WEB_SEARCH_TOOL_NAME)
+    if not isinstance(entry, Mapping):
+        return False
+    if _configured_permission(entry) is not None:
+        return True
+    model = entry.get("model")
+    return isinstance(model, str) and bool(model.strip())
+
+
+def effective_web_search_permission(
+    config: VibeConfigSchema, *, session_permission: ToolPermission | None = None
+) -> ToolPermission:
+    """Effective permission for ``vibe.web_search``, carrying over legacy opt-outs.
+
+    Honors ``enable_connectors = false``, ``[[connectors]]`` opt-outs for
+    ``web_search``, and ``[tools.connector_web_search_web_search].permission``
+    so users and orgs that previously restricted or disabled connector web
+    search keep that policy, without failing when unrelated fields (such as
+    ``model`` or ``timeout``) are invalid. An explicit
+    ``[tools.web_search].permission`` takes precedence over
+    ``enable_connectors = false`` and ``[[connectors]]`` opt-outs (which also
+    control ``open_url`` in ``/mcp``), while a legacy ``permission = "never"``
+    always denies.
+    """
+    primary_permission = _configured_permission(config.tools.get(WEB_SEARCH_TOOL_NAME))
+    legacy_permission = _configured_permission(
+        config.tools.get(LEGACY_WEB_SEARCH_TOOL_NAME)
+    )
+    if (
+        legacy_permission is ToolPermission.NEVER
+        or primary_permission is ToolPermission.NEVER
+    ):
+        return ToolPermission.NEVER
+
+    if primary_permission is None and (
+        not config.enable_connectors or web_search_disabled_by_connector_config(config)
+    ):
+        return ToolPermission.NEVER
+
+    if session_permission is not None:
+        return session_permission
+
+    if primary_permission is not None:
+        return primary_permission
+
+    if legacy_permission is not None:
+        return legacy_permission
+
+    return ToolPermission.ALWAYS
+
+
+def _web_search_passes_filters(
+    *, enabled_tools: Sequence[str], disabled_tools: Sequence[str]
+) -> bool:
+    if enabled_tools and not any(
+        name_matches(candidate, list(enabled_tools))
+        for candidate in _WEB_SEARCH_FILTER_NAMES
+    ):
+        return False
+    return not (
+        disabled_tools
+        and any(
+            name_matches(candidate, list(disabled_tools))
+            for candidate in _WEB_SEARCH_FILTER_NAMES
+        )
+    )
+
+
+def _web_search_tools(
+    *, offered: bool, enabled_tools: Sequence[str], disabled_tools: Sequence[str]
+) -> list[RustProvidedToolDefinition]:
+    if not offered or not _web_search_passes_filters(
+        enabled_tools=enabled_tools, disabled_tools=disabled_tools
+    ):
+        return []
+    return [
+        RustProvidedToolDefinition(
+            name=WEB_SEARCH_TOOL_NAME,
+            description=web_search_tool_description(),
+            input_schema=WebSearchArgs.model_json_schema(),
+            output_schema=WebSearchResult.model_json_schema(),
+            exposure="direct",
+        )
+    ]
+
+
 def _project_tools(
     *, enabled_tools: Sequence[str], disabled_tools: Sequence[str]
 ) -> list[RustProvidedToolDefinition]:
@@ -562,6 +739,32 @@ def _project_tools(
             ),
         )
         if _passes_tool_filters(name, enabled=enabled_tools, disabled=disabled_tools)
+    ]
+
+
+def _web_fetch_tools(
+    *,
+    offered: bool,
+    available_tools: Container[str],
+    enabled_tools: Sequence[str],
+    disabled_tools: Sequence[str],
+) -> list[RustProvidedToolDefinition]:
+    if (
+        not offered
+        or WEB_FETCH_TOOL_NAME not in available_tools
+        or not _passes_tool_filters(
+            WEB_FETCH_TOOL_NAME, enabled=enabled_tools, disabled=disabled_tools
+        )
+    ):
+        return []
+    return [
+        RustProvidedToolDefinition(
+            name=WEB_FETCH_TOOL_NAME,
+            description=WEB_FETCH_TOOL_DESCRIPTION,
+            input_schema=WebFetchArgs.model_json_schema(),
+            output_schema=WebFetchResult.model_json_schema(),
+            exposure="direct",
+        )
     ]
 
 
@@ -643,6 +846,8 @@ class VibeProvidedTools:
         set_pr_auto_fix: PrAutoFixSetter | None = None,
         set_pr_archive_on_merge: PrArchiveOnMergeSetter | None = None,
         set_pr_auto_merge: PrAutoMergeSetter | None = None,
+        web_fetch_config: Callable[[], WebFetchConfig] | None = None,
+        web_search: WebSearchExecutor | None = None,
     ) -> ToolRunnerFactory:
         """Build the runner of Vibe's own tools for one Session."""
         root = Path(storage_root).expanduser().resolve()
@@ -709,6 +914,15 @@ class VibeProvidedTools:
                             session_id=session_id,
                             park=compact_context,
                         )
+                    elif call.tool == WEB_FETCH_TOOL_NAME:
+                        result = await run_web_fetch(
+                            WebFetchArgs.model_validate(call.arguments),
+                            config=(
+                                web_fetch_config()
+                                if web_fetch_config is not None
+                                else WebFetchConfig()
+                            ),
+                        )
                     elif call.tool in _PULL_REQUEST_TOOL_NAMES:
                         result = await _run_pull_request_tool(
                             call,
@@ -758,9 +972,11 @@ class VibeProvidedTools:
                     else:
                         result = await _run(
                             call,
+                            session_id=session_id,
                             todos=todos,
                             directory=directory,
                             max_todos=max_todos(),
+                            web_search=web_search,
                         )
                 # A rejected call reaches the model as a correctable tool failure
                 # rather than killing the turn.
@@ -778,6 +994,8 @@ class VibeProvidedTools:
                     CompactContextError,
                     ProjectMoveError,
                     PullRequestToolError,
+                    WebFetchError,
+                    WebSearchError,
                 ) as error:
                     if isinstance(error, SessionPeerError):
                         log_timeout(error, tool=call.tool, session_id=session_id)
@@ -812,13 +1030,25 @@ class VibeProvidedTools:
 
 
 async def _run(
-    call: ToolCall, *, todos: list[TodoItem], directory: Path, max_todos: int
+    call: ToolCall,
+    *,
+    session_id: str,
+    todos: list[TodoItem],
+    directory: Path,
+    max_todos: int,
+    web_search: WebSearchExecutor | None = None,
 ) -> BaseModel:
     if call.tool == TODO_TOOL_NAME:
         return _run_todo(call.arguments, todos, max_todos=max_todos)
     if call.tool == SCRATCHPAD_TOOL_NAME:
         args = ScratchpadArgs.model_validate(call.arguments)
         return await asyncio.to_thread(run_scratchpad, args, directory=directory)
+    if call.tool == WEB_SEARCH_TOOL_NAME:
+        if web_search is None:
+            raise ValueError("Web search is not available for this session")
+        return await web_search(
+            WebSearchArgs.model_validate(call.arguments), session_id=session_id
+        )
     raise ValueError(f"Unsupported {VIBE_TOOL_GROUP} tool: {call.tool}")
 
 
@@ -963,6 +1193,10 @@ def resolved_max_todos(overrides: Mapping[str, Any] | None) -> int:
 def _succeeded(result: BaseModel) -> ToolSucceeded:
     # Snake case, like the arguments the model passes back.
     payload = result.model_dump(mode="json", by_alias=False)
+    if isinstance(result, WebSearchResult):
+        # Model reads ``text`` wrapped in <untrusted_web_content>; UI readers
+        # consume ``output`` (structured_content) without raw wrapper tags.
+        return ToolSucceeded(text=format_web_search_model_text(result), output=payload)
     return ToolSucceeded(text=json.dumps(payload, ensure_ascii=False), output=payload)
 
 
@@ -982,15 +1216,25 @@ def _failed(error: Exception) -> ToolFailed:
 
 
 __all__ = [
+    "LEGACY_WEB_SEARCH_ROUTE_NAME",
+    "LEGACY_WEB_SEARCH_TOOL_NAME",
     "TODO_TOOL_NAME",
     "USER_QUESTION",
     "USER_QUESTION_GROUP",
     "VIBE_PROVIDED_TOOL_MODES",
     "VIBE_PROVIDED_TOOL_NAMES",
+    "VIBE_SMART_APPROVE_EXCLUDED_MODES",
     "VIBE_TOOL_GROUP",
+    "WEB_FETCH_TOOL_NAME",
+    "WEB_SEARCH_TOOL_NAME",
     "VibeProvidedTools",
+    "effective_web_search_permission",
+    "has_explicit_web_search_config",
+    "has_explicit_web_search_permission",
     "resolved_max_todos",
+    "resolved_web_fetch_config",
     "vibe_tool_groups",
+    "web_search_disabled_by_connector_config",
 ]
 
 

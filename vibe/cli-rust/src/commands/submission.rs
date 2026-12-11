@@ -72,6 +72,7 @@ pub fn tab_runs_pending(app: &App) -> bool {
         && crate::input::esc::step(app) == crate::input::esc::Step::CancelCommand
         && !matches!(app.session.status, Status::Starting | Status::Failed)
         && !app.compacting
+        && !super::clear::in_flight(app)
         && !app.session.take_back_sent
         && !shell_in_flight(app)
         && !super::compact_queue::goal_running(app)
@@ -82,6 +83,7 @@ fn must_wait(app: &App, command: &str) -> bool {
     let idle_only = !is_side_channel(command);
     matches!(app.session.status, Status::Starting | Status::Failed)
         || app.session.take_back_sent
+        || super::clear::in_flight(app)
         || command_hint(app, command).is_some()
         // Between a goal's turns the session looks idle for a moment.
         || (idle_only && (shell_in_flight(app) || super::compact_queue::goal_running(app)))
@@ -197,8 +199,8 @@ pub fn submit(
             return dispatch::run_command(app, client, config_tx, command, &value);
         }
         ClassifiedInput::Skill { command, name } => {
-            if message_queue::mutation_in_flight(app) {
-                if message_queue::defer_prompt(app, Prompt::marked(command, chips)) {
+            if defers_prompts(app) {
+                if defer_prompt(app, Prompt::marked(command, chips)) {
                     clear_and_remember(app, &value);
                     crate::telemetry::slash_command_used(app, &name, "skill");
                 }
@@ -239,8 +241,8 @@ pub fn submit(
             );
         }
         ClassifiedInput::Prompt { text } => {
-            if message_queue::mutation_in_flight(app) {
-                if message_queue::defer_prompt(app, Prompt::marked(text, chips)) {
+            if defers_prompts(app) {
+                if defer_prompt(app, Prompt::marked(text, chips)) {
                     clear_and_remember(app, &value);
                     record_loop_usage(app, &value);
                 }
@@ -251,6 +253,23 @@ pub fn submit(
                 message_queue::resume(app, client);
             }
         }
+    }
+    false
+}
+
+/// A queue mutation or a `/clear` is in flight: a prompt waits in the deferred slot.
+fn defers_prompts(app: &App) -> bool {
+    message_queue::mutation_in_flight(app) || super::clear::in_flight(app)
+}
+
+/// Hold one prompt until the in-flight mutation or `/clear` lands; a refused one stays in the composer.
+fn defer_prompt(app: &mut App, prompt: Prompt) -> bool {
+    if !super::clear::refuses_prompts(app) && message_queue::defer_prompt(app, prompt) {
+        return true;
+    }
+    if super::clear::in_flight(app) {
+        let text = "Wait for the new conversation to start before sending another prompt.";
+        crate::ui::notice::show(app, Severity::Information, text, NOTICE_TIMEOUT_SECS);
     }
     false
 }
@@ -322,6 +341,9 @@ fn idle_hint(app: &App, drops_queue: bool) -> Option<&'static str> {
 
 /// Why a non-side-channel command or a shell command cannot run now.
 fn reject_hint(app: &App) -> Option<&'static str> {
+    if super::clear::in_flight(app) {
+        return Some("wait for the new conversation to start.");
+    }
     if working(app) {
         return Some("wait for the current job to finish.");
     }
@@ -331,9 +353,11 @@ fn reject_hint(app: &App) -> Option<&'static str> {
     (!app.queue.is_empty()).then_some("wait for the current job to finish.")
 }
 
-/// A turn or a compaction is running.
+/// A turn, a compaction or a `/clear` is running.
 fn working(app: &App) -> bool {
-    matches!(app.session.status, Status::Generating { .. }) || app.compacting
+    matches!(app.session.status, Status::Generating { .. })
+        || app.compacting
+        || super::clear::in_flight(app)
 }
 
 pub(super) fn clear_and_remember(app: &mut App, value: &str) {
@@ -388,6 +412,7 @@ pub fn send_interrupt(app: &mut App, client: &Arc<Client>) {
         return;
     };
     app.set_active_turn(None);
+    app.session.interrupted_turn = Some(turn_id.clone());
     let client = client.clone();
     crate::work::spawn(async move {
         let params = TurnInterruptParams {

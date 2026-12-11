@@ -6,7 +6,7 @@ from e2e.app_server.scenario import Timeline, advance
 
 env = {"SSH_TTY": "/dev/pts/0"}
 
-_CLICK = "\x1b[<0;10;36M\x1b[<0;10;36m"
+_CLICK = "\x1b[<0;10;38M\x1b[<0;10;38m"
 
 timeline: Timeline = ["a draft in the composer", _CLICK, advance(600), _CLICK]
 screen_excludes = ("Copied",)

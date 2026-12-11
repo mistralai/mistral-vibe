@@ -341,10 +341,13 @@ mod tests {
         assert!(!system_prompt.contains("Read and update calendars."));
         assert!(!system_prompt.contains("Coordinate bounded waits"));
         assert!(!system_prompt.contains("`tools.self.sleep({ seconds })`"));
-        assert!(system_prompt.contains("<name>review</name>"));
-        assert!(system_prompt.contains("<description>Review &lt;code&gt; safely.</description>"));
+        assert!(system_prompt.contains("- review: Review <code> safely."));
         assert!(!system_prompt.contains("/skills/review"));
-        assert!(system_prompt.contains("<name>project</name>"));
+        assert!(
+            system_prompt.contains(
+                "- project (read_write, /knowledge/project/KNOWLEDGE.md): Project context."
+            )
+        );
         assert!(system_prompt.contains("`tools.agents"));
         let tool_use = system_prompt
             .find("## Using tool functions via run_typescript")
@@ -354,10 +357,10 @@ mod tests {
             .find("Product instructions before dynamic catalogs.")
             .expect("product instructions");
         let connector_inventory = system_prompt
-            .find("### Searchable connector groups")
+            .find("## Searchable connector groups")
             .expect("connector inventory");
         let skill_catalog = system_prompt
-            .rfind("<available-skills>")
+            .rfind("## Skill catalog")
             .expect("skill catalog");
         let knowledge_folders = system_prompt
             .find("## Available knowledge folders")
@@ -367,8 +370,6 @@ mod tests {
         assert!(product_instructions < skill_catalog);
         assert!(skill_catalog < knowledge_folders);
         assert!(knowledge_folders < connector_inventory);
-        assert!(system_prompt.contains("<available-knowledge-folders>"));
-        assert!(system_prompt.contains("</available-knowledge-folders>"));
         assert!(
             system_prompt.contains(
                 "## Use-case instructions\n\nProduct instructions before dynamic catalogs."

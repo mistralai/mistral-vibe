@@ -3,6 +3,7 @@
 
 mod ansi;
 mod manual;
+mod progress_view;
 mod view;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +17,7 @@ use crate::terminal_read;
 use crate::ui::banner::petit_chat::PetitChat;
 use crate::ui::theme;
 use crate::update_notifier::gateway::UpdateSource;
+use crate::update_notifier::progress::UpdateProgress;
 use crate::update_notifier::update;
 
 pub use ansi::color_span;
@@ -269,7 +271,7 @@ async fn dialog_loop(
     let mut state = state.clone();
     let mut chat = PetitChat::default();
     loop {
-        view::draw(terminal, &state, &mut chat);
+        view::draw(terminal, &state, &mut chat, &UpdateProgress::default());
         // The dialog runs no work, so its drawn frame is final; a closing key's fence is acked by the next surface.
         crate::replay_fence::ack_if(|| true);
         let event = match terminal_read::read() {
@@ -289,7 +291,7 @@ async fn dialog_loop(
         if state.updating {
             // Swap the options for the spinner, then run the upgrade,
             // cancellable by the quit keys.
-            view::draw(terminal, &state, &mut chat);
+            view::draw(terminal, &state, &mut chat, &UpdateProgress::default());
             return run_update(terminal, &state, &mut chat).await;
         }
     }
@@ -314,7 +316,9 @@ async fn run_update(
     #[allow(clippy::disallowed_methods)]
     let mut quit_keys = tokio::task::spawn_blocking(move || quit_key_reader(&reader_stop));
     let (terminate_update, update_terminated) = tokio::sync::watch::channel(false);
-    let update = update::do_update(&update_terminated);
+    let (progress_sender, progress) =
+        tokio::sync::watch::channel(UpdateProgress::for_offer(state.source));
+    let update = update::do_update(&update_terminated, &progress_sender);
     tokio::pin!(update);
     // The cat runs on UI time; the machine frame draws and acks the fences the key reader counts.
     let mut cat = crate::clock::interval(crate::ui::banner::petit_chat::FRAME_INTERVAL);
@@ -345,7 +349,8 @@ async fn run_update(
                 chat.spin();
             }
             _ = frame.tick() => {
-                view::draw(terminal, state, chat);
+                let progress = progress.borrow().clone();
+                view::draw(terminal, state, chat, &progress);
                 // Only the cat moves; the reader advances UI time before counting the next fence, so no stale cat is acked.
                 crate::replay_fence::ack_if(|| !cat.is_due());
             }

@@ -76,7 +76,7 @@ def test_api_key_env_reads_the_session_environment_else_the_process_only(
     *Assert*: The process's, then the session's, then none: never the keyring
       or ``$VIBE_HOME/.env``, which hold provider keys.
     """
-    from vibe.utils import api_keys
+    from vibe.utils import keyring_reads
     from vibe.utils.session_environment import (
         SessionEnvironment,
         using_session_environment,
@@ -84,11 +84,11 @@ def test_api_key_env_reads_the_session_environment_else_the_process_only(
 
     # Prepare
     monkeypatch.setenv("MCP_TOKEN", "process")
-    keyring_reads: list[str] = []
+    keyring_asks: list[str] = []
     monkeypatch.setattr(
-        api_keys,
+        keyring_reads,
         "get_api_key_from_keyring",
-        lambda name: keyring_reads.append(name) or "keyring",
+        lambda name: keyring_asks.append(name) or "keyring",
     )
     auth = MCPStaticAuth.model_validate({"api_key_env": "MCP_TOKEN"})
 
@@ -105,7 +105,7 @@ def test_api_key_env_reads_the_session_environment_else_the_process_only(
     assert outside == {"Authorization": "Bearer process"}
     assert in_session == {"Authorization": "Bearer session"}
     assert without == {}
-    assert keyring_reads == []
+    assert keyring_asks == []
 
 
 @pytest.mark.parametrize(("cls", "transport"), HTTP_TRANSPORTS)

@@ -1,6 +1,6 @@
 [project]
 name = "mistral-vibe"
-version = "3.2.2"
+version = "3.2.3"
 description = "Minimal CLI coding agent by Mistral"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -76,7 +76,7 @@ dependencies = [
     "miniaudio==1.73",
     "mistralai==3.5.0",
     "mistralai-otel-observability==0.5.2",
-    "mistralai-vibe-harness==0.1.37",
+    "mistralai-vibe-harness==0.1.40",
     "more-itertools==11.0.2",
     "opentelemetry-api==1.45.1",
     "opentelemetry-exporter-http-transport==0.66b1",
@@ -213,7 +213,7 @@ required-version = ">=0.8.0"
 # Wheels go through Maturin and ignore this table.
 module-name = "vibe"
 module-root = ""
-source-include = ["build_backend/**", "LICENSE", "rust-toolchain.toml"]
+source-include = ["build_backend/**", "LICENSE", "rust-toolchain.toml", "scripts/ci/vibe-musl-turn-smoke.py"]
 source-exclude = ["vibe/_bin", "vibe/cli-rust/target"]
 
 [dependency-groups]
@@ -331,6 +331,8 @@ markers = [
     "unified_default: e2e test spawning the unflagged unified-default binary",
     "both_paths: backend contract test run with the Session API switch off and on",
     "one_path: backend contract test run with the Session API switch on only",
+    "target_tail_reads: needs a harness that reopens a Session with only its newest history loaded",
+    "online_setup: e2e test that reaches the network to build or install, then goes offline itself",
 ]
 filterwarnings = [
     # (e2e) streaming mock server is started in a thread; and the cli is spawn in a fork

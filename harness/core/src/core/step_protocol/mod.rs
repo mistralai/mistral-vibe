@@ -126,12 +126,29 @@ pub(crate) fn coded_invalid_command(
     code: &str,
     message: impl Into<String>,
 ) -> HarnessCommandRejection {
+    rejection(code, message.into(), Value::Null)
+}
+
+/// A refused configuration: `details.field` names the refused setting, so a
+/// Runtime can tell which one without reading the message.
+pub(crate) fn invalid_configuration(
+    field: &str,
+    message: impl Into<String>,
+) -> HarnessCommandRejection {
+    rejection(
+        "invalid_command",
+        message.into(),
+        serde_json::json!({ "field": field }),
+    )
+}
+
+fn rejection(code: &str, message: String, details: Value) -> HarnessCommandRejection {
     HarnessCommandRejection::InvalidCommand {
         error: Box::new(ProtocolError {
             code: code.to_string(),
-            message: message.into(),
+            message,
             retryable: false,
-            details: Value::Null,
+            details,
         }),
     }
 }
@@ -253,11 +270,15 @@ pub(crate) enum HarnessCommand {
         action_id: String,
         call_id: String,
         result: ToolResult,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     ToolFailed {
         action_id: String,
         call_id: String,
         result: ToolResult,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     FilesystemSucceeded {
         action_id: String,

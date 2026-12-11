@@ -1052,11 +1052,11 @@ async def test_config_load_is_bound_to_harness_cwd(
 
     harness_files = HarnessFilesManager(sources=("project",), cwd=project)
 
-    loaded = await runtime.build_default_orchestrator(harness_files=harness_files)
+    loaded = await runtime.build_session_orchestrator(harness_files=harness_files)
     assert loaded.config.default_approval_policy == "ask"
 
     monkeypatch.setenv("VIBE_DEFAULT_AGENT", "reviewer")
-    loaded = await runtime.build_default_orchestrator(harness_files=harness_files)
+    loaded = await runtime.build_session_orchestrator(harness_files=harness_files)
     assert loaded.config.default_agent == "reviewer"
 
 

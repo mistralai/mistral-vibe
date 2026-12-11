@@ -48,28 +48,21 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
             state.reveal_sign_in_url = false;
             state.sign_in_started_at = Some(crate::clock::now());
         }
-        SignInEvent::StatusChanged(status) => {
-            match status {
-                SignInStatus::OpeningBrowser => {
-                    state.step = SignInStep::Open;
-                    state.message = "Opening your browser...".into();
-                }
-                SignInStatus::Waiting => {
-                    state.step = SignInStep::Confirm;
-                    state.message = "Waiting for you to finish signing in...".into();
-                }
-                SignInStatus::Exchanging => {
-                    state.step = SignInStep::Finish;
-                    state.message = "Finishing setup...".into();
-                }
-                SignInStatus::Completed => {
-                    // The finish step shows "Sign-in complete" for the dwell.
-                    state.step = SignInStep::Finish;
-                    state.variant = SignInVariant::Success;
-                    state.message = "Sign-in complete".into();
-                }
+        SignInEvent::StatusChanged(status) => match status {
+            SignInStatus::OpeningBrowser => {
+                state.step = SignInStep::Open;
+                state.message = "Opening your browser...".into();
             }
-        }
+            SignInStatus::Waiting => {
+                state.step = SignInStep::Confirm;
+                state.message = "Waiting for you to finish signing in...".into();
+            }
+            SignInStatus::Exchanging => {
+                state.step = SignInStep::Finish;
+                state.message = "Finishing setup...".into();
+            }
+            SignInStatus::Completed => state.mark_complete(),
+        },
         SignInEvent::Completed { api_key } => state.finish(Action::SubmitApiKey(api_key)),
         SignInEvent::OidcCompleted {
             cli_auth_mechanism, ..
@@ -78,6 +71,7 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
             state.variant = SignInVariant::Error;
             state.message = message;
             state.running = false;
+            state.finished = None;
             // Keep the copy help when a URL exists.
             state.show_url_help = state.sign_in_url.is_some();
         }
@@ -126,7 +120,20 @@ impl BrowserSignInState {
         self.variant == SignInVariant::Pending && self.step == SignInStep::Confirm
     }
 
+    /// Whether sign-in is finalizing (exchanging tokens or dwelling on success) and cannot back out.
+    pub fn is_finishing(&self) -> bool {
+        self.variant == SignInVariant::Success
+            || (self.variant == SignInVariant::Pending && self.step == SignInStep::Finish)
+    }
+
+    fn mark_complete(&mut self) {
+        self.step = SignInStep::Finish;
+        self.variant = SignInVariant::Success;
+        self.message = "Sign-in complete".into();
+    }
+
     fn finish(&mut self, action: Action) {
+        self.mark_complete();
         self.finished = Some((crate::clock::now() + SUCCESS_DWELL, action));
     }
 

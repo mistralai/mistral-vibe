@@ -209,7 +209,7 @@ def without_settings_on_hidden_models(
         if not merged or defines_model(merged):
             continue
         set_aside.add(model_name)
-        where = ", ".join(holders)
+        where = ", ".join(dict.fromkeys(holders))
         if (f"hidden settings in {where}", model_name) not in _warned_ids:
             _warned_ids.add((f"hidden settings in {where}", model_name))
             _warn(

@@ -114,6 +114,7 @@ class ToolManager:
         self._cwd = (cwd or fallback_cwd()).resolve()
         self._harness_files = harness_files or get_harness_files_manager()
         self._scratchpad_dir = scratchpad_dir
+        self._saved_outputs_dir: Path | None = None
         self._permission_getter = permission_getter
         self._local_managed_shell_runtime_enabled = local_managed_shell_runtime_enabled
         self._mcp_registry = mcp_registry
@@ -489,6 +490,14 @@ class ToolManager:
             self._widened_roots = roots
             self._instances.clear()
 
+    def read_saved_outputs(self, directory: Path) -> None:
+        """Let read-only tools reach the session's saved tool outputs in
+        ``directory`` as if it were in the workdir.
+        """
+        with self._lock:
+            self._saved_outputs_dir = directory
+            self._instances.clear()
+
     def get(self, tool_name: str) -> BaseTool:
         """Get a tool instance, creating it lazily on first call.
 
@@ -523,6 +532,7 @@ class ToolManager:
             cwd=self._cwd,
             harness_files=harness_files,
             scratchpad_dir=self._scratchpad_dir,
+            saved_outputs_dir=self._saved_outputs_dir,
         )
         self._instances[tool_name] = (instance, widened)
         return instance

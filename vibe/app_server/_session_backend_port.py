@@ -12,6 +12,7 @@ from pydantic import JsonValue
 if TYPE_CHECKING:
     from vibe.setup.auth._oidc_migration import OidcMigrationEligibility
 
+from vibe.app_server._config_errors import UserConfigError
 from vibe.app_server._dispatch import DispatchResult
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server.events import AppServerEvent
@@ -216,6 +217,7 @@ class ResolvedConnector:
     auth_action: ConnectorAuthAction
     tools: tuple[ResolvedConnectorTool, ...]
     diagnostics: tuple[str, ...] = ()
+    is_builtin: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +405,11 @@ class SessionBackendError(Exception):
             f"Cannot load the Vibe config. {problem}",
             {"kind": "configuration"},
         )
+
+    @classmethod
+    def user_config(cls, error: UserConfigError) -> SessionBackendError:
+        """The request failure for a config the user can fix."""
+        return cls(error.code, error.message, error.data)
 
 
 @dataclass(frozen=True, slots=True)

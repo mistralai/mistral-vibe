@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import ValidationError
 
@@ -88,6 +88,10 @@ class AgentToolCatalogue:
         [Mapping[str, Any], Collection[str]], str | None
     ] = _no_inherited_instructions
     loadable_skills: frozenset[str] = frozenset()
+
+
+class AgentToolsFactory(Protocol):
+    def __call__(self, session_id: str | None = None) -> AgentToolCatalogue: ...
 
 
 WORKSPACE_OWNER = "workspace"

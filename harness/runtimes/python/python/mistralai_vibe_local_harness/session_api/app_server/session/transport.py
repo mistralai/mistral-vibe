@@ -42,6 +42,11 @@ CHILD_SESSION_PUBLIC_ACCESS = (
     "and interrupt one exact running turn; to redirect a subagent, message or steer its parent"
 )
 
+CHILD_SESSION_OWN_PROCEDURES: Final = frozenset(
+    {"app_server/session/instructions/upsert", "app_server/session/instructions/delete"}
+)
+"""What a subagent's own hooks may call on its session, which a client may not."""
+
 CHILD_SESSION_COMMAND_REFUSED = "child_session_command_refused"
 """The wire code of a served refusal of a client command on a subagent's session.
 
@@ -564,6 +569,7 @@ class SessionTransport(Protocol):
 
 __all__ = [
     "BackgroundProcessErrorCode",
+    "CHILD_SESSION_OWN_PROCEDURES",
     "CHILD_SESSION_PUBLIC_ACCESS",
     "ChildSessionProcedureRefusedError",
     "SessionBackgroundProcessError",

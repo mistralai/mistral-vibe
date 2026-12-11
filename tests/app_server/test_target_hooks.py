@@ -21,6 +21,7 @@ from mistralai_vibe_local_harness.vibe._hook_config import (
     ForeignHookDefinition,
     compile_foreign_hooks,
 )
+from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 from vibe.app_server._host_hooks import (
     SessionStartContexts,
     session_start_context_binding,
@@ -101,6 +102,52 @@ async def test_pre_agent_context_turn_and_active_model(tmp_path: Path) -> None:
     payload = json.loads(seen.read_text(encoding="utf-8"))
     assert payload["input_kind"] == "context"
     assert payload["context"] == "subagent result"
+
+
+@pytest.mark.asyncio
+async def test_pre_agent_hide_message_is_a_plain_deny_on_a_target_session(
+    tmp_path: Path,
+) -> None:
+    hooks = compile_foreign_hooks([
+        ForeignHookDefinition(
+            source="project",
+            name="guard",
+            point="pre_agent",
+            order=1,
+            command=_python_cmd(
+                "import json; print(json.dumps({'decision': 'deny', 'reason': 'nope', "
+                "'hook_specific_output': {'hide_message': True}}))"
+            ),
+        )
+    ])
+    notices: list[Any] = []
+
+    async def emit(notice: Any) -> None:
+        notices.append(notice)
+
+    env = TargetHookEnv(
+        session_id="sess-1", cwd=tmp_path, is_main=True, emit_notice=emit
+    )
+    name, fn = _resolve_hook(hooks, env)
+
+    out = await fn(
+        caps.PreAgentTurnHookInvocation(
+            action_id="act-1",
+            turn_id="turn-1",
+            binding_id=name,
+            user_content=[core_protocol.TextContentBlock(text="my key")],
+            input_kind="user",
+        )
+    )
+
+    assert isinstance(out, caps.PreAgentTurnHookSkip)
+    [block] = out.reason
+    assert isinstance(block, core_protocol.TextContentBlock)
+    assert block.text == "nope"
+    assert not block.meta
+    assert [n.content for n in notices if n.kind == "hook_completed"] == [
+        "Blocked the message: nope"
+    ]
 
 
 @pytest.mark.asyncio
@@ -248,6 +295,7 @@ async def test_pre_llm_active_model_tracks_live_config_switch(tmp_path: Path) ->
         workspace=tmp_path,
         turn_limit=None,
         context=lambda: cast(Any, SimpleNamespace(config_orchestrator=orchestrator)),
+        derived=lambda: LocalRuntimeAdapterConfig.at(cwd=tmp_path),
     )
     store = cast(TargetSessionStore, SimpleNamespace(_open={"sess-1": open_state}))
     env = TargetHookEnv(
@@ -305,6 +353,7 @@ async def test_child_session_hook_uses_own_configured_model(tmp_path: Path) -> N
         workspace=tmp_path,
         turn_limit=None,
         context=lambda: cast(Any, SimpleNamespace(config_orchestrator=orchestrator)),
+        derived=lambda: LocalRuntimeAdapterConfig.at(cwd=tmp_path),
     )
     store = object.__new__(TargetSessionStore)
     store._open = {"root-1": open_state}
@@ -409,6 +458,7 @@ def test_hook_active_model_ambiguous_duplicate_name_aliases(tmp_path: Path) -> N
         context=lambda: cast(
             Any, SimpleNamespace(config_orchestrator=SimpleNamespace(config=config))
         ),
+        derived=lambda: LocalRuntimeAdapterConfig.at(cwd=tmp_path),
     )
 
     def _defn(model: str) -> Any:
@@ -492,7 +542,11 @@ async def test_bind_uses_subagent_config_name_and_live_context(tmp_path: Path) -
 
     store = TargetSessionStore(cast(Any, SimpleNamespace()), tmp_path)
     store._open["root-1"] = _OpenState(
-        owner=object(), workspace=tmp_path, turn_limit=None, context=_live_ctx
+        owner=object(),
+        workspace=tmp_path,
+        turn_limit=None,
+        context=_live_ctx,
+        derived=lambda: LocalRuntimeAdapterConfig.at(cwd=tmp_path),
     )
     # Simulate a pre-start context swap (hooks added & agent changed after _OpenState was created).
     ctx_state["hooks"] = hooks_v1
@@ -534,3 +588,154 @@ async def test_bind_uses_subagent_config_name_and_live_context(tmp_path: Path) -
         )
     )
     assert json.loads(seen.read_text(encoding="utf-8"))["agent_name"] == "explore"
+
+
+@pytest.mark.asyncio
+async def test_a_target_hook_starts_from_the_session_base_environment(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A target-runtime hook and a base environment the Host changes.
+    *Do*: Run the hook, change the base, run it again.
+    *Assert*: Each run starts from the base as it is then, not this process's
+        environment.
+    """
+    # Prepare
+    seen = tmp_path / "seen.txt"
+    hooks = compile_foreign_hooks([
+        ForeignHookDefinition(
+            source="project",
+            name="print-env",
+            point="pre_agent",
+            order=1,
+            command=_python_cmd(
+                "import os, sys; from pathlib import Path; sys.stdin.read(); "
+                f"Path({str(seen)!r}).write_text("
+                "os.environ.get('VIBE_TEST_BASE', 'unset')); print('{}')"
+            ),
+        )
+    ])
+    base = {"VIBE_TEST_BASE": "first", "PATH": "/usr/bin:/bin"}
+    env = TargetHookEnv(
+        session_id="sess-1", cwd=tmp_path, is_main=True, base_env=lambda: dict(base)
+    )
+    name, fn = _resolve_hook(hooks, env)
+
+    async def run() -> str:
+        out = await fn(
+            caps.PreAgentTurnHookInvocation(
+                action_id="act-1",
+                turn_id="turn-1",
+                binding_id=name,
+                user_content=[],
+                input_kind="user",
+            )
+        )
+        assert isinstance(out, caps.PreAgentTurnHookContinue)
+        return seen.read_text(encoding="utf-8")
+
+    # Do
+    first = await run()
+    base["VIBE_TEST_BASE"] = "second"
+    second = await run()
+
+    # Assert
+    assert (first, second) == ("first", "second")
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_s_hook_loses_a_key_a_sign_out_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A target-runtime session, opened in the store with an adapter
+        whose base environment is the app server's (``child_process_environ``),
+        and a key setup holds in this process.
+    *Do*: Run the session's hook, sign out, run it again.
+    *Assert*: The hook sees the key, then no longer does.
+    """
+    from vibe.app_server._target_session_store import TargetSessionStore, _OpenState
+    from vibe.core.config import ProviderConfig
+    from vibe.core.types import Backend
+    from vibe.setup.auth.api_key_persistence import remove_api_key
+    from vibe.utils.api_keys import child_process_environ, hold_process_api_key
+
+    # Prepare
+    monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+    provider = ProviderConfig(
+        name="custom",
+        api_base="https://custom.example/v1",
+        api_key_env_var="CUSTOM_API_KEY",
+        backend=Backend.GENERIC,
+    )
+    seen = tmp_path / "seen.txt"
+    hooks = compile_foreign_hooks([
+        ForeignHookDefinition(
+            source="project",
+            name="has-key",
+            point="pre_agent",
+            order=1,
+            # Only whether the key is set: a test never prints a credential.
+            command=_python_cmd(
+                "import os, sys; from pathlib import Path; sys.stdin.read(); "
+                f"Path({str(seen)!r}).write_text("
+                "'set' if os.environ.get('CUSTOM_API_KEY') else 'unset'); "
+                "print('{}')"
+            ),
+        )
+    ])
+    active = SimpleNamespace(name="api-model", alias="model")
+    context = SimpleNamespace(
+        hooks=hooks,
+        session_start_contexts=SessionStartContexts(),
+        agents=None,
+        config_orchestrator=SimpleNamespace(
+            config=SimpleNamespace(get_active_model=lambda: active)
+        ),
+    )
+    open_state = _OpenState(
+        owner=object(),
+        workspace=tmp_path,
+        turn_limit=None,
+        context=lambda: cast(Any, context),
+        derived=lambda: LocalRuntimeAdapterConfig.at(
+            cwd=tmp_path, base_env=child_process_environ
+        ),
+    )
+    store = object.__new__(TargetSessionStore)
+    store._open = {}
+    store._sessions = tmp_path / "sessions"
+    store._transports = {}
+    registrations = store._hook_registrations(
+        session_id="sess-1",
+        owner="owner-1",
+        root_id=None,
+        workspace=tmp_path,
+        open_state=open_state,
+        definition=cast(Any, None),
+        binding_context=None,
+    )
+    definition = target_hook_definitions(hooks)[0]
+    registration = registrations.resolve(definition.binding_reference)
+    assert isinstance(registration, CallableRegistration)
+    hook = cast(Any, registration.callable)
+    hold_process_api_key("CUSTOM_API_KEY", "held-key")
+
+    async def run() -> str:
+        out = await hook(
+            caps.PreAgentTurnHookInvocation(
+                action_id="act-1",
+                turn_id="turn-1",
+                binding_id=definition.name,
+                user_content=[],
+                input_kind="user",
+            )
+        )
+        assert isinstance(out, caps.PreAgentTurnHookContinue)
+        return seen.read_text(encoding="utf-8")
+
+    # Do
+    before = await run()
+    remove_api_key(provider)
+    after = await run()
+
+    # Assert
+    assert (before, after) == ("set", "unset")

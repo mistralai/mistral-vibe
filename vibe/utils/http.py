@@ -110,13 +110,22 @@ class _SSLContextCache:
     """The process's SSL context, rebuilt when its client certificate files
     change: a certificate renewed in place, or whose files were fixed (content
     or permissions) after it failed to load, is read again without a restart.
+
+    Pass ``include_client_cert=False`` for untrusted outbound fetches (such as
+    local ``web_fetch``) that must inherit corporate/system CA roots without
+    ever presenting a configured mTLS client certificate.
     """
 
     def __init__(self) -> None:
         self._context: ssl.SSLContext | None = None
+        self._trust_only_context: ssl.SSLContext | None = None
         self._file_versions: tuple[_FileVersion, ...] = ()
 
-    def __call__(self) -> ssl.SSLContext:
+    def __call__(self, *, include_client_cert: bool = True) -> ssl.SSLContext:
+        if not include_client_cert:
+            if self._trust_only_context is None:
+                self._trust_only_context = _trusting_ssl_context()
+            return self._trust_only_context
         versions = _file_versions(_client_certificate)
         if self._context is None or versions != self._file_versions:
             self._context = _new_ssl_context()
@@ -125,6 +134,7 @@ class _SSLContextCache:
 
     def cache_clear(self) -> None:
         self._context = None
+        self._trust_only_context = None
 
 
 build_ssl_context = _SSLContextCache()
@@ -383,12 +393,65 @@ def _normalize_proxy_url(value: str | None) -> str | None:
     return f"http://{value}"
 
 
+_IPV4_MAX_PARTS = 4
+_HEX_PREFIX_LEN = 2
+_IPV4_OCTET_MAX = 0xFF
+
+
+def _normalize_no_proxy_host(raw_host: str) -> str:
+    host = raw_host.strip("[]").rstrip(".").lower()
+    if not host:
+        return ""
+    zone_stripped = host.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(zone_stripped)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ip)
+    except ValueError:
+        pass
+    # Normalize non-canonical IPv4 literals (e.g. decimal/octal/hex/shortened).
+    parts = host.split(".")
+    if 1 <= len(parts) <= _IPV4_MAX_PARTS and all(parts):
+        values: list[int] = []
+        valid = True
+        for part in parts:
+            if part.startswith(("0x", "0X")) and len(part) > _HEX_PREFIX_LEN:
+                try:
+                    values.append(int(part, 16))
+                except ValueError:
+                    valid = False
+                    break
+            elif len(part) > 1 and part.startswith("0"):
+                if not all(c in "01234567" for c in part):
+                    valid = False
+                    break
+                values.append(int(part, 8))
+            elif part.isdigit():
+                values.append(int(part, 10))
+            else:
+                valid = False
+                break
+        if valid and values:
+            last_max = (1 << (8 * (5 - len(values)))) - 1
+            if values[-1] <= last_max and all(
+                0 <= v <= _IPV4_OCTET_MAX for v in values[:-1]
+            ):
+                addr_int = values[-1]
+                for idx, val in enumerate(values[:-1]):
+                    addr_int |= val << (24 - 8 * idx)
+                return str(ipaddress.IPv4Address(addr_int))
+    return host
+
+
 def _should_bypass_proxy(url: httpx2.URL, no_proxy: tuple[str, ...]) -> bool:
     host = url.host
     if host is None:
         return False
 
-    host = host.strip("[]").lower()
+    host = _normalize_no_proxy_host(host)
+    if not host:
+        return False
     port = url.port or {"http": 80, "https": 443}.get(url.scheme)
     for rule in no_proxy:
         if _no_proxy_rule_matches(rule.lower(), host, url.scheme, port):
@@ -444,6 +507,9 @@ def _ip_literal_rule_matches(rule: str, host: str) -> bool | None:
 
 
 def _host_rule_matches(rule: str, host: str) -> bool:
+    rule = rule.rstrip(".")
+    if not rule:
+        return False
     if rule.startswith("."):
         return host.endswith(rule)
     return host == rule or host.endswith(f".{rule}")
@@ -486,6 +552,13 @@ def get_user_agent(backend: str | None) -> str:
     return user_agent
 
 
+# The `clientInfo.name` of the MCP `initialize` requests vibe builds itself (legacy
+# tool listing, OAuth login probe); the version is `__version__`. It must stay the
+# `mistral-vibe` distribution name, which the Harness sends for every session it
+# opens, so a server sees one client.
+MCP_CLIENT_NAME = "mistral-vibe"
+
+
 def mcp_user_agent(entrypoint: AgentEntrypoint) -> str:
     """connectors-gateway attributes MCP calls by this prefix; non-Desktop stays CLI."""
     if entrypoint == "desktop":
@@ -507,6 +580,7 @@ def get_server_url_from_api_base(api_base: str) -> str | None:
 
 
 __all__ = [
+    "MCP_CLIENT_NAME",
     "ClientCertificate",
     "VibeAsyncHTTPClient",
     "build_proxy_aware_transport",

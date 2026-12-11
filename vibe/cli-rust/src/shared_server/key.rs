@@ -37,7 +37,9 @@ pub fn rendezvous_key(fields: &KeyFields) -> String {
     hex[..16].to_owned()
 }
 
-/// The inode of Linux's mount namespace, in decimal; empty elsewhere.
+/// The view of the file system a server serves: the inode of Linux's mount namespace, in decimal;
+/// on Windows, the logon session ([`logon_session_hex`]), since drive letters, network credentials
+/// and the desktop are per logon session; empty elsewhere or when it cannot be read.
 pub fn mount_namespace() -> String {
     #[cfg(target_os = "linux")]
     {
@@ -46,7 +48,22 @@ pub fn mount_namespace() -> String {
             return meta.ino().to_string();
         }
     }
+    #[cfg(windows)]
+    {
+        if let Ok(session) = super::win::current_logon_session() {
+            return session;
+        }
+    }
     String::new()
+}
+
+/// A logon session id (a LUID) as the key holds it, as the server writes it: 16 lowercase hex
+/// digits, its high part then its low part, each as an unsigned 32-bit number.
+pub fn logon_session_hex(high_part: i32, low_part: u32) -> String {
+    format!(
+        "{:016x}",
+        (u64::from(high_part as u32) << 32) | u64::from(low_part)
+    )
 }
 
 /// Python's `os.path.realpath` (non-strict): symlinks resolved, case kept.

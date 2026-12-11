@@ -151,6 +151,14 @@ def main() -> None:
         )
         sys.exit(1)
 
+    from vibe._thread_stack import configure_thread_stack
+
+    try:
+        configure_thread_stack()
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
     # Configure line buffering for subprocess communication
     sys.stdout.reconfigure(line_buffering=True)  # pyright: ignore[reportAttributeAccessIssue]
     sys.stderr.reconfigure(line_buffering=True)  # pyright: ignore[reportAttributeAccessIssue]

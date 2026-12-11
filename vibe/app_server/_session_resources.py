@@ -461,6 +461,7 @@ class SessionResource:
         *,
         scope: Literal["from_here", "up_to_here"],
         extra_instructions: str = "",
+        stop_background_processes: bool = False,
     ) -> SessionRewindSummarizeResponse:
         client = await self._connection.connect()
         response = validate_wire(
@@ -472,6 +473,7 @@ class SessionResource:
                     entry_id=entry_id,
                     scope=scope,
                     extra_instructions=extra_instructions,
+                    stop_background_processes=stop_background_processes,
                 ),
             ),
         )

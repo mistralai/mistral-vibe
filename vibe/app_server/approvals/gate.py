@@ -43,6 +43,7 @@ from vibe.app_server.approvals._tools import (
     ToolGate,
     ToolMode,
     gated_tool,
+    pinned_provided_mode,
     provided_tool_mode,
     vibe_tool_name,
 )
@@ -367,7 +368,7 @@ class ApprovalGate:
             task.cancel()
 
     async def attach(self) -> None:
-        """Pick up the approvals still open when the gate starts, after a restart."""
+        """Pick up open approvals ready for reconciliation."""
         if self._closed:
             return
         for approval in await self.transport.open_approvals(self.root_session_id):
@@ -375,8 +376,10 @@ class ApprovalGate:
                 opened_at = self.opened_at_lookup(
                     approval.session_id, approval.callback_id
                 )
-                if opened_at is not None:
-                    approval = replace(approval, opened_at_ms=opened_at)
+                if opened_at is None:
+                    # A retained baseline may predate this tree callback.
+                    continue
+                approval = replace(approval, opened_at_ms=opened_at)
             self.opened(approval)
 
     def _cancel_tasks(self) -> list[asyncio.Task[None]]:
@@ -569,7 +572,7 @@ class ApprovalGate:
             )
         if self.mode.bypass():
             return _Decided(_ALLOW_ONCE, line.make("execute", "always", "bypass"))
-        if not self._uses_policy():
+        if not self._uses_policy_for(tool):
             if rules.decision == "allow":
                 # The local runtime asks its rules only in the ``ask`` mode:
                 # an ``allow`` mode's call reports no reason there.
@@ -579,7 +582,12 @@ class ApprovalGate:
                     if mode == "allow"
                     else line.allowed(rules),
                 )
-            return await self._ask_user(approval, tool, rules, None)
+            return await self._ask_user(
+                approval,
+                tool,
+                rules,
+                rules.reason if tool.gate is ToolGate.PROVIDED else None,
+            )
         return await self._decide_with_policy(approval, tool, rules, profile)
 
     async def _decide_with_policy(
@@ -652,7 +660,7 @@ class ApprovalGate:
     ) -> _Decided | None:
         # A tool call policy's prompt has reasons of its own (a classifier's,
         # a guard's), which the gate does not report yet.
-        policy_asks = self._uses_policy()
+        policy_asks = self._uses_policy_for(tool)
         line = _LineFor(approval, None if policy_asks else "plain_ask")
         if not self.mode.can_ask_user():
             # Nobody can answer a headless prompt; deny as the headless CLI does.
@@ -682,7 +690,7 @@ class ApprovalGate:
                 if self.timeouts is not None and wait_started_ms is not None
                 else 0
             )
-            uses_policy = self._uses_policy()
+            uses_policy = self._uses_policy_for(tool)
             early, allowed, rules = await self._recheck_rules(
                 approval, tool, rules, line, uses_policy=uses_policy
             )
@@ -707,11 +715,16 @@ class ApprovalGate:
                     self.timeouts.record_timeout()
                     pending_timeout = (effective_opened_at_ms, None, generation)
                 else:
+                    prompt_reason = (
+                        rules.reason
+                        if not uses_policy and tool.gate is ToolGate.PROVIDED
+                        else reason
+                    )
                     decided, expired = await self._prompt_for_answer(
                         approval,
                         tool,
                         rules,
-                        reason,
+                        prompt_reason,
                         line,
                         effective_opened_at_ms=effective_opened_at_ms,
                     )
@@ -994,6 +1007,16 @@ class ApprovalGate:
 
     def _uses_policy(self) -> bool:
         return self.policy is not None and self.mode.smart_approve()
+
+    def _uses_policy_for(self, tool: GatedTool) -> bool:
+        if not self._uses_policy():
+            return False
+        # Provided tools explicitly pinned to "ask" route through Vibe's
+        # permission resolver and prompt the user directly, never Smart Approve.
+        return not (
+            tool.gate is ToolGate.PROVIDED
+            and pinned_provided_mode(tool.route, self.rules.provided_modes) == "ask"
+        )
 
     def _gated_call(self, approval: OpenApproval) -> GatedCall:
         return GatedCall(

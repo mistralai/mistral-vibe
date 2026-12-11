@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
-import functools
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any, ClassVar
@@ -431,13 +431,17 @@ async def test_a_session_resumed_while_open_keeps_its_folder_once_unloaded(
     monkeypatch.setattr(
         _target_session_store.TargetSessionStore, "_bind", counting_bind
     )
+    manager = _target_session_store.LocalSessionManager
+
+    def short_idle_manager(*args: Any, **kwargs: Any) -> Any:
+        policy = kwargs.get("residency_policy") or LocalSessionResidencyPolicy()
+        kwargs["residency_policy"] = dataclasses.replace(
+            policy, idle_timeout_seconds=0.05
+        )
+        return manager(*args, **kwargs)
+
     monkeypatch.setattr(
-        _target_session_store,
-        "LocalSessionManager",
-        functools.partial(
-            _target_session_store.LocalSessionManager,
-            residency_policy=LocalSessionResidencyPolicy(idle_timeout_seconds=0.05),
-        ),
+        _target_session_store, "LocalSessionManager", short_idle_manager
     )
     target_model.mock(return_value=backend_contract_mistral_response("Done"))
     session_id = await _start_session(vibe_client, tmp_path / "workspace")

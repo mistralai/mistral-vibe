@@ -1,6 +1,7 @@
 //! The committed token usage of the Session and of the latest Turn, and the
 //! context size, that Core inspection reports across Turns, checkpoint
-//! restores, and candidates a post-LLM hook discards.
+//! restores, candidates a post-LLM hook discards, and a starting usage given at
+//! creation.
 
 use super::*;
 
@@ -116,6 +117,59 @@ fn finish_turn_reading_a_file(runtime: &mut SynchronousRuntime, turn_id: &str, t
         )
         .only_action();
     runtime.finish_turn_with_text(turn_id, &completion, "the notes say hello");
+}
+
+/// Usage a Session counted before this Core was created, far from the 20
+/// output tokens of a committed reply, so a lost or doubled start would show.
+fn starting_usage() -> Value {
+    json!({
+        "input_tokens": 48_000,
+        "output_tokens": 1_500,
+        "cached_input_tokens": 30_000,
+    })
+}
+
+///
+/// *Prepare*: Create Core with a starting usage, as a Runtime does when it continues a
+/// Session whose earlier usage it kept.
+/// *Do*: Run one Turn whose reply commits usage.
+/// *Assert*: Before the Turn, Core reports the starting usage as the Session total, with no
+/// context size and no Turn usage. After it, the Session total is the starting usage plus the
+/// reply, and the Turn total is the reply alone.
+///
+#[test]
+fn a_session_created_with_a_starting_usage_counts_replies_on_top_of_it() {
+    // Prepare
+    let turn_id = "turn-usage-after-start";
+    let mut runtime = SynchronousRuntime::new_with_token_usage(config(), starting_usage());
+    let before_turn = reported_usage(&runtime);
+    let turn_usage_before_turn = reported_turn_usage(&runtime);
+
+    // Do
+    let completion = runtime.start_turn(turn_id, "first request");
+    runtime.finish_turn_with_text(turn_id, &completion, "first answer");
+
+    // Assert
+    assert_eq!(
+        before_turn,
+        json!({"token_usage": starting_usage(), "context_tokens": null})
+    );
+    assert_eq!(turn_usage_before_turn, Value::Null);
+    assert_eq!(
+        reported_usage(&runtime),
+        json!({
+            "token_usage": {
+                "input_tokens": 48_000,
+                "output_tokens": 1_520,
+                "cached_input_tokens": 30_000,
+            },
+            "context_tokens": null,
+        })
+    );
+    assert_eq!(
+        reported_turn_usage(&runtime),
+        turn_usage_of_committed_replies(1)
+    );
 }
 
 ///

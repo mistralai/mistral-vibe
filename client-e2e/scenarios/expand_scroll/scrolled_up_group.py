@@ -11,7 +11,7 @@ from e2e.app_server.events import (
 )
 from e2e.app_server.scenario import Timeline, take_snapshot
 
-screen_rows = {23: "⏵ Ran 8 commands"}
+screen_rows = {26: "⏵ Ran 8 commands"}
 
 _WHEEL_UP = "\x1b[<64;60;10M"
 
@@ -46,10 +46,10 @@ timeline: Timeline = [
     take_snapshot(),
     _WHEEL_UP * 33,
     take_snapshot(),
-    # SGR row 28 hits the group header, near the viewport bottom.
-    _click(28, 1),
+    # SGR row 31 hits the group header, near the viewport bottom.
+    _click(31, 1),
     take_snapshot(),
-    # The reveal lifted the header to SGR row 24; another column avoids a double-click.
-    _click(24, 3),
+    # The reveal lifted the header to SGR row 27; another column avoids a double-click.
+    _click(27, 3),
     take_snapshot(),
 ]

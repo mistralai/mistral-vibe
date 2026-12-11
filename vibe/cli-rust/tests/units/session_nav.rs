@@ -1,4 +1,4 @@
-//! Navigation mode on the conversation: Ctrl+X lands on the newest item, the arrows walk items and groups, and each item's keys act on it.
+//! Navigation mode on the conversation: Ctrl+X lands on the newest item on screen, the arrows walk items and groups, and each item's keys act on it.
 
 use crossterm::event::KeyCode;
 use serde_json::json;

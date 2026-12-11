@@ -113,6 +113,27 @@ pub(super) fn close_active(app: &mut App) -> Option<crate::server::ApprovalCallb
     Some(callback)
 }
 
+/// Drop the approvals of the sessions `gone` names, unanswered: resuming their session delivers them again. True when any dropped.
+pub fn dismiss_sessions(app: &mut App, gone: impl Fn(Option<&str>) -> bool) -> bool {
+    let queued = app.approval.pending_len();
+    app.approval
+        .retain_pending(|cb| !gone(cb.address.session_id.as_deref()));
+    let mut dropped = app.approval.pending_len() != queued;
+    if app
+        .approval
+        .active
+        .as_ref()
+        .is_some_and(|cb| gone(cb.address.session_id.as_deref()))
+    {
+        app.approval.drop_active();
+        crate::selection::clear_region(app, crate::selection::RegionId::BottomApp);
+        dropped = true;
+    }
+    show_pending(app);
+    clear_action_required_if_idle(app);
+    dropped
+}
+
 fn clear_action_required_if_idle(app: &mut App) {
     if !app.callback_waiting() {
         app.view.loading.end_action_required();

@@ -342,22 +342,12 @@ async fn run(
     // The index starts only from a warm cache that enables it; a cold start
     // defers to the Ready event's authoritative config. The env check is a
     // read-only shortcut so a single-run opt-out never pays for a build.
-    let launch_index = !show_unready_config
+    let start_index = !show_unready_config
         && startup_config.enable_file_autocomplete
         && !vibe_rs::utils::file_index::env_opt_out();
-    app.completion.files = if launch_index {
-        vibe_rs::utils::file_index::FileIndexHandle::start(
-            index_root.unwrap_or_default(),
-            startup_config.file_watcher_for_autocomplete,
-        )
-    } else {
-        match index_root {
-            Some(root) => vibe_rs::utils::file_index::FileIndexHandle::parked(root),
-            None => vibe_rs::utils::file_index::FileIndexHandle::default(),
-        }
-    };
+    app.completion.files = vibe_rs::cwd::launch_index(index_root, &startup_config, start_index);
     app.terminal_notifier
-        .enable_program_reports(vibe_rs::program_status::supported());
+        .enable_program_reports(vibe_rs::program_status::reports_enabled());
     app.program_resume
         .configure(resume_token, vibe_rs::program_resume::supported());
     // Hold the positional prompt until startup converges. An empty positional

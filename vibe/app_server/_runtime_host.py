@@ -12,9 +12,10 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mistralai_vibe_local_harness.session_protocol import (
+    SessionReadParams as HarnessSessionReadParams,
     SessionStartParams as HarnessSessionStartParams,
 )
 from mistralai_vibe_local_harness.vibe import HarnessReplayDivergenceError
@@ -34,11 +35,7 @@ from vibe.core.session.session_loader import METADATA_FILENAME
 from vibe.utils.io import read_safe
 
 if TYPE_CHECKING:
-    from mistralai_vibe_local_harness.session_protocol import (
-        JsonValue,
-        SessionReadParams as HarnessSessionReadParams,
-        SessionSnapshot,
-    )
+    from mistralai_vibe_local_harness.session_protocol import JsonValue, SessionSnapshot
     from mistralai_vibe_local_harness.vibe import (
         HarnessSessionReadResult,
         UnifiedHarnessSessionBackend,
@@ -100,7 +97,9 @@ class LocalRuntimeHost:
                 hook_handlers=context.hooks.handlers,
                 plugin_lock=request.plugin_lock,
                 started_by_session_id=request.started_by_session_id,
-            )
+                session_id=request.session_id,
+            ),
+            model=_model_alias(request),
         )
         return self.opened(session, context, request.derivation)
 
@@ -111,7 +110,9 @@ class LocalRuntimeHost:
         connector inputs against the resume's capabilities, so it diverges
         unless the catalog is in place first.
         """
-        session, context = await harness_call(self._resume(session_id, request))
+        session, context = await harness_call(
+            self._resume(session_id, request), model=_model_alias(request)
+        )
         return self.opened(session, context, request.derivation)
 
     async def fork(
@@ -222,18 +223,16 @@ class LocalRuntimeHost:
             )
         )
 
-    async def read_preview(
-        self,
-        params: HarnessSessionReadParams,
-        *,
-        resuming_owner: JsonValue = None,
-        resuming_session_ids: Collection[str] | None = None,
-    ) -> HarnessSessionReadResult:
-        return await self.read_closed(
-            params,
-            resuming_owner=resuming_owner,
-            resuming_session_ids=resuming_session_ids,
-        )
+    async def started_by_session_id(self, session_id: str) -> str | None:
+        try:
+            read = await self.read_closed(
+                HarnessSessionReadParams(session_id=session_id, history_limit=0)
+            )
+        except SessionBackendError as exc:
+            if exc.code is not ProtocolErrorCode.NOT_FOUND:
+                raise
+            return None
+        return read.started_by_session_id
 
     async def session_cwd(self, session_id: str) -> str | None:
         return await harness_call(self.host.session_cwd(session_id))
@@ -245,9 +244,16 @@ class LocalRuntimeHost:
         return await harness_call(self.host.session_pins(session_id))
 
     async def check_summarizable(
-        self, session_id: str, entry_id: str, *, scope: Any
+        self,
+        session_id: str,
+        entry_id: str,
+        *,
+        scope: Any,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> Any:
-        return await self.host.check_summarizable(session_id, entry_id, scope=scope)
+        return await self.host.check_summarizable(
+            session_id, entry_id, scope=scope, running_processes=running_processes
+        )
 
     async def summarize(
         self,
@@ -258,6 +264,7 @@ class LocalRuntimeHost:
         summary: str,
         message: str,
         expected_last_entry_id: str | None,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> Any:
         return await self.host.summarize(
             session_id,
@@ -266,12 +273,16 @@ class LocalRuntimeHost:
             summary=summary,
             message=message,
             expected_last_entry_id=expected_last_entry_id,
+            running_processes=running_processes,
         )
 
     def turn_limit(self, session_id: str) -> int | None:
         # The Session's context derives it from the options it was opened with.
         del session_id
         return None
+
+    async def rewrite_session_plugins(self, session_id: str, requested: Any) -> Any:
+        return await self.host.rewrite_session_plugins(session_id, requested)
 
     def opened(
         self,
@@ -325,3 +336,7 @@ async def stored_runtime_type(folder: Path) -> RuntimeType:
 
 
 __all__ = ["LocalRuntimeHost", "stored_metadata", "stored_runtime_type"]
+
+
+def _model_alias(request: OpenRequest) -> str:
+    return request.derivation.runtime.config.active_model.alias

@@ -21,7 +21,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeGuard, cast
 from uuid import uuid4
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     CallbackOpenedEvent,
@@ -35,6 +35,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     Page,
     PageRequest as ApiPageRequest,
     SessionCallback,
+    ToolCallHistoryEntry,
     ToolResultHistoryEntry,
     TreeCallback,
     TurnState,
@@ -72,7 +73,11 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
 from vibe.app_server._approval_prompts import APPROVAL_SHOWN, ApprovalPrompts
 from vibe.app_server._harness_errors import harness_call
 from vibe.app_server._loop_prompt import SCHEDULED_LOOP_DISPLAY_BLOCK
-from vibe.app_server._provided_tools import USER_QUESTION
+from vibe.app_server._provided_tools import (
+    USER_QUESTION,
+    VIBE_SMART_APPROVE_EXCLUDED_MODES,
+    VIBE_TOOL_GROUP,
+)
 from vibe.app_server._session_api_commands import (
     SessionApiCommands,
     SessionEventGapError,
@@ -111,6 +116,7 @@ from vibe.app_server._session_backend_port import (
     SessionBackendResult,
     SessionEventSubscription,
 )
+from vibe.app_server._session_data_store import read_session_metadata
 from vibe.app_server._session_projection import (
     HISTORY_PAGE_WINDOW,
     ProjectedHistory,
@@ -124,10 +130,8 @@ from vibe.app_server._session_projection import (
 from vibe.app_server._state import with_requested_history
 from vibe.app_server._time import now_ms
 from vibe.app_server._tool_approvals import apply_tool_approvals
-from vibe.app_server._unified_history_projection import (
-    with_approval_display,
-    with_available_path_scopes,
-)
+from vibe.app_server._unified_history_projection import validate_callback_entry
+from vibe.app_server._unified_scheduled_loops import unified_session_dir
 from vibe.app_server.approvals import ApprovalGate, SessionMode
 from vibe.app_server.approvals._rules import ResolverApprovalRules
 from vibe.app_server.approvals._tools import ToolMode
@@ -145,7 +149,6 @@ from vibe.app_server.models import (
     PublicTurn,
     UserInputCallbackDetail,
     UserInputCallbackOutput,
-    validate_history_entry,
 )
 from vibe.app_server.protocol import (
     ProtocolErrorCode,
@@ -155,9 +158,13 @@ from vibe.app_server.protocol import (
     SessionReadResponse,
 )
 from vibe.app_server.smart_approve import smart_approve_policy
+from vibe.core.types import SessionMetadata
 
 if TYPE_CHECKING:
-    from mistralai_vibe_local_harness.vibe._permissions import PermissionResolver
+    from mistralai_vibe_local_harness.vibe._permissions import (
+        PermissionOutcome,
+        PermissionResolver,
+    )
     from mistralai_vibe_local_harness.vibe.plugins import SessionPluginProjection
     from vibe.app_server._tool_bridge import SessionToolBridge
     from vibe.app_server._unified_harness_backend_adapter import (
@@ -167,6 +174,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# A window read keeps the newest entries up to about this many bytes of text
+# (at least one entry, with the calls of the results it keeps); older entries
+# stay on disk for `history/list`.
+WINDOW_MAX_BYTES = 256 * 1024
+_WINDOW_FIRST_READ = 8
+_WINDOW_GROWTH = 4
+_CALL_SEARCH_READS = 2
 _CALLBACK_READ_ATTEMPTS = 20
 
 
@@ -530,6 +544,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         # failed for, until a list and its follows succeed.
         self._relist_failures: dict[str, str] = {}
         self._subagents: SessionApiSubagents | None = None
+        # Each subagent's ``meta.json``, as ``_read_child_metadata`` last read it.
+        self._child_metadata: dict[str, SessionMetadata | None] = {}
 
     async def subagents(self) -> SessionApiSubagents:
         """The waits and stops of the root's subagents, through the Session API."""
@@ -1087,8 +1103,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
     ) -> None:
         if (
             current_state is None
-            or history_limit <= len(current_state.history)
-            or not self._root_has_older
+            or self._root_window_holds(current_state, history_limit)
             or self._closed
             or self._holds_stream()
         ):
@@ -1099,8 +1114,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             state = self._states.get(adapter.session_id)
             if (
                 state is None
-                or history_limit <= len(state.history)
-                or not self._root_has_older
+                or self._root_window_holds(state, history_limit)
                 or self._closed
                 or self._holds_stream()
             ):
@@ -1154,6 +1168,32 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 catch_up_cursor = prev_cursor
         if catch_up_cursor is not None and not self._closed:
             await self._drain_before_reset(catch_up_cursor)
+
+    async def _unbounded_state(self, history_limit: int) -> PublicSessionState:
+        """The root's latest ``history_limit`` entries, whatever their size."""
+        adapter = self._adapter
+        read, extensions = await self._read(
+            adapter.session_id, history_limit, max_bytes=None
+        )
+        state = ApiSessionState(
+            adapter.session_id,
+            adapter._session_display_roots(),
+            approvals=self._approvals,
+            inputs_from_history=self.commands.on_target,
+            read_projections=self._read_projections,
+        )
+        await asyncio.to_thread(state.reset, read, extensions)
+        return self._read_response(state, read, history_limit=history_limit).state
+
+    def _root_window_holds(self, state: ApiSessionState, history_limit: int) -> bool:
+        """Whether a wider read would bring nothing: the window holds the
+        limit, the whole history, or ``WINDOW_MAX_BYTES`` of entries.
+        """
+        return (
+            history_limit <= len(state.history)
+            or not self._root_has_older
+            or _window_full(state.history)
+        )
 
     def _holds_stream(self) -> bool:
         """Whether a compaction hold keeps the root stream's batches: a stream
@@ -1250,9 +1290,17 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 return
             current_root = self._states.get(adapter.session_id)
             current_len = len(current_root.history) if current_root is not None else 0
+            limit = max(history_limit, current_len, HISTORY_PAGE_WINDOW)
+            max_bytes: int | None = WINDOW_MAX_BYTES
+            held_window = False
+            if current_root is not None and _window_full(current_root.history):
+                # Read back the window the root holds, neither wider nor narrower.
+                limit = _counted_entries(current_root.history_projection.held_entries)
+                max_bytes = None
+                held_window = True
             read_seq = self._next_read_seq()
             read, extensions = await self._read(
-                adapter.session_id, max(history_limit, current_len, HISTORY_PAGE_WINDOW)
+                adapter.session_id, limit, max_bytes, drop_lone_results=held_window
             )
             caught_up = await self._drain_before_reset(read.last_event_id)
             await self._install_root_stream_locked(
@@ -1306,13 +1354,24 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     read_projections=self._read_projections,
                 )
                 await asyncio.to_thread(fallback_state.reset, read, extensions)
+            # The snapshot lists each subagent with its saved metadata.
+            await self._read_child_metadata([
+                child_id for child_id in self._states if child_id != adapter.session_id
+            ])
             if adapter._goal_clock.turns or adapter._goal.store.accounting.turns:
                 async with self._batch_lock:
                     pre_state = self._states.get(adapter.session_id) or fallback_state
                     pre_snapshot = self._build_subscribe_snapshot_locked(
                         pre_state, params.history_limit
                     )
-                await adapter._settle_goal_turns_on_attach(pre_snapshot.state)
+                    window_full = self._root_has_older and _window_full(
+                        pre_state.history
+                    )
+                settled = pre_snapshot.state
+                if window_full and adapter._goal_turns_to_settle(settled):
+                    # A goal turn is charged its tool calls: count them all.
+                    settled = await self._unbounded_state(params.history_limit)
+                await adapter._settle_goal_turns_on_attach(settled)
             while True:
                 async with self._batch_lock:
                     if (unsent := self._unsent) is None:
@@ -1406,11 +1465,11 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             raw = state.open_callback_entry(item.callback)
             if raw is None:
                 continue
-            callback = validate_history_entry(raw)
-            if isinstance(callback, PublicCallbackEntry):
-                callbacks.append(
-                    with_available_path_scopes(with_approval_display(callback))
-                )
+            callback = validate_callback_entry(raw)
+            if callback is None:
+                adapter.release_unreadable_callback(raw)
+            else:
+                callbacks.append(adapter._decorate_client_approval(callback))
         return callbacks
 
     async def question_api_id(self, session_id: str, callback_id: str) -> str | None:
@@ -1649,7 +1708,12 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         return read.state.session.created_at
 
     async def read_plugin_info(self) -> ApiPluginInfo:
-        """What the root Session bound, read with ``plugin/info``."""
+        """What the root Session bound, read with ``plugin/info``.
+
+        A target Session runs no plugins, and asking the runtime would start it.
+        """
+        if self.commands.on_target:
+            return ApiPluginInfo(workdir=self._adapter.cwd)
         await self.commands.ensure_open()
         response = await self.commands.transport.request(
             "app_server/session/plugin/info",
@@ -1669,6 +1733,11 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         them after it.
         """
         adapter = self._adapter
+        if await self.commands.is_unstarted_on_target():
+            raise SessionBackendError(
+                ProtocolErrorCode.INTERNAL_ERROR,
+                "The compact method is not implemented yet.",
+            )
         adapter._hold_events()
         hold: _CompactionHold | None = None
         try:
@@ -1948,13 +2017,19 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         """The Session follower's feed, observing this path's session-owned stream."""
         if self._feed is None:
             adapter = self._adapter
+
+            async def start_path_stream(
+                on_ready: Callable[[ApiSessionState], None],
+            ) -> ApiSessionState | None:
+                state = await self.ensure_following(on_ready=on_ready)
+                await self._start_gate(initial=True)
+                return state
+
             self._feed = SessionApiFeed(
                 adapter.session_id,
                 display_roots=adapter._session_display_roots,
                 public_turn=public_turn_fn,
-                start_path_stream=lambda on_ready: self.ensure_following(
-                    on_ready=on_ready
-                ),
+                start_path_stream=start_path_stream,
                 reset_path_state=self._reset_root_for_follower_rewind,
             )
         return self._feed
@@ -1975,6 +2050,14 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         """Pass the client's answer to the gate; False if it did not ask."""
         return self._approvals is not None and self._approvals.answer(
             callback_id, output
+        )
+
+    def check_answered_approval(
+        self, callback_id: str, output: JsonValue | None, *, has_error: bool
+    ) -> bool:
+        """Return True if ``callback_id`` was already answered identically."""
+        return self._approvals is not None and self._approvals.check_answered(
+            callback_id, output, has_error=has_error
         )
 
     async def close(self) -> None:
@@ -2039,7 +2122,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 await self._gate.close()
                 self._gate = None
 
-    async def _start_gate(self) -> None:
+    async def _start_gate(self, *, initial: bool = False) -> None:
         """Start the approval gate once, with the approvals still open."""
         transport = self.commands.approvals
         if transport is None or self._approvals is None:
@@ -2062,14 +2145,30 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             if held_in[0] is not context:
                 held.clear()
                 held_in[0] = context
-            held.update(_profile_resolvers(agent_types(context)))
+            held.update(
+                _profile_resolvers(agent_types(context, session_id=adapter.session_id))
+            )
 
         def profile_resolver(name: str) -> PermissionResolver:
             hold()
             # A type the folders never declared here, or dropped before any
             # call could keep its rules, is refused rather than run on the
             # root's: its profile's rules are unknown.
-            return held.get(name) or _undeclared_agent_type(name)
+            resolved = held.get(name) or _undeclared_agent_type(name)
+
+            async def _scoped(
+                builtin: str, arguments: Mapping[str, Any]
+            ) -> PermissionOutcome:
+                scoped_session = adapter._context.permissions.with_web_fetch_source(
+                    adapter._running.web_fetch_source
+                )
+                if (
+                    denial := scoped_session._builtin_open_url_denial(builtin)
+                ) is not None:
+                    return denial
+                return await resolved(builtin, dict(arguments))
+
+            return _scoped
 
         async with self._start_lock:
             if self._closed:
@@ -2081,22 +2180,42 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     root_session_id=adapter.session_id,
                     transport=transport,
                     rules=ResolverApprovalRules(
-                        # The current context's: a move to another folder replaces it.
-                        lambda: adapter._context.permissions,
+                        # The current context's scoped to this session's own
+                        # web_fetch_source so forked / `/clear` sessions sharing
+                        # one context never clobber each other.
+                        lambda: adapter._context.permissions.with_web_fetch_source(
+                            adapter._running.web_fetch_source
+                        ).for_session(adapter.session_id),
                         # A declared subagent's calls follow its profile's
                         # rules within the root's, as a local child's do, as
-                        # of the last agents rescan. The app server's tools
-                        # take ``provided_default``; the resolver pins Vibe's own.
+                        # of the last agents rescan. ``"always"`` client tools
+                        # are pinned to ``"allow"``, while origin-scoped client
+                        # tools and Smart-Approve-excluded Vibe tools
+                        # (``web_search``, ``web_fetch``) are pinned to
+                        # ``"ask"``; tool-scoped ``"ask"`` client tools and all
+                        # other app-server tools are omitted so they take
+                        # ``provided_default``.
                         profile_resolver=profile_resolver,
                         builtin_modes=lambda: cast(
                             Mapping[str, ToolMode], adapter._adapter_config.tool_modes
                         ),
-                        provided_modes=lambda: {},
+                        provided_modes=lambda: {
+                            **adapter._context.client_tools.pinned_modes(),
+                            VIBE_TOOL_GROUP: cast(
+                                Mapping[str, ToolMode],
+                                VIBE_SMART_APPROVE_EXCLUDED_MODES,
+                            ),
+                        },
                         provided_default=lambda: (
                             adapter._adapter_config.provided_tool_mode
                         ),
                         roots=self._approval_roots,
                         remembered_approvals=lambda: adapter._remembered_approvals,
+                        workspace=lambda: (
+                            slot.workspace
+                            if (slot := adapter._context.workspace) is not None
+                            else None
+                        ),
                     ),
                     prompts=self._approvals,
                     mode=SessionMode(
@@ -2136,7 +2255,12 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     follow=True, include_history=self._streams.include_child_history
                 )
                 self._schedule_child_recovery()
-            await self._attach_gate()
+            if initial:
+                # A failed startup must reach the Session follower's retry loop:
+                # already-open approvals have no later opening event to replay.
+                await self._gate.attach()
+            else:
+                await self._attach_gate()
 
     def _approval_roots(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         context = self._adapter._context
@@ -2286,6 +2410,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         """Drop a stopped subagent's state: the Harness has unloaded it."""
         self._states.pop(child_id, None)
         self._child_telemetry.pop(child_id, None)
+        self._child_metadata.pop(child_id, None)
         self._children_without_history.discard(child_id)
 
     def _start_index(self, hold: _CompactionHold, batch: SessionBatch) -> int | None:
@@ -2371,25 +2496,42 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         self._event_floor_raised = True
 
     async def _read(
-        self, session_id: str, history_limit: int
+        self,
+        session_id: str,
+        history_limit: int,
+        max_bytes: int | None = WINDOW_MAX_BYTES,
+        drop_lone_results: bool = False,
     ) -> tuple[ApiSessionReadResponse, VibeSessionReadResponse]:
         """A read of the latest ``history_limit`` entries, as the direct path counts them.
 
         The direct path counts a tool's call and result as one entry, the API
-        as two (``_filled_page``).
+        as two (``_filled_page``). Unless ``max_bytes`` is ``None``, the read
+        stops early once the entries reach that many bytes of text.
         """
-        read, extensions = await self._read_page(session_id, history_limit)
+        read, extensions = await self._read_page(
+            session_id,
+            history_limit
+            if max_bytes is None
+            else min(history_limit, _WINDOW_FIRST_READ),
+        )
         history = read.state.history
         if history is None:
             return read, extensions
-        filled = await self._filled_page(session_id, history, history_limit)
+        filled = await self._filled_page(
+            session_id, history, history_limit, max_bytes, drop_lone_results
+        )
         if filled is history:
             return read, extensions
         state = read.state.model_copy(update={"history": filled})
         return read.model_copy(update={"state": state}), extensions
 
     async def _filled_page(
-        self, session_id: str, history: Page[HistoryEntry], limit: int
+        self,
+        session_id: str,
+        history: Page[HistoryEntry],
+        limit: int,
+        max_bytes: int | None = None,
+        drop_lone_results: bool = False,
     ) -> Page[HistoryEntry]:
         """``history``, widened to the latest ``limit`` tools, messages and
         other entries, counting a tool's result with its call.
@@ -2401,18 +2543,66 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         was cut belongs to an entry past the limit and projects to nothing.
         The page cursor stays valid while entries are appended, so the older
         reads continue the same page however the Session moved on.
+
+        With ``max_bytes``, reading stops once the page holds that many bytes
+        of text in whole entries, and the page then keeps only the newest
+        entries that reach it (``_within_bytes``). Entry sizes are known only
+        once read: each older read asks for the entries the bytes left would
+        hold at the last read's average size, and at most ``_WINDOW_GROWTH``
+        times as many as that read, so a read passes the budget by at most its
+        own entries. Past the budget, it reads on for the calls of the results
+        it holds, in at most ``_CALL_SEARCH_READS`` reads; the results still
+        without a call are then left out, and it reads on for the entries that
+        fill the budget in their place.
+
+        With ``drop_lone_results``, a read without ``max_bytes`` leaves out the
+        results whose calls it lacks too, as a window cut at the budget does.
         """
         page = history
-        while (
-            page.next_cursor is not None
-            and (missing := limit - _counted_entries(page.items)) > 0
-        ):
+        size = 0 if max_bytes is None else _text_bytes(page.items)
+        last_count, last_size = len(page.items), size
+        read_from: str | None = None
+        searches = 0
+        while True:
+            if (
+                max_bytes is not None
+                and size >= max_bytes
+                and searches >= _CALL_SEARCH_READS
+            ):
+                # The results still alone show nothing: the window reads on for entries
+                # that fill the budget in their place.
+                page = _without_lone_results(page, page.next_cursor)
+                size = _text_bytes(page.items)
+                last_count, last_size = len(page.items), size
+            if not (
+                page.next_cursor is not None
+                and (missing := limit - _counted_entries(page.items)) > 0
+                and (
+                    max_bytes is None
+                    or size < max_bytes
+                    or (searches < _CALL_SEARCH_READS and _lone_results(page.items))
+                )
+            ):
+                break
+            wanted = 2 * missing
+            if max_bytes is not None:
+                growth = _WINDOW_GROWTH * max(last_count, 1)
+                if size < max_bytes:
+                    average = max(last_size // max(last_count, 1), 1)
+                    wanted = min(wanted, growth, max(1, (max_bytes - size) // average))
+                else:
+                    searches += 1
+                    wanted = min(
+                        wanted, max(growth, 2 * len(_lone_results(page.items)))
+                    )
+            read_from = page.next_cursor
             older = await self._history_page(
                 session_id,
-                ApiPageRequest(
-                    limit=2 * missing, direction="backward", cursor=page.next_cursor
-                ),
+                ApiPageRequest(limit=wanted, direction="backward", cursor=read_from),
             )
+            if max_bytes is not None:
+                last_count, last_size = len(older.items), _text_bytes(older.items)
+                size += last_size
             items = _latest_entries([*page.items, *older.items], limit)
             cut = len(items) < len(page.items) + len(older.items)
             page = page.model_copy(
@@ -2421,7 +2611,11 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     "next_cursor": page.next_cursor if cut else older.next_cursor,
                 }
             )
-        return page
+        if max_bytes is None:
+            if drop_lone_results:
+                return _without_lone_results(page, page.next_cursor or read_from)
+            return page
+        return _within_bytes(page, max_bytes, page.next_cursor or read_from)
 
     async def _with_lone_result_call(
         self, session_id: str, history: Page[HistoryEntry]
@@ -2590,7 +2784,25 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             root=False,
         )
         await asyncio.to_thread(state.reset, read, extensions)
+        await self._read_child_metadata([child_id])
         return state
+
+    async def _read_child_metadata(self, child_ids: Sequence[str]) -> None:
+        """Read the subagents' ``meta.json`` off the event loop, for the public
+        state ``_child_public_state`` builds next.
+        """
+        if not child_ids:
+            return
+        storage_root = self._adapter._storage_root
+        read = await asyncio.to_thread(
+            lambda: {
+                child_id: read_session_metadata(
+                    unified_session_dir(storage_root, child_id)
+                )
+                for child_id in child_ids
+            }
+        )
+        self._child_metadata.update(read)
 
     def _commit_child_state_locked(
         self, child_id: str, state: ApiSessionState, *, has_history: bool
@@ -2670,6 +2882,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 state=state.runtime_state(), history_limit=0, watermark=0
             ),
             projected_history=ProjectedHistory(entries=state.history, has_older=False),
+            metadata=self._child_metadata.get(state.session_id),
         )
 
     def _has_client_consumers(self) -> bool:
@@ -3703,6 +3916,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             await self._detect_artifacts(state, changed)
         elif applied.state_changed:
             self._record_child_telemetry(state, changed)
+            await self._read_child_metadata([state.session_id])
             self._adapter._child_states[state.session_id] = self._child_public_state(
                 state
             )
@@ -3808,7 +4022,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 current = current.model_copy(
                     update={"history_before_cursor": previous.history_before_cursor}
                 )
-                adapter._rewind_snapshots.observe(current)
+                read = await adapter._rewind_snapshots.read_ahead(current)
+                adapter._rewind_snapshots.observe(current, read)
                 current = await adapter._record_unseen_transition(previous, current)
                 current = await adapter._observe_goal_turns(previous, current)
             current = _with_settled_callbacks_kept(previous, current)
@@ -3940,6 +4155,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         # A subagent's batch follows its model calls: count them while the
         # target runtime's queue still holds them.
         adapter._drain_target_observations()
+        await self._read_child_metadata([state.session_id])
         previous = adapter._child_states.get(state.session_id)
         current = self._child_public_state(state)
         child_events: list[SessionBackendEvent] = []
@@ -4267,6 +4483,127 @@ def _window_anchor(
     if history_limit <= 0:
         return (history[-1].id, False)
     return (history[-history_limit].id, True)
+
+
+def _text_size(value: object) -> int:
+    """About how many bytes ``value`` takes as JSON, from its keys' and
+    strings' UTF-8 lengths: an ASCII text is measured without being encoded.
+    """
+    size = 0
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            size += len(item) if item.isascii() else len(item.encode())
+        elif isinstance(item, bytes):
+            size += len(item)
+        elif isinstance(item, BaseModel):
+            pending.extend(item.__dict__.values())
+            if item.__pydantic_extra__:
+                pending.append(item.__pydantic_extra__)
+        elif isinstance(item, Mapping):
+            mapping = cast(Mapping[object, object], item)
+            pending.extend(mapping.keys())
+            pending.extend(mapping.values())
+        elif isinstance(item, list | tuple):
+            pending.extend(cast(Sequence[object], item))
+        else:
+            size += 8
+    return size
+
+
+def _text_bytes(items: Sequence[HistoryEntry]) -> int:
+    return sum(_text_size(item) for item in items)
+
+
+def _window_full(history: Sequence[PublicHistoryEntry]) -> bool:
+    size = 0
+    for entry in reversed(history):
+        size += _text_size(entry)
+        if size >= WINDOW_MAX_BYTES:
+            return True
+    return False
+
+
+def _lone_results(items: Sequence[HistoryEntry]) -> list[ToolResultHistoryEntry]:
+    """The results in ``items`` with no call before them in it.
+
+    A provider may reuse a call ID, so a call matches only the results after it.
+    """
+    called: set[str] = set()
+    lone: list[ToolResultHistoryEntry] = []
+    for entry in sorted(items, key=lambda item: item.index):
+        if isinstance(entry, ToolCallHistoryEntry):
+            called.add(str(entry.tool_call_id))
+        elif (
+            isinstance(entry, ToolResultHistoryEntry)
+            and str(entry.tool_call_id) not in called
+        ):
+            lone.append(entry)
+    return lone
+
+
+def _without_lone_results(
+    page: Page[HistoryEntry], older_cursor: str | None
+) -> Page[HistoryEntry]:
+    """``page`` without the results whose calls it lacks, which show nothing.
+    A page without an older cursor, or with nothing else to show, is kept as
+    read. The page keeps its own cursor: it says older entries exist only
+    when the read did not reach the start of the history.
+    """
+    if older_cursor is None:
+        return page
+    lone = {id(entry) for entry in _lone_results(page.items)}
+    if not lone:
+        return page
+    shown = [entry for entry in page.items if id(entry) not in lone]
+    if all(isinstance(entry, ToolResultHistoryEntry) for entry in shown):
+        return page
+    return page.model_copy(update={"items": shown})
+
+
+def _within_bytes(
+    page: Page[HistoryEntry], max_bytes: int, older_cursor: str | None
+) -> Page[HistoryEntry]:
+    """``page``, down to the newest entries that reach ``max_bytes`` with the
+    calls of the results they hold; ``older_cursor`` then says older entries
+    exist. Results whose calls the page lacks are left out first
+    (``_without_lone_results``). A page without an older cursor is kept whole.
+    """
+    if older_cursor is None:
+        return page
+    page = _without_lone_results(page, older_cursor)
+    newest_first = sorted(page.items, key=lambda entry: entry.index, reverse=True)
+    size = 0
+    waiting: set[str] = set()
+    fallback: int | None = None
+    shows_an_entry = False
+    cut: int | None = None
+    for kept, entry in enumerate(newest_first, start=1):
+        size += _text_size(entry)
+        if isinstance(entry, ToolResultHistoryEntry):
+            waiting.add(str(entry.tool_call_id))
+        else:
+            shows_an_entry = True
+            if isinstance(entry, ToolCallHistoryEntry):
+                waiting.discard(str(entry.tool_call_id))
+        if size < max_bytes:
+            continue
+        if not waiting:
+            cut = kept
+            break
+        if fallback is None and shows_an_entry:
+            fallback = kept
+    cut = cut or fallback
+    if cut is None or cut == len(newest_first):
+        return page
+    keep = {id(item) for item in newest_first[:cut]}
+    return page.model_copy(
+        update={
+            "items": [item for item in page.items if id(item) in keep],
+            "next_cursor": older_cursor,
+        }
+    )
 
 
 def _counted_entries(items: Sequence[HistoryEntry]) -> int:

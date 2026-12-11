@@ -374,3 +374,67 @@ async def test_setup_logout_rebinds_cli_mechanism_even_on_partial_sign_out_error
         await client.close()
 
     assert not AUTH_MECHANISM_FILE.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_setup_logout_clears_ignore_shell_api_key_and_restores_shell_key(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("MISTRAL_API_KEY", "sk-shell")
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
+    for var in (
+        "CI",
+        "GITHUB_ACTIONS",
+        "BUILDKITE",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "CIRCLECI",
+        "TF_BUILD",
+        "VIBE_AUTH_MECHANISM",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+    store = OidcCredentialStore()
+    await store.save(
+        OidcTokens(
+            issuer="https://auth.mistral.ai",
+            client_id="829da7e7-628f-4795-829a-8cca609c76d4",
+            audience="https://api.mistral.ai",
+            subject="user-1",
+            access_token=SecretStr("at"),
+            refresh_token=None,
+            id_token=SecretStr("id"),
+            expires_at=time.time() + 3600,
+            session_id="s-1",
+        )
+    )
+
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    await client.initialize(ClientInfo(name="cli-test", version="1", entrypoint="cli"))
+    await client.notify("initialized")
+    try:
+        assert server._server._credential_selection is not None
+        assert server._server._credential_selection.cli_mechanism is AuthMechanism.OIDC
+
+        response = validate_wire(
+            SetupLogoutResponse, await client.request("setup/logout", {})
+        )
+        assert response.signed_out is True
+        assert response.cleared_oidc is True
+        assert response.env_var_still_set == "MISTRAL_API_KEY"
+        assert (
+            server._server._credential_selection.cli_mechanism is AuthMechanism.API_KEY
+        )
+    finally:
+        await client.close()
+
+    assert not AUTH_MECHANISM_FILE.path.exists()

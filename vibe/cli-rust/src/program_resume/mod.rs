@@ -1,8 +1,9 @@
 //! OSC 7577 Program Resume Protocol state machine and terminal emission.
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 
 use crate::app::{App, Status};
+use crate::cli::StartModel;
 use crate::event_loop::QuitReason;
 use crate::invocation::{build_resume_argv, ResumeSpec};
 
@@ -22,9 +23,9 @@ pub fn capture_and_scrub_token() -> Option<ResumeToken> {
     crate::child_env::take_private_var(TOKEN_ENV).and_then(ResumeToken::parse)
 }
 
-/// True when stdout is a terminal that can receive OSC 7577 reports.
+/// True when stdout is a terminal that processes OSC 7577 reports instead of printing them.
 pub fn supported() -> bool {
-    std::io::stdout().is_terminal()
+    crate::platform::vt_terminal()
 }
 
 /// The command and working directory currently reported to the terminal.
@@ -141,11 +142,17 @@ pub fn current_target(app: &App) -> Option<ResumeTarget> {
     let active_agent = non_empty(&app.agents.active.name);
     let active_policy = non_empty(&app.agents.active_policy.name);
 
+    // `--session-id` names the launch session only, not one `/clear` or the Sessions page started.
+    let start_model = StartModel {
+        session_id: (app.session.start_model.session_id.as_deref() == Some(session_id))
+            .then(|| session_id.to_owned()),
+        ..app.session.start_model.clone()
+    };
     let argv = build_resume_argv(&ResumeSpec {
         invocation: &app.session.invocation,
         resumable_session_id,
         agent_config: &app.session.agent_config,
-        start_model: &app.session.start_model,
+        start_model: &start_model,
         active_agent,
         active_policy,
         default_agent,

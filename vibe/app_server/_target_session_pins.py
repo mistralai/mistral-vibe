@@ -13,10 +13,11 @@ import json
 from pathlib import Path
 import threading
 
-from mistralai_vibe_local_harness.vibe._storage import SessionPin
+from mistralai_vibe_local_harness.vibe._storage import PluginLockV1, SessionPin
 from vibe.utils.io import FileSignature, atomic_replace, file_signature, file_write_lock
 
 _PINS = Path("target") / "pins.json"
+_PLUGIN_LOCK = Path("target") / "plugins.json"
 _KEPT = tuple(SessionPin)
 _PINS_CACHE_MAX = 64
 _PINS_CACHE_LOCK = threading.Lock()
@@ -29,38 +30,54 @@ def evict_target_pins_cache(session_dir: Path) -> None:
 
 
 def _store_target_pins_cache(
-    path: Path, sig: FileSignature, pins: dict[SessionPin, str | None]
+    path: Path,
+    sig: FileSignature,
+    pins: dict[SessionPin, str | None],
+    cache: dict[Path, tuple[FileSignature, dict[SessionPin, str | None]]] = _PINS_CACHE,
 ) -> None:
     with _PINS_CACHE_LOCK:
         if sig is None:
-            _PINS_CACHE.pop(path, None)
+            cache.pop(path, None)
             return
-        if len(_PINS_CACHE) >= _PINS_CACHE_MAX and path not in _PINS_CACHE:
-            _PINS_CACHE.pop(next(iter(_PINS_CACHE)))
-        _PINS_CACHE[path] = (sig, dict(pins))
+        if cache is _PINS_CACHE and len(cache) >= _PINS_CACHE_MAX and path not in cache:
+            cache.pop(next(iter(cache)))
+        cache[path] = (sig, dict(pins))
 
 
 def _refresh_target_pins_cache(path: Path, pins: dict[SessionPin, str | None]) -> None:
     _store_target_pins_cache(path, file_signature(path), pins)
 
 
-def read_target_pins(session_dir: Path) -> dict[SessionPin, str | None]:
+def read_target_pins(
+    session_dir: Path,
+    *,
+    cache: dict[Path, tuple[FileSignature, dict[SessionPin, str | None]]] = _PINS_CACHE,
+) -> dict[SessionPin, str | None]:
     """The pins saved in ``session_dir``; None for each pin it lacks."""
     path = session_dir / _PINS
     sig = file_signature(path)
     if sig is None:
         with _PINS_CACHE_LOCK:
-            _PINS_CACHE.pop(path, None)
+            cache.pop(path, None)
         return dict.fromkeys(SessionPin)
     with _PINS_CACHE_LOCK:
-        cached = _PINS_CACHE.get(path)
+        cached = cache.get(path)
+        if cached is None or cached[0] != sig:
+            cached = _PINS_CACHE.get(path)
         if cached is not None and cached[0] == sig:
-            return dict(cached[1])
+            cache[path] = cached
+            pins = dict(cached[1])
+        else:
+            pins = None
+    if pins is not None:
+        if cache is not _PINS_CACHE:
+            _store_target_pins_cache(path, sig, pins)
+        return pins
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         with _PINS_CACHE_LOCK:
-            _PINS_CACHE.pop(path, None)
+            cache.pop(path, None)
         return dict.fromkeys(SessionPin)
     except OSError:
         return dict.fromkeys(SessionPin)
@@ -75,7 +92,9 @@ def read_target_pins(session_dir: Path) -> dict[SessionPin, str | None]:
         value = saved.get(pin.value)
         if isinstance(value, str):
             pins[pin] = value
-    _store_target_pins_cache(path, sig, pins)
+    _store_target_pins_cache(path, sig, pins, cache)
+    if cache is not _PINS_CACHE:
+        _store_target_pins_cache(path, sig, pins)
     return pins
 
 
@@ -94,6 +113,32 @@ def copy_target_pins(source_dir: Path, fork_dir: Path) -> None:
     """Give a fork the pins its source saved, so it reopens on what it ran."""
     copy_session_record(source_dir, fork_dir, _PINS)
     evict_target_pins_cache(fork_dir)
+
+
+def read_target_plugin_lock(session_dir: Path) -> PluginLockV1 | None:
+    """The plugin lock saved in ``session_dir``, or None if none was saved."""
+    path = session_dir / _PLUGIN_LOCK
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        return PluginLockV1.model_validate_json(raw)
+    except ValueError:
+        return None
+
+
+async def write_target_plugin_lock(session_dir: Path, lock: PluginLockV1) -> None:
+    """Persist ``lock`` for a started target Session."""
+    path = session_dir / _PLUGIN_LOCK
+    async with file_write_lock(path):
+        await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
+        await atomic_replace(path, lock.model_dump_json())
+
+
+def copy_target_plugin_lock(source_dir: Path, fork_dir: Path) -> None:
+    """Give a fork the plugin lock its source saved."""
+    copy_session_record(source_dir, fork_dir, _PLUGIN_LOCK)
 
 
 class TargetSessionPins:

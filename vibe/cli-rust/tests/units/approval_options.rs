@@ -96,6 +96,22 @@ fn a_remembering_answer_without_scopes_keeps_its_plain_label() {
     assert_eq!(labels[2], "Always allow");
 }
 
+#[test]
+fn web_search_tool_grant_reads_naturally() {
+    assert_eq!(
+        labels(json!({"grantScopes": {
+            "approve_for_session": [{"kind": "tool", "subject": "web search"}],
+            "approve_permanently": [{"kind": "tool", "subject": "web search"}],
+        }})),
+        [
+            "Allow once",
+            "Allow for remainder of this session (every web search call)",
+            "Always allow (every web search call)",
+            "Deny",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn navigation_wraps_over_the_offered_options_only() {
     let mut app = with_status(Status::Ready);

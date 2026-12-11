@@ -45,7 +45,7 @@ pub mod stderr;
 pub mod types;
 pub mod web_output;
 #[cfg(windows)]
-mod windows_job;
+pub(crate) mod windows_job;
 
 pub use child::{ChildHandle, SESSION_STOP_GRACE, SHUTDOWN_GRACE};
 pub use connect::{Connect, Connected, Connection, ServerHandle};

@@ -133,7 +133,7 @@ pub fn apply_manual_compacted(
     if !handoff {
         return super::compact_queue::release(app, client);
     }
-    let held = drop_queue(app);
+    let held = drop_queue(app, client);
     crate::message_queue::requeue(app, client, held);
 }
 
@@ -145,7 +145,8 @@ pub fn apply_compact_error(app: &mut App, client: &Arc<Client>, status_id: &str,
 }
 
 /// Forget the queue the old session kept, rows too, and return the prompts it never accepted to enqueue again.
-fn drop_queue(app: &mut App) -> Vec<crate::message_queue::QueueItem> {
+fn drop_queue(app: &mut App, client: &Arc<Client>) -> Vec<crate::message_queue::QueueItem> {
+    crate::message_queue::abandon_edit_hold(app, client);
     let held = crate::message_queue::take_held(app);
     for item in app.queue.items.iter().chain(&held) {
         app.view.transcript.remove(&item.message_id);

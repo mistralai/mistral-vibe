@@ -208,6 +208,15 @@ impl<R: ClickRule> OptionList<R> {
         self.pressed = None;
     }
 
+    /// A drag off the pressed option cancels its click.
+    pub fn drag(&mut self, at: (u16, u16)) {
+        if let Some((pressed, _)) = self.pressed {
+            if self.index_at(at) != Some(pressed) {
+                self.cancel();
+            }
+        }
+    }
+
     /// A release on the pressed option highlights it and returns its click;
     /// a release elsewhere cancels.
     pub fn release(&mut self, at: (u16, u16)) -> Option<R::Click> {

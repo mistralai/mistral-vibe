@@ -27,6 +27,7 @@ import tomllib
 
 from vibe.core.paths import SESSION_LOG_DIR, VIBE_HOME
 from vibe.core.session.session_loader import SessionLoader
+from vibe.utils.io import decode_bom_or_utf8
 
 UNIFIED_DIR = "unified"
 META_FILENAME = "meta.json"
@@ -69,8 +70,9 @@ def meta_cwd(raw: object) -> str | None:
 
 def configured_session_root() -> Path | None:
     try:
-        with (VIBE_HOME.path / "config.toml").open("rb") as file:
-            raw = tomllib.load(file)
+        raw = tomllib.loads(
+            decode_bom_or_utf8((VIBE_HOME.path / "config.toml").read_bytes())
+        )
     except (OSError, tomllib.TOMLDecodeError):
         return None
     section = raw.get("session_logging")

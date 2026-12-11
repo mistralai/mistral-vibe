@@ -62,6 +62,16 @@ impl TodoTracker {
         self.todos.clear();
     }
 
+    /// A history page that starts after older entries: its newest settled todo effect replaces
+    /// the list, and a page without one keeps it (its effect may sit before the page).
+    pub fn follow_history(&mut self, history: Option<&Vec<Value>>) {
+        if let Some(todos) =
+            history.and_then(|entries| entries.iter().rev().find_map(todos_from_entry))
+        {
+            self.todos = todos;
+        }
+    }
+
     /// Adopting a session adopts its newest settled todo effect; live events never backfill.
     pub fn seed_from_history(&mut self, history: Option<&Vec<Value>>) {
         self.todos = history

@@ -38,6 +38,7 @@ from vibe.app_server._platform_credentials import (
     ConnectionPlatformCredentialProvider,
     normalized_uuid,
 )
+from vibe.app_server._sign_in_endpoints import SignInEndpoints
 from vibe.core.platform_auth import (
     AuthTelemetry,
     PlatformCredentialIdentity,
@@ -236,16 +237,42 @@ class AccountPlatformCredentialProvider:
     def availability(self) -> LenderAvailability:
         return self._lenders.availability(self._account, self._user)
 
+    def sign_in_endpoints(self) -> SignInEndpoints | None:
+        # The channel's own: a lender of the same account signed in to the
+        # same server.
+        return self._own.sign_in_endpoints()
+
     def _candidates(self) -> list[ConnectionPlatformCredentialProvider]:
         if self._lenders.is_live(self._own):
             return [self._own]
         return self._lenders.lenders_for(self._account, self._user)
 
+    def _target_for(
+        self,
+        lender: ConnectionPlatformCredentialProvider,
+        target: PlatformCredentialTarget,
+    ) -> PlatformCredentialTarget:
+        """``target`` as ``lender`` must ask for it. A borrowed channel may not
+        know the server this session signed in to (one opened before the
+        sign-in), so the session names that server's audience itself.
+        """
+        endpoints = self._own.sign_in_endpoints()
+        if lender is self._own or endpoints is None:
+            return target
+        audience = endpoints.audience_for(target)
+        if audience is None:
+            return target
+        return PlatformCredentialTarget(target.base_url, audience=audience)
+
     async def resolve(
         self, target: PlatformCredentialTarget
     ) -> PlatformCredentialResult:
+        if self._own.blocks_target(target):
+            return PlatformCredentialRequired(reason="invalid")
         for lender in self._candidates():
-            result = self._checked(lender, await lender.resolve(target))
+            result = self._checked(
+                lender, await lender.resolve(self._target_for(lender, target))
+            )
             if result is not None:
                 return result
         return PlatformCredentialRequired(reason="transient")
@@ -257,12 +284,16 @@ class AccountPlatformCredentialProvider:
         observed: PlatformCredentialIdentity,
         reason: Literal["http_unauthorized"],
     ) -> PlatformCredentialResult:
+        if self._own.blocks_target(target):
+            return PlatformCredentialRequired(reason="invalid")
         candidates = self._candidates()
         issuer = self._issued_by_revision.get(observed.revision)
         if issuer is not None and issuer in candidates:
             candidates = [issuer, *(c for c in candidates if c is not issuer)]
         for lender in candidates:
-            replaced = await lender.reject(target, observed=observed, reason=reason)
+            replaced = await lender.reject(
+                self._target_for(lender, target), observed=observed, reason=reason
+            )
             result = self._checked(lender, replaced)
             if result is not None:
                 return result

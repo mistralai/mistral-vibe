@@ -30,4 +30,14 @@ def lookup[V](mapping: Mapping[str, V], name: str) -> V | None:
     )
 
 
-__all__ = ["lookup", "names_ignore_case"]
+def without[V](mapping: Mapping[str, V], name: str) -> dict[str, V]:
+    """``mapping`` without ``name``, matched as the environment matches names:
+    exactly, or on Windows whatever the case.
+    """
+    if not names_ignore_case():
+        return {key: value for key, value in mapping.items() if key != name}
+    folded = name.casefold()
+    return {key: value for key, value in mapping.items() if key.casefold() != folded}
+
+
+__all__ = ["lookup", "names_ignore_case", "without"]

@@ -20,6 +20,7 @@ from vibe.setup.auth._oidc_config import OidcConfig
 from vibe.utils.file_lock import exclusive_file_lock
 from vibe.utils.io import ensure_private_dir
 from vibe.utils.keyring import (
+    KeyringSecretTooLargeError,
     delete_keyring_secret,
     read_keyring_secret,
     write_keyring_secret,
@@ -37,6 +38,9 @@ from vibe.utils.token_store import (
 
 _KEYRING_SERVICE = "ai.mistral.vibe.oidc"
 _KEYRING_ENTRY = "cli-oidc:v1:tokens"
+# Windows Credential Manager caps a secret at 2560 bytes, less than a bundle
+# with a 4096-bit RSA id_token, so auto mode stores those in the file store.
+_OVERFLOW_ENTRY = f"{_KEYRING_ENTRY}:overflow"
 _DISABLE_KEYRING_ENV_VAR = "VIBE_TEST_DISABLE_KEYRING"
 _CROSS_PROCESS_REFRESH_LOCK_TIMEOUT_SECONDS = 30.0
 _OIDC_LOCAL_STORE = LocalTokenStore(
@@ -133,6 +137,13 @@ def _is_storage_disabled() -> bool:
 def _active_store_backend() -> tuple[TokenStoreKind, bool]:
     try:
         return resolve_token_store()
+    except TokenStoreError as exc:
+        raise OidcStorageError(str(exc)) from None
+
+
+def _overflow_is_live(kind: TokenStoreKind) -> bool:
+    try:
+        return kind is TokenStoreKind.KEYRING and configured_token_store() is None
     except TokenStoreError as exc:
         raise OidcStorageError(str(exc)) from None
 
@@ -282,6 +293,65 @@ class OidcCredentialStore:
             if _cached_key == _cache_key(kind):
                 return cast(OidcTokens | None, _cached)
             return None
+
+    def has_any_stored_session(self) -> bool:
+        """Whether any OIDC token bundle (matching or for other OIDC settings)
+        is stored in the active store or a leftover persistent store.
+
+        Raises ``OidcStorageError`` when the active store or a leftover
+        persistent store cannot be read (e.g. locked keyring, unavailable
+        Secret Service, or unreadable/corrupt file store), so sign-out callers
+        cannot mistake a read failure for an empty slot.
+        """
+        if _is_storage_disabled() and self._uses_backing_store():
+            return False
+        with _slot_lock:
+            tokens = self._reload()
+            if tokens is not None:
+                return True
+            if not self._uses_backing_store():
+                return False
+            kind, _is_fallback = _active_store_backend()
+            return self._has_leftover_stored_session(kind)
+
+    def _has_leftover_stored_session(self, primary_kind: TokenStoreKind) -> bool:
+        """Fail-closed check for any leftover OIDC entry in non-active stores."""
+        if primary_kind is not TokenStoreKind.FILE:
+            try:
+                raw_file = _OIDC_LOCAL_STORE.file.get(_KEYRING_ENTRY)
+            except InvalidTokenStoreFileError:
+                raise OidcStorageError(
+                    "Stored OIDC credentials in file store are invalid"
+                ) from None
+            except TokenStoreError:
+                raise OidcStorageError(
+                    "Could not read leftover OIDC credentials from file store"
+                ) from None
+            if raw_file is not None:
+                return True
+        if not _overflow_is_live(primary_kind):
+            try:
+                raw_overflow = _OIDC_LOCAL_STORE.file.get(_OVERFLOW_ENTRY)
+            except TokenStoreError:
+                raise OidcStorageError(
+                    "Could not read leftover OIDC credentials from file store"
+                ) from None
+            if raw_overflow is not None:
+                return True
+        if (
+            primary_kind is not TokenStoreKind.KEYRING
+            and os.environ.get(_DISABLE_KEYRING_ENV_VAR) != "1"
+            and has_keyring_backend()
+        ):
+            try:
+                raw_keyring = read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY)
+            except (KeyringError, ImportError):
+                raise OidcStorageError(
+                    "Could not read leftover OIDC credentials from keyring"
+                ) from None
+            if raw_keyring is not None:
+                return True
+        return False
 
     async def load(self) -> OidcTokens | None:
         return await asyncio.to_thread(self._load)
@@ -597,9 +667,12 @@ class OidcCredentialStore:
         if not self._uses_backing_store():
             return []
         leftovers: list[OidcTokens] = []
-        if primary_kind is not TokenStoreKind.FILE:
+        file_entries = [] if primary_kind is TokenStoreKind.FILE else [_KEYRING_ENTRY]
+        if not _overflow_is_live(primary_kind):
+            file_entries.append(_OVERFLOW_ENTRY)
+        for entry in file_entries:
             try:
-                raw_file = _OIDC_LOCAL_STORE.file.get(_KEYRING_ENTRY)
+                raw_file = _OIDC_LOCAL_STORE.file.get(entry)
             except TokenStoreError:
                 raw_file = None
             if raw_file is not None:
@@ -705,6 +778,8 @@ class OidcCredentialStore:
                 ) from None
             if raw is not None:
                 raw = _decode_stored_json(raw)
+            elif _overflow_is_live(kind):
+                raw = self._read_overflow_entry()
         else:
             try:
                 raw = _OIDC_LOCAL_STORE.get(
@@ -747,10 +822,19 @@ class OidcCredentialStore:
                 write_keyring_secret(
                     _KEYRING_SERVICE, _KEYRING_ENTRY, _encode_stored_json(tokens)
                 )
+            except KeyringSecretTooLargeError:
+                if not _overflow_is_live(kind):
+                    raise OidcStorageError(
+                        "OIDC credentials are too large for the OS keyring"
+                    ) from None
+                self._write_overflow_entry(tokens)
             except (KeyringError, ImportError):
                 raise OidcStorageError(
                     "Could not save OIDC credentials to keyring"
                 ) from None
+            else:
+                if _overflow_is_live(kind):
+                    self._delete_overflow_entry()
         else:
             try:
                 _OIDC_LOCAL_STORE.set(
@@ -764,6 +848,56 @@ class OidcCredentialStore:
                     "Could not save OIDC credentials to file store"
                 ) from None
         _set_cached(tokens, _cache_key(kind))
+
+    def _read_overflow_entry(self) -> str | None:
+        try:
+            return _OIDC_LOCAL_STORE.file.get(_OVERFLOW_ENTRY)
+        except InvalidTokenStoreFileError:
+            logger.warning(
+                "Ignoring invalid OIDC token store file %s", _OIDC_LOCAL_STORE.file.path
+            )
+            return None
+        except TokenStoreError:
+            raise OidcStorageError(
+                "Could not read OIDC credentials from file store"
+            ) from None
+
+    def _write_overflow_entry(self, tokens: OidcTokens) -> None:
+        file = _OIDC_LOCAL_STORE.file
+        logger.warning(
+            "OIDC credentials are too large for the OS keyring; storing them in %s",
+            file.path,
+        )
+        try:
+            file.set(_OVERFLOW_ENTRY, tokens.model_dump_json())
+        except TokenStoreError:
+            raise OidcStorageError(
+                "Could not save OIDC credentials to file store"
+            ) from None
+        try:
+            # An older keyring entry would shadow the overflow entry on read.
+            self._delete_keyring_entry()
+        except OidcStorageError:
+            try:
+                file.delete(_OVERFLOW_ENTRY)
+            except TokenStoreError:
+                logger.warning(
+                    "Could not roll back OIDC token store file %s", file.path
+                )
+            raise
+
+    def _delete_overflow_entry(self) -> None:
+        # The file holds one entry: delete only ours, never a leftover file session.
+        file = _OIDC_LOCAL_STORE.file
+        try:
+            if file.get(_OVERFLOW_ENTRY) is not None:
+                file.delete(_OVERFLOW_ENTRY)
+        except InvalidTokenStoreFileError:
+            return
+        except TokenStoreError:
+            raise OidcStorageError(
+                "Could not remove OIDC credentials from file store"
+            ) from None
 
     def _delete_keyring_entry(self) -> None:
         try:
@@ -818,6 +952,8 @@ class OidcCredentialStore:
         _set_cached(_UNLOADED)
         if kind is TokenStoreKind.KEYRING:
             self._delete_keyring_entry()
+            if _overflow_is_live(kind):
+                self._delete_overflow_entry()
             # Clear any leftover file store written by a prior headless/SSH or
             # forced-file session so stale refresh tokens cannot resurface.
             self._clear_leftover_file()

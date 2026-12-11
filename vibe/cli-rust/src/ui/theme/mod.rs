@@ -227,7 +227,7 @@ pub fn gauge_track() -> Color {
     }
 }
 
-/// Scrollbar thumb ($scrollbar).
+/// Scrollbar thumb: a neutral gray, see `registry::ALL`.
 pub fn scrollbar() -> Color {
     active().scrollbar
 }
@@ -250,15 +250,6 @@ pub fn channels(color: Color) -> Option<[u8; 3]> {
     match color {
         Color::Rgb(r, g, b) => Some([r, g, b]),
         _ => None,
-    }
-}
-
-/// The copy light's band on ANSI themes: bright white over ansi-dark's blue, bright cyan on ansi-light, whose background is often white.
-pub fn ansi_copy_light() -> Color {
-    if is_dark() {
-        Color::White
-    } else {
-        Color::LightCyan
     }
 }
 

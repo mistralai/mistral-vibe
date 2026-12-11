@@ -62,6 +62,13 @@ pub async fn initialize_connection_with(
     {
         client.set_cli_auth_mechanism(mechanism);
     }
+    if let Some(syntax) = initialized
+        .pointer("/shellCommandSyntax")
+        .and_then(Value::as_str)
+        .and_then(crate::shell_syntax::ShellSyntax::from_wire)
+    {
+        client.set_shell_syntax(syntax);
+    }
     Ok(initialized
         .pointer("/serverInfo/version")
         .and_then(Value::as_str)

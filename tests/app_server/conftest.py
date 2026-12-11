@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+import os
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from tests.stubs.process_services import (
     FakeOrgConfigServer,
     fake_process_services,
 )
-from vibe.app_server import _left_turns, _process_services
+from vibe.app_server import _left_turns, _process_services, _target_tail_reads
 from vibe.app_server._process_services import ProcessServices
 
 
@@ -132,3 +133,23 @@ def fake_model_config(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None
     """
     monkeypatch.setenv("TEST_FAKE_API_KEY", "test")
     (config_dir / "config.toml").write_text(_FAKE_MODEL_CONFIG)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Skip the tests that need a harness with the reopen with only the newest history when the
+    installed harness lacks it; a run that sets ``VIBE_REQUIRE_TARGET_TAIL_READS`` (the CI lane
+    that installs this tree's target harness) fails instead of skipping them.
+    """
+    if _target_tail_reads.TAIL_READS is not None:
+        return
+    needing = [item for item in items if item.get_closest_marker("target_tail_reads")]
+    if not needing:
+        return
+    if os.environ.get("VIBE_REQUIRE_TARGET_TAIL_READS"):
+        raise pytest.UsageError(
+            "VIBE_REQUIRE_TARGET_TAIL_READS is set but the installed harness lacks the "
+            "reopen with only the newest history"
+        )
+    skip = pytest.mark.skip(reason="the installed harness lacks the tail reopen")
+    for item in needing:
+        item.add_marker(skip)

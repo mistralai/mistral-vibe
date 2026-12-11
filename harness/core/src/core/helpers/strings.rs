@@ -42,9 +42,44 @@ pub(crate) fn edit_distance(left: &str, right: &str) -> usize {
     previous[right.len()]
 }
 
+/// Collapses every run of whitespace, line breaks included, into one space, so
+/// that text fits on one line of a prompt list.
+pub(crate) fn single_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Replaces each line break with a space and keeps every other character, so
+/// that an identifier such as a name or a path fits on one line of a prompt
+/// list without changing its text.
+pub(crate) fn without_line_breaks(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::normalized_similarity_score;
+    use super::{normalized_similarity_score, single_line, without_line_breaks};
+
+    #[test]
+    fn single_line_collapses_line_breaks_and_runs_of_spaces() {
+        assert_eq!(
+            single_line("  Review\n\tcode   now \r\n"),
+            "Review code now"
+        );
+    }
+
+    #[test]
+    fn without_line_breaks_keeps_other_whitespace() {
+        assert_eq!(
+            without_line_breaks("/knowledge/Q3  plans\n/KNOWLEDGE.md"),
+            "/knowledge/Q3  plans /KNOWLEDGE.md"
+        );
+    }
 
     #[test]
     fn similarity_ignores_ascii_case_and_separators() {

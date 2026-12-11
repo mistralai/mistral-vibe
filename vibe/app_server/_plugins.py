@@ -40,6 +40,7 @@ from pydantic import ValidationError
 from vibe.agents import AgentType
 from vibe.app_server._agent_types import (
     AgentToolCatalogue,
+    AgentToolsFactory,
     AgentTypeRejection,
     AgentTypeSource,
     ResolvedAgentTypes,
@@ -524,7 +525,7 @@ class UnifiedPluginProvider:
         plugin_mcp: PluginMCPCatalog | None = None,
         connector_registry: ConnectorRegistry | None = None,
         harness_files: HarnessFilesManager | None = None,
-        agent_tools: Callable[[], AgentToolCatalogue] | None = None,
+        agent_tools: AgentToolsFactory | None = None,
         agent_types: Callable[[], Sequence[AgentTypeSource]] | None = None,
         agent_rejections: Callable[[], Sequence[AgentTypeRejection]] | None = None,
         builtin_plugin_roots: list[Path] | None = None,
@@ -807,6 +808,10 @@ class UnifiedPluginProvider:
                 else reconcile_plugin_routes(published, materialized)
             ),
         )
+        # Off the event loop: it lists each plugin's Views folder.
+        contexts = await asyncio.to_thread(
+            core_plugins, bound, supported_parts=self._supported_parts
+        )
         if self._sandbox_skills is not None:
             await self._sandbox_skills.install(materialized.resolution.skills.values())
         for observer in self._observers:
@@ -848,7 +853,9 @@ class UnifiedPluginProvider:
                         )
         # Derived, never published: the lock records this resolve, not the
         # ghosts the bound catalogue carries. A restore discards these anyway.
-        return snapshot_bytes(derived), self._project(bound)
+        return snapshot_bytes(derived), self._project(
+            bound, contexts, session_id=session_id
+        )
 
     def client_tool_groups(self, session_id: str) -> list[RustToolGroupDefinition]:
         """The client tool groups the plugins bound to ``session_id`` let it call."""
@@ -865,8 +872,17 @@ class UnifiedPluginProvider:
         """
         self._client_tools_in_core = in_core
 
-    def core_plugins(self, bound: SessionPlugins) -> list[RustPluginContextDefinition]:
-        definitions = core_plugins(bound, supported_parts=self._supported_parts)
+    def core_plugins(
+        self,
+        bound: SessionPlugins,
+        contexts: list[RustPluginContextDefinition] | None = None,
+    ) -> list[RustPluginContextDefinition]:
+        """``contexts``: what the module's ``core_plugins`` built for this ``bound``."""
+        definitions = (
+            core_plugins(bound, supported_parts=self._supported_parts)
+            if contexts is None
+            else contexts
+        )
         if self._client_tool_groups is None or not self._client_tools_in_core:
             return definitions
         groups = {group.name: group for group in self._client_tool_groups(bound)}
@@ -885,21 +901,29 @@ class UnifiedPluginProvider:
             for definition in definitions
         ]
 
-    def agent_types(self, bound: SessionPlugins) -> SessionPluginProjection:
+    def agent_types(
+        self, bound: SessionPlugins, *, session_id: str | None = None
+    ) -> SessionPluginProjection:
         """The agent types ``bound`` and the agents folders declare, with each
         one's per-call resolver, resolved as a bind resolves them, from the
         agent files as the last rescan (``config/reload``) read them.
         """
-        return self._project(bound)
+        return self._project(bound, session_id=session_id)
 
-    def _project(self, bound: SessionPlugins) -> SessionPluginProjection:
+    def _project(
+        self,
+        bound: SessionPlugins,
+        contexts: list[RustPluginContextDefinition] | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> SessionPluginProjection:
         # Both halves out of the same resolve: an advertised agent type with no
         # profile is a name the model can call and the Runtime cannot spawn.
         from mistralai_vibe_local_harness.vibe.plugins import SessionPluginProjection
 
         skills = bound.materialized.resolution.skills
         definitions = project_model_invocable_plugin_contexts(
-            self.core_plugins(bound), skills
+            self.core_plugins(bound, contexts), skills
         )
         if self._sandbox_skills is not None:
             from vibe.app_server._sandbox_skills import relocate_plugin_contexts
@@ -927,7 +951,7 @@ class UnifiedPluginProvider:
                 definitions=definitions,
                 rejected_agent_types=_rejected_agent_types(unloaded),
             )
-        tools = self._agent_tools()
+        tools = self._agent_tools(session_id)
         if "skill" in tools.available:
             plugin_skill_names = frozenset(
                 skill.name
@@ -1253,9 +1277,12 @@ class AgentTypesCache:
 
     def __init__(self) -> None:
         self._read: tuple[object, ...] = ()
+        self._session_id: str | None = None
         self._projection: SessionPluginProjection | None = None
 
-    def __call__(self, context: UnifiedSessionContext) -> SessionPluginProjection:
+    def __call__(
+        self, context: UnifiedSessionContext, *, session_id: str | None = None
+    ) -> SessionPluginProjection:
         read = (
             context,
             context.config_orchestrator.config,
@@ -1264,13 +1291,21 @@ class AgentTypesCache:
         )
         if (
             self._projection is None
+            or self._session_id != session_id
             or len(read) != len(self._read)
             or any(
                 now is not before for now, before in zip(read, self._read, strict=True)
             )
         ):
-            self._projection = context.plugin_provider.agent_types(context.plugins)
+            self._projection = (
+                context.plugin_provider.agent_types(context.plugins)
+                if session_id is None
+                else context.plugin_provider.agent_types(
+                    context.plugins, session_id=session_id
+                )
+            )
             self._read = read
+            self._session_id = session_id
         return self._projection
 
 

@@ -321,9 +321,15 @@ class _FakeOidcService:
         self.cancelled.append(attempt_id)
 
 
-def _eligible_check(customer_id: str | None = "cust-1"):
+def _eligible_check(
+    customer_id: str | None = "cust-1", *, is_process_env: bool = False
+):
     async def _check(_client: ClientInfo) -> OidcMigrationEligibility:
-        return OidcMigrationEligibility(eligible=True, expected_customer_id=customer_id)
+        return OidcMigrationEligibility(
+            eligible=True,
+            expected_customer_id=customer_id,
+            is_process_env=is_process_env,
+        )
 
     return _check
 
@@ -1228,7 +1234,7 @@ async def test_pure_third_party_user_without_stored_mistral_key_is_not_offered_m
     )
     # No MISTRAL_API_KEY exists in env, .env, or keyring -> ApiKeyPlatformCredentialProvider
     # reports has_credential() == False so mistral_credentials() returns None.
-    with patch("vibe.utils.api_keys.get_api_key_from_keyring", return_value=None):
+    with patch("vibe.utils.keyring_reads.get_api_key_from_keyring", return_value=None):
         controller = AccountController(
             _FakeAccountHost(
                 config, growthbook_variants={ExperimentName.OIDC_MIGRATION.value: True}
@@ -1260,7 +1266,7 @@ async def test_pure_third_party_user_without_stored_mistral_key_is_not_offered_m
         "custom_mistral_api_base",
         "workspace_key",
         "codestral_key",
-        "process_env_key",
+        "vibe_auth_mechanism_api_key",
         "ci_env",
         "desktop_entrypoint",
     ],
@@ -1292,13 +1298,11 @@ async def test_dual_provider_safety_invariants_remain_fail_closed(
         plan_name="PAYG" if case == "workspace_key" else "INDIVIDUAL",
         customer_id="cust-1",
     )
-    source = (
-        ProviderCredentialSourceKind.PROCESS_ENV
-        if case == "process_env_key"
-        else ProviderCredentialSourceKind.OS_KEYRING
-    )
+    source = ProviderCredentialSourceKind.OS_KEYRING
     if case == "ci_env":
         monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    if case == "vibe_auth_mechanism_api_key":
+        monkeypatch.setenv("VIBE_AUTH_MECHANISM", "api_key")
     entrypoint = "desktop" if case == "desktop_entrypoint" else "cli"
 
     config = _dual_provider_config(
@@ -1554,3 +1558,468 @@ async def test_oidc_migration_reports_skipped_when_keyring_removed_but_symlink_s
     assert deleted != []
     assert env_path.is_symlink()
     assert target.read_text(encoding="utf-8") == target_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_env_key", "expected_removal", "expect_stored_kept"),
+    [
+        pytest.param(None, None, False, id="pure-shell-key"),
+        pytest.param("unrelated-stored-key", None, True, id="unrelated-stored-key"),
+        pytest.param(
+            "shell-vibe-key-012345", "removed", False, id="identical-stored-key"
+        ),
+    ],
+)
+async def test_process_env_migration_persists_ignore_shell_and_preserves_shell_and_unrelated_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stored_env_key: str | None,
+    expected_removal: Literal["removed", "skipped"] | None,
+    expect_stored_kept: bool,
+) -> None:
+    from dotenv import dotenv_values
+    from keyring.errors import NoKeyringError
+
+    from vibe.core.paths import GLOBAL_ENV_FILE
+    from vibe.setup.auth._auth_mechanism import (
+        read_persisted_auth_mechanism_with_source,
+        resolve_cli_auth_mechanism,
+    )
+
+    _clean_account_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-vibe-key-012345")
+    monkeypatch.setattr(
+        "vibe.setup.auth.api_key_persistence.delete_api_key_from_keyring",
+        lambda _k: (_ for _ in ()).throw(NoKeyringError("no keyring")),
+    )
+    monkeypatch.setattr(
+        "vibe.utils.keyring.probe_api_key_from_keyring", lambda _k: None
+    )
+    if stored_env_key is not None:
+        GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+        GLOBAL_ENV_FILE.path.write_text(
+            f"MISTRAL_API_KEY={stored_env_key}\n", encoding="utf-8"
+        )
+
+    config = build_test_vibe_config()
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT, plan_name="INDIVIDUAL", customer_id="cust-1"
+    )
+    controller = AccountController(
+        _FakeAccountHost(
+            config, growthbook_variants={ExperimentName.OIDC_MIGRATION.value: True}
+        ),
+        _StubGateway(whoami),
+        billing_gateway=_NoBilling(),
+        credentials=lambda _env: ApiKeyPlatformCredentialProvider.from_api_key(
+            "shell-vibe-key-012345"
+        ),
+        client_entrypoint=lambda: "cli",
+    )
+
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.PROCESS_ENV,
+    ):
+        view = await controller.read()
+        eligibility = await controller.check_oidc_migration_eligibility()
+
+    assert view.offer_oidc_migration is True
+    assert eligibility == OidcMigrationEligibility(
+        eligible=True, expected_customer_id="cust-1", is_process_env=True
+    )
+
+    import time
+
+    from pydantic import SecretStr
+
+    from vibe.setup.auth._oidc_client import OidcClient
+    from vibe.setup.auth._oidc_config import OidcConfig
+    from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcTokens
+    from vibe.setup.auth._oidc_service import OidcAttempt, OidcService
+
+    monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
+
+    class _RealPersistOidcService(OidcService):
+        """Drives the real ``OidcService._save_and_notify_credentials`` path
+        so mutating ``_persist_oidc_mechanism_on_complete`` fails this test.
+        """
+
+        def __init__(self) -> None:
+            config = OidcConfig(
+                issuer="https://auth.example.test",
+                client_id="vibe-cli",
+                audience="https://api.mistral.ai",
+                redirect_uri="http://127.0.0.1:0/callback",
+            )
+            super().__init__(OidcClient(config), OidcCredentialStore())
+            self._real_attempt = OidcAttempt(attempt_id="attempt-1", flow="browser")
+
+        async def start(
+            self,
+            *,
+            flow: Literal["auto", "browser", "device"] | None = None,
+            delegated: bool = False,
+        ) -> OidcAttempt:
+            del flow, delegated
+            self._attempt = self._real_attempt
+            return self._real_attempt
+
+        async def complete_with_real_persist(self) -> None:
+            tokens = OidcTokens(
+                issuer=self.client.config.issuer,
+                client_id=self.client.config.client_id,
+                audience=self.client.config.audience,
+                subject="user-1",
+                access_token=SecretStr("access-tok"),
+                id_token=SecretStr("id-tok"),
+                refresh_token=None,
+                expires_at=time.time() + 3600,
+            )
+            await self._save_and_notify_credentials(tokens)
+            self._real_attempt.status = "completed"
+
+    rebound: list[AuthMechanism] = []
+    real_service = _RealPersistOidcService()
+    handler = SetupOidcHandler(
+        on_auth_mechanism_selected=lambda mech: rebound.append(mech) or mech,
+        on_api_key_migrated=lambda _principal: None,
+        check_migration_eligibility=lambda _client: (
+            controller.check_oidc_migration_eligibility()
+        ),
+        fetch_oidc_customer_id=_oidc_customer("cust-1"),
+    )
+    handler._service = real_service
+
+    with (
+        patch(
+            "vibe.app_server._provider_auth.active_credential_source",
+            return_value=ProviderCredentialSourceKind.PROCESS_ENV,
+        ),
+        patch("vibe.setup.auth.whoami.clear_cached_whoami"),
+        patch("vibe.setup.auth.whoami.clear_all_cached_whoami"),
+    ):
+        await handler.dispatch(
+            "setup/oidc-start",
+            {"removeStoredApiKey": True},
+            client_info=_cli_client("cli"),
+        )
+        await real_service.complete_with_real_persist()
+        poll = await handler.dispatch(
+            "setup/oidc-poll",
+            {"attemptId": "attempt-1"},
+            client_info=_cli_client("cli"),
+        )
+
+    assert isinstance(poll, OidcPollResponse)
+    assert poll.status == "completed"
+    assert poll.cli_auth_mechanism == AuthMechanism.OIDC
+    assert poll.stored_api_key_removal == expected_removal
+    assert poll.shell_api_key_preserved is True
+    assert rebound == [AuthMechanism.OIDC]
+    # Shell MISTRAL_API_KEY is untouched in os.environ, yet interactive CLI resolves OIDC.
+    assert os.environ["MISTRAL_API_KEY"] == "shell-vibe-key-012345"
+    record = read_persisted_auth_mechanism_with_source()
+    assert record is not None and record.ignore_shell_api_key is True
+    assert resolve_cli_auth_mechanism(entrypoint="cli").mechanism is AuthMechanism.OIDC
+    assert (
+        resolve_cli_auth_mechanism(entrypoint="programmatic").mechanism
+        is AuthMechanism.API_KEY
+    )
+    if expect_stored_kept:
+        assert dotenv_values(GLOBAL_ENV_FILE.path)["MISTRAL_API_KEY"] == stored_env_key
+    elif stored_env_key is not None:
+        assert "MISTRAL_API_KEY" not in dotenv_values(GLOBAL_ENV_FILE.path)
+
+
+@pytest.mark.asyncio
+async def test_process_env_migration_reports_skipped_when_matching_symlink_env_key_unremovable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When a ``process_env`` migration finds a matching stored key in a symlinked
+    ``.env`` file that cannot be removed, it reports ``stored_api_key_removal="skipped"``
+    alongside ``shell_api_key_preserved=True`` so the TUI still surfaces a warning.
+    """
+    from keyring.errors import NoKeyringError
+
+    from vibe.core.paths import GLOBAL_ENV_FILE
+
+    _clean_account_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-vibe-key-012345")
+    monkeypatch.setattr(
+        "vibe.setup.auth.api_key_persistence.delete_api_key_from_keyring",
+        lambda _k: (_ for _ in ()).throw(NoKeyringError("no keyring")),
+    )
+    monkeypatch.setattr(
+        "vibe.utils.keyring.probe_api_key_from_keyring", lambda _k: None
+    )
+    target = tmp_path / "external.env"
+    target.write_text("MISTRAL_API_KEY=shell-vibe-key-012345\n", encoding="utf-8")
+    GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+    GLOBAL_ENV_FILE.path.symlink_to(target)
+
+    config = build_test_vibe_config()
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT, plan_name="INDIVIDUAL", customer_id="cust-1"
+    )
+    controller = AccountController(
+        _FakeAccountHost(
+            config, growthbook_variants={ExperimentName.OIDC_MIGRATION.value: True}
+        ),
+        _StubGateway(whoami),
+        billing_gateway=_NoBilling(),
+        credentials=lambda _env: ApiKeyPlatformCredentialProvider.from_api_key(
+            "shell-vibe-key-012345"
+        ),
+        client_entrypoint=lambda: "cli",
+    )
+
+    attempt = _FakeAttempt(status="waiting")
+    handler = SetupOidcHandler(
+        on_auth_mechanism_selected=lambda mech: mech,
+        on_api_key_migrated=lambda _principal: None,
+        check_migration_eligibility=lambda _client: (
+            controller.check_oidc_migration_eligibility()
+        ),
+        fetch_oidc_customer_id=_oidc_customer("cust-1"),
+    )
+    handler._service = _FakeOidcService(attempt)  # type: ignore[assignment]
+
+    with (
+        patch(
+            "vibe.app_server._provider_auth.active_credential_source",
+            return_value=ProviderCredentialSourceKind.PROCESS_ENV,
+        ),
+        patch("vibe.setup.auth.whoami.clear_cached_whoami"),
+        patch("vibe.setup.auth.whoami.clear_all_cached_whoami"),
+    ):
+        await handler.dispatch(
+            "setup/oidc-start",
+            {"removeStoredApiKey": True},
+            client_info=_cli_client("cli"),
+        )
+        write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+        attempt.status = "completed"
+        poll = await handler.dispatch(
+            "setup/oidc-poll",
+            {"attemptId": "attempt-1"},
+            client_info=_cli_client("cli"),
+        )
+
+    assert isinstance(poll, OidcPollResponse)
+    assert poll.stored_api_key_removal == "skipped"
+    assert poll.shell_api_key_preserved is True
+
+
+@pytest.mark.asyncio
+async def test_account_controller_payg_migration_gated_by_include_payg_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _clean_account_env(monkeypatch, tmp_path)
+    config = build_test_vibe_config()
+    payg_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.API, plan_name="PAYG", customer_id="cust-payg"
+    )
+    creds = lambda _env: ApiKeyPlatformCredentialProvider.from_api_key(
+        "payg-secret-key-012345"
+    )
+
+    # Only main flag ON -> PAYG excluded.
+    ctrl_main_only = AccountController(
+        _FakeAccountHost(
+            config, growthbook_variants={ExperimentName.OIDC_MIGRATION.value: True}
+        ),
+        _StubGateway(payg_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.PROCESS_ENV,
+    ):
+        view_excluded = await ctrl_main_only.read()
+    assert view_excluded.offer_oidc_migration is False
+
+    # Main flag OFF + include_payg ON -> PAYG still excluded.
+    ctrl_payg_only = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={
+                ExperimentName.OIDC_MIGRATION.value: False,
+                ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: True,
+            },
+        ),
+        _StubGateway(payg_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.PROCESS_ENV,
+    ):
+        view_still_excluded = await ctrl_payg_only.read()
+    assert view_still_excluded.offer_oidc_migration is False
+
+    # Both main flag ON + include_payg ON -> PAYG eligible with plan.kind == API.
+    ctrl_both = AccountController(
+        _FakeAccountHost(
+            config,
+            growthbook_variants={
+                ExperimentName.OIDC_MIGRATION.value: True,
+                ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: True,
+            },
+        ),
+        _StubGateway(payg_whoami),
+        billing_gateway=_NoBilling(),
+        credentials=creds,
+        client_entrypoint=lambda: "cli",
+    )
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.PROCESS_ENV,
+    ):
+        view_offered = await ctrl_both.read()
+        eligibility = await ctrl_both.check_oidc_migration_eligibility()
+    assert view_offered.offer_oidc_migration is True
+    assert view_offered.plan is not None
+    assert view_offered.plan.kind is AccountPlanKind.API
+    assert eligibility == OidcMigrationEligibility(
+        eligible=True, expected_customer_id="cust-payg", is_process_env=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_env_key",
+    [
+        pytest.param(None, id="pure-shell-key"),
+        pytest.param("unrelated-stored-key", id="unrelated-stored-key"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("oidc_customer_id", "expected_removal"),
+    [
+        pytest.param("cust-other-org", "account_mismatch", id="account-mismatch"),
+        pytest.param(None, "unverified", id="unverified"),
+    ],
+)
+async def test_process_env_migration_verifies_account_ownership_even_without_matching_stored_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stored_env_key: str | None,
+    oidc_customer_id: str | None,
+    expected_removal: Literal["account_mismatch", "unverified"],
+) -> None:
+    """Even when ``should_remove`` is False (pure shell key or unrelated stored key),
+    ``_cleanup_migrated_api_key`` still verifies ``expected_customer_id`` so signing
+    into a different org/account surfaces ``account_mismatch`` / ``unverified``
+    alongside ``shell_api_key_preserved=True``.
+    """
+    from dotenv import dotenv_values
+    from keyring.errors import NoKeyringError
+
+    from vibe.core.paths import GLOBAL_ENV_FILE
+
+    _clean_account_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-vibe-key-012345")
+    monkeypatch.setattr(
+        "vibe.setup.auth.api_key_persistence.delete_api_key_from_keyring",
+        lambda _k: (_ for _ in ()).throw(NoKeyringError("no keyring")),
+    )
+    monkeypatch.setattr(
+        "vibe.utils.keyring.probe_api_key_from_keyring", lambda _k: None
+    )
+    if stored_env_key is not None:
+        GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+        GLOBAL_ENV_FILE.path.write_text(
+            f"MISTRAL_API_KEY={stored_env_key}\n", encoding="utf-8"
+        )
+
+    attempt = _FakeAttempt(status="waiting")
+    handler = SetupOidcHandler(
+        on_auth_mechanism_selected=lambda mech: mech,
+        check_migration_eligibility=_eligible_check("cust-1", is_process_env=True),
+        fetch_oidc_customer_id=_oidc_customer(oidc_customer_id),
+    )
+    handler._service = _FakeOidcService(attempt)  # type: ignore[assignment]
+
+    await handler.dispatch(
+        "setup/oidc-start", {"removeStoredApiKey": True}, client_info=_cli_client("cli")
+    )
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+    attempt.status = "completed"
+    poll = await handler.dispatch(
+        "setup/oidc-poll", {"attemptId": "attempt-1"}, client_info=_cli_client("cli")
+    )
+
+    assert isinstance(poll, OidcPollResponse)
+    assert poll.status == "completed"
+    assert poll.cli_auth_mechanism == AuthMechanism.OIDC
+    assert poll.stored_api_key_removal == expected_removal
+    assert poll.shell_api_key_preserved is True
+    if stored_env_key is not None:
+        assert dotenv_values(GLOBAL_ENV_FILE.path)["MISTRAL_API_KEY"] == stored_env_key
+
+
+@pytest.mark.asyncio
+async def test_setup_oidc_captures_client_session_env_for_shell_key_preservation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ADR 0023: ``SetupOidcHandler`` captures the client's shell key state at
+    ``setup/oidc-start`` from ``SessionEnvironment`` / ``environ`` rather than
+    reading ambient server ``os.environ`` during poll/cleanup.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    _clean_account_env(monkeypatch, tmp_path)
+    # Shared server strips MISTRAL_API_KEY from its own process environment.
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+    attempt_with_shell = _FakeAttempt(status="waiting")
+    handler_with_shell = SetupOidcHandler(
+        on_auth_mechanism_selected=lambda mech: mech,
+        check_migration_eligibility=_eligible_check("cust-1", is_process_env=True),
+        fetch_oidc_customer_id=_oidc_customer("cust-1"),
+    )
+    handler_with_shell._service = _FakeOidcService(attempt_with_shell)  # type: ignore[assignment]
+
+    client_env = SessionEnvironment.from_client({"MISTRAL_API_KEY": "client-shell-key"})
+    with using_session_environment(client_env):
+        await handler_with_shell.dispatch(
+            "setup/oidc-start",
+            {"removeStoredApiKey": True},
+            client_info=_cli_client("cli"),
+        )
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+    attempt_with_shell.status = "completed"
+    # Poll outside using_session_environment still reflects the captured client env.
+    poll_with_shell = await handler_with_shell.dispatch(
+        "setup/oidc-poll", {"attemptId": "attempt-1"}, client_info=_cli_client("cli")
+    )
+    assert isinstance(poll_with_shell, OidcPollResponse)
+    assert poll_with_shell.shell_api_key_preserved is True
+
+    # Conversely, when server os.environ has a key but the client's SessionEnvironment
+    # does NOT, shell_api_key_preserved stays False even though ignore_shell_api_key=True.
+    monkeypatch.setenv("MISTRAL_API_KEY", "other-terminal-key")
+    attempt_no_shell = _FakeAttempt(status="waiting")
+    handler_no_shell = SetupOidcHandler(on_auth_mechanism_selected=lambda mech: mech)
+    handler_no_shell._service = _FakeOidcService(attempt_no_shell)  # type: ignore[assignment]
+    empty_client_env = SessionEnvironment.from_client({})
+    with using_session_environment(empty_client_env):
+        await handler_no_shell.dispatch(
+            "setup/oidc-start", {}, client_info=_cli_client("cli")
+        )
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+    attempt_no_shell.status = "completed"
+    poll_no_shell = await handler_no_shell.dispatch(
+        "setup/oidc-poll", {"attemptId": "attempt-1"}, client_info=_cli_client("cli")
+    )
+    assert isinstance(poll_no_shell, OidcPollResponse)
+    assert poll_no_shell.shell_api_key_preserved is False

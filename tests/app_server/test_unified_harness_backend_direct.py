@@ -124,6 +124,9 @@ class _RecordingPermissions:
     def follow_widened_roots(self, roots: Any) -> None:
         return None
 
+    def read_saved_outputs(self, directory: Any) -> None:
+        return None
+
     async def grant(
         self, builtin: str, required_permissions: Any, *, permanent: bool
     ) -> Any:
@@ -2695,12 +2698,12 @@ def test_history_projection_recognises_a_rebuilt_entry_by_identity() -> None:
         "content": [{"type": "text", "text": "Stream please"}],
     }
     projections = HistoryProjections()
-    first = projections.project([entry], ())
+    first = projections.project([entry], (), session_id="session-1")
     rebuilt = CountingEntry(entry)
 
     # Do
-    second = projections.project([rebuilt], ())
-    third = projections.project([rebuilt], ())
+    second = projections.project([rebuilt], (), session_id="session-1")
+    third = projections.project([rebuilt], (), session_id="session-1")
 
     # Assert
     assert comparisons == 1
@@ -2734,8 +2737,10 @@ def test_history_projection_reprojects_when_the_display_roots_change(
     projections = HistoryProjections()
 
     # Do
-    under_repo = projections.project([entry], (tmp_path / "repo",))
-    under_tmp = projections.project([entry], (tmp_path,))
+    under_repo = projections.project(
+        [entry], (tmp_path / "repo",), session_id="session-1"
+    )
+    under_tmp = projections.project([entry], (tmp_path,), session_id="session-1")
 
     # Assert
     messages = [

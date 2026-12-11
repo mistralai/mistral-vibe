@@ -63,7 +63,11 @@ async def _update(
     handler: HostRequestHandler, **params: bool
 ) -> PrAutomationDefaultsUpdateResponse:
     wire = {
-        {"auto_fix": "autoFix", "archive_on_merge": "archiveOnMerge"}[key]: value
+        {
+            "auto_fix": "autoFix",
+            "auto_merge": "autoMerge",
+            "archive_on_merge": "archiveOnMerge",
+        }[key]: value
         for key, value in params.items()
     }
     result = await handler.dispatch("config/pr_automations/update", wire)
@@ -85,11 +89,11 @@ def test_the_methods_are_advertised() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reads_both_defaults_off_and_unavailable_by_default(
+async def test_reads_the_three_defaults_off_and_unavailable_by_default(
     config_dir: Path, process_services: ProcessServices
 ) -> None:
     assert await _read(_handler(process_services)) == PrAutomationDefaultsView(
-        available=False, auto_fix=_off(), archive_on_merge=_off()
+        available=False, auto_fix=_off(), auto_merge=_off(), archive_on_merge=_off()
     )
 
 
@@ -103,13 +107,13 @@ async def test_is_available_once_pr_auto_fix_is_on(
 
 
 @pytest.mark.asyncio
-async def test_is_unavailable_on_the_target_runtime(
+async def test_is_available_on_the_target_runtime(
     config_dir: Path, process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("VIBE_EXPERIMENTAL_ENABLE_PR_AUTO_FIX", "true")
     monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true")
 
-    assert (await _read(_handler(process_services))).available is False
+    assert (await _read(_handler(process_services))).available is True
 
 
 @pytest.mark.asyncio
@@ -134,11 +138,28 @@ async def test_update_writes_only_the_given_default_and_tells_open_sessions(
         enabled=True, origin="user-toml", locked=False
     )
     assert response.settings.archive_on_merge == _off()
+    assert response.settings.auto_merge == _off()
     assert _user_config(config_dir)["pr_auto_fix_new_prs"] is True
     assert "pr_archive_on_merge_new_prs" not in _user_config(config_dir)
     assert host.reloads == 1
     assert told == [None]
     assert (await _read(handler)).auto_fix.enabled is True
+
+
+@pytest.mark.asyncio
+async def test_the_auto_merge_default_is_written_on_its_own(
+    config_dir: Path, process_services: ProcessServices
+) -> None:
+    handler = _handler(process_services)
+
+    response = await _update(handler, auto_merge=True)
+
+    assert response.rejected is False
+    assert response.settings.auto_merge == PrAutomationSettingView(
+        enabled=True, origin="user-toml", locked=False
+    )
+    assert _user_config(config_dir)["pr_auto_merge_new_prs"] is True
+    assert "pr_auto_fix_new_prs" not in _user_config(config_dir)
 
 
 @pytest.mark.asyncio
@@ -156,16 +177,27 @@ async def test_an_empty_update_writes_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("variable", "setting"),
+    [
+        ("VIBE_PR_ARCHIVE_ON_MERGE_NEW_PRS", "archive_on_merge"),
+        ("VIBE_PR_AUTO_MERGE_NEW_PRS", "auto_merge"),
+    ],
+)
 async def test_the_environment_variable_locks_a_default(
-    config_dir: Path, process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
+    config_dir: Path,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    setting: str,
 ) -> None:
-    monkeypatch.setenv("VIBE_PR_ARCHIVE_ON_MERGE_NEW_PRS", "true")
+    monkeypatch.setenv(variable, "true")
     handler = _handler(process_services)
 
-    assert (await _read(handler)).archive_on_merge == PrAutomationSettingView(
+    assert getattr(await _read(handler), setting) == PrAutomationSettingView(
         enabled=True, origin="environment", locked=True
     )
-    response = await _update(handler, auto_fix=True, archive_on_merge=False)
+    response = await _update(handler, auto_fix=True, **{setting: False})
 
     assert response.rejected is True
     assert response.reason == "This default is set by an environment variable."

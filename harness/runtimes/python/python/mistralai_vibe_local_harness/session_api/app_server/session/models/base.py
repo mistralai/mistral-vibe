@@ -6,7 +6,7 @@ from pydantic import SerializationInfo
 
 from ....session_values import ForwardCompatibleModel as ForwardCompatibleModel
 from ....session_values import SessionModel as SessionModel
-from ....session_values import original_tag_keys, refuse_known_original
+from ....session_values import _is_read_fallback, original_tag_keys, refuse_known_original
 
 type JsonSchema = dict[str, Any]
 
@@ -21,10 +21,10 @@ def read_unknown_variant(value: object, known_tags: frozenset[str], tag: str = "
     """
     if not isinstance(value, dict):
         return value
-    original_keys = original_tag_keys(tag)
-    if not original_keys.isdisjoint(value) and value.get(tag, "unknown") == "unknown":
+    if _is_read_fallback(value, tag):
         refuse_known_original(value, known_tags, tag)
         return value
+    original_keys = original_tag_keys(tag)
     # The object's own field of that name, if any, would hide its real tag, so it is dropped.
     fields = {key: item for key, item in value.items() if key not in original_keys}
     return {**fields, tag: "unknown", f"original_{tag}": value.get(tag)}

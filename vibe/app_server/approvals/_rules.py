@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+import tempfile
 from typing import Any, cast
 
 from pydantic import JsonValue
 
+from mistralai_vibe_local_harness.vibe import SessionWorkspace
 from mistralai_vibe_local_harness.vibe._permissions import (
     PermissionOutcome,
     PermissionResolver,
@@ -30,6 +32,40 @@ from vibe.app_server.approvals.policy import GitHold
 from vibe.app_server.models import GrantScope
 from vibe.core.tools.permissions import ApprovedCall
 from vibe.permissions import RequiredPermission
+from vibe.utils.platform import is_windows
+
+
+def outside_writable_roots(
+    paths: Sequence[Path], workspace: SessionWorkspace
+) -> tuple[Path, ...]:
+    """The ``paths`` outside ``workspace``'s roots and the temporary directories.
+
+    The local runtime's rule (``_LocalActionState._outside_writable_roots``); a
+    test holds the two equal while both exist. The temporary directories are
+    the ones a command writes scratch output to (``/tmp``, the per-user
+    ``TMPDIR``); nothing there decides what runs later.
+    """
+    match workspace.path_space:
+        case "host":
+            temporary = Path(tempfile.gettempdir()).resolve()
+            allowed = (
+                *(root.expanduser().resolve() for root in workspace.roots),
+                # On Windows ``/tmp`` resolves to ``\tmp`` on the current drive,
+                # which is no temporary directory; Git Bash's ``/tmp`` arrives as
+                # the real temp dir already.
+                *(
+                    (temporary,)
+                    if is_windows()
+                    else (Path("/tmp").resolve(), temporary)
+                ),
+            )
+        case "sandbox":
+            # Already canonical: resolving them against this host's file system
+            # would follow the host's links instead.
+            allowed = (*workspace.roots, Path("/tmp"))
+    return tuple(
+        path for path in paths if not any(path.is_relative_to(root) for root in allowed)
+    )
 
 
 class ResolverApprovalRules:
@@ -45,6 +81,9 @@ class ResolverApprovalRules:
     folder is judged against the new folder. A call the user approved, and the
     grant the answer saved, are kept in the resolver's permission store and
     listed in ``remembered_approvals`` as one entry, so a revoke ends both.
+    ``workspace`` gives the Session's workspace, read on every call: a shell
+    write inside it or a temporary directory is dropped from the answer's
+    ``shell_write_paths``, as the local runtime drops it.
     """
 
     def __init__(
@@ -57,6 +96,7 @@ class ResolverApprovalRules:
         provided_default: Callable[[], ToolMode],
         roots: Callable[[], tuple[tuple[str, ...], tuple[str, ...]]],
         remembered_approvals: Callable[[], RememberedApprovals] | None = None,
+        workspace: Callable[[], SessionWorkspace | None] | None = None,
     ) -> None:
         self._resolver = resolver
         self._profile_resolver = profile_resolver
@@ -65,6 +105,7 @@ class ResolverApprovalRules:
         self._provided_default = provided_default
         self._roots = roots
         self._remembered_approvals = remembered_approvals
+        self._workspace = workspace
         # The calls an answer remembered, listed with the grant that follows.
         self._calls_awaiting_grant: dict[
             str, tuple[tuple[ApprovedCall, ...], list[GrantScope]]
@@ -76,6 +117,12 @@ class ResolverApprovalRules:
         outcome = await self._resolve(
             self._resolver().resolve, route, arguments, profile
         )
+        workspace = self._workspace() if self._workspace is not None else None
+        writes = (
+            outcome.shell_write_paths
+            if workspace is None
+            else outside_writable_roots(outcome.shell_write_paths, workspace)
+        )
         return RuleAnswer(
             decision=outcome.decision,
             reason=outcome.reason,
@@ -83,7 +130,7 @@ class ResolverApprovalRules:
                 cast(Mapping[str, JsonValue], permission)
                 for permission in outcome.required_permissions
             ),
-            shell_write_paths=tuple(str(path) for path in outcome.shell_write_paths),
+            shell_write_paths=tuple(str(path) for path in writes),
             unplaced_shell_writes=outcome.unplaced_shell_writes,
             shell_read_allowlisted=outcome.shell_read_allowlisted,
             secret_dump=outcome.secret_dump,
@@ -151,6 +198,11 @@ class ResolverApprovalRules:
         *,
         grant_follows: bool,
     ) -> None:
+        if self._resolver().provided_names.is_origin_scoped_client(route):
+            # Origin-scoped client tools use explicit per-origin ApprovedRule
+            # grants; recording an origin-less ApprovedCall would bypass origin
+            # isolation for identical arguments (e.g. `{}` or `{"ref": "e1"}`).
+            return
         calls = approved_calls(session_id, route, arguments)
         store = self._resolver().store
         for call in calls:

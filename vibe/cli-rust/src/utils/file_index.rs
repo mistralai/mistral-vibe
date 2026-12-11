@@ -135,6 +135,19 @@ pub fn apply_events_tracked(
     (git_backed, stats)
 }
 
+/// Whether a watcher event goes to the index thread. Access events never change the
+/// index, and inotify reports one for every open in the tree, so they are dropped before
+/// they queue.
+pub fn feeds_index(event: &notify::Result<Event>) -> bool {
+    !matches!(
+        event,
+        Ok(Event {
+            kind: EventKind::Access(_),
+            ..
+        })
+    )
+}
+
 fn stopped(stop: Option<&AtomicBool>) -> bool {
     stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
 }

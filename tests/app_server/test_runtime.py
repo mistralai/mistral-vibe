@@ -333,6 +333,388 @@ class TestRequireActiveProviderCredential:
 
         _require_active_provider_credential(config, sign_in, None)
 
+    @staticmethod
+    def _programmatic_selection() -> Any:
+        from vibe.app_server._connection_protocol import ClientInfo
+        from vibe.app_server._credential_selection import ConnectionCredentialSelection
+        from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+        return ConnectionCredentialSelection(
+            client=ClientInfo(
+                name="vibe_programmatic", version="1", entrypoint="programmatic"
+            ),
+            connection=None,
+            tenants=OidcTenantResolver(),
+        )
+
+    def test_headless_expired_oidc_points_to_vibe_setup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``vibe -p`` (programmatic entrypoint) with persisted OIDC and
+        cleared/missing stored tokens points to ``vibe --setup`` and mentions
+        ``MISTRAL_API_KEY`` for non-interactive use.
+        """
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.setattr(
+            "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: None
+        )
+
+        with pytest.raises(MissingAPIKeyError) as raised:
+            _require_active_provider_credential(
+                build_test_vibe_config(), self._programmatic_selection(), None
+            )
+
+        assert raised.value.oidc_expired is True
+        assert raised.value.oidc_unreadable is None
+        assert raised.value.env_key == "MISTRAL_API_KEY"
+        assert raised.value.provider_name == "mistral"
+        assert str(raised.value) == (
+            "Your Mistral sign-in has expired. "
+            "Run `vibe --setup` to sign in again, then retry "
+            "(or export MISTRAL_API_KEY in the environment for unattended runs)."
+        )
+
+    def test_headless_unreadable_oidc_store_does_not_report_expired(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unreadable OIDC credential store (locked Secret Service, denied
+        keychain) must not falsely claim the sign-in expired or send the user
+        to ``vibe --setup``; it reports the store error and points to unlocking
+        the keyring or exporting ``MISTRAL_API_KEY`` in the environment.
+        """
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+        from vibe.setup.auth._oidc_credentials import OidcStorageError
+
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        calls = 0
+
+        def _unreadable() -> Any:
+            nonlocal calls
+            calls += 1
+            raise OidcStorageError("Secret Service is locked")
+
+        monkeypatch.setattr(
+            "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", _unreadable
+        )
+
+        with pytest.raises(MissingAPIKeyError) as raised:
+            _require_active_provider_credential(
+                build_test_vibe_config(), self._programmatic_selection(), None
+            )
+
+        assert calls == 1
+        assert raised.value.oidc_expired is False
+        assert raised.value.oidc_unreadable == "Secret Service is locked"
+        assert raised.value.oidc_config_error is None
+        assert raised.value.env_key == "MISTRAL_API_KEY"
+        assert raised.value.provider_name == "mistral"
+        assert str(raised.value) == (
+            "Can't read your Mistral sign-in from the credential store "
+            "(Secret Service is locked). Unlock the system keyring or approve "
+            "its prompt, or export MISTRAL_API_KEY in the environment for "
+            "unattended runs."
+        )
+
+    def test_headless_invalid_oidc_config_surfaces_config_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A real ``OidcError`` from invalid OIDC env config surfaces the
+        config error (not keyring advice) on the default and supported regional
+        Mistral hosts, while keeping the legacy missing-key message on
+        unsupported regional/custom hosts.
+        """
+        from vibe.core.config import ProviderConfig
+        from vibe.core.types import Backend
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+        monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+        monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+        with pytest.raises(MissingAPIKeyError) as raised:
+            _require_active_provider_credential(
+                build_test_vibe_config(), self._programmatic_selection(), None
+            )
+
+        assert raised.value.oidc_expired is False
+        assert raised.value.oidc_unreadable is None
+        assert raised.value.oidc_config_error is not None
+        assert "Invalid Mistral OIDC configuration (" in str(raised.value)
+        assert "Fix your VIBE_CLI_OIDC_* environment variables" in str(raised.value)
+        assert "export MISTRAL_API_KEY in the environment" in str(raised.value)
+        assert "keyring" not in str(raised.value).lower()
+
+        # Supported regional hosts (EU, US) also surface the OIDC config error.
+        for supported_regional in (
+            "https://api.eu.mistral.ai/v1",
+            "https://api.us.mistral.ai/v1",
+        ):
+            supported_config = build_test_vibe_config(
+                providers=[
+                    ProviderConfig(
+                        name="mistral",
+                        api_base=supported_regional,
+                        api_key_env_var="MISTRAL_API_KEY",
+                        backend=Backend.MISTRAL,
+                    )
+                ],
+                models=[
+                    ModelConfig(name="mistral-large", provider="mistral", alias="large")
+                ],
+                active_model="large",
+            )
+            with pytest.raises(MissingAPIKeyError) as supported_err:
+                _require_active_provider_credential(
+                    supported_config, self._programmatic_selection(), None
+                )
+            assert supported_err.value.oidc_expired is False
+            assert supported_err.value.oidc_unreadable is None
+            assert supported_err.value.oidc_config_error is not None
+
+        # Unsupported regional/custom hosts keep the legacy API-key message
+        # even when OIDC env config is invalid.
+        regional_config = build_test_vibe_config(
+            providers=[
+                ProviderConfig(
+                    name="mistral",
+                    api_base="https://api.ap.mistral.ai/v1",
+                    api_key_env_var="MISTRAL_API_KEY",
+                    backend=Backend.MISTRAL,
+                )
+            ],
+            models=[
+                ModelConfig(name="mistral-large", provider="mistral", alias="large")
+            ],
+            active_model="large",
+        )
+        with pytest.raises(MissingAPIKeyError) as regional:
+            _require_active_provider_credential(
+                regional_config, self._programmatic_selection(), None
+            )
+        assert regional.value.oidc_expired is False
+        assert regional.value.oidc_unreadable is None
+        assert regional.value.oidc_config_error is None
+        assert (
+            str(regional.value)
+            == "Missing MISTRAL_API_KEY environment variable for mistral provider"
+        )
+
+    def test_bound_cli_oidc_connection_with_shell_key_still_reports_oidc_expired(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A connection explicitly bound to CLI OIDC ignores ambient shell
+        ``MISTRAL_API_KEY``, so when its OIDC tokens are cleared it still points
+        to ``vibe --setup`` rather than falsely claiming ``MISTRAL_API_KEY`` is
+        missing.
+        """
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+        from vibe.setup.auth._cli_oidc_platform_credentials import (
+            CliOidcPlatformCredentialProvider,
+        )
+        from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+        monkeypatch.setenv("MISTRAL_API_KEY", "shell-secret-key")
+        provider = CliOidcPlatformCredentialProvider(
+            OidcTenantResolver(), stored_tokens=lambda: None
+        )
+
+        with pytest.raises(MissingAPIKeyError) as raised:
+            _require_active_provider_credential(
+                build_test_vibe_config(), lambda _env: provider, None
+            )
+
+        assert raised.value.oidc_expired is True
+        assert str(raised.value) == (
+            "Your Mistral sign-in has expired. "
+            "Run `vibe --setup` to sign in again, then retry "
+            "(or export MISTRAL_API_KEY in the environment for unattended runs)."
+        )
+
+    def test_headless_unpersisted_and_api_key_setups_keep_legacy_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fresh/CI installs without ``auth_mechanism.json`` and persisted
+        ``api_key`` installs keep the legacy missing-API-key wording on
+        ``vibe -p`` even when ``VIBE_CLI_OIDC_ENABLED=1``.
+        """
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.setattr(
+            "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: None
+        )
+
+        with pytest.raises(MissingAPIKeyError) as unpersisted:
+            _require_active_provider_credential(
+                build_test_vibe_config(), self._programmatic_selection(), None
+            )
+        assert unpersisted.value.oidc_expired is False
+        assert (
+            str(unpersisted.value)
+            == "Missing MISTRAL_API_KEY environment variable for mistral provider"
+        )
+
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        with pytest.raises(MissingAPIKeyError) as api_key_err:
+            _require_active_provider_credential(
+                build_test_vibe_config(), self._programmatic_selection(), None
+            )
+        assert api_key_err.value.oidc_expired is False
+        assert (
+            str(api_key_err.value)
+            == "Missing MISTRAL_API_KEY environment variable for mistral provider"
+        )
+
+    @pytest.mark.parametrize(
+        "api_base", ["https://api.eu.mistral.ai/v1", "https://api.us.mistral.ai/v1"]
+    )
+    def test_headless_supported_regional_host_reports_oidc_expired(
+        self, monkeypatch: pytest.MonkeyPatch, api_base: str
+    ) -> None:
+        from vibe.core.config import ProviderConfig
+        from vibe.core.types import Backend
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.setattr(
+            "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: None
+        )
+        config = build_test_vibe_config(
+            providers=[
+                ProviderConfig(
+                    name="mistral",
+                    api_base=api_base,
+                    api_key_env_var="MISTRAL_API_KEY",
+                    backend=Backend.MISTRAL,
+                )
+            ],
+            models=[
+                ModelConfig(name="mistral-large", provider="mistral", alias="large")
+            ],
+            active_model="large",
+        )
+
+        with pytest.raises(MissingAPIKeyError) as raised:
+            _require_active_provider_credential(
+                config, self._programmatic_selection(), None
+            )
+
+        assert raised.value.oidc_expired is True
+
+    @pytest.mark.parametrize(
+        "api_base", ["https://api.ap.mistral.ai/v1", "https://api.acme.internal/v1"]
+    )
+    def test_headless_unsupported_regional_or_custom_host_keeps_legacy_message(
+        self, monkeypatch: pytest.MonkeyPatch, api_base: str
+    ) -> None:
+        from vibe.core.config import ProviderConfig
+        from vibe.core.types import Backend
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.setattr(
+            "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: None
+        )
+        config = build_test_vibe_config(
+            providers=[
+                ProviderConfig(
+                    name="mistral",
+                    api_base=api_base,
+                    api_key_env_var="MISTRAL_API_KEY",
+                    backend=Backend.MISTRAL,
+                )
+            ],
+            models=[
+                ModelConfig(name="mistral-large", provider="mistral", alias="large")
+            ],
+            active_model="large",
+        )
+
+        with pytest.raises(MissingAPIKeyError) as raised:
+            _require_active_provider_credential(
+                config, self._programmatic_selection(), None
+            )
+
+        assert raised.value.oidc_expired is False
+        assert (
+            str(raised.value)
+            == "Missing MISTRAL_API_KEY environment variable for mistral provider"
+        )
+
+    def test_headless_oidc_disabled_and_non_cli_connection_keep_legacy_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.setattr(
+            "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: None
+        )
+
+        # Non-CLI sign-in never gets CLI `vibe --setup` wording even with OIDC enabled.
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+        with pytest.raises(MissingAPIKeyError) as non_cli_err:
+            _require_active_provider_credential(
+                build_test_vibe_config(), _SignIn(signed_in=False), None
+            )
+        assert non_cli_err.value.oidc_expired is False
+        assert (
+            str(non_cli_err.value)
+            == "Missing MISTRAL_API_KEY environment variable for mistral provider"
+        )
+
+        # VIBE_CLI_OIDC_ENABLED=0 keeps legacy message for programmatic CLI too.
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+        with pytest.raises(MissingAPIKeyError) as disabled_err:
+            _require_active_provider_credential(
+                build_test_vibe_config(), self._programmatic_selection(), None
+            )
+        assert disabled_err.value.oidc_expired is False
+        assert (
+            str(disabled_err.value)
+            == "Missing MISTRAL_API_KEY environment variable for mistral provider"
+        )
+
 
 @pytest.mark.asyncio
 async def test_opening_a_session_rebuilds_its_config_off_the_event_loop(

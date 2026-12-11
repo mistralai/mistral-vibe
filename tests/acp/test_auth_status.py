@@ -313,7 +313,11 @@ class TestACPAuthSignOut:
         deleted: list[tuple[str, str]] = []
         monkeypatch.delenv(DEFAULT_MISTRAL_API_ENV_KEY, raising=False)
         monkeypatch.setattr(
-            keyring, "get_password", lambda service, username: "keyring-key"
+            keyring,
+            "get_password",
+            lambda service, username: (
+                "keyring-key" if service == "ai.mistral.vibe" else None
+            ),
         )
         monkeypatch.setattr(
             keyring,

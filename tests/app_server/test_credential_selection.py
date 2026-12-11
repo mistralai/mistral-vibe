@@ -1292,3 +1292,279 @@ async def test_a_cli_connection_binds_its_mechanism_from_the_environment_it_sent
         assert response.cli_auth_mechanism == expected
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_ignore_shell_api_key_binds_oidc_for_interactive_and_api_key_for_programmatic_ci_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When explicit OIDC persists ``ignore_shell_api_key=True``:
+    - Interactive ``cli`` and ``acp`` bind OIDC despite shell ``MISTRAL_API_KEY``.
+    - ``programmatic`` (``vibe -p``), ``CI=1``, and ``VIBE_AUTH_MECHANISM=api_key``
+      still bind API-key mode using the shell ``MISTRAL_API_KEY``.
+    """
+    from vibe.setup.auth._auth_mechanism import (
+        AUTH_MECHANISM_ENV_VAR,
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    for var in (
+        "CI",
+        "GITHUB_ACTIONS",
+        "BUILDKITE",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "CIRCLECI",
+        "TF_BUILD",
+        AUTH_MECHANISM_ENV_VAR,
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
+
+    for ep in ("cli", "acp"):
+        sel = ConnectionCredentialSelection(
+            client=_client(ep), connection=None, tenants=OidcTenantResolver()
+        )
+        assert sel.cli_mechanism is AuthMechanism.OIDC
+        assert isinstance(sel("MISTRAL_API_KEY"), CliOidcPlatformCredentialProvider)
+
+    prog = ConnectionCredentialSelection(
+        client=_client("programmatic"), connection=None, tenants=OidcTenantResolver()
+    )
+    assert prog.cli_mechanism is AuthMechanism.API_KEY
+    assert isinstance(prog("MISTRAL_API_KEY"), ApiKeyPlatformCredentialProvider)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("CI", "1")
+        ci_sel = ConnectionCredentialSelection(
+            client=_client("cli"), connection=None, tenants=OidcTenantResolver()
+        )
+        assert ci_sel.cli_mechanism is AuthMechanism.API_KEY
+
+    with monkeypatch.context() as mp:
+        mp.setenv(AUTH_MECHANISM_ENV_VAR, "api_key")
+        override_sel = ConnectionCredentialSelection(
+            client=_client("cli"), connection=None, tenants=OidcTenantResolver()
+        )
+        assert override_sel.cli_mechanism is AuthMechanism.API_KEY
+
+
+@pytest.mark.asyncio
+async def test_expired_oidc_with_ignore_shell_api_key_never_falls_back_in_cli_and_programmatic_stays_on_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When OIDC tokens are missing/expired with ``ignore_shell_api_key=True``
+    and ``MISTRAL_API_KEY`` is still exported in the shell:
+    - Interactive CLI surfaces expired OIDC (never silently falls back to shell key).
+    - Desktop stays completely unaffected by CLI's ``ignore_shell_api_key`` and
+      ``VIBE_AUTH_MECHANISM``.
+    - ``programmatic`` / ``connection_api_key_policy(allow_cli_oidc=False)`` keeps
+      ``default_platform_credentials``, ``uses_cli_oidc_credential``, and OTel
+      tracing on the shell API key.
+    - Per-connection ``SessionEnvironment`` isolates ``VIBE_AUTH_MECHANISM=api_key``
+      and ``programmatic`` vs interactive ``cli`` inside a shared app server.
+    """
+    from tests.conftest import build_test_vibe_config
+    from vibe.app_server._runtime import _require_active_provider_credential
+    from vibe.core.config.models import MissingAPIKeyError
+    from vibe.core.platform_auth._mistral import default_platform_credentials
+    from vibe.core.tracing import build_otel_span_exporter_config
+    from vibe.setup.auth._auth_mechanism import (
+        AUTH_MECHANISM_ENV_VAR,
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+    from vibe.utils.api_keys import connection_api_key_policy, uses_cli_oidc_credential
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    for var in (
+        "CI",
+        "GITHUB_ACTIONS",
+        "BUILDKITE",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "CIRCLECI",
+        "TF_BUILD",
+        AUTH_MECHANISM_ENV_VAR,
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
+
+    # 1. Interactive CLI with missing/expired OIDC tokens raises oidc_expired,
+    # never falling back to the exported shell key.
+    cli_sel = ConnectionCredentialSelection(
+        client=_client("cli"), connection=None, tenants=OidcTenantResolver()
+    )
+    assert cli_sel.cli_mechanism is AuthMechanism.OIDC
+    config = build_test_vibe_config()
+    with pytest.raises(MissingAPIKeyError) as exc_info:
+        _require_active_provider_credential(config, cli_sel, run_keys=None)
+    assert exc_info.value.oidc_expired is True
+    assert "VIBE_AUTH_MECHANISM=api_key" in str(exc_info.value)
+    assert "/logout" in str(exc_info.value)
+    assert "export MISTRAL_API_KEY" not in str(exc_info.value)
+
+    # 2. Desktop connection is unaffected by CLI ignore_shell_api_key or VIBE_AUTH_MECHANISM.
+    desktop_sel = ConnectionCredentialSelection(
+        client=_client("desktop"), connection=None, tenants=OidcTenantResolver()
+    )
+    assert desktop_sel.cli_mechanism is None
+    assert isinstance(desktop_sel("MISTRAL_API_KEY"), DesktopCredentialUnavailable)
+
+    # 3. Programmatic / allow_cli_oidc=False contexts stay on shell API key across
+    # default_platform_credentials, uses_cli_oidc_credential, and OTel tracing.
+    assert (
+        uses_cli_oidc_credential("MISTRAL_API_KEY", entrypoint="programmatic") is False
+    )
+    assert isinstance(
+        default_platform_credentials("MISTRAL_API_KEY", entrypoint="programmatic"),
+        ApiKeyPlatformCredentialProvider,
+    )
+    otel_prog = build_otel_span_exporter_config(
+        None, config.get_mistral_provider(), entrypoint="programmatic"
+    )
+    assert otel_prog is not None
+    assert otel_prog.use_cli_oidc is False
+    assert otel_prog.headers == {"Authorization": "Bearer shell-key"}
+
+    with connection_api_key_policy(allow_cli_oidc=False):
+        assert uses_cli_oidc_credential("MISTRAL_API_KEY") is False
+        assert isinstance(
+            default_platform_credentials("MISTRAL_API_KEY"),
+            ApiKeyPlatformCredentialProvider,
+        )
+        otel_policy = build_otel_span_exporter_config(
+            None, config.get_mistral_provider()
+        )
+        assert otel_policy is not None
+        assert otel_policy.use_cli_oidc is False
+        assert otel_policy.headers == {"Authorization": "Bearer shell-key"}
+
+    # 4. Per-connection SessionEnvironment isolates VIBE_AUTH_MECHANISM=api_key
+    # and programmatic vs interactive CLI in a shared app server.
+    interactive_env = SessionEnvironment.from_client({"MISTRAL_API_KEY": "shell-a"})
+    override_env = SessionEnvironment.from_client({
+        "MISTRAL_API_KEY": "shell-b",
+        AUTH_MECHANISM_ENV_VAR: "api_key",
+    })
+    with using_session_environment(interactive_env):
+        sel_a = ConnectionCredentialSelection(
+            client=_client("cli"), connection=None, tenants=OidcTenantResolver()
+        )
+        sel_prog = ConnectionCredentialSelection(
+            client=_client("programmatic"),
+            connection=None,
+            tenants=OidcTenantResolver(),
+        )
+    with using_session_environment(override_env):
+        sel_b = ConnectionCredentialSelection(
+            client=_client("cli"), connection=None, tenants=OidcTenantResolver()
+        )
+    assert sel_a.cli_mechanism is AuthMechanism.OIDC
+    assert sel_prog.cli_mechanism is AuthMechanism.API_KEY
+    assert sel_b.cli_mechanism is AuthMechanism.API_KEY
+
+
+def test_cli_oidc_error_messages_mention_override_when_shell_key_ignored() -> None:
+    """When ``ignore_shell_api_key=True`` is active alongside an exported shell
+    ``MISTRAL_API_KEY``, expired/invalid/rejected OIDC errors point to
+    ``VIBE_AUTH_MECHANISM=api_key`` and ``/logout`` instead of telling the user
+    to export ``MISTRAL_API_KEY`` again. Without an ignored shell key, existing
+    wording stays unchanged.
+    """
+    from tests.conftest import build_test_vibe_config
+    from vibe.app_server._provider_credentials import _credential_required
+    from vibe.core.config.models import (
+        CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE,
+        MissingAPIKeyError,
+    )
+    from vibe.core.platform_auth import PlatformCredentialRequired
+
+    provider = build_test_vibe_config().get_mistral_provider()
+    assert provider is not None
+
+    expired_ignored = _credential_required(
+        provider,
+        PlatformCredentialRequired(reason="expired"),
+        user_token=True,
+        cli_oidc=True,
+        shell_api_key_ignored=True,
+    )
+    assert expired_ignored is not None
+    assert "VIBE_AUTH_MECHANISM=api_key" in expired_ignored.message
+    assert "/logout" in expired_ignored.message
+    assert "export MISTRAL_API_KEY" not in expired_ignored.message
+
+    expired_plain = _credential_required(
+        provider,
+        PlatformCredentialRequired(reason="expired"),
+        user_token=True,
+        cli_oidc=True,
+        shell_api_key_ignored=False,
+    )
+    assert expired_plain is not None
+    assert expired_plain.message == CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE
+
+    invalid_ignored = _credential_required(
+        provider,
+        PlatformCredentialRequired(reason="invalid"),
+        user_token=True,
+        cli_oidc=True,
+        shell_api_key_ignored=True,
+    )
+    assert invalid_ignored is not None
+    assert "VIBE_AUTH_MECHANISM=api_key" in invalid_ignored.message
+    assert "/logout" in invalid_ignored.message
+    assert "or set MISTRAL_API_KEY" not in invalid_ignored.message
+
+    invalid_plain = _credential_required(
+        provider,
+        PlatformCredentialRequired(reason="invalid"),
+        user_token=True,
+        cli_oidc=True,
+        shell_api_key_ignored=False,
+    )
+    assert invalid_plain is not None
+    assert "or set MISTRAL_API_KEY" in invalid_plain.message
+
+    rejected_ignored = _credential_required(
+        provider,
+        PlatformCredentialRequired(reason="rejected"),
+        user_token=True,
+        cli_oidc=True,
+        shell_api_key_ignored=True,
+    )
+    assert rejected_ignored is not None
+    assert "VIBE_AUTH_MECHANISM=api_key" in rejected_ignored.message
+    assert "/logout" in rejected_ignored.message
+
+    unreadable_ignored = MissingAPIKeyError(
+        "MISTRAL_API_KEY",
+        "mistral",
+        oidc_unreadable="locked",
+        shell_api_key_ignored=True,
+    )
+    assert "VIBE_AUTH_MECHANISM=api_key" in str(unreadable_ignored)
+    assert "/logout" in str(unreadable_ignored)
+    assert "export MISTRAL_API_KEY" not in str(unreadable_ignored)
+
+    config_err_ignored = MissingAPIKeyError(
+        "MISTRAL_API_KEY",
+        "mistral",
+        oidc_config_error="bad issuer",
+        shell_api_key_ignored=True,
+    )
+    assert "VIBE_AUTH_MECHANISM=api_key" in str(config_err_ignored)
+    assert "/logout" in str(config_err_ignored)
+    assert "export MISTRAL_API_KEY" not in str(config_err_ignored)

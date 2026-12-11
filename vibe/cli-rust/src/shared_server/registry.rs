@@ -213,8 +213,24 @@ pub fn probe(file: &std::fs::File) -> LockState {
     LockState::Free
 }
 
-/// No shared server runs on Windows yet (VIBE-6428): every registration counts as gone.
-#[cfg(not(unix))]
-pub fn lock_state(_lock: &Path) -> LockState {
-    LockState::Free
+/// Probe `lock` as `is_locked` in `_left_turns_claim.py` does on Windows: a missing file is free,
+/// and only a lock another handle has is held. The server locks the file's first byte
+/// (`msvcrt.locking`); `try_lock` asks for the whole file, so it conflicts with that byte, and is
+/// released when the probe's handle closes.
+#[cfg(windows)]
+pub fn lock_state(lock: &Path) -> LockState {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LockState::Free,
+        Err(error) => return LockState::Unknown(error),
+    };
+    match file.try_lock() {
+        Ok(()) => LockState::Free,
+        Err(std::fs::TryLockError::WouldBlock) => LockState::Held,
+        Err(std::fs::TryLockError::Error(error)) => LockState::Unknown(error),
+    }
 }

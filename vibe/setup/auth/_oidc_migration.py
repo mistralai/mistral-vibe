@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import os
 from typing import TYPE_CHECKING
 
 from vibe.app_server.models import AccountPlanKind
@@ -22,7 +21,8 @@ from vibe.core.experiments.active import ExperimentName
 from vibe.core.types import Backend
 from vibe.setup.auth._auth_mechanism import (
     AuthMechanism,
-    has_explicit_shell_api_key,
+    env_auth_mechanism_override,
+    is_ci_env,
     read_persisted_auth_mechanism,
 )
 from vibe.setup.auth._oidc_config import (
@@ -32,6 +32,7 @@ from vibe.setup.auth._oidc_config import (
     resolve_oidc_flow,
 )
 from vibe.setup.auth.onboarding_context import pinned_console_url_from_env
+from vibe.utils.session_environment import session_variables
 from vibe.utils.token_store import (
     TokenStoreError,
     TokenStoreKind,
@@ -44,21 +45,13 @@ if TYPE_CHECKING:
     from vibe.setup.auth.whoami import WhoAmIResult
 
 OIDC_MIGRATION_ENV_VAR = "VIBE_CLI_OIDC_MIGRATION_ENABLED"
+OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR = "VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true"})
 _TRUTHY_VARIANT_VALUES = frozenset({"1", "true", "on"})
-_CI_ENV_VARS: tuple[str, ...] = (
-    "CI",
-    "GITHUB_ACTIONS",
-    "BUILDKITE",
-    "GITLAB_CI",
-    "JENKINS_URL",
-    "CIRCLECI",
-    "TF_BUILD",
-)
-_FALSY_ENV_VALUES = frozenset({"", "0", "false"})
-_STORED_API_KEY_SOURCES = frozenset({
+_ELIGIBLE_API_KEY_SOURCES = frozenset({
     ProviderCredentialSourceKind.OS_KEYRING,
     ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE,
+    ProviderCredentialSourceKind.PROCESS_ENV,
 })
 
 
@@ -68,6 +61,7 @@ class OidcMigrationEligibility:
 
     eligible: bool
     expected_customer_id: str | None = None
+    is_process_env: bool = False
 
 
 def _growthbook_variants_from_orchestrator(
@@ -84,6 +78,33 @@ def _growthbook_variants_from_orchestrator(
     return layer.variants if isinstance(layer, GrowthbookLayer) else None
 
 
+def _boolean_rollout_flag(
+    *,
+    env_var: str,
+    experiment: ExperimentName,
+    orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
+    variants: Mapping[str, object] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    env = session_variables() if environ is None else environ
+    override = env.get(env_var)
+    if override is not None and override.strip():
+        return override.strip().lower() in _TRUTHY_ENV_VALUES
+    resolved_variants = (
+        variants
+        if variants is not None
+        else _growthbook_variants_from_orchestrator(orchestrator)
+    )
+    if not resolved_variants:
+        return False
+    value = resolved_variants.get(experiment.value)
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUTHY_VARIANT_VALUES
+    return False
+
+
 def oidc_migration_rollout_enabled(
     orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
     *,
@@ -97,33 +118,36 @@ def oidc_migration_rollout_enabled(
     disables). Otherwise the ``vibe_cli_oidc_migration`` GrowthBook flag decides
     (defaulting to ``False``).
     """
-    env = os.environ if environ is None else environ
-    override = env.get(OIDC_MIGRATION_ENV_VAR)
-    if override is not None and override.strip():
-        return override.strip().lower() in _TRUTHY_ENV_VALUES
-    resolved_variants = (
-        variants
-        if variants is not None
-        else _growthbook_variants_from_orchestrator(orchestrator)
+    return _boolean_rollout_flag(
+        env_var=OIDC_MIGRATION_ENV_VAR,
+        experiment=ExperimentName.OIDC_MIGRATION,
+        orchestrator=orchestrator,
+        variants=variants,
+        environ=environ,
     )
-    if not resolved_variants:
-        return False
-    value = resolved_variants.get(ExperimentName.OIDC_MIGRATION.value)
-    if value is True:
-        return True
-    if isinstance(value, str):
-        return value.strip().lower() in _TRUTHY_VARIANT_VALUES
-    return False
 
 
-def is_ci_env(environ: Mapping[str, str] | None = None) -> bool:
-    """Whether standard CI environment variables indicate a non-interactive CI run."""
-    env = os.environ if environ is None else environ
-    for name in _CI_ENV_VARS:
-        value = env.get(name)
-        if value is not None and value.strip().lower() not in _FALSY_ENV_VALUES:
-            return True
-    return False
+def oidc_migration_include_payg_enabled(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
+    *,
+    variants: Mapping[str, object] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether PAYG (``AccountPlanKind.API``) users are opted into OIDC soft migration.
+
+    An explicit ``VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG`` env var overrides
+    GrowthBook (``1``/``true`` enables, ``0``/``false`` or any unrecognized
+    non-empty value disables). Otherwise the
+    ``vibe_cli_oidc_migration_include_payg`` GrowthBook flag decides
+    (defaulting to ``False``).
+    """
+    return _boolean_rollout_flag(
+        env_var=OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR,
+        experiment=ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG,
+        orchestrator=orchestrator,
+        variants=variants,
+        environ=environ,
+    )
 
 
 def _matches_optional_url(value: str | None, expected: str) -> bool:
@@ -186,6 +210,12 @@ def _has_non_mistral_provider_reusing_mistral_api_key(
     )
 
 
+def _is_eligible_plan(whoami: WhoAmIResult, *, include_payg: bool) -> bool:
+    if whoami.plan_type is AccountPlanKind.CHAT:
+        return True
+    return include_payg and whoami.plan_type is AccountPlanKind.API
+
+
 def _passes_sync_eligibility(
     *,
     client_entrypoint: str | None,
@@ -204,17 +234,22 @@ def _passes_sync_eligibility(
             orchestrator, variants=growthbook_variants, environ=environ
         )
         and not is_ci_env(environ)
+        and env_auth_mechanism_override(environ) is not AuthMechanism.API_KEY
         and auth_mechanism is AuthMechanism.API_KEY
         and read_persisted_auth_mechanism() is not AuthMechanism.OIDC
         and whoami is not None
-        and whoami.plan_type is AccountPlanKind.CHAT
+        and _is_eligible_plan(
+            whoami,
+            include_payg=oidc_migration_include_payg_enabled(
+                orchestrator, variants=growthbook_variants, environ=environ
+            ),
+        )
         and (whoami.organization_kind or "").strip().upper() != "P"
         and _is_public_mistral_saas_provider(
             config, provider, whoami, pinned_console_url=pinned_console_url_from_env()
         )
         and not _has_non_mistral_provider_reusing_mistral_api_key(config, provider)
         and _has_valid_public_oidc_config()
-        and not has_explicit_shell_api_key(DEFAULT_MISTRAL_API_ENV_KEY)
         and _has_persistent_token_store()
     )
 
@@ -248,13 +283,15 @@ async def evaluate_oidc_migration_eligibility(
         from vibe.app_server._provider_auth import active_credential_source
 
         source = await active_credential_source(provider, uses_cli_oidc=False)
-    return source in _STORED_API_KEY_SOURCES
+    return source in _ELIGIBLE_API_KEY_SOURCES
 
 
 __all__ = [
     "OIDC_MIGRATION_ENV_VAR",
+    "OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR",
     "OidcMigrationEligibility",
     "evaluate_oidc_migration_eligibility",
     "is_ci_env",
+    "oidc_migration_include_payg_enabled",
     "oidc_migration_rollout_enabled",
 ]

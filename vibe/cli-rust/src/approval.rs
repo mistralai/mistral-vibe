@@ -20,7 +20,7 @@ use crate::server::{ApprovalCallback, ApprovalDecisionType, Client};
 
 pub use input::{handle_key, handle_mouse, key_action, wheel, KeyAction};
 pub use options::{options, ApprovalOption};
-pub use resolved::{on_history_entry_updated, reconcile_snapshot};
+pub use resolved::{dismiss_sessions, on_history_entry_updated, reconcile_snapshot};
 
 const DEFAULT_TYPING_DEBOUNCE_MS: u64 = 1000;
 const TYPING_DEBOUNCE_ENV_VAR: &str = "VIBE_TYPING_GRACE_PERIOD_MS";
@@ -156,6 +156,16 @@ impl State {
     }
 
     pub(super) fn finish_active(&mut self) -> Option<ApprovalCallback> {
+        let callback = self.drop_active()?;
+        self.remember_closed(
+            &callback.address.callback_id,
+            &callback.detail.effect.tool_name,
+        );
+        Some(callback)
+    }
+
+    /// Close the open approval without remembering it closed, so a redelivery opens it again.
+    pub(super) fn drop_active(&mut self) -> Option<ApprovalCallback> {
         let callback = self.active.take()?;
         self.open = false;
         self.mount_time = None;
@@ -166,10 +176,6 @@ impl State {
         self.detail_width = 0;
         self.detail_preview = None;
         self.responding = false;
-        self.remember_closed(
-            &callback.address.callback_id,
-            &callback.detail.effect.tool_name,
-        );
         Some(callback)
     }
 }
@@ -202,6 +208,24 @@ pub fn can_wake(app: &App) -> bool {
     app.approval.active.is_none() && app.approval.has_pending() && app.session.status.is_started()
 }
 
+/// The loader label while `callback` waits on the user.
+pub fn waiting_label(callback: &ApprovalCallback) -> &str {
+    let status = &callback.detail.effect.display.status_text;
+    if status.is_empty() {
+        "Waiting for approval"
+    } else {
+        status
+    }
+}
+
+/// The open approval, else the next queued one.
+pub fn waiting(app: &App) -> Option<&ApprovalCallback> {
+    app.approval
+        .active
+        .as_ref()
+        .or(app.approval.pending.front())
+}
+
 pub fn show_pending(app: &mut App) {
     if !can_wake(app) {
         return;
@@ -209,14 +233,9 @@ pub fn show_pending(app: &mut App) {
     let Some(callback) = app.approval.pending.front() else {
         return;
     };
-    let status = &callback.detail.effect.display.status_text;
     app.view
         .loading
-        .begin_action_required(if status.is_empty() {
-            "Waiting for approval"
-        } else {
-            status
-        });
+        .begin_action_required(waiting_label(callback));
     if typing_pause_deadline(app).is_some_and(|deadline| crate::clock::now() < deadline) {
         return;
     }

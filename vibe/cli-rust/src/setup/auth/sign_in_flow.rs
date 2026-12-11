@@ -68,6 +68,7 @@ pub enum SignInEvent {
     OidcCompleted {
         cli_auth_mechanism: Option<CliAuthMechanism>,
         stored_api_key_removal: Option<StoredApiKeyRemoval>,
+        shell_api_key_preserved: bool,
     },
     Failed {
         message: String,

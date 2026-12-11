@@ -95,3 +95,9 @@ class ProviderAuthView(ProtocolModel):
     # current precedence order. Empty when every applicable source was checked
     # and none contains a credential.
     sources: list[ProviderCredentialSourceView] = Field(default_factory=list)
+    # True when CLI OIDC is active and an explicit shell ``api_key_env_var``
+    # is set in the environment but ignored (``ignore_shell_api_key=True``).
+    # Omitted when false so older clients stay unaffected.
+    shell_api_key_ignored: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )

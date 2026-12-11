@@ -74,3 +74,35 @@ async def test_cancelled_atomic_replace_never_lands(
         await asyncio.sleep(0.01)
     assert target.read_bytes() == b"old"
     assert os.listdir(tmp_path) == ["a.txt"]
+
+
+@pytest.mark.asyncio
+async def test_atomic_replace_cancelled_during_its_rename_lands_before_it_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "a.txt"
+    target.write_bytes(b"old")
+    renaming, release = threading.Event(), threading.Event()
+    real_replace = os.replace
+
+    def slow_replace(source: str | Path, destination: str | Path) -> None:
+        renaming.set()
+        release.wait(5)
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", slow_replace)
+    task = asyncio.create_task(atomic_replace(target, "new"))
+    await asyncio.to_thread(renaming.wait, 5)
+    # Twice: the caller's write lock must not be let go while the rename runs.
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    returned_early = task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not returned_early
+    assert target.read_bytes() == b"new"
+    assert os.listdir(tmp_path) == ["a.txt"]

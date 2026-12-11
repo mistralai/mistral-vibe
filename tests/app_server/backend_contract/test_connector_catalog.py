@@ -1110,7 +1110,7 @@ async def test_a_sessionless_refresh_during_a_turn_reaches_the_model_at_its_end(
 def _connector_groups(request_body: str) -> list[str]:
     """The connector groups the model's system message lists."""
     system = json.loads(request_body)["messages"][0]["content"]
-    section = system.split("### Searchable connector groups\n\n", 1)[1]
+    section = system.split("## Searchable connector groups\n\n", 1)[1]
     listed = section.split("\n\n", 1)[0].splitlines()
     return [line[2:] for line in listed if line.startswith("- connector_")]
 

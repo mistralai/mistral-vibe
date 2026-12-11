@@ -118,18 +118,6 @@ fn mid_animation_only_the_background_changes_brightest_where_the_light_is() {
 }
 
 #[test]
-fn a_stepped_gradient_sweeps_named_colors_across_the_selection() {
-    let gradient = Gradient::stepped(Color::Cyan, Color::LightCyan);
-    let mut buf = Buffer::empty(Rect::new(0, 0, 60, 1));
-    buf.set_style(buf.area, Style::default().bg(Color::Cyan));
-    wave::paint(&mut buf, &ROW, MID_MS, FRAME_MS, gradient);
-    let peak = brightest(Light::new(&ROW), 0, MID_MS);
-    assert_eq!(buf[(peak, 0)].bg, Color::LightCyan);
-    assert!((0..60).any(|x| buf[(x, 0)].bg == Color::Cyan));
-    assert!((0..60).all(|x| [Color::Cyan, Color::LightCyan].contains(&buf[(x, 0)].bg)));
-}
-
-#[test]
 fn the_selection_is_untouched_before_and_after_the_animation() {
     let gradient = Gradient::new(SELECTION, ACCENT, SELECTION);
     for ms in [0.0, wave::DURATION_MS + FRAME_MS] {

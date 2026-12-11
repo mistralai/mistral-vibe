@@ -20,6 +20,7 @@ from vibe.app_server import (
     _unified_subscriptions as subscriptions_module,
 )
 from vibe.app_server._config_changes import ConfigChanges
+from vibe.app_server._context_turn import ContextTurnStartParams
 from vibe.app_server._pr_archive_on_merge import SetPrArchiveOnMergeArgs
 from vibe.app_server._pr_auto_fix import PullRequestToolError, SetPrAutoFixArgs
 from vibe.app_server._pr_auto_merge import SetPrAutoMergeArgs
@@ -46,10 +47,8 @@ from vibe.app_server._subscription_jobs import scan_sessions
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendHostAdapter,
 )
-from vibe.app_server._unified_subscriptions import (
-    SubscriptionsAdapter,
-    wake_turns_since_user,
-)
+from vibe.app_server._unified_subscriptions import SubscriptionsAdapter
+from vibe.app_server._wake_entry import WakeEntry, wake_turns_since_user
 from vibe.app_server.events import ClientProjection, SubscriptionsUpdated
 from vibe.app_server.models import IdleSessionStatus, PublicSession, PublicSessionState
 from vibe.app_server.protocol import (
@@ -64,6 +63,7 @@ from vibe.core.git.forge_sync import (
     GitHubPullRequestRef,
     PullRequestActivity,
     PullRequestSnapshot,
+    Review,
     ReviewComment,
     ReviewThread,
 )
@@ -72,6 +72,7 @@ from vibe.core.session.artifacts import (
     CheckStatus,
     GitHubPullRequestDetails,
 )
+from vibe.core.subscriptions import MAX_WAKE_TURNS, wake_progress
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.session import SessionTelemetry
 
@@ -148,8 +149,10 @@ class _Session:
         self.history: list[dict[str, object]] = []
         self.entries_per_wake = 1
         self.busy = False
+        self.active_turn_id: str | None = None
 
     def start_event_turn(self, params: Any) -> bool:
+        assert params.__class__ is ContextTurnStartParams
         assert params.as_context is True
         [marker] = params.user_display_content.content
         self.calls.append(("start", f"{marker['eventKind']}: {params.message[0].text}"))
@@ -219,6 +222,7 @@ class _Adapter(SubscriptionsAdapter):
         self._last_subscriptions_update = None
         self._archiving_after_merge = False
         self._subscription_tasks = set()
+        self._auto_merge_default_asking = set()
         self.working = False
         self.settled: asyncio.Event | None = None
         self.archive_answers: list[bool] = []
@@ -228,7 +232,11 @@ class _Adapter(SubscriptionsAdapter):
         self._stop_following_config = None
         self._carried_from = None
         self._carried_elsewhere = lambda: False
-        self._budget_scan = None
+        self._wake_entry = WakeEntry(
+            prepare=self._prepare_subscription_turn,
+            start=self._start_subscription_turn,
+            recent_user_messages=self._recent_user_messages,
+        )
         self.windows_read: list[int] = []
         self.reads_the_pull_request_cache = False
         self.config_changes = ConfigChanges()
@@ -243,9 +251,9 @@ class _Adapter(SubscriptionsAdapter):
         self.enabled = True
         self.auto_fix = True
         self.desktop = True
-        self.local_runtime = True
         self.auto_fix_default = False
         self.archive_default = False
+        self.auto_merge_default = False
         self.checkout_unreadable = False
         self.announced: list[str] = []
         self.watches = 0
@@ -275,13 +283,11 @@ class _Adapter(SubscriptionsAdapter):
             experimental_enable_pr_auto_fix=self.auto_fix,
             pr_auto_fix_new_prs=self.auto_fix_default,
             pr_archive_on_merge_new_prs=self.archive_default,
+            pr_auto_merge_new_prs=self.auto_merge_default,
         )
 
     def _runs_in_desktop(self) -> bool:
         return self.desktop
-
-    def _runs_on_local_runtime(self) -> bool:
-        return self.local_runtime
 
     async def _emit_artifact_created(self, artifact: Any) -> None:
         self.announced.append(artifact.external_key)
@@ -514,14 +520,14 @@ async def test_an_event_whose_ledger_write_failed_starts_a_turn_again(
     tmp_path: Path, on_branch: dict[str, bool], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     adapter = await _subscribed(tmp_path)
-    record = adapter._subscriptions.record
+    record = adapter._subscriptions.record_delivery
 
     async def failing_record(*args: Any, **kwargs: Any) -> Any:
         raise SubscriptionStoreError("disk full")
 
-    monkeypatch.setattr(adapter._subscriptions, "record", failing_record)
+    monkeypatch.setattr(adapter._subscriptions, "record_delivery", failing_record)
     await adapter._evaluate_subscription(KEY, _snapshot())
-    monkeypatch.setattr(adapter._subscriptions, "record", record)
+    monkeypatch.setattr(adapter._subscriptions, "record_delivery", record)
 
     await adapter._evaluate_subscription(KEY, _snapshot())
 
@@ -847,8 +853,8 @@ async def test_a_checkout_ask_waits_for_the_user_once_the_wake_ups_are_spent(
     adapter.fake_session.busy = True
     await adapter._evaluate_subscription(KEY, _snapshot())
     adapter.fake_session.busy = False
-    for turn_id in ("w1", "w2", "w3"):
-        adapter.fake_session.history.extend(_wake(turn_id))
+    for turn in range(MAX_WAKE_TURNS):
+        adapter.fake_session.history.extend(_wake(f"w{turn}"))
     adapter.calls.clear()
     await adapter._evaluate_subscription(KEY, _snapshot())
     while_spent = _kinds(adapter)
@@ -917,7 +923,7 @@ async def test_auto_fix_turned_off_and_on_while_a_session_is_open_follows(
 
 
 @pytest.mark.asyncio
-async def test_three_wakes_in_a_row_pause_until_the_user_writes(
+async def test_three_wakes_in_a_row_that_solve_nothing_pause_until_the_user_writes(
     tmp_path: Path, on_branch: dict[str, bool]
 ) -> None:
     adapter = await _subscribed(tmp_path)
@@ -1027,7 +1033,7 @@ async def test_the_budget_reads_only_the_history_since_its_last_scan(
     await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a3"))
     await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a4"))
 
-    assert adapter.windows_read == [200, 200, 200]
+    assert set(adapter.windows_read) == {200}
     assert [call[0] for call in adapter.calls] == ["start", "start", "start"]
 
 
@@ -1044,6 +1050,12 @@ async def test_no_user_message_in_reach_counts_as_spent(
     await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a2"))
 
     assert adapter.calls == []
+    subscription = adapter._subscriptions.find(KEY)
+    assert subscription is not None
+    assert (subscription.state, subscription.pause_reason) == (
+        "paused",
+        "budget_exhausted",
+    )
 
 
 @pytest.mark.asyncio
@@ -1566,16 +1578,6 @@ async def test_auto_fix_is_off_until_its_experimental_setting_is_on(
     listed = await adapter.list_subscriptions(cast(Any, None))
 
     assert unavailable.value.code is ProtocolErrorCode.INVALID_REQUEST
-    assert listed.available is False
-
-
-@pytest.mark.asyncio
-async def test_auto_fix_is_off_on_the_target_runtime(tmp_path: Path) -> None:
-    adapter = _Adapter(tmp_path)
-    adapter.local_runtime = False
-
-    listed = await adapter.list_subscriptions(cast(Any, None))
-
     assert listed.available is False
 
 
@@ -2818,8 +2820,10 @@ async def test_a_failed_scan_does_not_end_the_watch_of_subscribed_sessions(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("runtime", "available"), [("local", True), ("target", False)])
-async def test_an_unloaded_session_offers_auto_fix_only_on_the_local_runtime(
+@pytest.mark.parametrize(
+    ("runtime", "available"), [("local", True), ("target", True), ("future", False)]
+)
+async def test_an_unloaded_session_offers_auto_fix_on_the_runtimes_vibe_opens(
     tmp_path: Path, runtime: str, available: bool
 ) -> None:
     session_dir = tmp_path / "unified" / "s1"
@@ -3568,8 +3572,24 @@ async def test_a_spent_budget_is_reported_as_one_pause(
         {
             "session_id": "s1",
             "subscription_id": _subscription_id(adapter),
-            "pause_reason": "budget_exhausted",
+            "pause_reason": "stalled",
         }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_wake_turn_limit_is_reported_apart_from_a_stall(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    for turn in range(MAX_WAKE_TURNS):
+        adapter.fake_session.history.extend(_wake(f"w{turn}"))
+
+    await adapter._after_turn(completed=True)
+
+    events = _auto_fix_events(telemetry_events)
+    assert [props["pause_reason"] for name, props in events if name == "paused"] == [
+        "wake_limit"
     ]
 
 
@@ -3731,17 +3751,20 @@ LONG_AGO = "2026-11-01T09:00:00Z"
 def _opened(
     adapter: _Adapter, how: Literal["created", "continued"] | None = "created"
 ) -> SimpleNamespace:
-    adapter._artifact_service = cast(
-        Any,
-        SimpleNamespace(
-            watched=lambda: [(KEY, _details())], opened_by_session=lambda _key: how
-        ),
-    )
-    return SimpleNamespace(
+    opened = SimpleNamespace(
         external_key=KEY,
         external_url="https://github.com/o/r/pull/1",
         discovered_at="2026-12-08T12:01:00+00:00",
     )
+    adapter._artifact_service = cast(
+        Any,
+        SimpleNamespace(
+            watched=lambda: [(KEY, _details())],
+            opened_by_session=lambda _key: how,
+            list_artifacts=lambda: [opened],
+        ),
+    )
+    return opened
 
 
 @pytest.fixture
@@ -3766,11 +3789,13 @@ async def _with_defaults(
     how: Literal["created", "continued"] | None = "created",
     auto_fix: bool = True,
     archive: bool = False,
+    auto_merge: bool = False,
     session_id: str = "s1",
 ) -> _Adapter:
     adapter = _Adapter(tmp_path, session_id)
     adapter.auto_fix_default = auto_fix
     adapter.archive_default = archive
+    adapter.auto_merge_default = auto_merge
     await adapter.mark_defaults_pending([cast(Any, _opened(adapter, how))])
     return adapter
 
@@ -4076,6 +4101,277 @@ async def test_a_switch_flipped_before_the_first_read_wins_over_the_default(
 
 
 @pytest.mark.asyncio
+async def test_the_auto_merge_default_turns_auto_merge_on_at_github(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+
+    await _first_read(adapter)
+
+    assert github.calls == [(KEY, True)]
+    [stored] = adapter._subscriptions.snapshot()
+    assert (stored.default_pending, stored.auto_merge_default_pending) == (False, False)
+    await _first_read(adapter)
+    assert github.calls == [(KEY, True)]
+
+
+@pytest.mark.asyncio
+async def test_the_auto_merge_default_calls_github_without_holding_the_subscriptions(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+    github.watched_lock = adapter._subscriptions_lock
+
+    await _first_read(adapter)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert github.locked_during_calls == [False]
+    assert stored.auto_merge_default_pending is False
+
+
+@pytest.mark.asyncio
+async def test_a_read_while_github_answers_does_not_ask_github_again(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    github.answers = asyncio.Event()
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+
+    adapter.subscription_read(_read_of(_snapshot()))
+    while not github.calls:
+        await asyncio.sleep(0)
+    adapter.subscription_read(_read_of(_snapshot()))
+    for _ in range(50):
+        await asyncio.sleep(0)
+    github.answers.set()
+    while adapter._subscription_tasks:
+        await asyncio.gather(*adapter._subscription_tasks)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert github.calls == [(KEY, True)]
+    assert stored.auto_merge_default_pending is False
+
+
+@pytest.mark.asyncio
+async def test_the_auto_merge_default_stays_pending_while_github_answers(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    github.answers = asyncio.Event()
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+
+    adapter.subscription_read(_read_of(_snapshot()))
+    while not github.calls:
+        await asyncio.sleep(0)
+    [stored] = read_stored_subscriptions(adapter._session_dir() / "subscriptions.json")
+    await adapter.stop_subscriptions()
+    github.answers.set()
+    restarted = _Adapter(tmp_path, "s1")
+    restarted.auto_merge_default = True
+    _opened(restarted)
+    await restarted._subscriptions.restore()
+    await _first_read(restarted)
+
+    assert stored.auto_merge_default_pending is True
+    assert github.calls == [(KEY, True), (KEY, True)]
+    [settled] = restarted._subscriptions.snapshot()
+    assert settled.auto_merge_default_pending is False
+
+
+@pytest.mark.asyncio
+async def test_the_auto_merge_default_waits_for_a_draft_to_be_ready(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+    draft = replace(_snapshot(), state="draft")
+
+    await _first_read(adapter, draft)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert github.calls == []
+    assert (stored.default_pending, stored.auto_merge_default_pending) == (False, True)
+
+    await _first_read(adapter)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert github.calls == [(KEY, True)]
+    assert stored.auto_merge_default_pending is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "state"),
+    [
+        pytest.param("refused", "open", id="github-refuses"),
+        pytest.param("closed", "closed", id="closed-before-ready"),
+        pytest.param("already-on", "open", id="already-on-at-github"),
+    ],
+)
+async def test_the_auto_merge_default_is_spent_when_github_does_not_turn_it_on(
+    tmp_path: Path,
+    in_worktree: dict[str, bool | None],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    state: str,
+) -> None:
+    github = _github_auto_merge(
+        monkeypatch,
+        _GitHubAutoMerge(refuses="Auto merge is not allowed for this repository"),
+    )
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+    snapshot = replace(
+        _snapshot(),
+        state=state,
+        is_auto_merge_enabled=True if outcome == "already-on" else None,
+    )
+
+    await _first_read(adapter, snapshot)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert github.calls == ([(KEY, True)] if outcome == "refused" else [])
+    assert stored.auto_merge_default_pending is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled_elsewhere", [False, True])
+async def test_no_auto_merge_default_for_a_pull_request_the_other_defaults_skip(
+    tmp_path: Path,
+    in_worktree: dict[str, bool | None],
+    monkeypatch: pytest.MonkeyPatch,
+    settled_elsewhere: bool,
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+    snapshot = _snapshot()
+    if settled_elsewhere:
+        await subscription_index().settle_default(KEY)
+    else:
+        snapshot = replace(snapshot, created_at=LONG_AGO)
+
+    await _first_read(adapter, snapshot)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert github.calls == []
+    assert (stored.default_pending, stored.auto_merge_default_pending) == (False, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "calls"),
+    [
+        pytest.param("eligible", [(KEY, True)], id="keeps-the-default"),
+        pytest.param("older", [], id="created-before-the-session-saw-it"),
+        pytest.param("settled-elsewhere", [], id="defaults-used-by-another-session"),
+    ],
+)
+async def test_a_switch_flipped_before_the_first_read_keeps_the_auto_merge_checks(
+    tmp_path: Path,
+    in_worktree: dict[str, bool | None],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    calls: list[tuple[str, bool]],
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+    if case == "settled-elsewhere":
+        await subscription_index().settle_default(KEY)
+    await adapter.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, archive_on_merge=True)
+    )
+    snapshot = _snapshot()
+    if case == "older":
+        snapshot = replace(snapshot, created_at=LONG_AGO)
+
+    await _first_read(adapter, snapshot)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert github.calls == calls
+    assert stored.auto_merge_default_pending is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_first", [False, True])
+async def test_a_cleared_session_keeps_the_auto_merge_default_only_once_it_was_checked(
+    tmp_path: Path,
+    in_worktree: dict[str, bool | None],
+    monkeypatch: pytest.MonkeyPatch,
+    read_first: bool,
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    source = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+    if read_first:
+        await _first_read(source, replace(_snapshot(), state="draft"))
+    replacement = _Adapter(tmp_path, "cleared")
+    replacement.auto_merge_default = True
+    _opened(replacement)
+
+    await replacement.carry_subscriptions_from("s1")
+    [carried] = replacement._subscriptions.snapshot()
+
+    assert carried.auto_merge_default_pending is read_first
+    await _first_read(replacement, replace(_snapshot(), created_at=LONG_AGO))
+    assert github.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_draft_loses_the_auto_merge_default_once_it_is_turned_off(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+    await _first_read(adapter, replace(_snapshot(), state="draft"))
+
+    adapter.auto_merge_default = False
+    await _first_read(adapter)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert github.calls == []
+    assert stored.auto_merge_default_pending is False
+
+
+@pytest.mark.asyncio
+async def test_the_auto_merge_default_is_retried_after_a_failed_request(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _github_auto_merge(
+        monkeypatch, _GitHubAutoMerge(refuses="GitHub rate limit", transient=True)
+    )
+    adapter = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+
+    await _first_read(adapter)
+    [waiting] = adapter._subscriptions.snapshot()
+    github.refuses = ""
+    await _first_read(adapter)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert waiting.auto_merge_default_pending is True
+    assert github.calls == [(KEY, True), (KEY, True)]
+    assert stored.auto_merge_default_pending is False
+
+
+@pytest.mark.asyncio
+async def test_a_fork_does_not_inherit_a_waiting_auto_merge_default(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    parent = await _with_defaults(tmp_path, auto_fix=False, auto_merge=True)
+    await _first_read(parent, replace(_snapshot(), state="draft"))
+    fork = _Adapter(tmp_path, "fork")
+    fork.auto_merge_default = True
+    _opened(fork)
+
+    await fork.copy_subscriptions_from_fork("s1")
+    await _first_read(fork)
+    [copied] = fork._subscriptions.snapshot()
+
+    assert copied.auto_merge_default_pending is False
+    assert github.calls == []
+
+
+@pytest.mark.asyncio
 async def test_a_pending_default_survives_a_restart(
     tmp_path: Path, in_worktree: dict[str, bool | None]
 ) -> None:
@@ -4108,15 +4404,29 @@ async def test_a_read_where_auto_fix_is_not_offered_keeps_the_default_pending(
 
 
 class _GitHubAutoMerge:
-    def __init__(self, *, reads_back: bool | None = None, refuses: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        reads_back: bool | None = None,
+        refuses: str = "",
+        transient: bool = False,
+    ) -> None:
         self.reads_back = reads_back
         self.refuses = refuses
+        self.transient = transient
         self.calls: list[tuple[str, bool]] = []
+        self.watched_lock: asyncio.Lock | None = None
+        self.locked_during_calls: list[bool] = []
+        self.answers: asyncio.Event | None = None
 
     async def __call__(self, artifact: Any, *, enabled: bool) -> Any:
         self.calls.append((artifact.external_key, enabled))
+        if self.watched_lock is not None:
+            self.locked_during_calls.append(self.watched_lock.locked())
+        if self.answers is not None:
+            await self.answers.wait()
         if self.refuses:
-            raise AutoMergeError(self.refuses, refused=True)
+            raise AutoMergeError(self.refuses, refused=not self.transient)
         read = enabled if self.reads_back is None else self.reads_back
         return SimpleNamespace(details=SimpleNamespace(is_auto_merge_enabled=read))
 
@@ -4297,3 +4607,507 @@ async def test_a_switch_flipped_before_the_first_read_holds_in_a_later_session(
         None,
         False,
     )
+
+
+def _checks(**statuses: str) -> ChecksSummary:
+    return ChecksSummary(
+        state="fail",
+        checked_at="T",
+        checks=[
+            CheckStatus(name=name, status=cast(Any, status), url="")
+            for name, status in statuses.items()
+        ],
+    )
+
+
+def _review(review_id: int, state: str) -> Review:
+    return Review(
+        id=review_id,
+        body="Please rename this.",
+        url=f"https://github.com/o/r/pull/1#pullrequestreview-{review_id}",
+        author_login="someone",
+        author_type="User",
+        author_association="MEMBER",
+        state=state,
+    )
+
+
+def _thread(*comments: ReviewComment, resolved: bool = False) -> PullRequestActivity:
+    return PullRequestActivity(
+        head_sha="abc123", threads=(ReviewThread(resolved=resolved, comments=comments),)
+    )
+
+
+def _stalled_wakes(adapter: _Adapter, key: str = KEY) -> int:
+    subscription = adapter._subscriptions.find(key)
+    assert subscription is not None
+    return subscription.stalled_wakes
+
+
+def _paused(adapter: _Adapter, key: str = KEY) -> tuple[str, str | None]:
+    subscription = adapter._subscriptions.find(key)
+    assert subscription is not None
+    return subscription.state, subscription.pause_reason
+
+
+@pytest.mark.asyncio
+async def test_wake_ups_that_each_solve_a_problem_are_never_spent(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    snapshots = [
+        _snapshot(head_sha="a1"),
+        replace(
+            _snapshot(head_sha="a2", failing=()),
+            checks=_checks(lint="pass", test="fail"),
+        ),
+        replace(_snapshot(head_sha="a3", failing=()), merge_status="conflicting"),
+        replace(
+            _snapshot(head_sha="a4", failing=()),
+            activity=_thread(_comment(7, "MEMBER")),
+        ),
+        replace(
+            _snapshot(head_sha="a5", failing=()),
+            activity=_thread(_comment(9, "MEMBER")),
+        ),
+    ]
+
+    for snapshot in snapshots:
+        await adapter._evaluate_subscription(KEY, snapshot)
+
+    assert _kinds(adapter) == [
+        "pull_request.check_failed",
+        "pull_request.check_failed",
+        "pull_request.conflicting",
+        "pull_request.review_comment",
+        "pull_request.review_comment",
+    ]
+    assert _stalled_wakes(adapter) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_wake_up_that_solves_one_of_its_problems_is_not_a_stall(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    both = _snapshot(failing=("lint", "test"))
+
+    await adapter._evaluate_subscription(
+        KEY, replace(both, activity=PullRequestActivity(head_sha="a1"))
+    )
+    await adapter._evaluate_subscription(
+        KEY, replace(_snapshot(head_sha="a2"), checks=_checks(lint="pass", test="fail"))
+    )
+
+    assert _stalled_wakes(adapter) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_check_still_running_decides_nothing(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    snapshots = [
+        _snapshot(head_sha="a1"),
+        _snapshot(head_sha="a2"),
+        _snapshot(head_sha="a3"),
+        replace(_snapshot(head_sha="a4"), checks=_checks(lint="pending", test="fail")),
+    ]
+
+    for snapshot in snapshots:
+        await adapter._evaluate_subscription(KEY, snapshot)
+    stalled = _stalled_wakes(adapter)
+
+    await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a5"))
+
+    assert (stalled, _stalled_wakes(adapter)) == (2, 2)
+    assert len(adapter.calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_review_comment_counts_as_solved_once_the_author_answers(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    reply = replace(_comment(8, "MEMBER"), author_login="pierre")
+    asked = (_comment(7, "MEMBER"), _comment(9, "MEMBER"))
+    snapshots = [
+        _thread(asked[0]),
+        _thread(*asked),
+        _thread(*asked, reply, _comment(11, "MEMBER")),
+        _thread(*asked, reply, _comment(11, "MEMBER"), _comment(13, "MEMBER")),
+    ]
+    stalls = []
+    for head_sha, activity in zip(("a1", "a2", "a3", "a4"), snapshots, strict=True):
+        await adapter._evaluate_subscription(
+            KEY, replace(_snapshot(head_sha=head_sha, failing=()), activity=activity)
+        )
+        stalls.append(_stalled_wakes(adapter))
+
+    assert [call[0] for call in adapter.calls] == ["start"] * 4
+    assert stalls == [0, 1, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_the_user_writing_starts_the_count_over(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    for head_sha in ("a1", "a2", "a3"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+    adapter.fake_session.user_turn("user")
+    await adapter._after_turn(completed=True)
+
+    for head_sha in ("a4", "a5", "a6"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+    delivered = len(adapter.calls)
+    await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a7"))
+
+    assert delivered == 6
+    assert [call[0] for call in adapter.calls] == ["start"] * 6
+    assert _paused(adapter) == ("paused", "budget_exhausted")
+
+
+@pytest.mark.asyncio
+async def test_a_wake_up_counts_once_however_many_reads_find_the_session_busy(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a1"))
+    adapter.fake_session.busy = True
+    for head_sha in ("a2", "a3", "a4"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+    adapter.fake_session.busy = False
+
+    await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a5"))
+
+    assert _stalled_wakes(adapter) == 1
+    assert _paused(adapter) == ("active", None)
+
+
+@pytest.mark.asyncio
+async def test_what_a_wake_up_handled_outlasts_the_ledger_pruning_before_the_next(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a1"))
+    # An untrusted comment on the next head prunes the keys of the old one.
+    untrusted = replace(
+        _snapshot(head_sha="a2", failing=()),
+        checks=_checks(lint="pass"),
+        activity=PullRequestActivity(
+            head_sha="a2",
+            threads=(ReviewThread(resolved=False, comments=(_comment(5, "NONE"),)),),
+        ),
+    )
+    await adapter._evaluate_subscription(KEY, untrusted)
+    subscription = adapter._subscriptions.find(KEY)
+    assert subscription is not None
+    kept = set(subscription.ledger)
+
+    await adapter._evaluate_subscription(
+        KEY, replace(_snapshot(head_sha="a3"), checks=_checks(lint="pass", test="fail"))
+    )
+
+    assert "check_failed:a1:lint" in kept
+    assert _stalled_wakes(adapter) == 0
+
+
+@pytest.mark.asyncio
+async def test_wake_ups_that_keep_solving_something_still_pause_at_the_limit(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    flaky = [_checks(lint="fail", test="pass"), _checks(lint="pass", test="fail")]
+
+    for turn in range(MAX_WAKE_TURNS + 1):
+        await adapter._evaluate_subscription(
+            KEY,
+            replace(_snapshot(head_sha=f"a{turn}", failing=()), checks=flaky[turn % 2]),
+        )
+
+    assert len(adapter.calls) == MAX_WAKE_TURNS
+    assert _stalled_wakes(adapter) == 0
+    assert _paused(adapter) == ("paused", "budget_exhausted")
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_pull_request_does_not_pause_the_others(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    adapter._artifact_service = cast(
+        Any, SimpleNamespace(watched=lambda: [(KEY, _details()), (KEY2, _details(2))])
+    )
+    await adapter.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY2, enabled=True)
+    )
+    adapter.calls.clear()
+    for head_sha in ("a1", "a2", "a3", "a4"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+
+    await adapter._evaluate_subscription(KEY2, _snapshot(head_sha="b1"))
+
+    assert len(adapter.calls) == 4
+    assert _paused(adapter, KEY2) == ("active", None)
+
+
+@pytest.mark.asyncio
+async def test_stalls_before_the_user_wrote_do_not_count_after_another_pr_wakes(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    adapter._artifact_service = cast(
+        Any, SimpleNamespace(watched=lambda: [(KEY, _details()), (KEY2, _details(2))])
+    )
+    await adapter.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY2, enabled=True)
+    )
+    for head_sha in ("a1", "a2", "a3", "a4"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+    paused = _paused(adapter)
+    adapter.fake_session.user_turn("user")
+    await adapter._after_turn(completed=True)
+    await adapter._evaluate_subscription(KEY2, _snapshot(head_sha="b1"))
+    await adapter._after_turn(completed=True)
+
+    await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a5"))
+
+    assert paused == ("paused", "budget_exhausted")
+    assert (_paused(adapter), _stalled_wakes(adapter)) == (("active", None), 1)
+
+
+@pytest.mark.asyncio
+async def test_a_user_message_written_while_a_wake_up_waits_clears_its_stalls(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    for head_sha in ("a1", "a2"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+
+    async def user_writes() -> None:
+        adapter.fake_session.user_turn("user")
+
+    adapter.prepare = user_writes
+
+    await adapter._evaluate_subscription(KEY, _snapshot(head_sha="a3"))
+
+    assert (_paused(adapter), _stalled_wakes(adapter)) == (("active", None), 0)
+
+
+@pytest.mark.asyncio
+async def test_a_read_while_a_turn_runs_does_not_judge_that_turn(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    for head_sha in ("a1", "a2", "a3"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+    adapter.fake_session.busy = True
+    adapter.fake_session.active_turn_id = "wake-3"
+
+    await adapter._evaluate_subscription(
+        KEY, _snapshot(head_sha="a3", failing=("lint", "test"))
+    )
+
+    assert (_paused(adapter), _stalled_wakes(adapter)) == (("active", None), 2)
+
+
+@pytest.mark.asyncio
+async def test_a_read_from_the_turn_replayed_once_it_ends_does_not_judge_that_turn(
+    tmp_path: Path, on_branch: dict[str, bool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    for head_sha in ("a1", "a2", "a3"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+    read_during_the_turn = CachedPullRequest(
+        external_key=KEY,
+        snapshot=_snapshot(head_sha="a3", failing=("lint", "test")),
+        read_at="T",
+        full_read_at="T",
+    )
+    adapter.fake_session.busy = True
+    adapter.fake_session.active_turn_id = "wake-3"
+    await adapter._evaluate_subscription(KEY, read_during_the_turn.snapshot)
+    adapter.fake_session.busy = False
+    adapter.fake_session.active_turn_id = None
+    adapter.calls.clear()
+    monkeypatch.setattr(
+        subscriptions_module,
+        "pull_request_cache",
+        lambda: SimpleNamespace(
+            get=lambda _key: read_during_the_turn, set_subscribed=lambda _keys: None
+        ),
+    )
+
+    await adapter._after_turn(completed=True)
+    await asyncio.gather(*adapter._subscription_tasks)
+
+    assert (_paused(adapter), _stalled_wakes(adapter)) == (("active", None), 2)
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cached_read_evaluated_outside_a_turn_end_judges_the_last_wake_up(
+    tmp_path: Path, on_branch: dict[str, bool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    for head_sha in ("a1", "a2", "a3"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+    cached = CachedPullRequest(
+        external_key=KEY,
+        snapshot=_snapshot(head_sha="a4"),
+        read_at="T",
+        full_read_at="T",
+    )
+    monkeypatch.setattr(
+        subscriptions_module,
+        "pull_request_cache",
+        lambda: SimpleNamespace(get=lambda _key: cached),
+    )
+
+    adapter.evaluate_cached_subscriptions()
+    await asyncio.gather(*adapter._subscription_tasks)
+
+    assert (_paused(adapter), _stalled_wakes(adapter)) == (
+        ("paused", "budget_exhausted"),
+        3,
+    )
+
+
+@pytest.mark.asyncio
+async def test_turning_auto_fix_on_again_starts_the_count_over(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    for head_sha in ("a1", "a2", "a3", "a4"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+    paused = _paused(adapter)
+
+    await adapter.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, enabled=True)
+    )
+
+    assert paused == ("paused", "budget_exhausted")
+    assert (_paused(adapter), _stalled_wakes(adapter)) == (("active", None), 0)
+
+
+@pytest.mark.parametrize(
+    ("handled", "snapshot", "expected"),
+    [
+        pytest.param([], _snapshot(), None, id="nothing-handled"),
+        pytest.param(["check_failed:old:lint"], _snapshot(), False, id="still-failing"),
+        pytest.param(
+            ["check_failed:old:lint"],
+            replace(_snapshot(), checks=None),
+            None,
+            id="checks-unread",
+        ),
+        pytest.param(
+            ["check_failed:old:lint"],
+            _snapshot(failing=("test",)),
+            None,
+            id="not-reported-yet",
+        ),
+        pytest.param(
+            ["conflicting:old"],
+            _snapshot(conflicting=True),
+            False,
+            id="still-conflicting",
+        ),
+        pytest.param(["conflicting:old"], _snapshot(), True, id="conflict-lifted"),
+        pytest.param(
+            ["conflicting:old"],
+            replace(_snapshot(), merge_status=None),
+            None,
+            id="merge-status-unknown",
+        ),
+        pytest.param(["review:5"], _snapshot(), None, id="review-out-of-reach"),
+        pytest.param(
+            ["review_comment:5"], _snapshot(), None, id="comment-out-of-reach"
+        ),
+        pytest.param(
+            ["review:5"],
+            replace(
+                _snapshot(),
+                activity=PullRequestActivity(
+                    head_sha="abc123", reviews=(_review(5, "DISMISSED"),)
+                ),
+            ),
+            True,
+            id="review-no-longer-asks-for-changes",
+        ),
+        pytest.param(
+            ["review:5"],
+            replace(
+                _snapshot(),
+                activity=PullRequestActivity(
+                    head_sha="abc123",
+                    reviews=(_review(5, "CHANGES_REQUESTED"), _review(6, "APPROVED")),
+                ),
+            ),
+            True,
+            id="review-superseded-by-its-author",
+        ),
+        pytest.param(
+            ["review:5"],
+            replace(
+                _snapshot(),
+                activity=PullRequestActivity(
+                    head_sha="abc123",
+                    reviews=(_review(5, "CHANGES_REQUESTED"), _review(6, "COMMENTED")),
+                ),
+            ),
+            False,
+            id="review-followed-by-a-thread-reply-of-its-author",
+        ),
+        pytest.param(
+            ["review:5"],
+            replace(
+                _snapshot(),
+                activity=PullRequestActivity(
+                    head_sha="abc123",
+                    reviews=(
+                        _review(5, "CHANGES_REQUESTED"),
+                        _review(6, "CHANGES_REQUESTED"),
+                    ),
+                ),
+            ),
+            False,
+            id="review-followed-by-another-change-request",
+        ),
+        pytest.param(
+            ["review:5"],
+            replace(
+                _snapshot(),
+                activity=PullRequestActivity(
+                    head_sha="abc123", reviews=(_review(5, "CHANGES_REQUESTED"),)
+                ),
+            ),
+            False,
+            id="review-still-asks-for-changes",
+        ),
+        pytest.param(
+            ["review_comment:5"],
+            replace(_snapshot(), activity=None),
+            None,
+            id="activity-unread",
+        ),
+        pytest.param(
+            ["unknown:5", "check_failed:old:lint"],
+            _snapshot(),
+            False,
+            id="one-still-failing",
+        ),
+        pytest.param(
+            ["unknown:5", "check_failed:old:lint"],
+            replace(_snapshot(), state="closed"),
+            True,
+            id="closed",
+        ),
+        pytest.param(["unknown:5"], _snapshot(), None, id="unknown-kind"),
+    ],
+)
+def test_wake_progress_reads_what_the_pull_request_solved(
+    handled: list[str], snapshot: PullRequestSnapshot, expected: bool | None
+) -> None:
+    assert wake_progress(handled, snapshot) is expected

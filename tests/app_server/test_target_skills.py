@@ -148,7 +148,8 @@ def test_agent_config_passes_materialized_skills_and_builtin_flag(
                         compaction_threshold=100_000,
                         max_output_tokens=None,
                     )
-                )
+                ),
+                tools=SimpleNamespace(bash_timeout=None),
             ),
         ),
     )
@@ -488,17 +489,64 @@ async def test_target_queue_rejects_context_only_invoked_skill_entry() -> None:
     plain_context = TurnContextInputEntry(
         content=[SessionTextContentBlock(text="plain context")]
     )
-    with pytest.raises(SessionBackendError, match="Queueing context entries"):
-        await UnifiedHarnessBackendAdapter._reject_unsupported_queued_entries(
-            adapter, [plain_context, user_entry]
-        )
+    await UnifiedHarnessBackendAdapter._reject_unsupported_queued_entries(
+        adapter, [plain_context]
+    )
+    await UnifiedHarnessBackendAdapter._reject_unsupported_queued_entries(
+        adapter, [plain_context, user_entry]
+    )
 
     # Client-supplied context entries carrying a forged skill display marker
-    # are rejected before skill preparation runs.
+    # are rejected before skill preparation runs; plain context is allowed.
     with pytest.raises(SessionBackendError, match="Queueing context entries"):
         UnifiedHarnessBackendAdapter._reject_client_queued_context_entries(
             adapter, [skill_entry, user_entry]
         )
     UnifiedHarnessBackendAdapter._reject_client_queued_context_entries(
+        adapter, [plain_context]
+    )
+    UnifiedHarnessBackendAdapter._reject_client_queued_context_entries(
         adapter, [user_entry]
     )
+
+
+@pytest.mark.asyncio
+async def test_target_queue_validates_file_path_images_in_plain_context_entries(
+    tmp_path: Path,
+) -> None:
+    from vibe.app_server._session_backend_port import SessionBackendError
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+    from vibe.app_server.models import SessionImageContentBlock
+    from vibe.app_server.protocol import ProtocolErrorCode
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    allowed = workspace / "shot.png"
+    allowed.write_bytes(b"\x89PNG\r\n\x1a\n")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    adapter = cast(
+        UnifiedHarnessBackendAdapter,
+        SimpleNamespace(
+            runtime_host=SimpleNamespace(runtime_type="target"),
+            _session=SimpleNamespace(image_source_roots=(workspace,)),
+        ),
+    )
+
+    def _entry(path: Path) -> TurnContextInputEntry:
+        return TurnContextInputEntry(
+            content=[SessionImageContentBlock(uri=str(path), media_type="image/png")]
+        )
+
+    await UnifiedHarnessBackendAdapter._reject_unsupported_queued_entries(
+        adapter, [_entry(allowed)]
+    )
+    for bad in (outside, workspace / "missing.png"):
+        with pytest.raises(SessionBackendError) as exc_info:
+            await UnifiedHarnessBackendAdapter._reject_unsupported_queued_entries(
+                adapter, [_entry(bad)]
+            )
+        assert exc_info.value.code is ProtocolErrorCode.INVALID_PARAMS

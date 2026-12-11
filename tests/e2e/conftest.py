@@ -19,6 +19,17 @@ from tests.e2e.common import (
     write_e2e_config,
 )
 from tests.e2e.mock_server import ChunkFactory, StreamingMockServer
+from tests.offline import keep_offline
+
+
+@pytest.fixture(autouse=True)
+def _offline(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the CLI and app servers every test spawns off the internet; a test
+    marked `online_setup` calls `keep_offline` itself once its build and install
+    steps are done.
+    """
+    if request.node.get_closest_marker("online_setup") is None:
+        keep_offline(monkeypatch)
 
 
 @pytest.fixture

@@ -4,9 +4,17 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 
 pub mod detection;
 
-pub fn supported() -> bool {
-    use std::io::IsTerminal;
-    cfg!(unix) && std::io::stdout().is_terminal()
+pub fn reports_enabled() -> bool {
+    crate::platform::vt_terminal()
+}
+
+pub fn probe_supported() -> bool {
+    probe_allowed(cfg!(windows), reports_enabled())
+}
+
+/// A Windows console passes the reply on as plain keys, which the input filter cannot tell from typing.
+pub fn probe_allowed(windows: bool, reports: bool) -> bool {
+    !windows && reports
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +58,11 @@ pub fn shell_completed(app: &mut crate::app::App, operation_id: &str, failed: bo
         return;
     }
     let Some(state) = shell_outcome(app, operation_id, failed) else {
+        if app.session.shell_entry_left_out && app.view.transcript.entry_raw(operation_id).is_none()
+        {
+            reset_shell(app);
+            return;
+        }
         app.session.shell_rpc_completed = true;
         return;
     };
@@ -89,6 +102,7 @@ pub fn reset_shell(app: &mut crate::app::App) {
     app.session.shell_started_at = None;
     app.session.shell_request_started = false;
     app.session.shell_rpc_completed = false;
+    app.session.shell_entry_left_out = false;
     app.session.shell_interrupt_requested = false;
 }
 
@@ -97,6 +111,24 @@ pub fn shell_history_updated(app: &mut crate::app::App) {
         if let Some(id) = app.session.shell_operation_id.clone() {
             shell_completed(app, &id, false);
         }
+    }
+}
+
+/// After a session read: a `!` command already answered whose entry is older than the read's
+/// history page gets no final entry, so its loader ends here, with no outcome to report. One
+/// still running is not in the read either (the server reads only recorded entries), and its
+/// later updates patch an entry no row holds: its answer ends the loader.
+pub fn shell_left_out_of_read(app: &mut crate::app::App) {
+    let Some(id) = app.session.shell_operation_id.as_deref() else {
+        return;
+    };
+    if app.view.transcript.entry_raw(id).is_some() {
+        return;
+    }
+    if app.session.shell_rpc_completed {
+        reset_shell(app);
+    } else {
+        app.session.shell_entry_left_out = true;
     }
 }
 

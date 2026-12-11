@@ -75,19 +75,41 @@ pub fn not_answering(entry: &SharedServerEntry, failure: &HelloFailure) -> Strin
 /// can end it: it signals no process of another user.
 pub fn unanswered_status(entry: &SharedServerEntry, failure: &HelloFailure) -> String {
     let hint = match failure {
-        HelloFailure::OtherUser(_) => "It runs as another user: `vibe stop` does not end it.",
-        _ => "Run `vibe stop --force` to end it.",
+        HelloFailure::OtherUser(_) => {
+            "It runs as another user: `vibe stop` does not end it.".into()
+        }
+        HelloFailure::NotOurServer(_) => {
+            "It is not this user's server: `vibe stop` does not end it.".into()
+        }
+        // `vibe stop --force` ends no process on Windows yet.
+        _ if cfg!(windows) => format!("`Stop-Process -Id {}` ends it.", entry.pid),
+        _ => "Run `vibe stop --force` to end it.".to_owned(),
     };
     format!("{} {hint}", not_answering(entry, failure))
 }
 
+/// How to end a server's process: `vibe stop --force`, or on Windows, where it ends none yet,
+/// the pid to end.
+pub fn force_hint(pid: u32) -> String {
+    if cfg!(windows) {
+        format!("`Stop-Process -Id {pid}` ends its process.")
+    } else {
+        "`vibe stop --force` ends its process.".to_owned()
+    }
+}
+
 /// Whether `failure` means the server's socket is gone or closed while its lock is held: a
-/// server starting, or draining after it stopped taking connections.
+/// server starting, or draining after it stopped taking connections (on Windows, a pipe whose
+/// instances all stay busy, held by its connected clients).
 pub fn endpoint_closed(failure: &HelloFailure) -> bool {
-    matches!(failure, HelloFailure::Io(error) if matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-    ))
+    match failure {
+        HelloFailure::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ),
+        HelloFailure::Busy => true,
+        _ => false,
+    }
 }
 
 /// A server whose socket is gone or closed.

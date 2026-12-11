@@ -21,6 +21,7 @@ __all__ = [
     "derive_events",
     "is_live",
     "render_notification",
+    "wake_progress",
 ]
 
 CHECK_FAILED = "pull_request.check_failed"
@@ -136,6 +137,96 @@ def is_live(dedupe_key: str, current: PullRequestSnapshot) -> bool:
             return any(str(review.id) == rest for review in activity.reviews)
         case _:
             return True
+
+
+def wake_progress(handled: Sequence[str], current: PullRequestSnapshot) -> bool | None:
+    """Whether the wake-up that handled ``handled`` solved any of it, as the
+    pull request reads now.
+
+    A problem counts as solved once its check passes, its conflict lifts or
+    its review thread is resolved or answered by the pull request's author.
+    ``None`` when the read cannot tell for any of them, as for a check that is
+    still running or a comment past the read's activity window.
+    """
+    solved = unsolved = False
+    for key in handled:
+        match _solved(key, current):
+            case True:
+                solved = True
+            case False:
+                unsolved = True
+            case None:
+                pass
+    if solved:
+        return True
+    return False if unsolved else None
+
+
+def _solved(dedupe_key: str, current: PullRequestSnapshot) -> bool | None:
+    if current.state not in {"open", "draft"}:
+        return True
+    kind, _, rest = dedupe_key.partition(":")
+    match kind:
+        case "check_failed":
+            return _check_solved(rest.partition(":")[2], current)
+        case "conflicting":
+            return _conflict_solved(current)
+        case "review_comment":
+            return _comment_solved(rest, current)
+        case "review":
+            return _review_solved(rest, current)
+        case _:
+            return None
+
+
+def _check_solved(name: str, current: PullRequestSnapshot) -> bool | None:
+    if current.checks is None:
+        return None
+    statuses = [check.status for check in current.checks.checks if check.name == name]
+    if not statuses or "pending" in statuses:
+        return None
+    return "fail" not in statuses
+
+
+def _conflict_solved(current: PullRequestSnapshot) -> bool | None:
+    match current.merge_status:
+        case "conflicting":
+            return False
+        case "mergeable" | "blocked":
+            return True
+        case _:
+            return None
+
+
+def _comment_solved(comment_id: str, current: PullRequestSnapshot) -> bool | None:
+    activity = current.activity
+    if activity is None:
+        return None
+    for thread in activity.threads:
+        for index, comment in enumerate(thread.comments):
+            if str(comment.id) != comment_id:
+                continue
+            answered = any(
+                later.author_login == current.author
+                for later in thread.comments[index + 1 :]
+            )
+            return thread.resolved or answered
+    return None
+
+
+def _review_solved(review_id: str, current: PullRequestSnapshot) -> bool | None:
+    if current.activity is None:
+        return None
+    for index, review in enumerate(current.activity.reviews):
+        if str(review.id) != review_id:
+            continue
+        superseded = any(
+            later.author_login == review.author_login
+            and later.state not in _ACTIONABLE_REVIEW_STATES
+            for later in current.activity.reviews[index + 1 :]
+        )
+        return review.state not in _ACTIONABLE_REVIEW_STATES or superseded
+    return None
 
 
 # Facts are the provider's fields; a longer one is not a URL, login or branch.

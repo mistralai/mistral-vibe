@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import os
+import sys
 
 import pytest
 
+from vibe.core.config._defaults import PUBLIC_REGIONAL_MISTRAL_API_HOSTS
 from vibe.setup.auth._oidc_config import (
     OidcConfig,
     OidcError,
+    RegisteredAudienceAlias,
     is_explicit_oidc_flow,
     oidc_enabled,
+    registered_audience_alias,
     resolve_oidc_flow,
 )
 
@@ -31,6 +35,28 @@ def test_flag_alone_selects_dedicated_production_registration(monkeypatch):
         "https://chat.mistral.ai",
         "https://console.mistral.ai",
     )
+    assert config.regional_api_origins == (
+        "https://api.eu.mistral.ai",
+        "https://api.us.mistral.ai",
+    )
+
+
+def test_prod_regional_api_origins_are_subset_of_public_regional_mistral_hosts(
+    monkeypatch,
+):
+    """Prod OIDC regional origins must stay a subset of public regional routing hosts.
+
+    ``_CLI_REGISTRATIONS`` is hardcoded on purpose: a region joins it only once
+    its regional API / ``albe`` accepts ``auth.mistral.ai`` ID tokens. Checking
+    a subset (rather than equality) still catches typos and stale entries
+    without pressuring future additions to ``PUBLIC_REGIONAL_MISTRAL_API_HOSTS``
+    into prematurely widening the OIDC token allowlist.
+    """
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    config = OidcConfig.from_env()
+    assert set(config.regional_api_origins) <= {
+        f"https://{host}" for host in PUBLIC_REGIONAL_MISTRAL_API_HOSTS
+    }
 
 
 def test_staging_issuer_selects_dedicated_staging_registration(monkeypatch):
@@ -45,6 +71,7 @@ def test_staging_issuer_selects_dedicated_staging_registration(monkeypatch):
         "https://chat.globalaegis.net",
         "https://console.globalaegis.net",
     )
+    assert config.regional_api_origins == ("https://api.eu.globalaegis.net",)
 
 
 def test_explicit_registration_overrides_remain_available(monkeypatch):
@@ -54,6 +81,143 @@ def test_explicit_registration_overrides_remain_available(monkeypatch):
     config = OidcConfig.from_env()
     assert config.client_id == "another-cli"
     assert config.audience == ""
+    assert config.web_origins == ()
+    assert config.regional_api_origins == ()
+
+
+@pytest.mark.parametrize(
+    ("audience", "expected_regional", "expected_web"),
+    [
+        ("https://api.custom.example", (), ()),
+        ("https://api.eu.mistral.ai", (), ()),
+        ("https://api.us.mistral.ai", (), ()),
+        ("http://127.0.0.1:8000", (), ()),
+        ("https://api.mistral.ai/custom", (), ()),
+        (
+            "https://api.mistral.ai/",
+            ("https://api.eu.mistral.ai", "https://api.us.mistral.ai"),
+            ("https://chat.mistral.ai", "https://console.mistral.ai"),
+        ),
+        (
+            "https://api.mistral.ai:443",
+            ("https://api.eu.mistral.ai", "https://api.us.mistral.ai"),
+            ("https://chat.mistral.ai", "https://console.mistral.ai"),
+        ),
+        (
+            "HTTPS://API.MISTRAL.AI:443/",
+            ("https://api.eu.mistral.ai", "https://api.us.mistral.ai"),
+            ("https://chat.mistral.ai", "https://console.mistral.ai"),
+        ),
+    ],
+)
+def test_custom_audience_override_does_not_inherit_registration_aliases(
+    monkeypatch,
+    audience: str,
+    expected_regional: tuple[str, ...],
+    expected_web: tuple[str, ...],
+):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", audience)
+    config = OidcConfig.from_env()
+    assert config.regional_api_origins == expected_regional
+    assert config.web_origins == expected_web
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [
+        (
+            "https://chat.mistral.ai",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "https://console.mistral.ai",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "https://api.eu.mistral.ai",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "https://api.eu.mistral.ai/",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "https://api.eu.mistral.ai:443",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "HTTPS://API.EU.MISTRAL.AI:443/",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "https://api.us.mistral.ai",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "https://api.us.mistral.ai/",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "https://api.us.mistral.ai:443",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "HTTPS://API.US.MISTRAL.AI:443/",
+            RegisteredAudienceAlias(
+                "https://auth.mistral.ai", "https://api.mistral.ai"
+            ),
+        ),
+        (
+            "https://api.eu.globalaegis.net",
+            RegisteredAudienceAlias(
+                "https://auth.globalaegis.net", "https://api.globalaegis.net"
+            ),
+        ),
+        ("https://api.mistral.ai", None),
+        ("https://api.globalaegis.net", None),
+        ("https://api.us.globalaegis.net", None),
+        ("https://api.ap.mistral.ai", None),
+        ("https://api.acme.mistral.ai", None),
+        ("https://api.custom.example", None),
+        ("https://api.eu.mistral.ai:8443", None),
+        ("https://api.us.mistral.ai:8443", None),
+        ("https://api.eu.mistral.ai:99999", None),
+        ("https://[::1", None),
+        ("http://api.eu.mistral.ai", None),
+        ("http://api.us.mistral.ai", None),
+        ("https://api.eu.mistral.ai/v1", None),
+        ("https://api.us.mistral.ai/v1", None),
+        ("https://user:pass@api.eu.mistral.ai", None),
+        ("https://@api.eu.mistral.ai", None),
+        ("https://api.eu.mistral.ai\n", None),
+        ("https://api.eu.mistral.ai\t", None),
+        ("https://api.eu.mistral.ai?x=1", None),
+        ("https://api.eu.mistral.ai#frag", None),
+    ],
+)
+def test_registered_audience_alias_maps_web_and_regional_api_origins(
+    origin: str, expected: RegisteredAudienceAlias | None
+):
+    assert registered_audience_alias(origin) == expected
 
 
 @pytest.mark.parametrize(
@@ -63,6 +227,14 @@ def test_audience_receiving_id_tokens_must_be_https(monkeypatch, audience):
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", audience)
     with pytest.raises(OidcError, match="HTTPS"):
+        OidcConfig.from_env()
+
+
+@pytest.mark.parametrize("audience", ["https://[::1", "https://api.mistral.ai:99999"])
+def test_malformed_oidc_audience_url_raises_oidc_error(monkeypatch, audience):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", audience)
+    with pytest.raises(OidcError, match="Invalid OIDC URL"):
         OidcConfig.from_env()
 
 
@@ -81,12 +253,14 @@ def test_unknown_issuer_requires_explicit_client_id(monkeypatch):
     assert OidcConfig.from_env().audience == ""
 
 
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
 @pytest.mark.parametrize(
     "raw_value", [None, "", "  ", "1", "true", "TRUE", "yes", "on"]
 )
 def test_oidc_enabled_by_default_and_for_non_disable_values(
-    monkeypatch: pytest.MonkeyPatch, raw_value: str | None
+    monkeypatch: pytest.MonkeyPatch, platform: str, raw_value: str | None
 ) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
     if raw_value is None:
         monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
     else:
@@ -95,16 +269,60 @@ def test_oidc_enabled_by_default_and_for_non_disable_values(
     assert OidcConfig.from_env().issuer == "https://auth.mistral.ai"
 
 
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
 @pytest.mark.parametrize(
     "raw_value", ["0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF"]
 )
 def test_explicit_rollback_values_disable_oidc(
-    monkeypatch: pytest.MonkeyPatch, raw_value: str
+    monkeypatch: pytest.MonkeyPatch, platform: str, raw_value: str
 ) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
     assert oidc_enabled() is False
     with pytest.raises(OidcError, match="disabled"):
         OidcConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    [
+        None,
+        "",
+        "  ",
+        "0",
+        "false",
+        "FALSE",
+        "False",
+        " false ",
+        "no",
+        "NO",
+        "off",
+        "OFF",
+    ],
+)
+def test_oidc_disabled_by_default_on_windows(
+    monkeypatch: pytest.MonkeyPatch, raw_value: str | None
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    if raw_value is None:
+        monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
+    assert oidc_enabled() is False
+    with pytest.raises(OidcError, match="disabled"):
+        OidcConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "raw_value", ["1", "true", "TRUE", " True ", "yes", "YES", "on", "ON", "maybe"]
+)
+def test_oidc_non_disabled_values_enable_oidc_on_windows(
+    monkeypatch: pytest.MonkeyPatch, raw_value: str
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
+    assert oidc_enabled() is True
+    assert OidcConfig.from_env().issuer == "https://auth.mistral.ai"
 
 
 @pytest.mark.parametrize(

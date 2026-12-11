@@ -135,6 +135,16 @@ pub(crate) fn validate_permission_pattern(
     PermissionPattern::for_authoring(source, field).map(|_| ())
 }
 
+/// The namespace that a `tools` pattern names, read as
+/// [`PermissionPolicy::unmatched_tool_patterns`] reads it: the literal text
+/// before its first `.` separator. `None` when the pattern does not name one
+/// namespace. An invalid glob is an error, worded as for
+/// [`validate_permission_pattern`].
+pub(crate) fn permission_tool_pattern_namespace(source: &str) -> Result<Option<String>, String> {
+    PermissionPattern::for_authoring(source, PermissionPatternField::Tools)
+        .map(|pattern| pattern.literal_namespace())
+}
+
 impl Serialize for PermissionPattern {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

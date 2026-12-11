@@ -113,6 +113,8 @@ class Scenario:
     clipboard_excludes: tuple[str, ...] = ()
     screen_contains: tuple[str, ...] = ()
     screen_excludes: tuple[str, ...] = ()
+    exit_output_contains: tuple[str, ...] = ()
+    """Texts an `exit_after_last_step` client must print on its way out."""
     screen_rows: Mapping[int, str] = field(default_factory=dict)
     screen_cursor: tuple[int, int] | None = None
     """Expected final terminal cursor ``(row, column)``."""
@@ -168,6 +170,7 @@ class Scenario:
             self.clipboard_excludes,
             self.screen_contains,
             self.screen_excludes,
+            self.exit_output_contains,
             self.screen_rows,
             self.screen_cursor is not None,
             self.screen_hyperlinks is not None,
@@ -245,6 +248,7 @@ def _build_scenario(module: ModuleType, name: str, origin: str) -> Scenario:
         clipboard_contains=tuple(getattr(module, "clipboard_contains", ())),
         clipboard_excludes=tuple(getattr(module, "clipboard_excludes", ())),
         screen_contains=_texts(module, "screen_contains"),
+        exit_output_contains=_texts(module, "exit_output_contains"),
         screen_excludes=_texts(module, "screen_excludes"),
         screen_rows=getattr(module, "screen_rows", {}),
         screen_cursor=getattr(module, "screen_cursor", None),

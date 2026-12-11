@@ -443,3 +443,167 @@ async def test_a_session_whose_mcp_server_clashes_with_a_namespace_does_not_star
     # Assert
     assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
     assert "MCP server: kb" in exc_info.value.error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_api", ["false", "true"], ids=["direct", "session-api"]
+)
+@pytest.mark.parametrize(
+    ("tool_name", "policy", "should_run"),
+    [
+        ("focus", ApprovalPolicyName.ASK, True),
+        ("open", ApprovalPolicyName.ASK, True),
+        ("click", ApprovalPolicyName.ASK, False),
+        ("run", ApprovalPolicyName.ASK, False),
+        ("click", ApprovalPolicyName.AUTO_APPROVE, True),
+    ],
+    ids=[
+        "all-always-group-runs-in-ask",
+        "mixed-always-runs-in-ask",
+        "mixed-ask-gated-in-ask",
+        "all-ask-group-gated-in-ask",
+        "ask-runs-in-auto-approve",
+    ],
+)
+async def test_client_tool_default_permission_gates_only_ask_tools_on_local_paths(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    session_api: str,
+    tool_name: str,
+    policy: ApprovalPolicyName,
+    should_run: bool,
+) -> None:
+    """*Prepare*: Multi-group client tools sharing one runner — ``desktop`` (all
+    ``always``), ``browser`` (mixed ``open`` always + ``click`` ask), and
+    ``restricted`` (all ``ask``) — running headless on both local paths
+    (``session_api=false`` direct and ``session_api=true``).
+    *Do*: Have the model call one tool under ``ASK`` or ``AUTO_APPROVE``.
+    *Assert*: ``always`` tools run unprompted even in ``ASK``; ``ask`` tools
+    are denied by headless ``ASK`` approval gating and run under ``AUTO_APPROVE``.
+    """
+    monkeypatch.setenv("VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", session_api)
+    tools = [
+        ClientToolDefinition(
+            namespace="desktop",
+            name="focus",
+            description="Focus a desktop pane.",
+            input_schema={"type": "object"},
+            model_access="direct",
+            default_permission="always",
+        ),
+        ClientToolDefinition(
+            namespace="browser",
+            name="open",
+            description="Open browser pane.",
+            input_schema={"type": "object"},
+            model_access="direct",
+            default_permission="always",
+        ),
+        ClientToolDefinition(
+            namespace="browser",
+            name="click",
+            description="Click an element.",
+            input_schema={"type": "object"},
+            model_access="direct",
+            default_permission="ask",
+        ),
+        ClientToolDefinition(
+            namespace="restricted",
+            name="run",
+            description="Run a restricted action.",
+            input_schema={"type": "object"},
+            model_access="direct",
+            default_permission="ask",
+        ),
+    ]
+    model = _ToolCallingModel(tool_name, {})
+    monkeypatch.setattr(EXECUTE_COMPLETION, model)
+    runner = _Runner(_found)
+    host = LocalHarnessHost()
+    options = LocalHarnessOptions(
+        session_options=SessionOptions(
+            cwd=str(project),
+            approval_policy=policy,
+            trust_workspace=True,
+            headless=True,
+        ),
+        client_tools=ClientTools(definitions=tools, runner=runner),
+    )
+    session = await host.start(options)
+    try:
+        await session.resources.runtime.wait_until_ready()
+        async for _ in session.act(f"call {tool_name}"):
+            pass
+    finally:
+        await session.close()
+        await host.close()
+
+    assert bool(runner.calls) is should_run
+
+
+@pytest.mark.asyncio
+async def test_smart_approve_classifies_only_ask_client_tools_on_direct_path(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A mixed ``browser`` namespace (``open`` always, ``click`` ask)
+    running under ``SMART_APPROVE`` on the local direct path.
+    *Do*: Call ``browser.open`` and ``browser.click`` in separate sessions while
+    recording calls to ``_LocalActionState._classify_gate``.
+    *Assert*: ``browser.open`` bypasses classification and runs; ``browser.click``
+    enters ``_classify_gate``.
+    """
+    from mistralai_vibe_local_harness.vibe._local_actions import _LocalActionState
+
+    monkeypatch.setenv("VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", "false")
+    tools = [
+        ClientToolDefinition(
+            namespace="browser",
+            name="open",
+            description="Open browser pane.",
+            input_schema={"type": "object"},
+            model_access="direct",
+            default_permission="always",
+        ),
+        ClientToolDefinition(
+            namespace="browser",
+            name="click",
+            description="Click an element.",
+            input_schema={"type": "object"},
+            model_access="direct",
+            default_permission="ask",
+        ),
+    ]
+    classified: list[str] = []
+
+    async def fake_classify(self: Any, action: Any) -> None:
+        classified.append(f"{action.call.group_name}.{action.call.tool_name}")
+        return None
+
+    monkeypatch.setattr(_LocalActionState, "_classify_gate", fake_classify)
+
+    for tool_name in ("open", "click"):
+        model = _ToolCallingModel(tool_name, {})
+        monkeypatch.setattr(EXECUTE_COMPLETION, model)
+        runner = _Runner(_found)
+        host = LocalHarnessHost()
+        options = LocalHarnessOptions(
+            session_options=SessionOptions(
+                cwd=str(project),
+                approval_policy=ApprovalPolicyName.SMART_APPROVE,
+                trust_workspace=True,
+                headless=True,
+            ),
+            client_tools=ClientTools(definitions=tools, runner=runner),
+        )
+        session = await host.start(options)
+        try:
+            await session.resources.runtime.wait_until_ready()
+            async for _ in session.act(f"call {tool_name}"):
+                pass
+        finally:
+            await session.close()
+            await host.close()
+        assert len(runner.calls) == 1
+
+    assert classified == ["browser.click"]

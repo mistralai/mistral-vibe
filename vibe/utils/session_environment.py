@@ -212,10 +212,21 @@ def session_getenv(name: str, default: str | None = None) -> str | None:
     return session_variables().get(name, default)
 
 
+def credential_variables(credentials: object) -> Mapping[str, str]:
+    """The variables ``credentials`` reads its key from: those of the session
+    it is bound to, else ``session_variables()``, as its resolution does.
+    """
+    environment = getattr(credentials, "session_environment", None)
+    if isinstance(environment, SessionEnvironment):
+        return environment.vars
+    return session_variables()
+
+
 __all__ = [
     "PRIVATE_VARIABLE_PREFIXES",
     "SessionEnvironment",
     "base_environ_for",
+    "credential_variables",
     "current_session_environment",
     "fallback_cwd",
     "is_private_variable",

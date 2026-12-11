@@ -109,6 +109,7 @@ class BaseTool[
         cwd: Path | None = None,
         harness_files: HarnessFilesManager | None = None,
         scratchpad_dir: Path | None = None,
+        saved_outputs_dir: Path | None = None,
     ) -> None:
         self._config_getter = config_getter
         self.state = state
@@ -131,6 +132,8 @@ class BaseTool[
             ],
         )
         self.scratchpad_dir = scratchpad_dir
+        # This session's saved tool outputs, which reads may reach unasked.
+        self.saved_outputs_dir = saved_outputs_dir
 
     @property
     def config(self) -> ToolConfig:
@@ -180,6 +183,7 @@ class BaseTool[
         cwd: Path | None = None,
         harness_files: HarnessFilesManager | None = None,
         scratchpad_dir: Path | None = None,
+        saved_outputs_dir: Path | None = None,
     ) -> BaseTool[ToolArgs, ToolResult, ToolConfig, ToolState]:
         state_class = cls._get_tool_state_class()
         initial_state = state_class()
@@ -189,6 +193,7 @@ class BaseTool[
             cwd=cwd,
             harness_files=harness_files,
             scratchpad_dir=scratchpad_dir,
+            saved_outputs_dir=saved_outputs_dir,
         )
 
     @classmethod

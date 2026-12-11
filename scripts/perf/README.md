@@ -239,17 +239,17 @@ which skips `stdio_mcp`).
 Limits only go down on purpose: when a PR removes work, lower the limit in the same PR so the next
 regression cannot hide in the slack.
 
-1. Download `perf-budget/local.json` (budgets lane) and `perf-budget/shared-local.json`,
+1. Download `perf-budget/local.json` and `target.json` (budgets lanes) and `perf-budget/shared-local.json`,
    `shared-target.json` (bench smoke lane) from at least 3 runs of at least 2 builds of the
    Linux CI lanes. macOS counts differ: do not calibrate on a laptop.
-2. `uv run python -m scripts.perf.budget check <local.json>... --update` and
+2. `uv run python -m scripts.perf.budget check <local.json>... <target.json>... --update` and
    `uv run python -m scripts.perf.shared_budget update <shared-*.json>...`, from `vibe/`.
 3. Keep every limit that went down; keep the old value where `--update` would raise one unless the PR
    added that work on purpose. Review the diff: each line is a count a future PR may not exceed.
 
-The target runtime's budgets (`budgets.toml`) are not gated in CI, so only its guard and
-`shared_budgets.toml` run there. Its HTTP client count follows the released
-`mistralai-vibe-harness`, which predates `runtime.http_pool`: lower `[runtimes.target.*]
+The target runtime's `budgets.toml` limits are measured on this tree's target runtime
+([budget/README.md](budget/README.md)). In `shared_budgets.toml`, its HTTP client count follows the
+released `mistralai-vibe-harness`, which predates `runtime.http_pool`: lower `[runtimes.target.*]
 total_http_clients` when the pin moves to a release that takes the shared pool.
 
 Thread counts are reported by `shared run` but not budgeted: pools start threads lazily, so the count
@@ -414,8 +414,11 @@ size), which the 1 % covers; the counts are identical between runs of a build, e
 the 96-turn turn (86 and 87 in two builds), which the 2 % covers; the restore counts have no headroom. The saved-session MiB are rounded up to a tenth,
 so a zero row (the `idle`, `close` and `reopen_close` phases must not touch the saved session,
 `turn` must not restore the Core) fails on any byte. The report also shows `store_reads`,
-`spawns`, `json_dumps` and `json_loads`, not budgeted: the number of `json.dumps` calls in a turn
-varies with the model stream (4,072 to 4,484 in three runs of one build), its volume does not.
+`spawns`, `json_dumps` and `json_loads` for diagnosis. The work pass sends two chunks per text
+kind (reasoning and answer). The fake model waits for the client to see the new history entry,
+then sends the second chunk and waits for its live text append. The JSON counters include both
+updates without depending on how many words the server batches together. A missing notification
+fails the run. The CPU and memory passes still use the paced, word-by-word stream.
 
 What it does not see: writes by the native Rust Core itself (the counters watch Python's file
 operations), writes that are not a replace (an in-place write or an append to the saved session
@@ -461,7 +464,7 @@ attempt and on the retry, and no CPU row.
 
 Work rows across the same two builds: within a build every budgeted row is identical in all 3 (or
 2) work runs, except `fsyncs` of the 96-turn turn (87, 86, 86) and `json_dump_kib` of a turn
-(12,982 to 13,307 KiB across builds: the model stream changes what is serialized), which the 5 % covers; from one build to the next the saved
+(12,982 to 13,307 KiB in those builds, before the work pass stopped pacing individual words); from one build to the next the saved
 session differs by 0.1 to 0.3 % in size. On macOS the same counts come out (the 12-turn attach
 reads 30.9 MiB and writes 15.6 on both), so a Mac run shows the counts of CI, not its memory.
 For the 96-turn session one turn rewrites the saved session 83 times and writes 1,517 MiB, and
@@ -552,11 +555,20 @@ kind for every step.
 uv run python -m scripts.perf sessions run .                       # idle, busy, isolation, churn (~6 min)
 uv run python -m scripts.perf sessions run . --scenarios busy --history 200 --tools --mcp-servers 3
 uv run python -m scripts.perf sessions run . --scenarios busy --processes 3   # Desktop's pool shape
+uv run python -m scripts.perf sessions run . --transport shared-socket        # the shared CLI server
 ```
 
 Its fake model (`sessions_model.py`) runs on its own thread and stamps every streamed chunk, so
 the report includes event latency, and flags steps where the client or the model could not keep
-up; transports live in `sessions.TRANSPORTS`.
+up; transports live in `sessions.TRANSPORTS`:
+
+- `stdio-multiplex` (the default): one `vibe-app-server --multiplex` process per `--processes`,
+  one channel per session, as Vibe Desktop connects.
+- `shared-socket`: the shared app server (`--shared`), started as the CLI starts it, with one
+  connection to its socket per session, as each `vibe` CLI connects (`socket_client.py`). The
+  server takes connects only from its own build's `vibe-rs`; a source checkout's server also
+  takes the program `VIBE_SHARED_APP_SERVER_TEST_CLI` names, which the bench sets to itself, so
+  this transport runs on source checkouts only, with one process and a local runtime.
 
 ## Other app-server benchmarks
 

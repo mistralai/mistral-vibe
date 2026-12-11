@@ -56,6 +56,10 @@ class ShownApproval:
     expired_reason: str | None = None
 
 
+class ApprovalAnswerConflictError(RuntimeError):
+    """Raised when a second answer to an approval differs from the first."""
+
+
 class ApprovalPrompts:
     """The gate's ``ApprovalPrompts``; tracks which approvals clients may see.
 
@@ -65,6 +69,7 @@ class ApprovalPrompts:
     def __init__(self, show: Callable[[str, str], None]) -> None:
         self._show = show
         self._shown: dict[str, ShownApproval] = {}
+        self._answered: dict[str, JsonValue] = {}
         self._listeners: list[Callable[[str, str], None]] = []
 
     def on_shown(self, listener: Callable[[str, str], None]) -> Callable[[], None]:
@@ -119,8 +124,12 @@ class ApprovalPrompts:
     def answer(self, callback_id: str, output: ApprovalCallbackOutput) -> bool:
         """Take a client's answer to a shown prompt; False if not shown.
 
-        A repeated answer is accepted and ignored, like the runtime does.
+        A repeated identical answer succeeds; a different one raises
+        ``ApprovalAnswerConflictError``.
         """
+        dumped = output.model_dump(mode="json", by_alias=True)
+        if self.check_answered(callback_id, dumped, has_error=False):
+            return True
         shown = self._shown.get(callback_id)
         if (
             shown is None
@@ -130,12 +139,30 @@ class ApprovalPrompts:
             return False
         if not shown.answer.done():
             decision = output.decision
-            shown.output = output.model_dump(mode="json", by_alias=True)
+            shown.output = dumped
+            self._answered[callback_id] = dumped
             shown.answer.set_result(
                 UserAnswer(
                     cast(UserChoice, decision.type.value),
                     decision.path_scope.value if decision.path_scope else None,
                 )
+            )
+        return True
+
+    def check_answered(
+        self, callback_id: str, output: JsonValue | None, *, has_error: bool
+    ) -> bool:
+        """Return True if ``callback_id`` was already answered identically.
+
+        Returns False if no client answer was recorded. Raises
+        ``ApprovalAnswerConflictError`` if a different answer was recorded.
+        """
+        previous = self._answered.get(callback_id)
+        if previous is None:
+            return False
+        if has_error or output != previous:
+            raise ApprovalAnswerConflictError(
+                f"Callback {callback_id} already has another answer"
             )
         return True
 
@@ -149,4 +176,9 @@ class ApprovalPrompts:
         self._shown.pop(callback_id, None)
 
 
-__all__ = ["APPROVAL_SHOWN", "ApprovalPrompts", "ShownApproval"]
+__all__ = [
+    "APPROVAL_SHOWN",
+    "ApprovalAnswerConflictError",
+    "ApprovalPrompts",
+    "ShownApproval",
+]

@@ -24,9 +24,15 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     TurnStartResponse,
 )
 from mistralai_vibe_local_harness.session_protocol import SessionStartParams
-from mistralai_vibe_local_harness.vibe import UnifiedHarnessSessionBackendHost
+from mistralai_vibe_local_harness.vibe import (
+    UnifiedHarnessSessionBackendHost,
+    _local_actions,
+)
 from mistralai_vibe_local_harness.vibe._host import _core_config
-from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
+from mistralai_vibe_local_harness.vibe._runtime_config import (
+    CompletionDelta,
+    LocalRuntimeAdapterConfig,
+)
 from mistralai_vibe_local_harness.vibe._session_api_events import (
     SessionApiEventGapError,
 )
@@ -47,11 +53,12 @@ from vibe.app_server._session_api_session import ApiSessionState
 from vibe.app_server._session_follower import (
     EndedTurn,
     FollowedSessionState,
+    SessionAtOpen,
     SessionFollower,
     SessionFollowerConsumer,
 )
 from vibe.app_server._target_session_errors import target_stream_gaps
-from vibe.app_server.models import PublicTurn, PublicTurnStatus
+from vibe.app_server.models import PublicHistoryEntry, PublicTurn, PublicTurnStatus
 
 _TIMEOUT_S = 5
 
@@ -287,6 +294,105 @@ async def test_a_feed_closed_while_it_reads_starts_no_stream(
     assert commands.streams_after == []
     await real.close()
     await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_gate_start_retry_does_not_repeat_entries_or_drop_live_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate failure after attachment retries without reporting the baseline again.
+    The attached stream still reports entries while the retry waits.
+    """
+    host, real = await _session(tmp_path, monkeypatch)
+    completion = _local_actions.execute_completion
+
+    async def streaming_completion(action: Any, *args: Any, **kwargs: Any) -> Any:
+        await kwargs["delta_sink"](
+            CompletionDelta(
+                action_id=action.action_id,
+                turn_id=action.turn_id,
+                text="answer",
+                restart=True,
+            )
+        )
+        return await completion(action, *args, **kwargs)
+
+    monkeypatch.setattr(_local_actions, "execute_completion", streaming_completion)
+    commands = _Commands(real)
+    feed = _feed(commands)
+    follower = SessionFollower(commands.session_id)
+    recorder = _Recorder()
+    reported: list[tuple[str, str]] = []
+
+    class _Entries(SessionFollowerConsumer):
+        def entry_reported(self, entry: PublicHistoryEntry) -> None:
+            reported.append((entry.id, str(entry.generation_status)))
+
+    follower.add_consumer(recorder)
+    follower.add_consumer(_Entries())
+    retrying = asyncio.Event()
+    release_retry = asyncio.Event()
+    gate_attempts: list[bool] = []
+    start_gate = feed._path._start_gate
+    ensure_following = feed._path.ensure_following
+
+    async def failing_gate(*, initial: bool = False) -> None:
+        gate_attempts.append(initial)
+        await start_gate(initial=initial)
+        if len(gate_attempts) == 1:
+            raise ConnectionError("initial gate reconciliation failed")
+
+    async def held_retry(**kwargs: Any) -> ApiSessionState | None:
+        if gate_attempts:
+            retrying.set()
+            await release_retry.wait()
+        return await ensure_following(**kwargs)
+
+    monkeypatch.setattr(feed._path, "_start_gate", failing_gate)
+    monkeypatch.setattr(feed._path, "ensure_following", held_retry)
+    try:
+        await _run_turn(real, "before attachment")
+        await follower.start(feed, at_open=SessionAtOpen(ended_turn_id=None))
+        baseline = list(reported)
+        assert baseline
+        await asyncio.wait_for(retrying.wait(), timeout=_TIMEOUT_S)
+
+        await _run_turn(real, "during retry")
+        await _until(recorder, 2)
+        during_retry = list(reported)
+        assert len(during_retry) > len(baseline)
+        assert during_retry[: len(baseline)] == baseline
+        live_entries = during_retry[len(baseline) :]
+        assert any(
+            (entry_id, "in_progress") in live_entries
+            and (entry_id, "completed") in live_entries
+            for entry_id, _status in live_entries
+        )
+        assert recorder.resets == 0
+
+        release_retry.set()
+        async with asyncio.timeout(_TIMEOUT_S):
+            while recorder.resets == 0:
+                recorder.changed.clear()
+                await recorder.changed.wait()
+        after_retry = list(reported)
+        await _run_turn(real, "after retry")
+        await _until(recorder, 3)
+
+        assert gate_attempts == [True, True]
+        assert len(commands.read_bookmarks) == 1
+        assert commands.streams_after == commands.read_bookmarks
+        assert after_retry == during_retry
+        assert len(reported) > len(after_retry)
+        assert len(reported) == len(set(reported))
+        assert len({ended.turn_id for ended in recorder.turn_ends}) == 3
+        assert len(recorder.turn_ends) == 3
+        assert recorder.resets == 1
+    finally:
+        release_retry.set()
+        await follower.close()
+        await real.close()
+        await host.shutdown()
 
 
 @pytest.mark.asyncio

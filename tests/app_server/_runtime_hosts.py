@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Never
+from typing import TYPE_CHECKING, Any, Literal, Never
 
 from vibe.app_server._runtime_host_port import RuntimeType
 
@@ -41,6 +41,11 @@ class LocalTestRuntime:
     async def close_session(self, session: object) -> None:
         return None
 
+    async def rewrite_session_plugins(
+        self, session_id: str, requested: object
+    ) -> Never:
+        raise NotImplementedError
+
     async def rename(
         self, session_id: str, title: str, *, closed_context: object
     ) -> Never:
@@ -58,13 +63,7 @@ class LocalTestRuntime:
     ) -> Never:
         raise NotImplementedError
 
-    async def read_preview(
-        self,
-        params: object,
-        *,
-        resuming_owner: object = None,
-        resuming_session_ids: object = None,
-    ) -> Never:
+    async def started_by_session_id(self, session_id: str) -> Never:
         raise NotImplementedError
 
     async def archive(
@@ -85,11 +84,18 @@ class LocalTestRuntime:
         raise NotImplementedError
 
     async def check_summarizable(
-        self, session_id: str, entry_id: str, *, scope: object
+        self,
+        session_id: str,
+        entry_id: str,
+        *,
+        scope: object,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> Any:
         if self._host is None:
             raise NotImplementedError
-        return await self._host.check_summarizable(session_id, entry_id, scope=scope)
+        return await self._host.check_summarizable(
+            session_id, entry_id, scope=scope, running_processes=running_processes
+        )
 
     async def summarize(
         self,
@@ -100,6 +106,7 @@ class LocalTestRuntime:
         summary: str,
         message: str,
         expected_last_entry_id: str | None,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> Any:
         if self._host is None:
             raise NotImplementedError
@@ -110,6 +117,7 @@ class LocalTestRuntime:
             summary=summary,
             message=message,
             expected_last_entry_id=expected_last_entry_id,
+            running_processes=running_processes,
         )
 
     def turn_limit(self, session_id: str) -> Never:

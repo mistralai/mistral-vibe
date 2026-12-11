@@ -39,6 +39,14 @@ pub(super) fn invalid_command(message: &str) -> Value {
     }})
 }
 
+/// The rejection of a configuration Core refuses, naming the refused setting.
+pub(super) fn invalid_configuration(field: &str, message: &str) -> Value {
+    json!({"code": "invalid_command", "error": {
+        "code": "invalid_command", "message": message,
+        "retryable": false, "details": {"field": field},
+    }})
+}
+
 /// Text of about `tokens` estimated tokens.
 pub(super) fn text_of_tokens(tokens: usize) -> String {
     "k".repeat(tokens * 4)

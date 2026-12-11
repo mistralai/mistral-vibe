@@ -1426,3 +1426,51 @@ class TestWireModel:
             {"kind": "process_env", "state": "in_use"},
             {"kind": "os_keyring", "state": "unavailable"},
         ]
+
+    @pytest.mark.asyncio
+    async def test_cli_oidc_sets_shell_api_key_ignored_when_shell_key_exported(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            clear_auth_mechanism_cache,
+            write_persisted_auth_mechanism,
+        )
+
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+        clear_auth_mechanism_cache()
+        backend = FakeKeyring()
+        backend.store[_OIDC_SLOT] = _stored_session()
+        keyring.set_keyring(backend)
+        write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+
+        # Without shell MISTRAL_API_KEY: flag is False and omitted on wire.
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        view_without_shell = await read_provider_auth(
+            _mistral_config(), uses_cli_oidc=True
+        )
+        assert view_without_shell.shell_api_key_ignored is False
+        assert (
+            "shellApiKeyIgnored"
+            not in ProviderAuthReadResponse(auth=view_without_shell).model_dump(
+                mode="json"
+            )["auth"]
+        )
+
+        # With explicit shell MISTRAL_API_KEY: flag is True and serialized.
+        monkeypatch.setenv("MISTRAL_API_KEY", "shell-key-ignored")
+        view_with_shell = await read_provider_auth(
+            _mistral_config(), uses_cli_oidc=True
+        )
+        assert view_with_shell.shell_api_key_ignored is True
+        assert (
+            ProviderAuthReadResponse(auth=view_with_shell).model_dump(mode="json")[
+                "auth"
+            ]["shellApiKeyIgnored"]
+            is True
+        )
+
+        # When not using CLI OIDC: flag stays False even with shell key set.
+        view_api_key = await read_provider_auth(_mistral_config(), uses_cli_oidc=False)
+        assert view_api_key.shell_api_key_ignored is False

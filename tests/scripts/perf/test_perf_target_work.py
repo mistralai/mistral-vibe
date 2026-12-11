@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from functools import partial
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import textwrap
+import tomllib
 
+import httpx
 import pytest
 
 from scripts.perf import shared_target_work as work
+from scripts.perf.client import NotificationHandler
+from scripts.perf.launch import Launcher, Variant
 
 SESSION = "home:logs/session/unified/{id}/target/session.json"
 RECORD = "home:logs/session/unified/{id}/target/session.record.json"
@@ -225,6 +232,188 @@ def test_a_server_that_never_settles_fails_the_phase_instead_of_cutting_it(
         asyncio.run(snapshots.quiet_counts())
 
 
+@pytest.mark.asyncio
+async def test_work_stream_sends_two_acknowledged_chunks_of_the_same_text(
+    tmp_path: Path,
+) -> None:
+    async def complete(acks: work.TextStreamAcks | None) -> dict[str, list[str]]:
+        server = await work.fake_model.serve_on(
+            "127.0.0.1",
+            0,
+            tmp_path / "model.jsonl",
+            7,
+            speed=40,
+            text_ack_for=(lambda _role, _has_tools: acks.expect)
+            if acks is not None
+            else None,
+        )
+        chunks: dict[str, list[str]] = {"reasoning_content": [], "content": []}
+        async with (
+            server,
+            httpx.AsyncClient() as client,
+            client.stream(
+                "POST",
+                f"http://127.0.0.1:{work.fake_model.bound_port(server)}/v1/chat/completions",
+                json={
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hello"}],
+                },
+            ) as response,
+        ):
+            stream = _text_chunks(response)
+            async for kind, text in stream:
+                parts = chunks[kind]
+                parts.append(text)
+                if acks is not None:
+                    # Keep the read alive across the negative check; cancelling
+                    # it would also close the HTTP stream.
+                    pending = asyncio.ensure_future(anext(stream))
+                    try:
+                        _ack_chunk(acks, kind, text + " unrelated", append=False)
+                        done, _ = await asyncio.wait({pending}, timeout=0.05)
+                        assert not done, "a second chunk arrived before acknowledgement"
+                        _ack_chunk(acks, kind, text, append=False)
+                        next_kind, next_text = await pending
+                    finally:
+                        if not pending.done():
+                            pending.cancel()
+                            await asyncio.gather(pending, return_exceptions=True)
+                    assert next_kind == kind
+                    parts.append(next_text)
+                    _ack_chunk(acks, kind, next_text, append=True)
+        return chunks
+
+    paced = await complete(None)
+    acknowledged = await complete(work.TextStreamAcks())
+    for kind, parts in acknowledged.items():
+        assert len(parts) == 2
+        assert re.sub(r"PERFTS\{[^}]+\}", "", "".join(parts)) == re.sub(
+            r"PERFTS\{[^}]+\}", "", "".join(paced[kind])
+        )
+
+
+async def _text_chunks(response: httpx.Response) -> AsyncIterator[tuple[str, str]]:
+    async for line in response.aiter_lines():
+        if line.startswith("data: {") and (choices := json.loads(line[6:])["choices"]):
+            for kind in ("reasoning_content", "content"):
+                if text := choices[0]["delta"].get(kind):
+                    yield kind, text
+
+
+def _ack_chunk(
+    work_acks: work.TextStreamAcks, kind: str, text: str, *, append: bool
+) -> None:
+    reasoning = kind == "reasoning_content"
+    params = {"sessionId": "session", "turnId": "turn"}
+    if append:
+        work_acks.notify(
+            "2",
+            "history/entryUpdated",
+            {
+                **params,
+                "entryId": kind,
+                "patch": [
+                    {
+                        "op": "append",
+                        "path": "/text" if reasoning else "/content/0/text",
+                        "value": text,
+                    }
+                ],
+            },
+        )
+    else:
+        work_acks.notify(
+            "2",
+            "history/entryAdded",
+            {
+                **params,
+                "entry": {
+                    "id": kind,
+                    "generationStatus": "in_progress",
+                    **(
+                        {"type": "reasoning", "text": text}
+                        if reasoning
+                        else {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": text}],
+                        }
+                    ),
+                },
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_work_pass_reports_missing_ack_after_model_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    work.home_mod.write_config(store / "home", 0)
+    (store / "home" / work.store_gen.MANIFEST).write_text(
+        json.dumps({"big": "sid", "project": str(tmp_path)})
+    )
+
+    class SilentApp:
+        def __init__(self, *, env: dict[str, str], **_: object) -> None:
+            self.on_notification: list[NotificationHandler] = []
+            self.home = Path(env["VIBE_HOME"])
+            _answer(Path(env["VIBE_PERF_COUNTERS_DIR"]), 1, {})
+
+        async def start(self) -> None:
+            pass
+
+        async def initialize(self, *_: object, **__: object) -> None:
+            pass
+
+        async def stop(self, *, close_first: bool) -> None:
+            pass
+
+    handled_disconnect = False
+
+    async def drive(driver: work.shared._SharedDriver, *_: object) -> dict[str, float]:
+        nonlocal handled_disconnect
+        app = driver.app
+        assert isinstance(app, SilentApp)
+        config = tomllib.loads((app.home / "config.toml").read_text())
+        async with httpx.AsyncClient() as client:
+            try:
+                await client.post(
+                    f"{config['providers'][0]['api_base']}/chat/completions",
+                    json={
+                        "stream": True,
+                        "messages": [
+                            {"role": "user", "content": "PERF:bigout:deadbeef:1"}
+                        ],
+                        "tools": [{"type": "function", "function": {"name": "bash"}}],
+                    },
+                )
+            except httpx.RemoteProtocolError:
+                handled_disconnect = True
+        return {}  # A handled disconnect must not turn a missing ack into a pass.
+
+    async def warm_up(*_: object) -> None:
+        pass
+
+    monkeypatch.setattr(work, "AppServer", SilentApp)
+    monkeypatch.setattr(
+        work, "TextStreamAcks", partial(work.TextStreamAcks, timeout_s=0)
+    )
+    with pytest.raises(TimeoutError, match="history/entryAdded.*reasoning_content"):
+        await work.measure(
+            Launcher(Variant("test"), tmp_path, "", python=sys.executable),
+            work.shared.TargetMemorySpec(),
+            store,
+            tmp_path / "run",
+            drive=drive,
+            warm_up=warm_up,
+            seed=7,
+            settle_s=0,
+            port=0,
+        )
+    assert handled_disconnect, "the model did not drop the HTTP stream"
+
+
 def test_the_work_pass_listens_where_the_generated_session_saved_its_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -234,10 +423,10 @@ def test_the_work_pass_listens_where_the_generated_session_saved_its_provider(
         json.dumps({"big": "sid", "project": str(tmp_path)})
     )
     monkeypatch.setattr(work.store_gen, "MANIFEST", "manifest.json")
-    ports: list[int] = []
+    calls: list[tuple[int, object]] = []
 
-    async def serve(_host: str, port: int, *_: object, **__: object) -> object:
-        ports.append(port)
+    async def serve(_host: str, port: int, *_: object, **kwargs: object) -> object:
+        calls.append((port, kwargs.get("text_ack_for")))
         raise RuntimeError("stop here")
 
     monkeypatch.setattr(work.fake_model, "serve", serve)
@@ -257,7 +446,14 @@ def test_the_work_pass_listens_where_the_generated_session_saved_its_provider(
             )
         )
 
-    assert ports == [41873]
+    [(port, text_ack)] = calls
+    assert port == 41873
+    assert callable(text_ack)
+    assert callable(text_ack("bigout", True))
+    assert text_ack(None, True) is None  # In-context compaction retains tools.
+    assert (
+        text_ack("bigout", False) is None
+    )  # Standalone compaction may retain a marker.
 
 
 def test_json_is_counted_in_kib_so_a_few_kib_in_a_close_show() -> None:

@@ -54,6 +54,7 @@ from vibe.app_server.protocol import (
     SessionPeerRenameParams,
     SessionReadResponse,
     SessionResourceLinkContentBlock,
+    SessionResumeParams,
     SessionResumeResponse,
     SessionShellCommandResponse,
     SessionStartParams,
@@ -403,6 +404,56 @@ def test_session_start_wraps_vibe_configuration_in_agent_config() -> None:
         "startedBySessionId": None,
         "spawnedBySessionId": None,
     }
+
+
+def test_session_start_keeps_a_session_id_in_its_canonical_form() -> None:
+    params = SessionStartParams.model_validate({
+        "sessionId": "0B6C3F9E-2D4A-4E8B-9C1F-5A7D3E2B1C0A"
+    })
+
+    assert params.model_dump(mode="json")["sessionId"] == (
+        "0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a"
+    )
+
+
+@pytest.mark.parametrize(
+    "session_id",
+    [
+        "my-session",
+        "{0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a}",
+        "0b6c3f9e2d4a4e8b9c1f5a7d3e2b1c0a",
+        "urn:uuid:0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a",
+        "0b6c3f9e2d4a4e8b9c1f5a7d3e2b1c0a----",
+        "{{0b6c3f9e2d4a4e8b9c1f5a7d3e2b1c0a}}",
+        "urn:0b6c3f9e2d4a4e8b9c1f5a7d3e2b1c0a",
+    ],
+)
+def test_session_start_refuses_a_session_id_that_is_not_a_hyphenated_uuid(
+    session_id: str,
+) -> None:
+    with pytest.raises(ValidationError, match="sessionId must be a hyphenated UUID"):
+        SessionStartParams.model_validate({"sessionId": session_id})
+
+
+@pytest.mark.parametrize(
+    ("given", "resumed"),
+    [
+        (
+            "0B6C3F9E-2D4A-4E8B-9C1F-5A7D3E2B1C0A",
+            "0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a",
+        ),
+        ("0B6C3F9E", "0B6C3F9E"),
+        ("legacy-Session-ID", "legacy-Session-ID"),
+        (
+            "0B6C3F9E2D4A4E8B9C1F5A7D3E2B1C0A----",
+            "0B6C3F9E2D4A4E8B9C1F5A7D3E2B1C0A----",
+        ),
+    ],
+)
+def test_session_resume_lowercases_only_a_full_uuid(given: str, resumed: str) -> None:
+    params = SessionResumeParams(session_id=given)
+
+    assert params.session_id == resumed
 
 
 def test_a_blank_session_system_prompt_is_refused() -> None:

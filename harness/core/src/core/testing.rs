@@ -558,6 +558,7 @@ pub(crate) fn advance_tool(
                     details: Value::Null,
                 },
             },
+            duration_ms: None,
         },
         None => HarnessCommand::ToolSucceeded {
             action_id,
@@ -567,6 +568,7 @@ pub(crate) fn advance_tool(
                 structured_content: StructuredContent::present(output),
                 meta: None,
             },
+            duration_ms: None,
         },
     };
     advance(state, command).unwrap()

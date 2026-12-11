@@ -40,6 +40,7 @@
 .vibe-r6 { fill: #ff8204 }
 .vibe-r7 { fill: #ff8204;font-weight: bold }
 .vibe-r8 { fill: #00cd00;font-weight: bold }
+.vibe-r9 { fill: #0000ee;font-weight: bold }
     </style>
 
     <defs>
@@ -202,7 +203,7 @@
 </text><text class="vibe-r1" x="1464" y="605.6" textLength="12.2" clip-path="url(#vibe-line-24)">
 </text><text class="vibe-r8" x="329.4 341.6 353.8 366 378.2 390.4 402.6 414.8 427 439.2 451.4 463.6 475.8 488 500.2 512.4" y="630" clip-path="url(#vibe-line-25)" style="font-variant-ligatures:none;font-kerning:none">Sign-in complete</text><text class="vibe-r1" x="1464" y="630" textLength="12.2" clip-path="url(#vibe-line-25)">
 </text><text class="vibe-r1" x="1464" y="654.4" textLength="12.2" clip-path="url(#vibe-line-26)">
-</text><text class="vibe-r3" x="634.4 646.6 658.8 671 683.2 695.4 707.6 719.8 732 744.2 756.4 768.6 780.8 793 805.2 817.4 829.6 841.8" y="678.8" clip-path="url(#vibe-line-27)" style="font-variant-ligatures:none;font-kerning:none">Finishing setup...</text><text class="vibe-r1" x="1464" y="678.8" textLength="12.2" clip-path="url(#vibe-line-27)">
+</text><text class="vibe-r9" x="671 683.2 695.4 707.6 719.8 732" y="678.8" clip-path="url(#vibe-line-27)" style="font-variant-ligatures:none;font-kerning:none">Ctrl+C</text><text class="vibe-r3" x="744.2 756.4 768.6 780.8 793" y="678.8" clip-path="url(#vibe-line-27)" style="font-variant-ligatures:none;font-kerning:none"> quit</text><text class="vibe-r1" x="1464" y="678.8" textLength="12.2" clip-path="url(#vibe-line-27)">
 </text><text class="vibe-r1" x="1464" y="703.2" textLength="12.2" clip-path="url(#vibe-line-28)">
 </text><text class="vibe-r1" x="1464" y="727.6" textLength="12.2" clip-path="url(#vibe-line-29)">
 </text><text class="vibe-r1" x="1464" y="752" textLength="12.2" clip-path="url(#vibe-line-30)">

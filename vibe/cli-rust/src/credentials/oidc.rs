@@ -25,12 +25,20 @@ pub fn uses_oidc_for_client(client: Option<&Client>) -> bool {
 /// Legacy rollout-flag fallback, used only when talking to an older app-server
 /// that omits `cliAuthMechanism`.
 pub fn env_flag_enabled() -> bool {
-    std::env::var("VIBE_CLI_OIDC_ENABLED").map_or(true, |value| {
-        !matches!(
-            value.trim().to_lowercase().as_str(),
+    let raw = std::env::var("VIBE_CLI_OIDC_ENABLED").ok();
+    env_flag_enabled_or(raw.as_deref(), !cfg!(windows))
+}
+
+/// Opt-out everywhere; `default` applies when the flag is unset or blank
+/// (off on Windows until encrypted Windows OIDC token storage ships).
+pub fn env_flag_enabled_or(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => default,
+        Some(value) => !matches!(
+            value.to_ascii_lowercase().as_str(),
             "0" | "false" | "no" | "off"
-        )
-    })
+        ),
+    }
 }
 
 /// Cheap pre-spawn check for whether a local CLI OIDC session may exist.

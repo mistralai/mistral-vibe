@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use vibe_rs::shared_server::{endpoint_for, resolved_vibe_home, run_dir};
+use vibe_rs::shared_server::{rendezvous_for, resolved_vibe_home, run_dir};
 
 const BUILD: &str = "3.2.0+r.feedfacecafe";
 /// The reason the refusing backend gives; one word, so it reads whole on the screen.
@@ -39,16 +39,16 @@ impl Machine {
             .prefix("vp")
             .tempdir_in("/tmp")
             .unwrap();
-        // This process computes the endpoint the CLI will: same home, build and user.
+        // This process computes the rendezvous the CLI will: same home, build and user.
         std::env::set_var("VIBE_HOME", home.path());
         let vibe_home = resolved_vibe_home().unwrap();
         // SAFETY: no preconditions.
         let euid = unsafe { libc::geteuid() };
-        let endpoint = endpoint_for(BUILD, &vibe_home, euid);
-        run_dir::prepare(&endpoint.run_dir, &vibe_home, euid).unwrap();
+        let rendezvous = rendezvous_for(BUILD, &vibe_home, &euid.to_string());
+        run_dir::prepare(&rendezvous.run_dir, &vibe_home, euid).unwrap();
         let attached = Arc::new(AtomicUsize::new(0));
         if listening {
-            let listener = UnixListener::bind(endpoint.socket()).unwrap();
+            let listener = UnixListener::bind(rendezvous.socket()).unwrap();
             let attached = attached.clone();
             thread::spawn(move || {
                 for stream in listener.incoming() {

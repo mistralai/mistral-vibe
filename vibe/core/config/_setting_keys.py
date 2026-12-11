@@ -27,10 +27,14 @@ from pydantic.fields import FieldInfo
 from pydantic_core import to_jsonable_python
 
 from vibe.core.config.models import _LEGACY_STATIC_AUTH_KEYS, normalize_mcp_server_name
+from vibe.core.tools.builtins.web_fetch import LEGACY_CHROME_USER_AGENT
 
-# Layer name -> how a notice names it.
+# Layer name -> how a notice names it. A layer read from several files is
+# checked one file at a time, as ``<layer name>:<file name>``, and its notice
+# names the file under the layer's label (see ``_layer_label``).
 CHECKED_LAYERS: Mapping[str, str] = {
     "user-toml": "your config.toml",
+    "user-fragments-toml": "your config.d",
     "user-supplied": "the supplied user config",
     "project-toml": "the project's .vibe/config.toml",
     "agent-profile": "the active agent profile",
@@ -51,8 +55,6 @@ TOOLS_WITHOUT_EFFECT: Mapping[str, str] = {
 RETIRED_TOOL_NAMES: Mapping[str, str] = {
     "grep": "the agent searches through `bash`, which also runs any other command",
     "task": TOOLS_WITHOUT_EFFECT["task"],
-    "web_fetch": "pages are fetched by `connector_web_search_open_url`",
-    "web_search": "the web is searched by `connector_web_search_web_search`",
     **{
         f"{shell}_{helper}": f"background processes follow the `{shell}` tool"
         for shell in ("bash", "git_bash", "powershell")
@@ -72,17 +74,27 @@ _FILTER_LAYERS: Mapping[str, str] = {
 }
 _LAYER_LABELS: Mapping[str, str] = {**CHECKED_LAYERS, **_FILTER_LAYERS}
 
+
+def _layer_of(document: str) -> str:
+    """The layer a checked document belongs to: ``user-fragments-toml`` for
+    ``user-fragments-toml:models.toml``.
+    """
+    return document.partition(":")[0]
+
+
+def _layer_label(document: str) -> str:
+    """How a notice names a checked document: ``your config.d/models.toml``."""
+    layer, _, file = document.partition(":")
+    label = _LAYER_LABELS.get(layer, layer)
+    return f"{label}/{file}" if file else label
+
+
 # Keys a tool still accepts that nothing reads with the unified harness, which
 # runs these tools itself.
 TOOL_SETTINGS_WITHOUT_EFFECT: Mapping[str, frozenset[str]] = {
     "read_file": frozenset({"max_read_bytes"}),
     "write_file": frozenset({"max_write_bytes", "create_parent_dirs"}),
-    "web_fetch": frozenset({
-        "default_timeout",
-        "max_timeout",
-        "max_content_bytes",
-        "user_agent",
-    }),
+    "web_fetch": frozenset({"max_timeout", "max_content_bytes", "user_agent"}),
     **{
         f"{shell}{suffix}": frozenset({"max_inline_bytes"})
         for shell in ("bash", "git_bash", "powershell")
@@ -113,7 +125,12 @@ _FORMER_TOOL_DEFAULTS: Mapping[str, Mapping[str, Any]] = {
     "edit": {"fuzzy_threshold": 0.9},
     "grep": {"sensitive_patterns": ["**/.env", "**/.env.*"]},
     "read_file": {"max_read_bytes": 51200},
-    "web_fetch": {"max_content_bytes": 512000},
+    "web_fetch": {
+        "default_timeout": 30,
+        "max_timeout": 120,
+        "max_content_bytes": 512000,
+        "user_agent": LEGACY_CHROME_USER_AGENT,
+    },
 }
 
 # Settings dropped along with the feature they toggled: no value left in a file
@@ -176,7 +193,7 @@ class UnusedConfigKeysError(ValueError):
     def __init__(self, issues: Sequence[KeyIssue]) -> None:
         self.issues = tuple(issues)
         lines = [
-            f"- {issue.describe()}, in {_LAYER_LABELS.get(issue.layer, issue.layer)}"
+            f"- {issue.describe()}, in {_layer_label(issue.layer)}"
             for issue in self.issues
         ]
         super().__init__(
@@ -226,9 +243,9 @@ def find_unused_keys(
     mcp_prefixes = _mcp_tool_prefixes(layers)
     issues: list[KeyIssue] = []
     for layer, data in layers:
-        if layer in _FILTER_LAYERS:
+        if _layer_of(layer) in _FILTER_LAYERS:
             issues.extend(_retired_tool_filters(layer, data, mcp_prefixes))
-        if layer not in CHECKED_LAYERS:
+        if _layer_of(layer) not in CHECKED_LAYERS:
             continue
         for key, value in data.items():
             field = schema.model_fields.get(key)
@@ -265,7 +282,7 @@ def notice(issues: Sequence[KeyIssue]) -> list[str]:
         rest = len(layer_issues) - NOTICE_KEY_LIMIT
         more = f"; and {rest} more" if rest > 0 else ""
         messages.append(
-            f"Settings in {_LAYER_LABELS.get(layer, layer)} that Vibe ignores: "
+            f"Settings in {_layer_label(layer)} that Vibe ignores: "
             f"{named}{more}. Remove them, or fix the spelling."
         )
     return messages

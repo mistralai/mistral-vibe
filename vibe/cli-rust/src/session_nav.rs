@@ -19,8 +19,10 @@ pub struct SessionNav {
     pub cursor: Option<String>,
     /// The last frame's items, oldest first; listed only while the cursor is on the conversation.
     pub items: Vec<Item>,
-    /// The next frame scrolls the cursor's item into view.
+    /// The next frame that draws the conversation scrolls the cursor's item into view; it stays set across frames that draw none, so it owes no frame.
     pub reveal: bool,
+    /// A landing asked for that scroll during a draw: the event loop owes one more frame, once.
+    pub owes_frame: bool,
     /// A group Right opened: the next frame moves the cursor onto its first member.
     pub entering: Option<String>,
     /// Whether `c` copies the cursor's item, for its key at a transcript revision: the hint reads it every frame.
@@ -102,15 +104,15 @@ pub fn focus(app: &mut App, key: String) {
     app.rail.chrome = None;
 }
 
-/// The key a cursor entering the conversation takes: no item has it, so the next frame resolves it to the newest one.
-const NEWEST: &str = "";
+/// The key a cursor entering the conversation takes: no item has it, so the next frame lands it on the newest item it shows, without scrolling while one shows.
+pub const NEWEST: &str = "";
 
 /// Whether Ctrl+X can land on the conversation: the main one shows an entry.
 pub fn reachable(app: &App) -> bool {
     app.subagents.viewed_subagent_id.is_none() && !app.view.transcript.is_empty()
 }
 
-/// Land on the newest item, which the next frame resolves.
+/// Land on the newest item on screen, which the next frame resolves.
 pub fn enter(app: &mut App) {
     focus(app, NEWEST.to_owned());
 }

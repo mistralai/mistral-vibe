@@ -26,7 +26,8 @@ Known gaps versus the legacy engine-side recorder, accepted for this backend:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Callable, Mapping
 from itertools import islice
 from operator import attrgetter, indexOf
 from pathlib import Path
@@ -83,9 +84,61 @@ class RewindFileSnapshots:
         # The history the last file-effect pass read: its entries recorded all
         # they had to, so a later pass skips them while they stay the same objects.
         self._observed_history: tuple[PublicHistoryEntry, ...] = ()
+        # The files ``read_ahead`` read for the state ``observe`` folds now.
+        self._read_ahead: Mapping[str, FileState | None] = {}
 
-    def observe(self, state: PublicSessionState) -> None:
-        """Fold one translated session state into the snapshot log."""
+    async def read_ahead(
+        self, state: PublicSessionState
+    ) -> dict[str, FileState | None]:
+        """Read, off the event loop, the files ``observe(state)`` reads: the
+        open turn's when ``state`` ends it, the carried ones when it starts a
+        turn, and those of its new file effects that carry no replaced text or
+        whose start content is rebuilt from edits.
+        """
+        active = _active_turn(state)
+        turn_changes = active != self._observed_active
+        history = tuple(state.history or ())
+        paths: set[str] = set()
+        for entry in history[unchanged_prefix(self._observed_history, history) :]:
+            if (
+                not isinstance(entry, PublicEffectEntry)
+                or entry.id in self._seen_effects
+                or entry.turn_id is None
+                or entry.turn_id not in {self._begun_turn, active}
+                or (touch := self._file_touch(entry)) is None
+            ):
+                continue
+            path, replaced = touch
+            if (
+                replaced is None
+                or path in self._reconstructed
+                # Sealing the turn reads back every path it touched.
+                or (turn_changes and entry.turn_id == self._begun_turn)
+            ):
+                paths.add(path)
+        if turn_changes:
+            paths.update(self._checkpointer.view().last_turn_paths(), self._pending_pre)
+        if not paths:
+            return {}
+        return await asyncio.to_thread(
+            lambda: {path: self._read_file(path) for path in paths}
+        )
+
+    def observe(
+        self,
+        state: PublicSessionState,
+        read: Mapping[str, FileState | None] | None = None,
+    ) -> None:
+        """Fold one translated session state into the snapshot log, with the
+        files ``read_ahead`` read for it; any other file is read here.
+        """
+        self._read_ahead = read or {}
+        try:
+            self._observe(state)
+        finally:
+            self._read_ahead = {}
+
+    def _observe(self, state: PublicSessionState) -> None:
         active = _active_turn(state)
         if active != self._observed_active:
             # A terminal snapshot can carry the last completed file effects.
@@ -410,6 +463,13 @@ class RewindFileSnapshots:
         return FileState.from_text("".join(lines)), exact
 
     def _read(self, path: str) -> FileState | None:
+        if path in self._read_ahead:
+            return self._read_ahead[path]
+        return self._read_file(path)
+
+    def _read_file(self, path: str) -> FileState | None:
+        # Never reads ``_read_ahead``: ``read_ahead``'s thread calls it while
+        # an ``observe`` on the event loop can swap that map.
         try:
             return self._files.read(path)
         except OSError:
@@ -432,7 +492,17 @@ class UnavailableRewindFileSnapshots:
     different files, or none, at those paths.
     """
 
-    def observe(self, state: PublicSessionState) -> None:
+    async def read_ahead(
+        self, state: PublicSessionState
+    ) -> dict[str, FileState | None]:
+        """Read nothing: nothing is recorded."""
+        return {}
+
+    def observe(
+        self,
+        state: PublicSessionState,
+        read: Mapping[str, FileState | None] | None = None,
+    ) -> None:
         """Ignore the state: nothing is recorded."""
 
     def knows(self, anchor: str) -> bool:

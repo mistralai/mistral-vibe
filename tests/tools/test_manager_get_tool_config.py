@@ -734,6 +734,7 @@ def test_builtin_discovery_lists_every_tool_file() -> None:
         "task",
         "todo",
         "web_fetch",
+        "web_search",
         "write_file",
     }
     assert discovered == expected

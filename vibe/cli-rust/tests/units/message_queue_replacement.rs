@@ -62,7 +62,7 @@ fn consumed_edit_restores_the_draft_when_the_queue_empties() {
     app.chat_input.input = "edited".to_string();
 
     assert!(message_queue::turn_started(&mut app, &stub(), "queue-1"));
-    message_queue::end_edit(&mut app);
+    message_queue::end_edit(&mut app, &stub());
 
     assert_eq!(app.chat_input.input, "draft");
 }

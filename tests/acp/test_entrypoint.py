@@ -167,6 +167,59 @@ def pipe() -> Iterator[tuple[IO[str], IO[str]]]:
         yield reader, writer
 
 
+def test_acp_policy_runs_before_bootstrap(
+    pipe: tuple[IO[str], IO[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe import _thread_stack
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        _thread_stack, "configure_thread_stack", lambda: calls.append("policy")
+    )
+    reader, writer = pipe
+    with pytest.raises(AssertionError, match="ACP startup ran"):
+        _start_acp(monkeypatch, reader, writer)
+    assert calls == ["policy"]
+
+
+def test_acp_policy_error_stays_off_stdout(
+    pipe: tuple[IO[str], IO[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from vibe import _thread_stack
+
+    def fail() -> None:
+        raise ValueError("VIBE_MUSL_THREAD_STACK_SIZE requires decimal bytes")
+
+    monkeypatch.setattr(_thread_stack, "configure_thread_stack", fail)
+    reader, writer = pipe
+    with pytest.raises(SystemExit) as caught:
+        _start_acp(monkeypatch, reader, writer)
+    assert caught.value.code == 1
+    assert "VIBE_MUSL_THREAD_STACK_SIZE" in capsys.readouterr().err
+    writer.close()
+    assert reader.read() == ""
+
+
+@pytest.mark.parametrize(
+    "arguments", [["--setup"], ["--setup-app-server"], ["--internal-background-worker"]]
+)
+def test_acp_special_routes_do_not_apply_normal_policy(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str]
+) -> None:
+    from vibe import _thread_stack
+
+    monkeypatch.setattr(_thread_stack, "configure_thread_stack", _forbid)
+    monkeypatch.setattr("sys.argv", ["vibe-acp", *arguments])
+    monkeypatch.setattr(entrypoint, "_run_setup", lambda: None)
+    monkeypatch.setattr("vibe.app_server.stdio.main", lambda _: None)
+    monkeypatch.setattr(
+        "vibe.app_server._background_worker_process.main", lambda _: None
+    )
+    entrypoint.main()
+
+
 def _start_acp(
     monkeypatch: pytest.MonkeyPatch, stdin: IO[str], stdout: IO[str]
 ) -> None:

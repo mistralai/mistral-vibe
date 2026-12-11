@@ -1198,6 +1198,263 @@ async def test_an_unrouted_provided_tool_falls_back_to_its_route(
 
 
 @pytest.mark.asyncio
+async def test_client_tools_with_ask_default_permission_gate_and_grant(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver with client groups ``desktop`` (all always) and
+    ``browser`` (``browser.open`` always, ``browser.click``/``browser.read`` ask),
+    and ``browser.type`` configured ``never``.
+    *Do*: Resolve each route, adopt into a second resolver, grant ``browser.click``
+    for the session, then permanently.
+    *Assert*: Always client routes run unasked; ask routes ask, respect ``never``,
+    preserve their ask set across ``adopt()``, and honor session + permanent grants.
+    """
+    resolver, orchestrator = _resolver(
+        tmp_path, **{"browser.type": {"permission": "never"}}
+    )
+    resolver.provided_names.register_client_groups(
+        ["desktop", "browser"],
+        ask_routes=("browser.click", "browser.read", "browser.type"),
+    )
+
+    assert (await resolver.resolve("desktop.focus", {})).decision == "allow"
+    assert (await resolver.resolve("browser.open", {})).decision == "allow"
+    assert (await resolver.resolve("browser.click", {})).decision == "ask"
+    assert (await resolver.resolve("browser.read", {})).decision == "ask"
+    assert (await resolver.resolve("browser.type", {})).decision == "deny"
+
+    adopted, _ = _resolver(tmp_path)
+    adopted.provided_names.adopt(resolver.provided_names)
+    assert (await adopted.resolve("browser.open", {})).decision == "allow"
+    assert (await adopted.resolve("browser.click", {})).decision == "ask"
+
+    await resolver.grant("browser.click", (), permanent=False)
+    assert (await resolver.resolve("browser.click", {})).decision == "allow"
+    assert (await resolver.resolve("browser.read", {})).decision == "ask"
+
+    await resolver.grant("browser.read", (), permanent=True)
+    assert orchestrator.config.tools["browser.read"]["permission"] == (
+        ToolPermission.ALWAYS.value
+    )
+    assert (await resolver.resolve("browser.read", {})).decision == "allow"
+
+
+@pytest.mark.asyncio
+async def test_origin_scoped_client_tools_group_by_read_and_action_per_origin(
+    tmp_path: Path,
+) -> None:
+    """Origin-scoped client tools share grants within their declared permission
+    group (``browser.read`` vs ``browser.action``) per canonical HTTP(S) origin,
+    record sanitized target+origin approval reasons, and fail closed when no
+    valid HTTP(S) origin can be resolved.
+    """
+    from vibe.app_server._approval_permissions import with_grant_scope
+    from vibe.app_server._client_provided_tools import ClientToolPermissionContext
+    from vibe.app_server._effect_models import EffectCallDisplay, GenericEffectDetail
+    from vibe.app_server.models import (
+        ApprovalCallbackDetail,
+        ApprovalDecisionType,
+        GrantScope,
+        GrantScopeKind,
+    )
+
+    current: dict[str, str | None] = {
+        "origin": "https://GitHub.COM:443/org/repo",
+        "target": 'Read "Repo"',
+    }
+
+    async def preflight(
+        _route: str, _args: Any, _caller: Any
+    ) -> ClientToolPermissionContext:
+        return ClientToolPermissionContext(
+            origin=current["origin"], target=current["target"]
+        )
+
+    base_resolver, orchestrator = _resolver(
+        tmp_path, **{"browser.press_key": {"permission": "never"}}
+    )
+    resolver = UnifiedPermissionResolver(
+        base_resolver._tools,
+        base_resolver.store,
+        orchestrator,
+        base_resolver.provided_names,
+        client_permission_resolver=preflight,
+    )
+    resolver.bind_caller("child", "root")
+    resolver.provided_names.register_client_groups(
+        ["browser"],
+        ask_routes=(
+            "browser.read",
+            "browser.snapshot",
+            "browser.click",
+            "browser.type",
+            "browser.press_key",
+        ),
+        origin_scoped_routes=(
+            "browser.read",
+            "browser.snapshot",
+            "browser.click",
+            "browser.type",
+            "browser.press_key",
+        ),
+        permission_groups={
+            "browser.read": "browser.read",
+            "browser.snapshot": "browser.read",
+            "browser.click": "browser.action",
+            "browser.type": "browser.action",
+            "browser.press_key": "browser.action",
+        },
+    )
+
+    # Read asks scoped to canonical origin and stores reason keyed by session + origin.
+    read_ask = await resolver.resolve("browser.read", {})
+    assert read_ask.decision == "ask"
+    assert read_ask.reason == 'Read "Repo" on https://github.com'
+    assert read_ask.call_remembered_by == frozenset()
+    assert (
+        resolver.approval_reason(
+            "browser.read", {}, origin="https://github.com", session_id="child"
+        )
+        == 'Read "Repo" on https://github.com'
+    )
+    assert (
+        resolver.approval_reason(
+            "browser.read", {}, origin="https://bank.com", session_id="child"
+        )
+        is None
+    )
+    assert (
+        resolver.approval_reason(
+            "browser.read", {}, origin="https://github.com", session_id="other"
+        )
+        is None
+    )
+
+    # A spoofed target label embedding the origin as a prefix still appends
+    # the real canonical origin unconditionally.
+    current["target"] = 'Click "https://github.com.evil.com"'
+    spoof_ask = await resolver.resolve("browser.click", {"ref": "e8"})
+    assert (
+        spoof_ask.reason == 'Click "https://github.com.evil.com" on https://github.com'
+    )
+    current["target"] = 'Read "Repo"'
+    assert len(read_ask.required_permissions) == 1
+    rp_read = RequiredPermission.model_validate(read_ask.required_permissions[0])
+    assert rp_read.invocation_pattern == "https://github.com"
+    assert rp_read.label == "reading https://github.com"
+
+    # Malformed / spoofable origins (port 0, whitespace, control/bidi chars, overlong) fail closed.
+    for bad_origin in (
+        "https://github.com:0",
+        "https://git hub.com",
+        "https://github.com\x00.evil.com",
+        "https://github.com\u202e.evil.com",
+        "https://" + "a" * 5000 + ".com",
+    ):
+        current["origin"] = bad_origin
+        bad_ask = await resolver.resolve("browser.click", {"ref": "e9"})
+        assert bad_ask.decision == "ask"
+        assert bad_ask.required_permissions == ()
+    current["origin"] = "https://GitHub.COM:443/org/repo"
+
+    # Session grant on browser.read covers browser.snapshot on same origin,
+    # NOT browser.click on same origin and NOT browser.read on another origin.
+    await resolver.grant("browser.read", [rp_read], permanent=False)
+    assert (await resolver.resolve("browser.snapshot", {})).decision == "allow"
+
+    current["target"] = 'Click button "Delete"'
+    click_ask = await resolver.resolve("browser.click", {"ref": "e4"})
+    assert click_ask.decision == "ask"
+    assert click_ask.reason == 'Click button "Delete" on https://github.com'
+    rp_action = RequiredPermission.model_validate(click_ask.required_permissions[0])
+    assert rp_action.label == "interacting with https://github.com"
+
+    # Permanent grant on browser.action persists origin under allowlist_extra,
+    # allows browser.type on same origin, still denies never-configured press_key,
+    # and still asks on another origin.
+    await resolver.grant("browser.click", [rp_action], permanent=True)
+    assert orchestrator.config.tools["browser.action"]["allowlist_extra"] == [
+        "https://github.com"
+    ]
+    assert "permission" not in orchestrator.config.tools["browser.action"]
+    assert (await resolver.resolve("browser.type", {"ref": "e5"})).decision == "allow"
+    assert (
+        await resolver.resolve("browser.press_key", {"key": "Enter"})
+    ).decision == "deny"
+
+    current["origin"] = "https://bank.com"
+    current["target"] = 'Click button "Transfer"'
+    assert (await resolver.resolve("browser.read", {})).decision == "ask"
+    assert (await resolver.resolve("browser.click", {"ref": "e1"})).decision == "ask"
+
+    # Non-HTTP(S) origin fails closed: unscoped ask, grant refuses global allow,
+    # stale unscoped target is cleared when a later preflight returns None,
+    # and with_grant_scope strips remembering choices.
+    current["origin"] = "about:blank"
+    current["target"] = 'Click "Sign in"'
+    blank_with_target = await resolver.resolve("browser.click", {"ref": "e1"})
+    assert blank_with_target.decision == "ask"
+    assert blank_with_target.required_permissions == ()
+    assert (
+        resolver.approval_reason(
+            "browser.click", {"ref": "e1"}, origin=None, session_id="child"
+        )
+        == 'Click "Sign in"'
+    )
+
+    current["target"] = None
+    blank_ask = await resolver.resolve("browser.click", {"ref": "e1"})
+    assert blank_ask.decision == "ask"
+    assert blank_ask.required_permissions == ()
+    assert (
+        resolver.approval_reason(
+            "browser.click", {"ref": "e1"}, origin=None, session_id="child"
+        )
+        is None
+    )
+    assert (await resolver.grant("browser.click", (), permanent=True)).empty
+    assert "browser.click" not in orchestrator.config.tools
+
+    unscoped_detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=GenericEffectDetail(
+                tool_name="browser.click",
+                display=EffectCallDisplay(summary="browser.click", status_text="click"),
+            ),
+            required_permissions=[],
+        ),
+        home=tmp_path,
+        call_scoped_tools=resolver.provided_names.origin_scoped_routes,
+    )
+    assert ApprovalDecisionType.APPROVE_FOR_SESSION not in unscoped_detail.choices
+    assert ApprovalDecisionType.APPROVE_PERMANENTLY not in unscoped_detail.choices
+
+    scoped_detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=GenericEffectDetail(
+                tool_name="browser.click",
+                display=EffectCallDisplay(summary="browser.click", status_text="click"),
+            ),
+            required_permissions=[rp_action],
+        ),
+        home=tmp_path,
+        call_scoped_tools=resolver.provided_names.origin_scoped_routes,
+    )
+    assert scoped_detail.grant_scopes[ApprovalDecisionType.APPROVE_FOR_SESSION] == [
+        GrantScope(
+            kind=GrantScopeKind.PERMISSION,
+            subject="interacting with https://github.com",
+        )
+    ]
+
+    # adopt() carries origin_scoped_routes and permission_groups.
+    adopted, _ = _resolver(tmp_path)
+    adopted.provided_names.adopt(resolver.provided_names)
+    assert adopted.provided_names.is_origin_scoped_client("browser.click")
+    assert adopted.provided_names.permission_group("browser.click") == "browser.action"
+
+
+@pytest.mark.asyncio
 async def test_the_unified_todo_tool_obeys_the_permission_configured_for_todo(
     tmp_path: Path,
 ) -> None:
@@ -3792,3 +4049,61 @@ async def test_permission_config_skips_re_reading_unchanged_config_files(
     await view.refresh()
     assert len(reads) == 1
     assert "cargo test" in view.config.tools["bash"]["allowlist"]
+
+
+@pytest.mark.asyncio
+async def test_permission_config_reads_config_d_fragments_again_once_edited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A ``ConfigOrchestrator`` with a ``config.d`` fragment that
+        allows ``npm test`` in bash.
+    *Do*: Refresh a ``PermissionConfig``, then edit the fragment by hand to
+        drop the rule, then delete it.
+    *Assert*: The unchanged fragment is not read again; each edit is, and the
+        removed rule stops allowing calls at once, as in ``config.toml``.
+    """
+    from vibe.app_server._unified_permissions import PermissionConfig
+    from vibe.core.config import VibeConfigSchema
+    from vibe.core.config.layers.default import DefaultConfigLayer
+    from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
+    from vibe.core.config.layers.user import UserConfigLayer
+    from vibe.core.config.orchestrator import ConfigOrchestrator
+
+    fragment = tmp_path / "config.d" / "bash.toml"
+    fragment.parent.mkdir()
+    fragment.write_text('[tools.bash]\nallowlist = ["npm test"]\n', encoding="utf-8")
+    user_layer = UserConfigLayer(path=tmp_path / "config.toml")
+    orchestrator = await ConfigOrchestrator.create(
+        schema=VibeConfigSchema,
+        layers=[
+            DefaultConfigLayer(schema=VibeConfigSchema),
+            UserConfigFragmentsLayer(path=fragment.parent, schema=VibeConfigSchema),
+            user_layer,
+        ],
+        default_layer_resolver=lambda: user_layer,
+    )
+    reads: list[int] = []
+    original = orchestrator.read_shared_stores
+
+    async def counted() -> VibeConfigSchema:
+        reads.append(1)
+        return await original()
+
+    monkeypatch.setattr(orchestrator, "read_shared_stores", counted)
+    view = PermissionConfig(orchestrator)
+
+    await view.refresh()
+    await view.refresh()
+    assert len(reads) == 0
+    assert "npm test" in view.config.tools["bash"]["allowlist"]
+
+    fragment.write_text('[tools.bash]\nallowlist = ["cargo test"]\n', encoding="utf-8")
+    await view.refresh()
+    assert len(reads) == 1
+    assert "npm test" not in view.config.tools["bash"]["allowlist"]
+    assert "cargo test" in view.config.tools["bash"]["allowlist"]
+
+    fragment.unlink()
+    await view.refresh()
+    assert len(reads) == 2
+    assert "bash" not in view.config.tools

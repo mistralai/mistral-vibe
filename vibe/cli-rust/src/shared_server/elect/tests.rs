@@ -7,16 +7,18 @@ use tokio::net::UnixListener;
 
 use super::{find_or_start, Election};
 use crate::server::Launch;
+use crate::shared_server::endpoint::SharedEndpoint;
 use crate::shared_server::outcome::FallbackReason;
-use crate::shared_server::run_dir::{self, Endpoint};
-use crate::shared_server::{endpoint_for, spawn::SpawnParams};
+use crate::shared_server::run_dir::{self, Rendezvous};
+use crate::shared_server::{rendezvous_for, spawn::SpawnParams};
 
 const BUILD: &str = "3.2.0+r.0123456789ab";
 
 /// A prepared run dir, and a launch whose start would fail with `SpawnFailed`.
 struct Fixture {
     home: tempfile::TempDir,
-    endpoint: Endpoint,
+    rendezvous: Rendezvous,
+    address: SharedEndpoint,
     launch: Launch,
 }
 
@@ -29,16 +31,18 @@ impl Fixture {
             .unwrap();
         // SAFETY: `geteuid` cannot fail.
         let uid = unsafe { libc::geteuid() };
-        let endpoint = endpoint_for(BUILD, home.path(), uid);
-        run_dir::prepare(&endpoint.run_dir, home.path(), uid).unwrap();
+        let rendezvous = rendezvous_for(BUILD, home.path(), &uid.to_string());
+        run_dir::prepare(&rendezvous.run_dir, home.path(), uid).unwrap();
         let launch = Launch {
             program: home.path().join("no-such-server").display().to_string(),
             args: Vec::new(),
             cwd: None,
         };
+        let address = rendezvous.address(home.path());
         Self {
             home,
-            endpoint,
+            rendezvous,
+            address,
             launch,
         }
     }
@@ -50,12 +54,13 @@ impl Fixture {
 
     fn election_until(&self, deadline: std::time::Instant) -> Election<'_> {
         Election {
-            endpoint: &self.endpoint,
+            rendezvous: &self.rendezvous,
+            address: &self.address,
             build: BUILD,
             spawn: SpawnParams {
                 launch: &self.launch,
                 build: BUILD,
-                run_dir: &self.endpoint.run_dir,
+                run_dir: &self.rendezvous.run_dir,
                 vibe_home: self.home.path(),
                 cwd: self.home.path(),
             },
@@ -76,7 +81,7 @@ async fn nothing_is_started_once_the_deadline_has_passed() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_server_that_answers_is_found_once_the_deadline_has_passed() {
     let fixture = Fixture::new();
-    let listener = UnixListener::bind(fixture.endpoint.socket()).unwrap();
+    let listener = UnixListener::bind(fixture.rendezvous.socket()).unwrap();
     let server = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
@@ -104,8 +109,8 @@ async fn a_server_that_answers_is_found_once_the_deadline_has_passed() {
 async fn a_spawn_lock_that_cannot_be_opened_is_not_reported_as_a_stuck_server() {
     let fixture = Fixture::new();
     // Bound but never accepting: the hello goes unanswered.
-    let _listener = UnixListener::bind(fixture.endpoint.socket()).unwrap();
-    std::fs::create_dir(fixture.endpoint.spawn_lock()).unwrap();
+    let _listener = UnixListener::bind(fixture.rendezvous.socket()).unwrap();
+    std::fs::create_dir(fixture.rendezvous.spawn_lock()).unwrap();
     assert!(matches!(
         find_or_start(&fixture.late_election()).await,
         Err(FallbackReason::RunDirRejected(_))
@@ -116,7 +121,7 @@ async fn a_spawn_lock_that_cannot_be_opened_is_not_reported_as_a_stuck_server() 
 async fn a_stuck_server_is_left_by_the_deadline_when_it_comes_before_the_hello_timeout() {
     let fixture = Fixture::new();
     // Bound but never accepting: the hello goes unanswered.
-    let _listener = UnixListener::bind(fixture.endpoint.socket()).unwrap();
+    let _listener = UnixListener::bind(fixture.rendezvous.socket()).unwrap();
     let election = fixture.election_until(crate::clock::real_now() + Duration::from_millis(300));
     let found = tokio::time::timeout(Duration::from_secs(5), find_or_start(&election))
         .await

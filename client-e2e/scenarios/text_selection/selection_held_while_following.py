@@ -13,10 +13,10 @@ _INITIAL = "\n\n".join(_LINE.format(i) for i in range(1, 31))
 _STREAMED = "".join(f"\n\nA line streamed during the drag {i}." for i in range(1, 7))
 
 # Press and drag along one row, before and after output streams in, while the transcript follows the newest output.
-_PRESS = "\x1b[<0;12;20M"
-_DRAG = "\x1b[<32;30;20M"
-_DRAG_ON = "\x1b[<32;48;20M"
-_RELEASE = "\x1b[<0;48;20m"
+_PRESS = "\x1b[<0;12;21M"
+_DRAG = "\x1b[<32;30;21M"
+_DRAG_ON = "\x1b[<32;48;21M"
+_RELEASE = "\x1b[<0;48;21m"
 
 timeline: Timeline = [
     "tell me a story\r",

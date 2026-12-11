@@ -12,13 +12,13 @@ from e2e.app_server.events import (
 )
 from e2e.app_server.scenario import Timeline
 
-_REPLACE = "session/turn/queue/replace"
+_SAVE = "session/turn/queue/edit/save"
 _UP = "\x1b[A"
 
 _promoted = turn_started()
 _promoted["params"]["turn"]["queueItemId"] = queued_turn(2)["id"]
 
-on_request = {_REPLACE: [_promoted, turn_queue_updated()]}
+on_request = {_SAVE: [_promoted, turn_queue_updated()]}
 screen_contains = ("second edited",)
 
 timeline: Timeline = [

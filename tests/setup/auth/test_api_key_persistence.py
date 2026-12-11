@@ -27,7 +27,7 @@ from vibe.setup.auth.api_key_persistence import (
     remove_api_key,
     remove_stored_api_key,
 )
-from vibe.utils import api_keys as api_keys_module
+from vibe.utils import keyring_reads
 from vibe.utils.api_keys import (
     ApiKeySource,
     child_process_environ,
@@ -948,7 +948,7 @@ class TestChildrenSeeANewKeyAtOnce:
         monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
         assert persist_api_key(_provider(), "new-key") == "completed"
         monkeypatch.setattr(
-            api_keys_module, "get_api_key_from_keyring", lambda env_key, **_: None
+            keyring_reads, "get_api_key_from_keyring", lambda env_key, **_: None
         )
 
         # Do

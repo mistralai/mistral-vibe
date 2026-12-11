@@ -9,6 +9,8 @@ from __future__ import annotations
 from importlib import metadata
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import mistralai.vibe.harness.core._native as target_runtime_native
 
@@ -64,6 +66,15 @@ def main() -> None:
         f"{target_native_path.name}"
     )
     print(f"Rust CLI: {rust_cli_path.name}")
+
+    from vibe._thread_stack import interpreter_uses_musl
+
+    if interpreter_uses_musl():
+        subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("vibe-musl-turn-smoke.py"))],
+            check=True,
+            timeout=210,
+        )
 
 
 if __name__ == "__main__":

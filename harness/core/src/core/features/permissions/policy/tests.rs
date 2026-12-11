@@ -666,3 +666,31 @@ fn does_not_report_a_pattern_the_catalog_cannot_disprove(#[case] pattern: &str) 
 
     assert_eq!(unmatched, Vec::new());
 }
+
+#[rstest]
+#[case("file_system.bash", Some("file_system"))]
+#[case("file_system[.]bash", Some("file_system"))]
+#[case("[f]ile_system.bash", Some("file_system"))]
+#[case("connector_linear.delete_*", Some("connector_linear"))]
+#[case("*.delete_*", None)]
+#[case("*file_system.bash", None)]
+#[case("?ile_system.bash", None)]
+#[case("[fF]ile_system.bash", None)]
+#[case("[!f]ile_system.bash", None)]
+#[case("file_system", None)]
+fn permission_tool_pattern_namespace_reads_the_namespace_that_unmatched_patterns_check(
+    #[case] pattern: &str,
+    #[case] namespace: Option<&str>,
+) {
+    assert_eq!(
+        permission_tool_pattern_namespace(pattern),
+        Ok(namespace.map(str::to_owned))
+    );
+}
+
+#[test]
+fn permission_tool_pattern_namespace_rejects_an_invalid_glob() {
+    let error = permission_tool_pattern_namespace("[").expect_err("an invalid glob is refused");
+
+    assert!(error.starts_with("is not a valid glob"), "{error}");
+}

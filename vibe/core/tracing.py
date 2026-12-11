@@ -49,7 +49,10 @@ def _get_default_otel_server_url(mistral_provider: ProviderConfig | None) -> str
 
 
 def build_otel_span_exporter_config(
-    otel_endpoint: str | None, mistral_provider: ProviderConfig | None
+    otel_endpoint: str | None,
+    mistral_provider: ProviderConfig | None,
+    *,
+    entrypoint: str | None = None,
 ) -> OtelSpanExporterConfig | None:
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
         DEFAULT_TRACES_EXPORT_PATH,
@@ -75,7 +78,7 @@ def build_otel_span_exporter_config(
         traces_export_path,
     )
 
-    if uses_cli_oidc_credential(api_key_env):
+    if uses_cli_oidc_credential(api_key_env, entrypoint=entrypoint):
         from vibe.setup.auth._oidc_runtime import has_stored_oidc_session
 
         if not has_stored_oidc_session():
@@ -85,7 +88,7 @@ def build_otel_span_exporter_config(
             return None
         return OtelSpanExporterConfig(endpoint=endpoint, use_cli_oidc=True)
 
-    if not (api_key := resolve_api_key(api_key_env)):
+    if not (api_key := resolve_api_key(api_key_env, allow_oidc=False)):
         logger.warning("OTEL tracing enabled but %s is not set; skipping.", api_key_env)
         return None
 

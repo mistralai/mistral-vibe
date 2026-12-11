@@ -89,7 +89,10 @@ from tests.stubs.process_services import (
 )
 from tests.stubs.worktree_snapshots import snapshot_ref
 from vibe import __version__
-from vibe.app_server import _runtime as runtime_module
+from vibe.app_server import (
+    _runtime as runtime_module,
+    _unified_harness_backend_adapter as adapter_module,
+)
 from vibe.app_server._account import WhoAmIResult
 from vibe.app_server._admin_config import (
     OrgConfigAttempt,
@@ -958,8 +961,28 @@ def _no_plugin_provider() -> Any:
 class _InertPermissions:
     def __init__(self) -> None:
         self.store = PermissionStore()
+        self.saved_outputs: Path | None = None
 
     def follow_widened_roots(self, roots: Callable[[], Sequence[Path]]) -> None:
+        return None
+
+    def read_saved_outputs(self, directory: Path) -> None:
+        self.saved_outputs = directory
+
+    def bind_caller(self, session_id: object, root_session_id: object) -> None:
+        return None
+
+    def for_session(self, session_id: str) -> _InertPermissions:
+        return self
+
+    def approval_reason(
+        self,
+        route: str,
+        arguments: object,
+        *,
+        origin: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
         return None
 
 
@@ -1323,10 +1346,12 @@ def test_unified_command_environment_follows_platform_shell_support(
     git_bash_path: str | None,
     expected: str,
 ) -> None:
-    monkeypatch.setattr(runtime_module, "is_windows", lambda: windows)
-    monkeypatch.setattr(runtime_module, "get_windows_bash_path", lambda: git_bash_path)
+    from vibe.utils import platform as platform_utils
 
-    assert runtime_module._command_environment_mode() == expected
+    monkeypatch.setattr(platform_utils, "is_windows", lambda: windows)
+    monkeypatch.setattr(platform_utils, "get_windows_bash_path", lambda: git_bash_path)
+
+    assert platform_utils.host_command_environment_mode() == expected
 
 
 def test_published_mcp_names_invert_the_routes_the_runtime_normalized() -> None:
@@ -2210,6 +2235,7 @@ async def test_unified_runtime_declares_the_vibe_tool_group(
         "todo",
         SCRATCHPAD_TOOL_NAME,
         "cron",
+        "web_fetch",
         "compact_context",
         "get_goal",
         "create_goal",
@@ -2492,11 +2518,19 @@ async def test_unified_runtime_offers_start_session_only_with_a_spawner(
     ]
     goal_tools = ["get_goal", "create_goal", "update_goal"]
     assert vibe_tools == [
-        ["todo", SCRATCHPAD_TOOL_NAME, "cron", "compact_context", *goal_tools],
         [
             "todo",
             SCRATCHPAD_TOOL_NAME,
             "cron",
+            "web_fetch",
+            "compact_context",
+            *goal_tools,
+        ],
+        [
+            "todo",
+            SCRATCHPAD_TOOL_NAME,
+            "cron",
+            "web_fetch",
             "start_session",
             "compact_context",
             *goal_tools,
@@ -6039,6 +6073,96 @@ async def test_unified_adapter_routes_child_callback_through_the_local_host(
 
 
 @pytest.mark.asyncio
+async def test_unified_adapter_releases_a_host_callback_it_cannot_show(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A Host that holds open two callbacks no client of this build
+        can be shown: an approval the model got wrong, and one a newer build
+        opened, as callbacks held across a restart can be.
+    *Do*: Read the open callbacks for a client that attaches, twice.
+    *Assert*: Neither is shown. The model's is answered once as one that could
+        not be delivered, so its Turn does not wait for an answer no client can
+        give; the newer build's stays open for a client of that build.
+    """
+    from vibe.app_server._unified_harness_backend_adapter import UNREADABLE_CALLBACK
+
+    def open_callback(callback_id: str, detail: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "type": "callback",
+            "id": callback_id,
+            "callbackId": callback_id,
+            "sessionId": "session-root",
+            "turnId": "turn-1",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "generationStatus": "in_progress",
+            "title": "Asked",
+            "state": {"status": "open"},
+            "detail": detail,
+        }
+
+    class FakeSession:
+        session_id = "session-root"
+
+        def configure_turn_settlement(self, settle: object) -> None:
+            """Unused: no queued turn is promoted here."""
+
+        def configure_waiting_turn_steer(self, steered: object) -> None:
+            """Unused: no queued input joins a waiting turn here."""
+
+        async def respond_to_callback(self, _params: object) -> object:
+            raise AssertionError("an open callback of the Host goes to the Host")
+
+    class FakeHost:
+        def __init__(self) -> None:
+            self.routed: list[object] = []
+            self.held: list[dict[str, Any]] = [
+                open_callback(
+                    "approval-1",
+                    {"kind": "approval", "effect": {"kind": "shell", "command": 12345}},
+                ),
+                open_callback("newer-1", {"kind": "a_kind_a_newer_build_opens"}),
+            ]
+
+        def open_callbacks(self, root_session_id: str) -> tuple[dict[str, Any], ...]:
+            return tuple(self.held)
+
+        async def respond_to_callback(
+            self, root_session_id: str, params: object
+        ) -> object:
+            self.routed.append(params)
+            self.held = [
+                raw
+                for raw in self.held
+                if raw["callbackId"] != cast(Any, params).result.callback_id
+            ]
+            return SimpleNamespace(
+                response={"accepted": True, "last_event_id": 1},
+                after_response=None,
+                on_response_abandoned=None,
+            )
+
+    host = FakeHost()
+    adapter = _inert_adapter(FakeSession(), None, str(tmp_path), host=host)
+
+    # Do
+    shown = [await adapter._read_open_callbacks(mark_shown=True)]
+    for _ in range(10):
+        if host.routed:
+            break
+        await asyncio.sleep(0)
+    shown.append(await adapter._read_open_callbacks(mark_shown=True))
+    await asyncio.sleep(0)
+
+    # Assert
+    assert shown == [[], []]
+    [routed] = host.routed
+    assert cast(Any, routed).session_id == "session-root"
+    assert cast(Any, routed).result.callback_id == "approval-1"
+    assert cast(Any, routed).result.error.code == UNREADABLE_CALLBACK
+
+
+@pytest.mark.asyncio
 async def test_unified_adapter_reads_and_pages_child_history_through_the_host(
     tmp_path: Path,
 ) -> None:
@@ -7202,7 +7326,7 @@ def test_unified_projection_keeps_the_outcome_of_a_discarded_draft(
         **generated,
     }
 
-    [entry] = _project_raw_history_entry(raw, ())
+    [entry] = _project_raw_history_entry(raw, (), session_id="session-1")
 
     assert entry.model_dump(mode="json", by_alias=True)["outcome"] == {
         "type": "discarded",
@@ -7953,7 +8077,7 @@ async def test_unified_runtime_config_gates_editing_tools(
     assert derivation.core_config.settings.tools.background_processes.mode == "enabled"
     assert derivation.adapter_config.process_authority == "host_shell"
     assert derivation.adapter_config.command_environment == (
-        runtime_module._command_environment_mode()
+        runtime_module.host_command_environment_mode()
     )
     assert derivation.runtime.bypass_tool_permissions is auto_approve
     # Provided/MCP tools follow the same gate; only the bypass runs them unconditionally.
@@ -13364,6 +13488,128 @@ async def test_unified_bind_runs_each_subagent_on_the_model_its_profile_selects(
     )
 
 
+async def _new_session_system_prompt(
+    cwd: Path, process_services: ProcessServices
+) -> tuple[bool, str]:
+    from mistralai_vibe_local_harness._native import HarnessSession
+    from mistralai_vibe_local_harness.protocol import (
+        RustDeterminismContext,
+        RustHarnessInput,
+        RustTextContentBlock,
+        RustUserMessageEvent,
+        parse_apply_result,
+    )
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
+
+    process = runtime_module.HarnessProcess(services=process_services)
+    try:
+        context = await process.build_unified_session_context(
+            SessionOptions(cwd=str(cwd), trust_workspace=True)
+        )
+        derivation = await asyncio.to_thread(context.derive, UnifiedSessionSettings())
+    finally:
+        await process.close()
+    session = HarnessSession.create(
+        derivation.core_config.model_dump_json(exclude_none=True), "[]"
+    )
+    try:
+        applied = session.apply(
+            RustHarnessInput(
+                input_id=1,
+                determinism=RustDeterminismContext(
+                    time_unix_ms=1_700_000_000_000, random_seed=1
+                ),
+                command=RustUserMessageEvent(
+                    turn_id="turn-1",
+                    mode="queue",
+                    content=[RustTextContentBlock(text="Review my change.")],
+                ),
+            ).model_dump_json(exclude_none=False)
+        )
+    finally:
+        session.close()
+
+    result = parse_apply_result(applied).model_dump(mode="json")
+    action = result["transition"]["next"]["directives"][0]["action"]
+    system_message = action["model_input"]["messages"]["messages"][0]
+    prompt = "\n".join(block["text"] for block in system_message["content"])
+    return derivation.core_config.settings.lists_agent_configs(), prompt
+
+
+@pytest.mark.asyncio
+async def test_a_new_sessions_system_prompt_lists_a_custom_subagent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    agent = tmp_path / ".vibe" / "agents" / "review.toml"
+    agent.parent.mkdir(parents=True)
+    agent.write_text(
+        'agent_type = "subagent"\n'
+        'description = "Reviews a diff and reports what it found"\n',
+        encoding="utf-8",
+    )
+
+    lists_configs, prompt = await _new_session_system_prompt(tmp_path, process_services)
+
+    listed = [line for line in prompt.splitlines() if line.startswith("- `review`")]
+    assert lists_configs
+    assert listed == ["- `review`: Reviews a diff and reports what it found"]
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_without_custom_subagents_does_not_offer_list_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+
+    lists_configs, prompt = await _new_session_system_prompt(tmp_path, process_services)
+
+    assert not lists_configs
+    assert "list_configs" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("description", "offered"),
+    [("Researches a topic and reports what it found.", True), ("   ", False)],
+)
+async def test_a_plugin_subagent_offers_list_configs_only_when_core_lists_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    description: str,
+    offered: bool,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    plugin = tmp_path / ".vibe" / "plugins" / "research"
+    agents = plugin / "ai.mistral.vibe" / "agents"
+    agents.mkdir(parents=True)
+    (plugin / "plugin.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+            "name": "research",
+            "version": "1.0.0",
+            "extensions": {"ai.mistral.vibe": {"schemaVersion": 1}},
+        }),
+        encoding="utf-8",
+    )
+    (agents / "researcher.toml").write_text(
+        "schema_version = 1\n"
+        'agent_type = "subagent"\n'
+        f"description = {json.dumps(description)}\n"
+        'instructions = "Investigate carefully."\n',
+        encoding="utf-8",
+    )
+
+    lists_configs, prompt = await _new_session_system_prompt(tmp_path, process_services)
+
+    assert lists_configs is offered
+    assert ("list_configs" in prompt) is offered
+
+
 _LOCAL_PROVIDER = {
     "name": "local",
     "api_base": "http://127.0.0.1:8080/v1",
@@ -13768,7 +14014,7 @@ async def test_unified_session_warns_about_tool_filter_options_naming_retired_to
         SessionOptions(
             cwd=str(tmp_path),
             enabled_tools=["read_file", "grep"],
-            disabled_tools=["web_fetch", "connector_web_search_web_search"],
+            disabled_tools=["task", "connector_web_search_web_search"],
         )
     )
 
@@ -13776,9 +14022,9 @@ async def test_unified_session_warns_about_tool_filter_options_naming_retired_to
     assert warning == (
         "Settings in this session's overrides (--enabled-tools / --disabled-tools)"
         " that Vibe ignores: `grep` in `enabled_tools` matches no tool (the agent searches"
-        " through `bash`, which also runs any other command); `web_fetch` in"
-        " `disabled_tools` matches no tool (pages are fetched by"
-        " `connector_web_search_open_url`). Remove them, or fix the spelling."
+        " through `bash`, which also runs any other command); `task` in"
+        " `disabled_tools` matches no tool (subagents are started with the built-in"
+        " `agents.spawn` tool). Remove them, or fix the spelling."
     )
 
 
@@ -17376,7 +17622,13 @@ def test_shell_calls_report_content_free_quality_fields(
         runtime=_priced_runtime(),
         telemetry_client=telemetry,
         permissions=UnifiedPermissionResolver(
-            cast(Any, SimpleNamespace(follow_widened_roots=lambda _roots: None)),
+            cast(
+                Any,
+                SimpleNamespace(
+                    follow_widened_roots=lambda _roots: None,
+                    read_saved_outputs=lambda _directory: None,
+                ),
+            ),
             cast(Any, None),
             cast(Any, None),
             command_environment="git_bash",
@@ -17595,7 +17847,13 @@ async def test_a_tool_call_finished_says_why_the_gate_let_it_run_or_not(
             harness_backend=ExperimentSurface.UNIFIED,
         ),
         permissions=UnifiedPermissionResolver(
-            cast(Any, SimpleNamespace(follow_widened_roots=lambda _roots: None)),
+            cast(
+                Any,
+                SimpleNamespace(
+                    follow_widened_roots=lambda _roots: None,
+                    read_saved_outputs=lambda _directory: None,
+                ),
+            ),
             cast(Any, None),
             cast(Any, None),
         ),
@@ -17668,7 +17926,13 @@ async def test_a_call_a_hook_asked_about_reports_the_prompt_unless_the_gate_bloc
             harness_backend=ExperimentSurface.UNIFIED,
         ),
         permissions=UnifiedPermissionResolver(
-            cast(Any, SimpleNamespace(follow_widened_roots=lambda _roots: None)),
+            cast(
+                Any,
+                SimpleNamespace(
+                    follow_widened_roots=lambda _roots: None,
+                    read_saved_outputs=lambda _directory: None,
+                ),
+            ),
             cast(Any, None),
             cast(Any, None),
         ),
@@ -24407,6 +24671,7 @@ async def test_an_approval_answer_reports_its_decision_and_scope(
             grant=AsyncMock(return_value=GrantRecord()),
             store=PermissionStore(),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = _open_approval(
@@ -24517,6 +24782,7 @@ async def test_an_approval_answer_reports_why_the_prompt_opened(
             grant=AsyncMock(return_value=GrantRecord()),
             store=PermissionStore(),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     if gate_event is not None:
@@ -24573,6 +24839,7 @@ async def test_an_answer_that_picks_a_folder_reports_the_folder_it_granted(
         permissions=SimpleNamespace(
             grant=AsyncMock(return_value=GrantRecord()),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     folder = RequiredPermission(
@@ -24637,6 +24904,7 @@ async def test_a_path_scope_the_prompt_did_not_offer_is_refused(
             grant=grant,
             store=PermissionStore(),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     folder = RequiredPermission(
@@ -24685,6 +24953,7 @@ def _remembering_adapter(tmp_path: Path) -> tuple[Any, _CancellingSession, Any]:
             grant=AsyncMock(return_value=GrantRecord()),
             store=store,
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     return adapter, session, store
@@ -24758,6 +25027,7 @@ async def test_a_classification_reports_the_answer_the_user_gave(
             grant=AsyncMock(return_value=GrantRecord()),
             store=PermissionStore(),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = "approval-call-1-0a1b2c3d"
@@ -24826,6 +25096,7 @@ async def test_a_relayed_tool_result_names_the_answer_the_user_gave(
             grant=AsyncMock(return_value=GrantRecord()),
             store=PermissionStore(),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = "approval-call-1-0a1b2c3d"
@@ -25008,6 +25279,7 @@ async def test_a_local_approval_grant_is_recorded_before_the_runtime_gets_the_an
             grant=grant,
             store=PermissionStore(),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = _open_approval(adapter, session_id=session.session_id, created_at=1)
@@ -25060,7 +25332,9 @@ async def test_cancel_the_turn_interrupts_and_never_answers_the_approval(
         None,
         str(tmp_path),
         permissions=SimpleNamespace(
-            grant=grant, follow_widened_roots=lambda _roots: None
+            grant=grant,
+            follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = _open_approval(adapter, session_id=session.session_id, created_at=1)
@@ -25097,7 +25371,9 @@ async def test_cancel_the_turn_of_a_subagent_interrupts_the_subagent_on_the_dire
         str(tmp_path),
         host=host,
         permissions=SimpleNamespace(
-            grant=AsyncMock(), follow_widened_roots=lambda _roots: None
+            grant=AsyncMock(),
+            follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = _open_approval(adapter, session_id="child-1", created_at=1)
@@ -25128,7 +25404,9 @@ async def test_cancel_the_turn_denies_the_call_when_the_turn_cannot_be_interrupt
         None,
         str(tmp_path),
         permissions=SimpleNamespace(
-            grant=AsyncMock(), follow_widened_roots=lambda _roots: None
+            grant=AsyncMock(),
+            follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = _open_approval(adapter, session_id=session.session_id, created_at=1)
@@ -25152,7 +25430,9 @@ async def test_an_answer_whose_grant_failed_is_granted_on_retry(tmp_path: Path) 
         None,
         str(tmp_path),
         permissions=SimpleNamespace(
-            grant=grant, follow_widened_roots=lambda _roots: None
+            grant=grant,
+            follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = _open_approval(adapter, session_id=session.session_id, created_at=1)
@@ -25940,6 +26220,7 @@ async def test_listing_and_revoking_remembered_approvals_is_reported(
             store=PermissionStore(),
             default_tool_config=lambda _name: BaseToolConfig(),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
         telemetry_client=TelemetryClient(
             config_getter=lambda: build_test_vibe_config(enable_telemetry=True)
@@ -26034,7 +26315,9 @@ async def test_a_remembered_answer_a_prompt_did_not_offer_is_refused(
         None,
         str(tmp_path),
         permissions=SimpleNamespace(
-            grant=grant, follow_widened_roots=lambda _roots: None
+            grant=grant,
+            follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = _open_approval(
@@ -26213,6 +26496,7 @@ async def test_a_settled_prompt_drops_its_remembered_answer_cache(
         permissions=SimpleNamespace(
             grant=AsyncMock(return_value=GrantRecord()),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = _open_approval(adapter, session_id=session.session_id, created_at=1)
@@ -26274,6 +26558,7 @@ async def test_a_prompt_settled_while_its_answer_is_in_flight_leaves_no_cache(
         permissions=SimpleNamespace(
             grant=AsyncMock(return_value=GrantRecord()),
             follow_widened_roots=lambda _roots: None,
+            read_saved_outputs=lambda _directory: None,
         ),
     )
     callback_id = _open_approval(adapter, session_id=session.session_id, created_at=1)
@@ -31844,9 +32129,11 @@ async def test_moving_an_open_session_to_no_project_drops_its_unclaimed_folder(
     prepare = host_type._prepare_relocation
     kept: list[bool] = []
 
-    async def spy(self: Any, *args: Any, keep_previous: bool = False) -> Any:
+    async def spy(
+        self: Any, *args: Any, keep_previous: bool = False, **kwargs: Any
+    ) -> Any:
         kept.append(keep_previous)
-        return await prepare(self, *args, keep_previous=keep_previous)
+        return await prepare(self, *args, keep_previous=keep_previous, **kwargs)
 
     monkeypatch.setattr(host_type, "_prepare_relocation", spy)
     config = _move_config(tmp_path)
@@ -48136,10 +48423,10 @@ async def test_an_org_config_model_with_an_unreadable_keyring_says_so(
     # The key is stored but the keyring is locked: "not set" would contradict
     # the first turn, which asks to unlock the keyring.
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
-    from vibe.core.config import vibe_schema
+    from vibe.utils import api_keys
 
     monkeypatch.delenv("CORP_GATEWAY_KEY", raising=False)
-    monkeypatch.setattr(vibe_schema, "keyring_read_failure", lambda _name: "locked")
+    monkeypatch.setattr(api_keys, "keyring_read_failure", lambda _name: "locked")
     _pin_model(config_dir, "corp")
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
     _cache_org_config(monkeypatch, process_services, _GATEWAY_ORG_CONFIG)
@@ -48159,6 +48446,103 @@ async def test_an_org_config_model_with_an_unreadable_keyring_says_so(
                 "variable",
                 "warning",
             )
+        ]
+    finally:
+        await host.shutdown()
+        await process.close()
+
+
+@pytest.mark.asyncio
+async def test_a_start_on_a_cold_keyring_waits_for_the_key_off_the_loop(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    # The model's key is only in a keyring that takes 0.5 s, and nothing has
+    # read it yet. A model of the user's own config refuses the start without
+    # its key, so the start must wait for the read the loop left to a thread
+    # rather than answer from the cold cache.
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from tests.stubs.slow_keyring import SlowKeyring
+    from vibe.utils.api_keys import process_keyring_reads
+
+    monkeypatch.delenv("CORP_GATEWAY_KEY", raising=False)
+    keyring = SlowKeyring("CORP_GATEWAY_KEY", "corp-key-from-the-keyring")
+    keyring.install(monkeypatch)
+    user_config = tomllib.loads(_GATEWAY_ORG_CONFIG)
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["providers"] = [*config["providers"], *user_config["providers"]]
+    config["models"] = [*config["models"], *user_config["models"]]
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    _pin_model(config_dir, "corp")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    _cache_org_config(
+        monkeypatch, process_services, 'default_approval_policy = "ask"\n'
+    )
+
+    with process_keyring_reads().off_loop(on_read=lambda: None):
+        services, process, host, backend = await _start_unified_session(
+            tmp_path, monkeypatch, process_services=process_services
+        )
+    try:
+        active = backend._context.config_orchestrator.config.get_active_model()
+        assert active.alias == "corp"
+        assert keyring.read_threads
+        assert threading.current_thread() not in keyring.read_threads
+    finally:
+        await host.shutdown()
+        await process.close()
+
+
+@pytest.mark.asyncio
+async def test_an_org_config_model_on_a_cold_keyring_logs_no_missing_key(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """*Prepare*: An org config model whose key is only in a slow keyring that
+        nothing has read yet.
+    *Do*: Start a session.
+    *Assert*: The start finds the key: no notice, and no "Starting without"
+        warning from the check that ran before the keyring answered.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from tests.stubs.slow_keyring import SlowKeyring
+    from vibe.utils.api_keys import process_keyring_reads
+
+    monkeypatch.delenv("CORP_GATEWAY_KEY", raising=False)
+    keyring = SlowKeyring("CORP_GATEWAY_KEY", "corp-key-from-the-keyring")
+    keyring.install(monkeypatch)
+    _pin_model(config_dir, "corp")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    _cache_org_config(monkeypatch, process_services, _GATEWAY_ORG_CONFIG)
+    notices: list[tuple[str, str]] = []
+
+    # Do
+    with (
+        caplog.at_level(logging.WARNING, logger=runtime_module.__name__),
+        process_keyring_reads().off_loop(on_read=lambda: None),
+    ):
+        services, process, host, backend = await _start_unified_session(
+            tmp_path, monkeypatch, notices, process_services=process_services
+        )
+
+    # Assert
+    try:
+        assert backend._context.config_orchestrator.config.get_active_model().alias == (
+            "corp"
+        )
+        assert keyring.read_threads
+        assert notices == []
+        assert not [
+            record
+            for record in caplog.records
+            if record.getMessage().startswith("Starting without")
         ]
     finally:
         await host.shutdown()
@@ -54670,3 +55054,264 @@ async def test_queued_prompts_wait_while_a_summary_waits_to_start(
     # Assert
     assert waiting is True
     assert parked.adapter.queue_compacting() is False
+
+
+def test_the_session_reads_its_saved_tool_outputs_unasked(tmp_path: Path) -> None:
+    permissions = _InertPermissions()
+
+    _inert_adapter(
+        _session_stub(session_id="session-root", cwd=None),
+        str(tmp_path),
+        str(tmp_path),
+        permissions=permissions,
+    )
+
+    assert permissions.saved_outputs == (
+        tmp_path / "unified" / "session-root" / "tool-results"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_shown_prompt_whose_closing_cannot_be_read_closes_for_its_client(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: An approval prompt a client was shown.
+    *Do*: The Runtime closes it in a shape this build cannot read.
+    *Assert*: The client is told the prompt closed, so its dialog goes away,
+        and the session no longer holds it open.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.vibe._session import _approval_callback
+    from vibe.app_server.events import HistoryEntryUpdated
+    from vibe.app_server.models import CancelledCallbackState, PublicCallbackEntry
+
+    # Prepare
+    session = _AcceptingCallbackSession()
+    adapter = _inert_adapter(session, None, str(tmp_path))
+    callback_id = _open_approval(adapter, session_id=session.session_id, created_at=1)
+    closed = {
+        **_approval_callback(
+            session_id=session.session_id,
+            callback_id=callback_id,
+            action=_approval_action("turn-1"),
+            related_entry_id="effect-action-1",
+            created_at=1,
+            input_entry_id="user-entry-1",
+            required_permissions=(),
+        ),
+        "state": {"status": "a_state_a_newer_build_writes"},
+    }
+
+    # Do
+    events = adapter._callback_events({"type": "callback_resolved", "callback": closed})
+
+    # Assert
+    updates = [e.event for e in events if isinstance(e.event, HistoryEntryUpdated)]
+    assert len(updates) == 1
+    closed_entry = updates[0].entry
+    assert isinstance(closed_entry, PublicCallbackEntry)
+    assert isinstance(closed_entry.state, CancelledCallbackState)
+    assert adapter.open_callbacks() == []
+
+
+def _unreadable_open_callback(session_id: str, suffix: str = "") -> dict[str, Any]:
+    return {
+        "type": "callback",
+        "id": f"callback-1{suffix}",
+        "callbackId": f"callback-1{suffix}",
+        "sessionId": session_id,
+        "turnId": "turn-1",
+        "createdAt": 1,
+        "updatedAt": 1,
+        "generationStatus": "in_progress",
+        "title": "Asked",
+        "detail": {"kind": "approval", "effect": {"kind": "shell", "command": 12345}},
+        "state": {"status": "open"},
+    }
+
+
+async def _releasing_adapter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    release: Callable[..., Awaitable[None]],
+) -> tuple[Any, _RecordingSession, asyncio.Event]:
+    """An adapter that answers each release with ``release``, and an event set
+    each time it starts waiting for its releases.
+    """
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    session = _RecordingSession()
+    adapter = await _skill_adapter(tmp_path, session, process_services=process_services)
+    monkeypatch.setattr(adapter, "reject_callback_delivery", release)
+    monkeypatch.setattr(
+        session, "shutdown", AsyncMock(return_value=SimpleNamespace()), raising=False
+    )
+    waiting = asyncio.Event()
+    wait_for_releases = adapter._await_callback_releases
+
+    async def signalling() -> None:
+        waiting.set()
+        await wait_for_releases()
+
+    monkeypatch.setattr(adapter, "_await_callback_releases", signalling)
+    return adapter, session, waiting
+
+
+def _user_message(session_id: str) -> TurnEnqueueParams:
+    return TurnEnqueueParams(
+        session_id=session_id,
+        entries=[TurnUserInputEntry(content=[SessionTextContentBlock(text="hi")])],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_message_waits_for_the_prompts_its_session_is_releasing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A session releasing a prompt no client can be shown, the
+        Runtime slow to take that answer.
+    *Do*: Queue a user message, then let the release land.
+    *Assert*: The message reaches the Runtime only once the release landed,
+        so it never meets the prompt still open.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    order: list[str] = []
+    landed = asyncio.Event()
+
+    async def slow_release(*_args: object) -> None:
+        await landed.wait()
+        order.append("released")
+
+    adapter, session, waiting = await _releasing_adapter(
+        tmp_path, monkeypatch, process_services, slow_release
+    )
+    enqueue = session.enqueue_turn
+
+    async def recording_enqueue(params: Any) -> Any:
+        order.append("enqueued")
+        return await enqueue(params)
+
+    monkeypatch.setattr(session, "enqueue_turn", recording_enqueue)
+    adapter.release_unreadable_callback(_unreadable_open_callback(session.session_id))
+
+    # Do
+    enqueuing = asyncio.create_task(
+        adapter.enqueue_turn(_user_message(session.session_id))
+    )
+    await asyncio.wait_for(waiting.wait(), 5)
+    assert order == []
+    landed.set()
+    await enqueuing
+
+    # Assert
+    assert order == ["released", "enqueued"]
+
+
+@pytest.mark.asyncio
+async def test_a_release_that_starts_during_the_wait_is_waited_for_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A session whose first release starts a second one while a
+        message waits for the first.
+    *Do*: Queue a user message, then let the second release land.
+    *Assert*: The message waits for the second release as well.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    order: list[str] = []
+    second_landed = asyncio.Event()
+
+    async def release(session_id: str, callback_id: str, _error: object) -> None:
+        if callback_id == "callback-1":
+            order.append("released first")
+            adapter.release_unreadable_callback(
+                _unreadable_open_callback(session_id, suffix="-2")
+            )
+        else:
+            await second_landed.wait()
+            order.append("released second")
+
+    adapter, session, waiting = await _releasing_adapter(
+        tmp_path, monkeypatch, process_services, release
+    )
+    enqueue = session.enqueue_turn
+
+    async def recording_enqueue(params: Any) -> Any:
+        order.append("enqueued")
+        return await enqueue(params)
+
+    monkeypatch.setattr(session, "enqueue_turn", recording_enqueue)
+    adapter.release_unreadable_callback(_unreadable_open_callback(session.session_id))
+
+    # Do
+    enqueuing = asyncio.create_task(
+        adapter.enqueue_turn(_user_message(session.session_id))
+    )
+    await asyncio.wait_for(waiting.wait(), 5)
+    assert order == ["released first"]
+    second_landed.set()
+    await enqueuing
+
+    # Assert
+    assert order == ["released first", "released second", "enqueued"]
+
+
+@pytest.mark.asyncio
+async def test_an_open_callback_read_returns_while_a_release_is_still_landing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An adapter holding a release the Runtime has not answered yet.
+    *Do*: Read the open callbacks, then let the release land.
+    *Assert*: The read comes back once its wait ran out, so a Runtime that
+        takes no answer cannot hold every read.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    # Prepare
+    taken = asyncio.Event()
+
+    async def pending_release(*_args: object) -> None:
+        await taken.wait()
+
+    monkeypatch.setattr(adapter_module, "_CALLBACK_RELEASE_WAIT_SECONDS", 0.05)
+    session = _RecordingSession()
+    adapter = _inert_adapter(session, None, str(tmp_path))
+    monkeypatch.setattr(adapter, "reject_callback_delivery", pending_release)
+    adapter.release_unreadable_callback(_unreadable_open_callback(session.session_id))
+
+    # Do
+    read = await asyncio.wait_for(adapter.read_open_callbacks(), 5)
+
+    # Assert
+    assert read == []
+    taken.set()
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_ends_a_message_waiting_for_a_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A message waiting for a release the Runtime never answers.
+    *Do*: Shut the session down.
+    *Assert*: The wait ends: the shutdown cancels the release.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    monkeypatch.setattr(adapter_module, "_CALLBACK_RELEASE_WAIT_SECONDS", 60.0)
+
+    async def never_answered(*_args: object) -> None:
+        await asyncio.Event().wait()
+
+    adapter, session, waiting = await _releasing_adapter(
+        tmp_path, monkeypatch, process_services, never_answered
+    )
+    adapter.release_unreadable_callback(_unreadable_open_callback(session.session_id))
+    enqueuing = asyncio.create_task(
+        adapter.enqueue_turn(_user_message(session.session_id))
+    )
+    await asyncio.wait_for(waiting.wait(), 5)
+    assert not enqueuing.done()
+
+    # Do
+    await adapter.shutdown()
+
+    # Assert
+    await asyncio.wait_for(enqueuing, 5)

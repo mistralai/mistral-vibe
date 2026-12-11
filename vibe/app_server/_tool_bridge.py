@@ -47,6 +47,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.transport impor
     UnsupportedSessionProcedureError,
 )
 from mistralai_vibe_local_harness.vibe import HarnessSessionNotFoundError
+from vibe.app_server._config_errors import refuses_threshold
 from vibe.app_server._provided_tools import USER_QUESTION
 from vibe.app_server._tool_calls import (
     SessionToolRunner,
@@ -169,7 +170,12 @@ class SessionToolBridge:
         self._wanted = tuple(tools)
         self._wanted_drop_refused = frozenset(drop_refused)
 
-    async def sync(self, *, drop_refused: Collection[str] = ()) -> tuple[str, ...]:
+    async def sync(
+        self,
+        *,
+        drop_refused: Collection[str] = (),
+        raise_threshold_refusal: bool = False,
+    ) -> tuple[str, ...]:
         """Write the declared tools if they changed.
 
         A running Turn refuses a configuration change, so the tools stay
@@ -180,7 +186,9 @@ class SessionToolBridge:
         When ``drop_refused`` (passed here or to ``declare``) names optional
         namespaces (client tool groups), a ``SessionConfigRejectedError``
         retries without the refused groups, warning for each and returning
-        their namespaces. Any other refusal is raised.
+        their namespaces. Any other refusal is raised, and so is Core's refusal
+        of the compaction threshold with ``raise_threshold_refusal``: the user
+        fixes it in the configuration rather than losing the groups.
         """
         async with self._sync_lock:
             wanted = self._wanted
@@ -193,6 +201,8 @@ class SessionToolBridge:
                         self._written = wanted
                 return ()
             except SessionConfigRejectedError as exc:
+                if raise_threshold_refusal and refuses_threshold(exc):
+                    raise
                 if not any(tool.namespace in optional for tool in wanted):
                     raise
                 with suppress(SessionTurnConflictError):
@@ -203,6 +213,7 @@ class SessionToolBridge:
                         rejected=SessionConfigRejectedError,
                         session_id=self._root_session_id,
                         initial_error=exc,
+                        raise_threshold_refusal=raise_threshold_refusal,
                     )
                     if probed is None:
                         return ()
@@ -446,9 +457,14 @@ async def probe_optional_tool_groups(
     session_id: str,
     initial_error: Exception,
     required_written: bool = False,
+    raise_threshold_refusal: bool = False,
     log: logging.Logger = logger,
 ) -> tuple[tuple[ToolDefinition, ...], tuple[str, ...]] | None:
-    """Return ``(accepted, refused)`` after an initial write failed, or ``None`` if incomplete."""
+    """Return ``(accepted, refused)`` after an initial write failed, or ``None`` if incomplete.
+
+    With ``raise_threshold_refusal``, Core's refusal of the compaction
+    threshold is raised instead of refusing the group.
+    """
     optional = list(
         dict.fromkeys(
             t.namespace
@@ -475,6 +491,8 @@ async def probe_optional_tool_groups(
         try:
             step_wrote = await try_write(candidate)
         except rejected as exc:
+            if raise_threshold_refusal and refuses_threshold(exc):
+                raise
             refused.append(ns)
             log.warning(
                 "Excluded refused client tool group %r for session_id=%s: %s",

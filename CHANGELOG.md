@@ -5,6 +5,80 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.3] - 2026-12-10
+
+### Added
+
+- When background processes are running, "Summarize from here" and "Summarize up to here" in the rewind panel offer to stop them first, as a rewind does
+- A `pre_agent` hook that blocks a message can also hide it with `hook_specific_output.hide_message`: nothing shows on the CLI's screen, and the message stays out of the public conversation history and the session preview (on the target runtime, it still acts as a plain deny)
+- `vibe --session-id UUID` starts a new session under an ID you pick, so a launcher can resume it later with `--resume UUID`
+- Provider configurations can read custom HTTP headers from environment variables via `env_http_headers`
+- Support Mistral OIDC sign-in when using the EU and US regional API endpoints (`api.eu.mistral.ai`, `api.us.mistral.ai`)
+- Math in answers (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`) now shows as readable Unicode text instead of raw LaTeX
+- Log the active session runtime type at debug level when attaching a session adapter
+- Click a sent prompt's `[Pasted N characters]` placeholder to show that paste in full, and click it again to collapse it; in `Ctrl+X` navigation mode, `Space`/`Enter` on the prompt show or collapse all its pastes
+- Conversation search via `Ctrl+/`, `/find [query]`, `Ctrl+X` then `/`, or the `⌕ search` chip on the status rail, with match previews, transcript highlighting, and automatic unfolding of collapsed turns and tool outputs
+- Added a hardened local `web_fetch` tool with SSRF protection, DNS pinning, origin-scoped approvals, and configurable source selection (`tools.web_fetch.source`).
+- Native `web_search` tool backed by the Mistral Conversations API, returning synthesized answers with citations.
+
+### Changed
+
+- The update dialog shows what the package manager is doing
+- Spawning an unknown subagent now suggests the closest name and lists the available ones
+- In your home folder and its standard user folders such as Documents and Downloads, and in system folders such as `/` and `/usr/`, `@` only lists paths you type starting with `./`, `../`, `~/` or `/`
+- Show device-code sign-in copy in onboarding when OIDC runs the device flow over SSH or headless Linux
+- Guide CLI OIDC users to `vibe --setup` or `MISTRAL_API_KEY` when targeting an unsupported API host
+- Default the prompt box and status row above it to one line each, expanding automatically as input wraps or notices appear
+- Explicit Mistral account (OIDC) sign-in now takes precedence over an exported shell `MISTRAL_API_KEY` in interactive CLI and `vibe-acp` sessions while leaving your shell configuration untouched.
+- CI runs, `vibe -p`, and `VIBE_AUTH_MECHANISM=api_key` continue to honor `MISTRAL_API_KEY`, and `/logout` or switching back to an API key restores it immediately.
+- Soft OIDC sign-in migration now includes eligible users whose API key is exported in the shell, switching Vibe to OIDC without modifying shell rc files.
+- In `!` shell mode, the `@` popup offers only files, accepting one inserts its path without `@`, quoted for the shell when needed, and Enter runs the command as typed unless the arrows picked an entry or the typed path names the highlighted one
+- Temporarily default Mistral sign-in on Windows to the API-key browser flow (set `VIBE_CLI_OIDC_ENABLED=1` to opt into OIDC)
+- `/clear` starts the new conversation instantly instead of waiting for the old session to close
+- `Ctrl+X` navigation mode starts on the newest message on screen instead of scrolling to the bottom of the conversation
+- Copying a selection no longer animates on the ANSI themes when the terminal does not report its palette
+- Scrollbar thumbs are a neutral gray in every theme, easier to spot while scrolling
+- With the experimental target runtime, resuming a long session takes far less memory: only its newest history stays loaded, and older history is read from disk when a page needs it. This needs a Harness release that has it; with an earlier one, a session resumes as before.
+- Opening or reading a session with large messages or tool outputs loads about 256 KiB of its newest history (more when a single entry is larger); older entries load as you scroll back.
+- Native `web_search` now runs with `permission = "always"` by default (set `[tools.web_search]` `permission = "ask"` to prompt before each search, or `permission = "never"` / `disabled_tools = ["web_search"]` to disable it).
+- Legacy search tools from the built-in `web_search` connector are filtered out in favor of native `web_search` (while `open_url` remains available).
+
+### Fixed
+
+- With the experimental target runtime, Smart Approve no longer asks before running a shell command that redirects its output to /tmp or into the workspace
+- With the experimental target runtime, a shell command that exits non-zero, such as a grep that finds nothing, shows as a command that did not succeed, as on the default runtime, instead of a failed tool call.
+- `/mcp login` no longer fails on Windows when the server's OAuth tokens are too large for Windows Credential Manager
+- Crash on Alpine and other musl-based Linux systems during the first turn when an MCP server exposes nested tool schemas.
+- `/retry` after an interrupt runs again while prompts are queued, instead of failing with "turn/start failed"; the queued prompts are sent once the retry completes.
+- The first file the agent reads in a folder with its own AGENTS.md now reaches the model along with those instructions, instead of being replaced by them
+- The agent now sees your custom subagents and their descriptions, so it delegates to them without being asked (in new sessions)
+- Show the Mistral sign-in expiry or rejection message instead of 'Invalid API key' when a mid-turn HTTP 401 cannot refresh the session
+- Starting Vibe in your home folder no longer indexes and watches the whole folder for `@` completion, which grew memory while idle
+- On Windows, the CLI now sends OSC 7501 program status reports, so terminals and tools that read them see when Vibe is working, waiting or idle
+- A model whose context window is too small for Vibe's prompt and tools, or for an optional tool group the model calls directly, now fails with a configuration error naming the settings to change, instead of an internal error about tools or a session that opens without that group
+- Reading a large tool output Vibe saved this session with `read_file`, `grep` or `jq` no longer asks for outside-workdir approval.
+- A locked keychain no longer freezes every terminal connected to the shared app server while it looks up a provider API key: only the action that needs the key waits
+- A click on an approval dialog or list option is no longer dropped when the pointer drifts a cell or two before release
+- A `config.toml` saved by Windows tools with a byte-order mark or as UTF-16 now loads instead of failing at line 1
+- `vibe --setup` no longer warns that your shell's API key overrides the saved one when both are the same key
+- MCP servers now see Mistral Vibe and its version as the client, instead of a generic `mcp` client
+- Point `vibe -p` to `vibe --setup` (or `MISTRAL_API_KEY`) when a Mistral OIDC sign-in has expired or is missing
+- Signing out of a first-party Mistral API-key session in `vibe-acp` clears `auth_mechanism.json` and clears/revokes any stored OIDC session so signing back in uses OIDC when enabled, while leaving Mistral OIDC credentials untouched when signing out of non-Mistral providers
+- Show a callback-port error (with a `VIBE_CLI_OIDC_FLOW=device` fallback hint when applicable) when browser sign-in cannot open or bind its local callback port
+- Prevent pressing `Esc` during "Finishing setup..." in the sign-in wizard from leaving the setup screen out of sync, while keeping `Ctrl+C quit` visible in the footer
+- Tab on a folder in `/cd` completion now keeps the list open on its subfolders, like `@` mentions
+- Opening another session from the Sessions page no longer shows a question or approval left over from the previous session
+- A message a hook blocks no longer reports the task as done to the terminal: no "new message" indicator in terminals and multiplexers that read Vibe's program status, no bell and no "Task Complete" title
+- A message a hook blocks no longer marks its session as having unseen activity in the sessions list
+- `vibe-acp` now tells editors to fix the Vibe folder's permissions when Windows denies access to it, and shows invalid config errors as configuration errors instead of a generic internal error
+- Allow choosing "Use an API key" during CLI setup even when browser OIDC sign-in is enabled
+- Browser sign-in works on Windows when the sign-in tokens are too large for Windows Credential Manager
+- Queued prompts are now held on the server while you edit them, so they no longer get sent before you finish editing.
+- A session stays usable after the model makes a tool call with invalid arguments, such as an `ask_user_question` call whose question has a single option: it reopens, takes messages and lists again, including sessions that could no longer be opened.
+- Smart approve no longer asks for every shell command that names a projectless session's scratch folder
+- Saved target-runtime sessions now include their saved model and last measured token and context usage in session listings. Unpinned sessions retain the default-model display.
+- Tips no longer push the conversation up when it fills the screen
+
 ## [3.2.2] - 2026-12-08
 
 ### Added

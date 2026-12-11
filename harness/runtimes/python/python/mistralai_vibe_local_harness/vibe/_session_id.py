@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import secrets
+from uuid import UUID
 
 _SUFFIX_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 
@@ -20,6 +21,14 @@ def generate_session_id(*, suffix: str | None = None) -> str:
     head = secrets.token_hex(10)  # 10 bytes = 20 hex chars
     tail = suffix or secrets.token_hex(6)  # 6 bytes = 12 hex chars
     return f"{head[:8]}-{head[8:12]}-{head[12:16]}-{head[16:20]}-{tail}"
+
+
+def is_canonical_uuid(value: str) -> bool:
+    """Whether *value* is a UUID in its lowercase hyphenated form."""
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
 
 
 def extract_suffix(session_id: str) -> str:
@@ -39,4 +48,9 @@ def generate_fork_session_id(source_session_id: str) -> str:
     )
 
 
-__all__ = ["extract_suffix", "generate_fork_session_id", "generate_session_id"]
+__all__ = [
+    "extract_suffix",
+    "generate_fork_session_id",
+    "generate_session_id",
+    "is_canonical_uuid",
+]

@@ -1299,7 +1299,39 @@ def _tool_approval_entry(
     session_id: str,
     choices: list[str] | None = None,
     grant_scopes: dict[str, list[dict[str, Any]]] | None = None,
+    reason: str | None = None,
 ) -> dict[str, Any]:
+    detail: dict[str, Any] = {
+        "kind": "approval",
+        "effect": {
+            "toolName": tool_name,
+            "display": {
+                "summary": tool_name,
+                "content": None,
+                "suffix": "",
+                "verb": "Running",
+                "message": tool_name,
+                "settledVerb": "Ran",
+                "settledMessage": tool_name,
+                "statusText": f"Waiting for approval to run {tool_name}",
+            },
+            "kind": effect_kind,
+            "input": tool_input,
+        },
+        "requiredPermissions": required_permissions,
+        "choices": choices
+        or [
+            "approve",
+            "approve_for_session",
+            "approve_permanently",
+            "deny",
+            "cancel_turn",
+        ],
+        "grantScopes": grant_scopes or {},
+        "relatedEntryId": None,
+    }
+    if reason is not None:
+        detail["reason"] = reason
     return _entry(
         "callback",
         entry_id=callback_id,
@@ -1307,35 +1339,7 @@ def _tool_approval_entry(
         sessionId=session_id,
         callbackId=callback_id,
         title=f"Allow {tool_name}?",
-        detail={
-            "kind": "approval",
-            "effect": {
-                "toolName": tool_name,
-                "display": {
-                    "summary": tool_name,
-                    "content": None,
-                    "suffix": "",
-                    "verb": "Running",
-                    "message": tool_name,
-                    "settledVerb": "Ran",
-                    "settledMessage": tool_name,
-                    "statusText": f"Waiting for approval to run {tool_name}",
-                },
-                "kind": effect_kind,
-                "input": tool_input,
-            },
-            "requiredPermissions": required_permissions,
-            "choices": choices
-            or [
-                "approve",
-                "approve_for_session",
-                "approve_permanently",
-                "deny",
-                "cancel_turn",
-            ],
-            "grantScopes": grant_scopes or {},
-            "relatedEntryId": None,
-        },
+        detail=detail,
         state={"status": "open"},
     )
 
@@ -1412,6 +1416,7 @@ def tool_approval(
     session_id: str = SESSION_ID,
     choices: list[str] | None = None,
     grant_scopes: dict[str, list[dict[str, Any]]] | None = None,
+    reason: str | None = None,
 ) -> AppServerEvent:
     """Build the server-to-client `callback/call` for a tool approval."""
     entry = _tool_approval_entry(
@@ -1423,6 +1428,7 @@ def tool_approval(
         session_id,
         choices,
         grant_scopes,
+        reason,
     )
     event = _event("callback/call", {"callback": entry})
     event["id"] = request_id

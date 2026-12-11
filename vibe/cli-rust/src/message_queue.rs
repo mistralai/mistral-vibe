@@ -1,6 +1,7 @@
 //! The app-server prompt queue: accepted prompts, their edits and removals.
 
 mod edit;
+mod edit_hold;
 mod events;
 mod images;
 mod interrupt;
@@ -13,6 +14,7 @@ mod state;
 mod steering;
 
 pub use edit::{replace_selected, save_edit};
+pub use edit_hold::abandon as abandon_edit_hold;
 pub use events::{apply_event, QueueEvent, ReplacementOutcome};
 pub use images::merge_edit_images;
 pub use interrupt::{interrupt_on_start, interrupt_pending, take_interrupt_on_start};
@@ -26,6 +28,7 @@ pub use selection::{
     handle_selection_key, is_available, mode_hints, select_newer, select_older,
 };
 pub use snapshot::{adopt, sync};
+pub(crate) use steering::flush_deferred;
 pub use steering::{
     can_steer, defer_prompt, history_added as steering_history_added, mutation_in_flight,
     reconcile_snapshot, steer_pending,
@@ -108,6 +111,8 @@ pub struct QueueController {
     pub selected: Option<String>,
     /// Whether Enter loaded the highlighted prompt into the input for editing.
     pub editing: bool,
+    /// Server-side hold for the prompt currently being edited.
+    pub(crate) edit_hold: Option<edit_hold::EditHold>,
     /// A selected edit promoted while typing, plus its former FIFO position.
     consumed_edit: Option<ConsumedEdit>,
     /// Chat input saved when queue mode opened, restored when it exits.
@@ -186,6 +191,7 @@ impl QueueController {
         self.deferred_prompt = None;
         self.selected = None;
         self.editing = false;
+        self.edit_hold = None;
         self.consumed_edit = None;
         self.draft.clear();
         self.draft_snapshot = None;
@@ -202,6 +208,7 @@ pub fn turn_started(
     queue_item_id: &str,
 ) -> bool {
     let was_steering = steering::turn_started(app, queue_item_id);
+    let was_blocking_hold = edit_hold::is_blocking(app);
     let Some(server_message_id) = app
         .queue
         .items
@@ -218,7 +225,7 @@ pub fn turn_started(
     } else {
         events::consume_group(app, client, &server_message_id, &[]);
     }
-    if was_steering {
+    if was_steering || (was_blocking_hold && !edit_hold::is_blocking(app)) {
         steering::flush_deferred(app, client);
     }
     true

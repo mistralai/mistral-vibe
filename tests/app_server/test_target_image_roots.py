@@ -123,3 +123,29 @@ async def test_a_widened_root_joins_the_image_roots_and_a_move_keeps_it(
     assert cache in roots
     assert moved in roots
     assert workspace not in roots
+
+
+@pytest.mark.asyncio
+async def test_a_worktree_entered_during_a_turn_drops_the_left_checkout(
+    tmp_path: Path, workspace: Path
+) -> None:
+    session = _session(tmp_path, workspace)
+    inside = workspace / "build"
+    cache = tmp_path / "desktop-cache"
+    await session.widen_workspace((inside, cache))
+    worktree = tmp_path / "worktree"
+    entered = SessionWorkspace(cwd=worktree, roots=(worktree, tmp_path / "access"))
+
+    undo = session.entered(
+        entered, keep_widened=lambda root: not root.is_relative_to(workspace)
+    )
+    roots = session.image_source_roots
+
+    assert worktree in roots
+    assert tmp_path / "access" in roots
+    assert cache in roots
+    assert workspace not in roots
+    assert inside not in roots
+    undo()
+    assert workspace in session.image_source_roots
+    assert inside in session.image_source_roots

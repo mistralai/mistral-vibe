@@ -23,6 +23,7 @@ from mistralai_vibe_local_harness.vibe import (
     ProviderAuthRequired,
     ProviderCredentialResult,
     ProviderCredentialSnapshot,
+    invalid_api_key_message,
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import ANTHROPIC_VERSION
 from vibe.app_server._credential_command import (
@@ -30,7 +31,11 @@ from vibe.app_server._credential_command import (
     CredentialCommandError,
     CredentialCommandUnavailable,
 )
-from vibe.core.config.models import MissingAPIKeyError
+from vibe.core.config.models import (
+    CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE,
+    CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_MESSAGE,
+    MissingAPIKeyError,
+)
 from vibe.core.platform_auth import (
     UNAUTHORIZED_AFTER_REFRESH_MESSAGE,
     ApiKeyPlatformCredentialProvider,
@@ -85,6 +90,7 @@ class _IssuedPlatformSource:
     owner: PlatformCredentialProvider
     target: PlatformCredentialTarget
     identity: PlatformCredentialIdentity
+    api_key_source: str | None = None
 
 
 # The standard AWS variables, read for a Bedrock provider with neither a
@@ -152,6 +158,10 @@ class ProviderCredentialService:
         self._refused_after_refresh: set[str] = set()
         self._lock = asyncio.Lock()
 
+    @property
+    def session_environment(self) -> SessionEnvironment | None:
+        return self._environment
+
     def _in_environment(self) -> AbstractContextManager[None]:
         """Run inside the environment of the client that opened the session:
         model calls, and the 401s they get back, arrive outside its requests.
@@ -217,10 +227,18 @@ class ProviderCredentialService:
         return ProviderAuthRequired(
             reason="rejected",
             provider=provider.name,
-            message=self._rejected_message(provider, snapshot.revision),
+            message=self._rejected_message(
+                provider, snapshot.revision, api_key_source=snapshot.api_key_source
+            ),
         )
 
-    def _rejected_message(self, provider: ProviderConfig, revision: str) -> str:
+    def _rejected_message(
+        self,
+        provider: ProviderConfig,
+        revision: str,
+        *,
+        api_key_source: str | None = None,
+    ) -> str:
         """What to change after ``provider`` refused ``revision``, named after
         where that credential came from.
         """
@@ -239,15 +257,24 @@ class ProviderCredentialService:
                 f"{_AWS_SESSION_TOKEN} for temporary credentials), and retry."
             )
         if self._is_user_token(provider.name, revision):
-            if self._is_cli_oidc_token(provider.name, revision):
-                return (
-                    f"The {provider.name} credential was rejected. "
-                    "Run `vibe --setup` to sign in again, then retry."
-                )
-            return (
-                f"The {provider.name} credential was rejected. Sign in again and retry."
+            cli_oidc = self._is_cli_oidc_token(provider.name, revision)
+            return _rejected_user_token_message(
+                cli_oidc=cli_oidc,
+                shell_api_key_ignored=(
+                    cli_oidc
+                    and self._shell_api_key_ignored(
+                        provider.api_key_env_var or "MISTRAL_API_KEY"
+                    )
+                ),
+                env_var=provider.api_key_env_var or "MISTRAL_API_KEY",
             )
-        return f"The {provider.name} credential was rejected. Update the API key and retry."
+        return invalid_api_key_message(api_key_source)
+
+    def _shell_api_key_ignored(self, env_var: str) -> bool:
+        from vibe.setup.auth._auth_mechanism import is_shell_api_key_ignored
+
+        environ = None if self._environment is None else self._environment.vars
+        return is_shell_api_key_ignored(env_var, environ=environ)
 
     async def _keyless_snapshot(
         self, provider: ProviderConfig
@@ -485,14 +512,31 @@ class ProviderCredentialService:
         target = platform_target(provider.api_base)
         resolved = await resolve_snapshot(selected, provider.api_base)
         if isinstance(resolved, PlatformCredentialRequired):
+            issued = (
+                await self._issued_platform_source(
+                    provider.name, resolved.observed_revision
+                )
+                if isinstance(selected, ApiKeyPlatformCredentialProvider)
+                and resolved.reason == "rejected"
+                else None
+            )
+            cli_oidc = _is_cli_oidc_provider(selected)
             return _credential_required(
                 provider,
                 resolved,
                 user_token=not isinstance(selected, ApiKeyPlatformCredentialProvider),
-                cli_oidc=_is_cli_oidc_provider(selected),
+                cli_oidc=cli_oidc,
+                shell_api_key_ignored=(
+                    cli_oidc
+                    and self._shell_api_key_ignored(
+                        provider.api_key_env_var or "MISTRAL_API_KEY"
+                    )
+                ),
+                rejected_after_send=issued is not None,
+                api_key_source=issued.api_key_source if issued is not None else None,
             )
         bearer = resolved.headers.get("Authorization", "").removeprefix("Bearer ")
-        revision = f"{provider.name}:{resolved.revision[:16]}"
+        revision = _platform_revision(provider.name, resolved.revision)
         if target is not None:
             async with self._lock:
                 self._latest_platform_revisions[provider.name] = revision
@@ -501,6 +545,7 @@ class ProviderCredentialService:
                     owner=selected,
                     target=target,
                     identity=resolved.identity,
+                    api_key_source=resolved.source,
                 )
                 self._platform_sources.move_to_end(revision)
                 while len(self._platform_sources) > _MAX_ISSUED_PLATFORM_SOURCES:
@@ -514,11 +559,48 @@ class ProviderCredentialService:
             follow_redirects=resolved.follows_redirects,
         )
 
+    async def _issued_platform_source(
+        self, provider_name: str, observed_revision: str | None
+    ) -> _IssuedPlatformSource | None:
+        if observed_revision is None:
+            return None
+        revision = _platform_revision(provider_name, observed_revision)
+        async with self._lock:
+            issued = self._platform_sources.get(revision)
+        if issued is None or issued.provider_name != provider_name:
+            return None
+        return issued
+
     def _provider_name(self) -> str:
         try:
             return self._select_provider(self._orchestrator.config).name
         except Exception:
             return ""
+
+
+def _platform_revision(provider_name: str, revision: str) -> str:
+    return f"{provider_name}:{revision[:16]}"
+
+
+def _rejected_user_token_message(
+    *,
+    cli_oidc: bool,
+    shell_api_key_ignored: bool = False,
+    env_var: str = "MISTRAL_API_KEY",
+) -> str:
+    if cli_oidc:
+        if shell_api_key_ignored:
+            return (
+                "Your Mistral sign-in was rejected. "
+                "Run `vibe --setup` to sign in again, then retry "
+                f"(or use your shell {env_var} with `VIBE_AUTH_MECHANISM=api_key` "
+                "for one run or `/logout`)."
+            )
+        return (
+            "Your Mistral sign-in was rejected. "
+            "Run `vibe --setup` to sign in again, then retry."
+        )
+    return "Your Mistral sign-in was rejected. Sign in again and retry."
 
 
 def _is_cli_oidc_provider(provider: PlatformCredentialProvider) -> bool:
@@ -537,6 +619,9 @@ def _credential_required(
     *,
     user_token: bool,
     cli_oidc: bool = False,
+    shell_api_key_ignored: bool = False,
+    rejected_after_send: bool = False,
+    api_key_source: str | None = None,
 ) -> ProviderAuthRequired | None:
     """Why no platform credential can be sent, in the user's terms.
 
@@ -555,31 +640,38 @@ def _credential_required(
             reason="rejected",
             provider=provider.name,
             message=(
-                f"The {provider.name} credential was rejected. "
-                "Update the API key and retry."
+                invalid_api_key_message(api_key_source)
+                if rejected_after_send
+                else (
+                    f"The {provider.name} credential was rejected. "
+                    "Update the API key and retry."
+                )
             ),
         )
     if not user_token and reason not in {"expired", "reauthentication_required"}:
         return None
     auth_reason: ProviderAuthReason = "missing"
+    env_var = provider.api_key_env_var or "MISTRAL_API_KEY"
     match reason:
         case "rejected":
-            message = (
-                "Your Mistral sign-in was rejected. "
-                "Run `vibe --setup` to sign in again, then retry."
-                if cli_oidc
-                else "Your Mistral sign-in was rejected. Sign in again and retry."
-            )
             return ProviderAuthRequired(
-                reason="rejected", provider=provider.name, message=message
+                reason="rejected",
+                provider=provider.name,
+                message=_rejected_user_token_message(
+                    cli_oidc=cli_oidc,
+                    shell_api_key_ignored=shell_api_key_ignored,
+                    env_var=env_var,
+                ),
             )
         case "expired" | "reauthentication_required":
-            message = (
-                "Your Mistral sign-in has expired. "
-                "Run `vibe --setup` to sign in again, then retry."
-                if cli_oidc
-                else "Your Mistral sign-in has expired. Sign in again and retry."
-            )
+            if cli_oidc:
+                message = (
+                    CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_MESSAGE
+                    if shell_api_key_ignored
+                    else CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE
+                )
+            else:
+                message = "Your Mistral sign-in has expired. Sign in again and retry."
             return ProviderAuthRequired(
                 reason="expired", provider=provider.name, message=message
             )
@@ -590,10 +682,24 @@ def _credential_required(
             auth_reason = "unavailable"
             message = CREDENTIAL_UNAVAILABLE_MESSAGE
         case "invalid":
-            message = (
-                f"Your Mistral sign-in cannot be used for {provider.api_base}. "
-                "Sign in again and retry."
-            )
+            if cli_oidc and shell_api_key_ignored:
+                message = (
+                    f"Your Mistral sign-in cannot be used for {provider.api_base}. "
+                    "Run `vibe --setup` to configure an API key, or use your shell "
+                    f"{env_var} with `VIBE_AUTH_MECHANISM=api_key` for one run or "
+                    "`/logout`, then retry."
+                )
+            elif cli_oidc:
+                message = (
+                    f"Your Mistral sign-in cannot be used for {provider.api_base}. "
+                    f"Run `vibe --setup` to configure an API key or set {env_var}, "
+                    "then retry."
+                )
+            else:
+                message = (
+                    f"Your Mistral sign-in cannot be used for {provider.api_base}. "
+                    "Sign in again and retry."
+                )
         case "missing":
             message = (
                 "You are not signed in to Mistral. "

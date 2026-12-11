@@ -92,6 +92,7 @@ from vibe.utils.http import (
     system_trust_store_enabled,
     with_user_agent,
 )
+from vibe.utils.session_environment import session_variables
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -278,7 +279,9 @@ async def resolve_catalogue_credentials(
         )
         if principal is not None:
             endpoint = catalogue_endpoint(provider.api_base)
-            cred_key = credential_fingerprint(principal, provider.extra_headers)
+            cred_key = credential_fingerprint(
+                principal, provider.resolved_headers(session_variables())
+            )
             needed = [name for prov, name in active_models if prov == provider.name]
             if needed and all(
                 PROCESS_CATALOGUE_CACHE.peek(endpoint, name, cred_key) is not None
@@ -354,7 +357,8 @@ def provider_catalogue_fetcher(
 ) -> CatalogueFetcher:
     """The catalogue fetcher for ``provider``, with the credential its completions use."""
     selected = _mistral_platform_credentials(provider, credentials)
-    headers = with_user_agent(provider.extra_headers, provider.backend)
+    resolved_headers = provider.resolved_headers(session_variables())
+    headers = with_user_agent(resolved_headers, provider.backend)
     if selected is not None and not isinstance(
         selected, ApiKeyPlatformCredentialProvider
     ):
@@ -366,7 +370,7 @@ def provider_catalogue_fetcher(
         if identity is None and isinstance(selected, _PreResolvedCatalogueCredential):
             identity = selected.snapshot.revision
         credential_key = (
-            credential_fingerprint(identity, provider.extra_headers)
+            credential_fingerprint(identity, resolved_headers)
             if identity is not None
             else ""
         )
@@ -875,9 +879,11 @@ def _catalogue_credential(
         )
         if principal is None:
             return None
-        return credential_fingerprint(principal, provider.extra_headers)
+        return credential_fingerprint(
+            principal, provider.resolved_headers(session_variables())
+        )
     return credential_fingerprint(
-        _api_key_for(provider, selected), provider.extra_headers
+        _api_key_for(provider, selected), provider.resolved_headers(session_variables())
     )
 
 

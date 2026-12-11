@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 import json
 import logging
 from typing import Any
+from unittest.mock import Mock
 
 from pydantic import JsonValue
 import pytest
@@ -557,6 +558,96 @@ async def test_a_provided_group_in_allow_mode_runs_with_no_prompt() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mixed_client_tool_group_allows_unasked_and_gates_ask_tools() -> None:
+    """In a mixed client group, ``"always"`` tools bypass prompts and Smart Approve,
+    while ``"ask"`` tools omitted from ``provided_modes`` follow ``provided_default``.
+    """
+    ask_harness = Harness(prompts=FakePrompts(replies=[UserAnswer("deny")]))
+    ask_harness.rules.provided["browser"] = {"open": "allow"}
+    ask_harness.rules.answers[("browser.click", None)] = RuleAnswer(
+        "ask", reason='Click button "Submit" on https://github.com'
+    )
+
+    await settle(
+        ask_harness.gate(),
+        approval("browser.open", arguments={}, builtin=False, number=1),
+    )
+    await settle(
+        ask_harness.gate(),
+        approval("browser.click", arguments={"ref": "e1"}, builtin=False, number=2),
+    )
+
+    assert [callback_id for callback_id, _, _ in ask_harness.prompts.shown] == [
+        "callback-2"
+    ]
+    assert (
+        ask_harness.prompts.shown[0][1] == 'Click button "Submit" on https://github.com'
+    )
+    assert ask_harness.transport.answers[0] == (ROOT, "callback-1", ALLOW_ONCE)
+    assert ask_harness.transport.answers[1][2]["decision"] == "deny"
+
+    policy = FakePolicy(decision=Allow(note="safe click"))
+    smart_harness = Harness(policy=policy, smart=True)
+    smart_harness.rules.provided["browser"] = {"open": "allow"}
+
+    await settle(
+        smart_harness.gate(),
+        approval("browser.open", arguments={}, builtin=False, number=1),
+    )
+    await settle(
+        smart_harness.gate(),
+        approval("browser.click", arguments={"ref": "e1"}, builtin=False, number=2),
+    )
+
+    assert [call.tool_id for call, _ in policy.decided] == ["browser.click"]
+    assert smart_harness.transport.answers == [
+        (ROOT, "callback-1", ALLOW_ONCE),
+        (ROOT, "callback-2", ALLOW_ONCE),
+    ]
+
+    # Origin-scoped client tools pinned to "ask" bypass Smart Approve and
+    # refresh rules.reason after waiting behind _prompt_lock.
+    origin_policy = FakePolicy(decision=Allow(note="should not run"))
+    origin_prompts = FakePrompts(replies=[UserAnswer("deny")])
+    origin_harness = Harness(prompts=origin_prompts, policy=origin_policy, smart=True)
+    origin_harness.rules.provided["browser"] = {"open": "allow", "click": "ask"}
+    origin_harness.rules.answers[("browser.click", None)] = RuleAnswer(
+        "ask", reason='Click button "Submit" on https://github.com'
+    )
+    await settle(
+        origin_harness.gate(),
+        approval("browser.click", arguments={"ref": "e1"}, builtin=False, number=1),
+    )
+    assert origin_policy.decided == []
+    assert origin_prompts.shown[0][1] == 'Click button "Submit" on https://github.com'
+
+    # Waiting behind _prompt_lock refreshes rules.reason via _recheck_rules.
+    hold = asyncio.Event()
+    queued_prompts = FakePrompts(
+        replies=[UserAnswer("approve"), UserAnswer("deny")], hold=hold
+    )
+    queued_harness = Harness(prompts=queued_prompts)
+    queued_harness.rules.provided["browser"] = {"click": "ask"}
+    queued_harness.rules.answers[("browser.click", None)] = RuleAnswer(
+        "ask", reason='Click button "Old" on https://github.com'
+    )
+    gate = queued_harness.gate()
+    gate.opened(
+        approval("browser.click", arguments={"ref": "e1"}, builtin=False, number=1)
+    )
+    gate.opened(
+        approval("browser.click", arguments={"ref": "e2"}, builtin=False, number=2)
+    )
+    await asyncio.sleep(0)
+    queued_harness.rules.answers[("browser.click", None)] = RuleAnswer(
+        "ask", reason='Click button "Refreshed" on https://bank.com'
+    )
+    hold.set()
+    await gate.wait_idle()
+    assert queued_prompts.shown[1][1] == 'Click button "Refreshed" on https://bank.com'
+
+
+@pytest.mark.asyncio
 async def test_an_unknown_builtin_asks_the_user_and_grants_nothing() -> None:
     harness = Harness(prompts=FakePrompts(replies=[UserAnswer("approve_for_session")]))
 
@@ -721,6 +812,56 @@ async def test_attach_picks_up_the_approvals_still_open() -> None:
     await gate.attach()
     await gate.wait_idle()
 
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", [ROOT, "child-1"])
+async def test_attach_defers_until_opened_at_lookup_is_ready(session_id: str) -> None:
+    harness = Harness(prompts=FakePrompts(replies=[UserAnswer("approve")]))
+    harness.transport.open = [approval(session_id=session_id)]
+    harness.transport.profiles["child-1"] = None
+    gate = harness.gate()
+    lookup = Mock(side_effect=[None, 0, 0])
+    gate.opened_at_lookup = lookup
+
+    await gate.attach()
+    await gate.wait_idle()
+
+    lookup.assert_called_once_with(session_id, "callback-1")
+    assert not gate._tasks
+    assert harness.prompts.shown == []
+    assert harness.transport.answers == []
+    assert harness.lines == []
+
+    await gate.attach()
+    await gate.attach()
+    await gate.wait_idle()
+
+    assert lookup.call_count == 3
+    assert len(harness.prompts.shown) == 1
+    assert harness.transport.answers == [(session_id, "callback-1", ALLOW_ONCE)]
+    assert len(harness.lines) == 1
+
+
+@pytest.mark.asyncio
+async def test_attach_keeps_supplied_opened_at_without_consulting_lookup() -> None:
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    harness = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")]),
+        timeouts=ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: 0),
+    )
+    harness.transport.open = [approval(opened_at_ms=0)]
+    gate = harness.gate()
+    lookup = Mock(return_value=-60_000)
+    gate.opened_at_lookup = lookup
+
+    await gate.attach()
+    await gate.wait_idle()
+
+    lookup.assert_not_called()
+    assert len(harness.prompts.shown) == 1
     assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE)]
 
 
@@ -1658,13 +1799,13 @@ async def test_gate_attach_uses_opened_at_lookup_to_preserve_deadline() -> None:
     )
     harness.transport.open = [approval(number=1)]
     gate = harness.gate()
-    gate.opened_at_lookup = lambda _sid, cb_id: (
-        now_ms - 120_000 if cb_id == "callback-1" else None
-    )
+    lookup = Mock(return_value=now_ms - 60_000)
+    gate.opened_at_lookup = lookup
 
     await gate.attach()
     await gate.wait_idle()
 
+    lookup.assert_called_once_with(ROOT, "callback-1")
     assert harness.prompts.shown == []
     assert harness.prompts.expired == []
     assert len(harness.transport.answers) == 1

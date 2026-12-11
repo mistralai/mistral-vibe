@@ -42,6 +42,7 @@ _HELPER_FAILURE_STAGES = {
     "exec",
 }
 _WRITE_TIMEOUT_SECONDS = 1.0
+_HELPER_CWD = "/"
 _ERROR_FRAME_HEADER = 5
 
 
@@ -179,6 +180,10 @@ class PosixTerminalBackend:
                 stderr=helper_output,
                 close_fds=True,
                 pass_fds=(request_read, status_write, slave_fd),
+                # The helper starts outside the command's directory, which may
+                # hold modules named like the ones it imports; it changes to
+                # the requested directory itself, just before the exec.
+                cwd=_HELPER_CWD,
             )
             os.close(request_read)
             request_read = -1
@@ -189,7 +194,7 @@ class PosixTerminalBackend:
                     "version": 1,
                     "shell": shell,
                     "argv": [shell, "-c", command],
-                    "cwd": str(cwd),
+                    "cwd": str(cwd.absolute()),
                     "env": env,
                 },
                 separators=(",", ":"),
@@ -242,8 +247,12 @@ def _helper_argv(request_fd: int, status_fd: int, slave_fd: int) -> list[str]:
     descriptors = [str(request_fd), str(status_fd), str(slave_fd)]
     if getattr(sys, "frozen", False):
         return [sys.executable, "--internal-posix-pty-helper", *descriptors]
+    # -P: neither the working directory nor a script directory goes first on
+    # sys.path, so only installed modules are imported. Not -I, which would also
+    # drop the user site and PYTHONPATH, where this package may be installed.
     return [
         sys.executable,
+        "-P",
         "-m",
         "mistralai_vibe_local_harness.vibe._processes._posix_helper",
         *descriptors,

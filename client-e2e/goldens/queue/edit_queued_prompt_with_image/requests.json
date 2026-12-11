@@ -59,8 +59,17 @@
   }
  },
  {
-  "method": "session/turn/queue/replace",
+  "method": "session/turn/queue/edit/start",
   "params": {
+   "editId": "<edit-id-1>",
+   "queueItemId": "00000000-0000-4000-8000-000000000003-2",
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "session/turn/queue/edit/save",
+  "params": {
+   "editId": "<edit-id-1>",
    "entries": [
     {
      "annotations": {},

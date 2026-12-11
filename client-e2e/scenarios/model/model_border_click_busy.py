@@ -5,8 +5,8 @@ from __future__ import annotations
 from e2e.app_server.events import assistant_msg, turn_started, user_msg
 from e2e.app_server.scenario import Timeline
 
-# The input box's top border is row 35; "mistral-medium-3.5[medium]" fills columns 78-103 of 120.
-_ROW = 35
+# The input box's top border is row 37; "mistral-medium-3.5[medium]" fills columns 78-103 of 120.
+_ROW = 37
 _HOVER = f"\x1b[<35;85;{_ROW}M"
 _CLICK = f"\x1b[<0;85;{_ROW}M\x1b[<0;85;{_ROW}m"
 

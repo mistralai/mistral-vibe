@@ -96,3 +96,62 @@ fn model_with_a_resume_is_a_usage_error() {
         assert_eq!(err, "--model only applies to a new session");
     }
 }
+
+#[test]
+fn session_id_names_the_new_session_in_its_canonical_form() {
+    let cli = Cli::parse_from([
+        "vibe-rs",
+        "--session-id",
+        "0B6C3F9E-2D4A-4E8B-9C1F-5A7D3E2B1C0A",
+    ]);
+
+    let start = cli.start_model().unwrap();
+
+    assert_eq!(
+        start.session_id.as_deref(),
+        Some("0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a")
+    );
+}
+
+#[test]
+fn session_id_must_be_a_hyphenated_uuid() {
+    for value in [
+        "my-session",
+        "0b6c3f9e2d4a4e8b9c1f5a7d3e2b1c0a",
+        "{0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a}",
+    ] {
+        let err = Cli::try_parse_from(["vibe-rs", "--session-id", value]).unwrap_err();
+
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err
+            .to_string()
+            .contains(&format!("'{value}' is not a hyphenated UUID")));
+    }
+}
+
+#[test]
+fn session_id_with_a_resume_is_a_usage_error() {
+    let id = "0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a";
+    for resume in [&["-c"][..], &["--resume"][..], &["--resume", "abc"][..]] {
+        let mut args = vec!["vibe-rs", "--session-id", id];
+        args.extend_from_slice(resume);
+
+        let err = Cli::try_parse_from(args).unwrap_err();
+
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+}
+
+#[test]
+fn session_id_names_the_headless_run_s_new_session() {
+    let id = "0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a";
+    let cli = Cli::parse_from(["vibe-rs", "-p", "hi", "--session-id", id]);
+
+    let options = cli.headless_options(None).unwrap();
+    let params =
+        vibe_rs::headless::start_params(&options, vibe_rs::server::AgentConfig::default(), 200);
+    let value = serde_json::to_value(&params).unwrap();
+
+    assert_eq!(value["sessionId"], id);
+    assert_eq!(value.get("sessionOnly"), None);
+}

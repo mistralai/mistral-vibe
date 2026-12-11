@@ -25,6 +25,7 @@ Vibe application codes:
   -31011            Session is open in another Vibe process
   -31012            The active model requires a plan upgrade
   -31013            The session's connection to Vibe ended
+  -31014            Windows denies the user's account access to the Vibe home
 """
 
 from __future__ import annotations
@@ -60,8 +61,11 @@ TURN_ALREADY_RUNNING = -31010
 SESSION_OPEN_ELSEWHERE = -31011
 MODEL_REQUIRES_UPGRADE = -31012
 SESSION_ENDED = -31013
+VIBE_HOME_ACCESS_DENIED = -31014
 
 MODEL_REQUIRES_UPGRADE_REASON = "model_requires_upgrade"
+# The app server's `harnessCode` for a Vibe home its account cannot open.
+VIBE_HOME_ACCESS_DENIED_REASON = "vibe_home_access_denied"
 
 
 class VibeRequestError(RequestError):
@@ -306,6 +310,23 @@ class ModelRequiresUpgradeError(VibeRequestError):
         )
 
 
+class VibeHomeAccessDeniedError(VibeRequestError):
+    code = VIBE_HOME_ACCESS_DENIED
+
+    def __init__(self, path: str, vibe_home: str) -> None:
+        super().__init__(
+            message=f"Windows denies your account access to {path}. "
+            f"Fix the permissions of {vibe_home} so your account has full "
+            "control of it (it was likely created from an administrator "
+            "prompt), then try again.",
+            data={
+                "reason": VIBE_HOME_ACCESS_DENIED_REASON,
+                "path": path,
+                "vibeHome": vibe_home,
+            },
+        )
+
+
 class InternalError(VibeRequestError):
     code = INTERNAL_ERROR
 
@@ -404,5 +425,13 @@ def from_app_server_error(error: ProtocolError) -> VibeRequestError:
             return ModelRequiresUpgradeError(
                 error.message, model if isinstance(model, str) else None
             )
+        case ProtocolErrorCode.FORBIDDEN if (
+            details.get("harnessCode") == VIBE_HOME_ACCESS_DENIED_REASON
+            and isinstance(path := details.get("path"), str)
+            and isinstance(vibe_home := details.get("vibeHome"), str)
+        ):
+            return VibeHomeAccessDeniedError(path, vibe_home)
+        case ProtocolErrorCode.INVALID_PARAMS if details.get("kind") == "configuration":
+            return ConfigurationError(error.message)
         case _:
             return InternalError(error.message)

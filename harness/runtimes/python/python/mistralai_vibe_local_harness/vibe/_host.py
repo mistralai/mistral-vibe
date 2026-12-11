@@ -33,6 +33,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from mistralai_vibe_local_harness import HarnessSession
 from mistralai_vibe_local_harness.protocol import (
+    RustBackgroundProcessNotificationSource,
     RustBlobResourceContents,
     RustContextSettings,
     RustDisabledCompactionPolicy,
@@ -44,6 +45,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustHarnessCapabilitySet,
     RustHarnessConfig,
     RustHarnessHookBinding,
+    RustHarnessNotification,
     RustHarnessSettings,
     RustImageContentBlock,
     RustModelFacts,
@@ -116,6 +118,7 @@ from mistralai_vibe_local_harness.vibe._errors import (
     HarnessSessionBusyError,
     HarnessSessionDeleteError,
     HarnessSessionError,
+    HarnessSessionExistsError,
     HarnessSessionNotFoundError,
     HarnessStoreRequiresNewerWriterError,
     HarnessSummaryConflictError,
@@ -239,6 +242,7 @@ from mistralai_vibe_local_harness.vibe._session_catalog import (
 from mistralai_vibe_local_harness.vibe._session_id import (
     generate_fork_session_id,
     generate_session_id,
+    is_canonical_uuid,
 )
 from mistralai_vibe_local_harness.vibe._session_owner import read_owner, write_owner
 from mistralai_vibe_local_harness.vibe._shell_tools import BASH_TIMEOUT
@@ -273,6 +277,7 @@ from mistralai_vibe_local_harness.vibe._storage import (
     compute_projection_delta,
     empty_runtime_state,
     history_fingerprint,
+    history_from_checkpoint,
     session_is_live,
 )
 from mistralai_vibe_local_harness.vibe._subagents._closed_log import (
@@ -1339,14 +1344,36 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         hook_handlers: HookHandlers | None = None,
         plugin_lock: PluginLockV1 | None = None,
         started_by_session_id: str | None = None,
+        session_id: str | None = None,
     ) -> UnifiedHarnessSessionBackend:
+        """Start a new Session, under ``session_id`` when given.
+
+        ``session_id`` must be a UUID in its lowercase hyphenated form. One
+        whose Session folder exists (anything saved under it) is refused with
+        ``HarnessSessionExistsError``, and one another open holds with
+        ``HarnessSessionBusyError``.
+        """
         started_at = time.perf_counter()
         self._guard_open()
         self._bind_loop()
-        session_id = generate_session_id()
-        lease = await asyncio.to_thread(
-            SessionLease(self._storage_root, session_id).acquire
-        )
+        requested_id = session_id
+        if requested_id is not None and not is_canonical_uuid(requested_id):
+            raise ValueError(
+                f"session ID must be a lowercase hyphenated UUID: {requested_id!r}"
+            )
+        session_id = requested_id or generate_session_id()
+
+        def acquire_start_lease() -> SessionLease:
+            lease = SessionLease(self._storage_root, session_id).acquire()
+            if (
+                requested_id is None
+                or not self._store(session_id).session_root.exists()
+            ):
+                return lease
+            lease.release()
+            raise HarnessSessionExistsError(session_id)
+
+        lease = await asyncio.to_thread(acquire_start_lease)
         session: UnifiedHarnessSessionBackend | None = None
         workspace, adapter_config = self._resolve_local_config(
             cwd, self._adapter_config()
@@ -2154,24 +2181,47 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         return session
 
     async def check_summarizable(
-        self, session_id: str, entry_id: str, *, scope: SummaryScope
+        self,
+        session_id: str,
+        entry_id: str,
+        *,
+        scope: SummaryScope,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> SummaryCheck:
         """Refuse a summary of the Session around the user entry ``entry_id`` early.
 
         Run before the summary is written, so a summary that ``summarize``
-        would refuse costs no model call. A summary stops nothing, so running
-        background processes refuse it. Returns the public history's last
-        entry, which ``summarize`` expects to find unchanged, and the model
-        context the summary replaces that the public history does not show.
+        would refuse costs no model call: a turn on its way refuses it as a
+        conflict (``HarnessSummaryConflictError``). Running background
+        processes refuse it unless ``running_processes`` is ``"stop"``; the
+        check itself stops none, ``summarize`` does. Returns the public
+        history's last entry, which ``summarize`` expects to find unchanged,
+        and the model context the summary replaces that the public history
+        does not show.
+
+        A process left running here can end on its own while the summary is
+        written, and its notification can wake a turn: ``summarize`` then
+        refuses the summary as written from another conversation
+        (``HarnessSummaryConflictError``), and the caller retries after
+        paying for one summary in vain. This is rare and leaves the Session
+        whole.
         """
         session, runtime = await self._quiescent_root_session(session_id, "summarized")
-        await _stop_or_refuse_running_processes(
-            session, "summarize", entry_id, stop=False
-        )
-        stored = await runtime.fold_idle_journal()
-        history = self._importable_history(stored, "summarize")
+        _refuse_a_turn_on_its_way(session, runtime)
+        if running_processes == "stop" and _running_processes(runtime.runtime_state):
+            # The store folds nothing while a process runs: read the Core.
+            _refuse_what_stopping_would_not_lift(runtime, "summarize", entry_id)
+            checkpoint = await runtime.committed_checkpoint()
+            history = history_from_checkpoint(checkpoint)
+        else:
+            await _stop_or_refuse_running_processes(
+                session, "summarize", entry_id, stop=False
+            )
+            stored = await runtime.fold_idle_journal()
+            history = self._importable_history(stored, "summarize")
+            checkpoint = stored.checkpoint
         anchor = self._user_anchor(history, entry_id, runtime.projection)
-        messages = checkpoint_messages(stored.checkpoint)
+        messages = checkpoint_messages(checkpoint)
         _refuse_empty_summary(messages, anchor, scope)
         replaced = messages[anchor:] if scope == "from_here" else messages[:anchor]
         return SummaryCheck(
@@ -2189,6 +2239,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         summary: str,
         message: str,
         expected_last_entry_id: str | None,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> UnifiedHarnessSessionBackend:
         """Replace part of the conversation with a summary written by the caller.
 
@@ -2201,9 +2252,18 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         replaced part. Files are left as they are.
 
         The summary was written from the conversation ``check_summarizable``
-        saw: a pending turn, or a public history whose last entry is no longer
+        saw: a pending turn, a turn being started, input that would start
+        one, or a public history whose last entry is no longer
         ``expected_last_entry_id``, refuses it rather than cut a conversation
         the summary does not describe.
+
+        A summary replaces the context the session's background processes are
+        tracked in, so running ones either refuse it or, with
+        ``running_processes`` ``"stop"``, are stopped right before the cut;
+        the model is told about each, as after a rewind. Notifications still
+        waiting for the next turn are delivered again to the new context,
+        starting no turn of their own; a process ending during the summary
+        still wakes an idle agent once the summary is done.
         """
         self._guard_open()
         live = self._live_session(
@@ -2212,21 +2272,34 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         if live is not None and live._has_pending_turns():
             raise HarnessSummaryConflictError()
         session, runtime = await self._quiescent_root_session(session_id, "summarized")
-        await _stop_or_refuse_running_processes(
-            session, "summarize", entry_id, stop=False
-        )
-        await self._cut_at_user_entry(
-            session,
-            runtime,
-            entry_id,
-            _Summary(
-                details=SummaryCheckpointDetails(
-                    entry_id=entry_id, summary=summary, scope=scope
+        # Stopping cannot be undone: nothing stops for a summary the cut would
+        # refuse as written from another conversation, nor while a Turn is on
+        # its way. A Turn start may wait for this summary's caller: refuse it,
+        # not wait for it.
+        _refuse_a_turn_on_its_way(session, runtime)
+        if _last_entry_id(runtime.projection) != expected_last_entry_id:
+            raise HarnessSummaryConflictError()
+        # No Turn starts from here to the cut, while the processes stop.
+        async with session.turn_start_boundary():
+            # One may have come on its way while the boundary waited for the
+            # lifecycle lock.
+            _refuse_a_turn_on_its_way(session, runtime)
+            stopped = await _stop_or_refuse_running_processes(
+                session, "summarize", entry_id, stop=running_processes == "stop"
+            )
+            await self._cut_at_user_entry(
+                session,
+                runtime,
+                entry_id,
+                _Summary(
+                    details=SummaryCheckpointDetails(
+                        entry_id=entry_id, summary=summary, scope=scope
+                    ),
+                    message=message,
+                    expected_last_entry_id=expected_last_entry_id,
                 ),
-                message=message,
-                expected_last_entry_id=expected_last_entry_id,
-            ),
-        )
+                stopped=stopped,
+            )
         return session
 
     async def _quiescent_root_session(
@@ -2270,7 +2343,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 raise
             return skipped
 
-    async def _cut_at_user_entry(
+    async def _cut_at_user_entry(  # noqa: PLR0914 - one cohesive cut path
         self,
         session: UnifiedHarnessSessionBackend,
         runtime: DurableSessionRuntime,
@@ -2384,6 +2457,12 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             attachments_root=self._attachments_root(session_id),
             keep_interop_metadata=True,
         )
+        # Core's input still waiting for a Turn goes with the replaced context.
+        held = (
+            []
+            if summary is None
+            else _pending_notifications(await runtime.committed_checkpoint(), pending)
+        )
         await session.drop_workspace_move()
         # A turn reserved during the awaits above would land in what a summary
         # replaces: refuse, with nothing awaited before the replacement.
@@ -2392,6 +2471,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         await runtime.replace_quiescent_context(
             checkpoint=checkpoint, projection=projection
         )
+        for notification in held:
+            # Delivered again, not anew: it starts no Turn of its own.
+            await runtime.deliver_notification(notification, caused_by_own_stop=True)
         await runtime.announce_rewind_stops(announced)
 
     async def _fork_unsaved_live_session(
@@ -7504,6 +7586,81 @@ def _unsettled_session_message(
     return f"Cannot {operation} yet: {'; '.join(shown)}. {advice}"
 
 
+def _running_processes(runtime_state: RuntimeStateV3) -> list[ManagedProcessV1]:
+    """The session's background processes that still run."""
+    return [
+        process for process in runtime_state.processes if process.status == "running"
+    ]
+
+
+def _refuse_unsettled_besides_processes(
+    runtime_state: RuntimeStateV3, operation: Literal["rewind", "fork", "summarize"]
+) -> None:
+    """Refuse ``operation`` for unfinished work that stopping processes would not end.
+
+    The refusal lists all unfinished work, running processes included.
+    """
+    if runtime_state.unsettled_work(besides_running_processes=True):
+        raise ValueError(
+            _unsettled_session_message(operation, runtime_state.unsettled_work())
+        )
+
+
+def _refuse_a_turn_on_its_way(
+    session: UnifiedHarnessSessionBackend, runtime: DurableSessionRuntime
+) -> None:
+    """Refuse a summary a Turn would land in: one being started, or input Core
+    holds that would start one.
+    """
+    if session._turn_start_under_way() or runtime.waits_with_input:
+        raise HarnessSummaryConflictError()
+
+
+def _pending_notifications(
+    checkpoint: Mapping[str, JsonValue], announced: Sequence[ManagedProcessV1]
+) -> list[RustHarnessNotification]:
+    """The notifications Core holds for its next Turn, but those about the
+    processes ``announced`` anew.
+    """
+    announced_ids = {process.process_id for process in announced}
+    pending = checkpoint.get("pending_input")
+    notifications: list[RustHarnessNotification] = []
+    for item in pending if isinstance(pending, list) else ():
+        if not isinstance(item, dict) or item.get("type") != "notification":
+            continue
+        notification = RustHarnessNotification.model_validate(item["notification"])
+        if (
+            isinstance(notification.source, RustBackgroundProcessNotificationSource)
+            and notification.source.process_id in announced_ids
+        ):
+            continue
+        notifications.append(notification)
+    return notifications
+
+
+def _refuse_what_stopping_would_not_lift(
+    runtime: DurableSessionRuntime,
+    operation: Literal["rewind", "fork", "summarize"],
+    entry_id: str | None,
+    *,
+    turn_id: str | None = None,
+    before_entry_id: str | None = None,
+) -> None:
+    """Refuse ``operation`` for what stopping the running processes would not
+    lift: other unfinished work, or an unknown ``entry_id``.
+    """
+    _refuse_unsettled_besides_processes(runtime.runtime_state, operation)
+    entries = runtime.projection.history.entries
+    if entry_id is not None and not (
+        injected_turn_public_cut(entries, turn_id, before_entry_id) is not None
+        if turn_id is not None
+        else holds_user_entry(entries, entry_id)
+    ):
+        if operation == "fork":
+            raise HarnessForkEntryNotFoundError(entry_id)
+        raise ValueError(f"Cannot {operation} from unknown user entry: {entry_id}")
+
+
 async def _stop_or_refuse_running_processes(
     session: UnifiedHarnessSessionBackend,
     operation: Literal["rewind", "fork", "summarize"],
@@ -7522,24 +7679,12 @@ async def _stop_or_refuse_running_processes(
     """
     runtime = session._runtime_for_host()
     runtime_state = runtime.runtime_state
-    running = [
-        process for process in runtime_state.processes if process.status == "running"
-    ]
+    running = _running_processes(runtime_state)
     if not running:
         return []
-    if runtime_state.unsettled_work(besides_running_processes=True):
-        raise ValueError(
-            _unsettled_session_message(operation, runtime_state.unsettled_work())
-        )
-    entries = runtime.projection.history.entries
-    if entry_id is not None and not (
-        injected_turn_public_cut(entries, turn_id, before_entry_id) is not None
-        if turn_id is not None
-        else holds_user_entry(entries, entry_id)
-    ):
-        if operation == "fork":
-            raise HarnessForkEntryNotFoundError(entry_id)
-        raise ValueError(f"Cannot {operation} from unknown user entry: {entry_id}")
+    _refuse_what_stopping_would_not_lift(
+        runtime, operation, entry_id, turn_id=turn_id, before_entry_id=before_entry_id
+    )
     if not stop:
         them = "it" if len(running) == 1 else "them"
         raise HarnessBackgroundProcessesRunningError(

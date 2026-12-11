@@ -12,10 +12,10 @@ handshake = {
     "runtime/read": {"runtime": {"config": {"theme": "mistral-dark"}}},
 }
 
-# The footer is row 40 and ends with the context gauge at column 120; the model sits on row 35's border.
+# The footer is row 40 and ends with the context gauge at column 120; the model sits on row 37's border.
 _GAUGE = "ctx █▎     42.3k/200k"
 _HOVER_GAUGE = f"\x1b[<35;{120 - len(_GAUGE) + 2};40M"
-_HOVER_MODEL = "\x1b[<35;85;35M"
+_HOVER_MODEL = "\x1b[<35;85;37M"
 
 timeline: Timeline = [
     "hello\r",

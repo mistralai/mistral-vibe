@@ -18,6 +18,9 @@ jobs:
     steps:
       - name: Set matrix
         id: set-matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
           # Linux: manylinux_2_28 containers → binary works on glibc >= 2.28 (RHEL 8+, Ubuntu 20.04+)
           # Container images pinned by digest (supply-chain integrity)
@@ -46,6 +49,10 @@ jobs:
               {"runner": "windows-11-arm", "os": "windows", "arch": "aarch64"}
             ]
           }'
+          # Intel macOS is the slowest build: pull requests skip it, the release PR and releases build it. Same rule as ci.yml.
+          if [ "$EVENT_NAME" = "pull_request" ] && [[ "$HEAD_REF" != release/v* ]]; then
+            matrix=$(echo "$matrix" | jq -c '.include |= map(select(.runner != "macos-15-intel"))')
+          fi
           echo "matrix=$(echo $matrix | jq -c .)" >> $GITHUB_OUTPUT
           echo "smoke_matrix=$(echo $smoke_matrix | jq -c .)" >> $GITHUB_OUTPUT
 

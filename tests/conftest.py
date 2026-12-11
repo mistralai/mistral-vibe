@@ -188,9 +188,17 @@ def _no_billing_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_billing, "billing_gateway_factory", None)
 
 
+_MISTRAL_DOMAINS = (b"mistral.ai", b"mistral.services")
+_MISTRAL_HOST_SUFFIXES = tuple(b"." + domain for domain in _MISTRAL_DOMAINS)
+
+
 @pytest.fixture(autouse=True)
-def _block_unmocked_mistral_catalog_requests() -> Generator[None]:
-    """Keep catalog requests offline while letting respx answer first."""
+def _block_unmocked_mistral_requests() -> Generator[None]:
+    """Fail every request to a Mistral host as offline, letting respx answer first.
+
+    Tests hold fake keys; a request that reaches the real API is a 401 that
+    counts toward the API's per-IP rate limits shared by every CI job.
+    """
     reached_registry: list[str] = []
     send = httpcore2.AsyncConnectionPool.handle_async_request
 
@@ -200,14 +208,11 @@ def _block_unmocked_mistral_catalog_requests() -> Generator[None]:
         self: httpcore2.AsyncConnectionPool, request: httpcore2.Request
     ) -> httpcore2.Response:
         url = request.url
-        if url.host == b"api.mistral.ai":
-            if url.target.startswith(b"/v1/skills"):
-                reached_registry.append(url.target.decode())
-                raise httpcore2.ConnectError("Tests never reach the real AI Registry")
-            if url.target.partition(b"?")[0] == b"/v1/connectors/bootstrap":
-                # Opening a session can schedule a refresh even in tests that did
-                # not ask for connectors. Fail it as offline, before DNS starts.
-                raise httpcore2.ConnectError("Connector bootstrap is not mocked")
+        if url.host == b"api.mistral.ai" and url.target.startswith(b"/v1/skills"):
+            reached_registry.append(url.target.decode())
+            raise httpcore2.ConnectError("Tests never reach the real AI Registry")
+        if url.host in _MISTRAL_DOMAINS or url.host.endswith(_MISTRAL_HOST_SUFFIXES):
+            raise httpcore2.ConnectError(f"Tests never reach {url.host.decode()}")
         return await send(self, request)
 
     # These guards wrap one another. Let each fixture undo only its own patch.
@@ -368,18 +373,14 @@ def _reset_trusted_folders_manager(config_dir: Path) -> None:
     directory.  Redirect it to the temp config dir used by the ``config_dir``
     fixture.
     """
-    from vibe.core.trusted_folders import (
-        _FileSignature,
-        _SharedDecisions,
-        trusted_folders_manager,
-    )
+    from vibe.core.trusted_folders import _PersistedDecisions, trusted_folders_manager
 
     # Instance monkeypatches can leave restored methods bound to the singleton.
     vars(trusted_folders_manager).clear()
-    trusted_folders_manager._file_path = config_dir / "trusted_folders.toml"
-    trusted_folders_manager._decisions = _SharedDecisions()
+    trusted_folders_manager._decisions = _PersistedDecisions(
+        config_dir / "trusted_folders.toml"
+    )
     trusted_folders_manager._session_trusted = []
-    trusted_folders_manager._read_signature = _FileSignature()
 
 
 def forget_env_value_origin(env_key: str) -> None:
@@ -390,15 +391,22 @@ def forget_env_value_origin(env_key: str) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _release_process_api_keys() -> Generator[None]:
-    """A key setup holds in the process lasts for the process: not one test more."""
+def _process_api_keys(
+    monkeypatch: pytest.MonkeyPatch, _disable_os_keyring: None
+) -> Generator[None]:
+    """Each test runs as a process of its own would: with its own API keys.
+
+    A keyring read an app server's loop left to a thread ends before the test
+    does: it never reaches the keyring ``_disable_os_keyring``, set up first
+    and so torn down after this, restores. One still running fails the test.
+    """
     from vibe.utils import api_keys
 
+    keys = api_keys._ProcessApiKeys()
+    monkeypatch.setattr(api_keys, "_keys", keys)
     yield
-    with api_keys._held_api_keys_lock:
-        api_keys._held_api_keys.clear()
-        api_keys._env_file_api_key_names.clear()
-        api_keys._keyring_api_keys_for_children.clear()
+    if not keys.keyring_reads.wait_for_reads(timeout=10):
+        pytest.fail("A keyring read the loop left to a thread outlived the test")
 
 
 @pytest.fixture(autouse=True)

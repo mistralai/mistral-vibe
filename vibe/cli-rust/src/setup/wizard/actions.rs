@@ -71,37 +71,37 @@ pub async fn handle_onboarding_action(
             if let Some(previous) = sign_in_rx.take() {
                 previous.abort();
             }
-            *sign_in_rx = Some(
-                if wizard
-                    .context
-                    .uses_oidc(wizard.sign_in_target_selected == 0)
-                {
-                    crate::setup::auth::oidc::spawn(client.clone())
-                } else {
-                    browser_sign_in::spawn(
-                        wizard
-                            .context
-                            .provider
-                            .browser_auth_base_url
-                            .as_deref()
-                            .unwrap_or_default(),
-                        wizard
-                            .context
-                            .provider
-                            .browser_auth_api_base_url
-                            .as_deref()
-                            .unwrap_or_default(),
-                        wizard.context.provider.browser_auth_allow_origin_rewrite,
-                        wizard.context.enable_system_trust_store,
-                    )
-                },
-            );
-            let preserve_device_flow =
-                matches!(action, Action::RetrySignIn) && wizard.browser_sign_in.device_flow;
+            let uses_oidc = wizard
+                .context
+                .uses_oidc(wizard.sign_in_target_selected == 0);
+            *sign_in_rx = Some(if uses_oidc {
+                crate::setup::auth::oidc::spawn(client.clone())
+            } else {
+                browser_sign_in::spawn(
+                    wizard
+                        .context
+                        .provider
+                        .browser_auth_base_url
+                        .as_deref()
+                        .unwrap_or_default(),
+                    wizard
+                        .context
+                        .provider
+                        .browser_auth_api_base_url
+                        .as_deref()
+                        .unwrap_or_default(),
+                    wizard.context.provider.browser_auth_allow_origin_rewrite,
+                    wizard.context.enable_system_trust_store,
+                )
+            });
+            let device_flow = uses_oidc
+                && (wizard.context.uses_oidc_device_flow()
+                    || (matches!(action, Action::RetrySignIn)
+                        && wizard.browser_sign_in.device_flow));
             wizard.browser_sign_in = BrowserSignInState {
                 running: true,
                 variant: SignInVariant::Pending,
-                device_flow: preserve_device_flow,
+                device_flow,
                 ..Default::default()
             };
             tracing::info!("browser sign-in started from onboarding");
@@ -115,6 +115,7 @@ pub async fn handle_onboarding_action(
                 previous.abort();
             }
             wizard.browser_sign_in.running = false;
+            wizard.browser_sign_in.finished = None;
             None
         }
         Action::CopySignInUrl => {
@@ -128,11 +129,13 @@ pub async fn handle_onboarding_action(
         }
         Action::SubmitApiKey(key) => submit_api_key(wizard, client, &key).await,
         Action::CompleteOidc(cli_auth_mechanism) => {
+            let shell_key_override = wizard.context.shell_key_override.clone();
             let close = submit_choices(
                 wizard,
                 client,
                 &mut Vec::new(),
                 Some(SavedCredential::OidcSignIn),
+                shell_key_override,
             )
             .await;
             if matches!(close, Some(Close::Completed(..))) {
@@ -181,6 +184,7 @@ async fn submit_api_key(
     };
     let mut warnings = Vec::new();
     let mut persisted = false;
+    let mut shell_key_override = wizard.context.shell_key_override.clone();
     match outcome {
         rpc::StoreOutcome::EnvVarError { detail: name } => return Some(Close::EnvVarError(name)),
         rpc::StoreOutcome::SaveError { detail: error } => {
@@ -190,8 +194,16 @@ async fn submit_api_key(
             tracing::warn!(%error, "could not save API key");
             warnings.push(crate::setup::exit::save_warning_message(&error));
         }
-        rpc::StoreOutcome::Completed { cli_auth_mechanism } => {
+        rpc::StoreOutcome::Completed {
+            cli_auth_mechanism,
+            same_as_process_env,
+        } => {
             persisted = true;
+            // The shell exports the key just saved: unsetting it would send
+            // the same key, so the exit warning would be pointless.
+            if same_as_process_env {
+                shell_key_override = None;
+            }
             if let Some(mechanism) = cli_auth_mechanism
                 .as_deref()
                 .and_then(CliAuthMechanism::from_wire)
@@ -205,7 +217,7 @@ async fn submit_api_key(
         provider: wizard.context.provider.name.clone(),
         env_var: wizard.context.provider.api_key_env_var.clone(),
     });
-    submit_choices(wizard, client, &mut warnings, saved).await
+    submit_choices(wizard, client, &mut warnings, saved, shell_key_override).await
 }
 
 /// The credentials' config half: a non-default console resolves
@@ -240,6 +252,7 @@ async fn submit_choices(
     client: &Arc<Client>,
     warnings: &mut Vec<String>,
     saved: Option<SavedCredential>,
+    shell_key_override: Option<String>,
 ) -> Option<Close> {
     let choices = submit::choices(wizard);
     let outcome = match rpc::submit_choices(client, &choices).await {
@@ -261,7 +274,7 @@ async fn submit_choices(
     Some(Close::Completed(SetupCompletion {
         warnings: std::mem::take(warnings),
         saved,
-        shell_key_override: wizard.context.shell_key_override.clone(),
+        shell_key_override,
     }))
 }
 

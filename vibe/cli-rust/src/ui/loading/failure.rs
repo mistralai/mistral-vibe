@@ -34,15 +34,17 @@ pub fn rows(app: &App, width: u16) -> u16 {
     })
 }
 
-/// Paint the message bottom-aligned under the loading area's top padding
-/// row; false when startup did not fail. `area` is at least two rows high.
+/// Paint the message bottom-aligned in `area`; false when startup did not fail.
 pub fn draw(app: &App, f: &mut Frame, area: Rect) -> bool {
     let Some(message) = message(app) else {
         return false;
     };
+    if area.height == 0 {
+        return false;
+    }
     let rows = u16::try_from(message.line_count(area.width))
         .unwrap_or(u16::MAX)
-        .min(area.height - 1);
+        .min(area.height);
     let message_area = Rect {
         y: area.y + area.height - rows,
         height: rows,

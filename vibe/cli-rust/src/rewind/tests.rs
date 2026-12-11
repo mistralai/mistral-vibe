@@ -1,6 +1,11 @@
 use super::*;
 use crate::input_modes::InputMode;
 
+const REWIND_STOP: Step = Step::StopProcesses(PendingStop::Rewind { inplace: false });
+const SUMMARY_STOP: Step = Step::StopProcesses(PendingStop::Summarize {
+    scope: summary::Scope::UpToHere,
+});
+
 /// Every message role in the transcript, in order.
 fn roles(app: &App) -> Vec<String> {
     app.view
@@ -441,9 +446,8 @@ fn a_rewind_refused_for_running_processes_asks_to_stop_them() {
     selected(&mut app, false);
     app.rewind.step = Step::Persistence;
     processes_running(&mut app, "entry-1");
-    assert_eq!(app.rewind.step, Step::StopProcesses);
+    assert_eq!(app.rewind.step, REWIND_STOP);
     assert_eq!(app.rewind.processes, ["sleep 30"]);
-    assert!(!app.rewind.inplace);
     assert_eq!(options(&app), ["Stop them and rewind"]);
     assert_eq!(notice_text(&app), None);
 }
@@ -497,7 +501,7 @@ fn a_highlight_answered_while_stopping_keeps_the_stop_step() {
             has_earlier: false,
         },
     );
-    assert_eq!(app.rewind.step, Step::StopProcesses);
+    assert_eq!(app.rewind.step, REWIND_STOP);
     assert_eq!(app.rewind.entry_id.as_deref(), Some("entry-1"));
 }
 
@@ -517,7 +521,7 @@ fn a_highlight_answered_on_the_stop_offer_keeps_the_offer() {
             has_earlier: false,
         },
     );
-    assert_eq!(app.rewind.step, Step::StopProcesses);
+    assert_eq!(app.rewind.step, REWIND_STOP);
     assert_eq!(app.rewind.entry_id.as_deref(), Some("entry-1"));
     assert_eq!(app.rewind.processes, ["sleep 30"]);
 }
@@ -536,7 +540,7 @@ fn left_and_right_leave_the_stop_offer_alone() {
             KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
         );
     }
-    assert_eq!(app.rewind.step, Step::StopProcesses);
+    assert_eq!(app.rewind.step, REWIND_STOP);
     assert_eq!(app.rewind.entry_id.as_deref(), Some("entry-1"));
     assert_eq!(app.rewind.processes, ["sleep 30"]);
 }
@@ -599,7 +603,7 @@ fn the_refusal_of_the_rewind_on_its_way_offers_the_stop_and_unlocks_the_panel() 
     app.rewind.sending = true;
     processes_running(&mut app, "entry-1");
     assert!(!app.rewind.sending);
-    assert_eq!(app.rewind.step, Step::StopProcesses);
+    assert_eq!(app.rewind.step, REWIND_STOP);
     assert_eq!(notice_text(&app), None);
 }
 
@@ -659,6 +663,285 @@ async fn the_panel_does_not_reopen_while_the_summary_it_sent_is_on_its_way() {
     assert_eq!(notice_text(&app), Some("Wait for the rewind to finish."));
     summarized(&mut app, Err("boom".into()));
     assert!(!app.rewind.sending);
+}
+
+/// The answer to a summary refused for running processes, its status row mounted as `summarize` does.
+fn summary_refused(app: &mut App, old_session_id: &str, instructions: &str) {
+    local::add_progress_status(
+        &mut app.view.transcript,
+        "status-1",
+        "Summarizing conversation...",
+    );
+    apply_event(
+        app,
+        Event::SummaryProcessesRunning {
+            status_id: "status-1".into(),
+            old_session_id: old_session_id.into(),
+            refused: Box::new(summary::Refused {
+                target: target::Target {
+                    entry_id: "entry-1".into(),
+                    preview: "fix the parser".into(),
+                    has_file_changes: false,
+                    has_earlier: true,
+                },
+                scope: summary::Scope::UpToHere,
+                instructions: instructions.into(),
+            }),
+            commands: vec!["sleep 30".into()],
+            message: "Cannot summarize yet.".into(),
+        },
+    );
+}
+
+#[test]
+fn a_summary_refused_for_running_processes_reopens_the_panel_on_the_stop_offer() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    app.rewind.sending = true;
+    app.compacting = true;
+    summary_refused(&mut app, "session-id", "keep the API");
+    assert!(app.rewind.open);
+    assert!(!app.rewind.sending);
+    assert!(!app.compacting);
+    assert_eq!(app.rewind.step, SUMMARY_STOP);
+    assert_eq!(app.rewind.entry_id.as_deref(), Some("entry-1"));
+    assert_eq!(app.rewind.processes, ["sleep 30"]);
+    assert_eq!(options(&app), ["Stop them and summarize"]);
+    assert_eq!(app.rewind.instructions, "keep the API");
+    assert!(
+        app.view.transcript.entry_raw("status-1").is_none(),
+        "the stop offer replaces the status row, as for a rewind"
+    );
+}
+
+#[test]
+fn escape_from_the_summary_stop_offer_goes_back_to_the_refused_option_and_its_instructions() {
+    let mut app = App::default();
+    let client = Arc::new(Client::stub());
+    app.session.session_id = Some("session-id".into());
+    summary_refused(&mut app, "session-id", "keep the API");
+    handle_key(
+        &mut app,
+        &client,
+        KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+    );
+    assert!(app.rewind.open);
+    assert_eq!(app.rewind.step, Step::Action);
+    assert_eq!(summary::highlighted(&app), Some(summary::Scope::UpToHere));
+    assert_eq!(app.rewind.instructions, "keep the API");
+    assert!(app.rewind.processes.is_empty());
+    assert!(roles(&app).is_empty(), "no status row: {:?}", roles(&app));
+    assert_eq!(
+        options(&app),
+        [
+            "Edit message from here",
+            "Summarize from here",
+            "Summarize up to here"
+        ]
+    );
+}
+
+#[test]
+fn a_summary_refusal_while_the_panel_is_open_settles_its_status_row_on_the_refusal() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    selected(&mut app, false);
+    summary_refused(&mut app, "session-id", "");
+    assert_eq!(app.rewind.step, Step::Action);
+    let raw = app
+        .view
+        .transcript
+        .entry_raw("status-1")
+        .expect("status row");
+    assert_eq!(raw["content"][0]["text"], "Error: Cannot summarize yet.");
+}
+
+#[test]
+fn a_summary_refusal_while_a_turn_runs_settles_its_status_row_instead_of_offering_the_stop() {
+    for taking_back in [false, true] {
+        let mut app = App::default();
+        app.session.session_id = Some("session-id".into());
+        if taking_back {
+            app.session.taking_back = true;
+        } else {
+            app.set_status(Status::Generating {
+                since: crate::clock::now(),
+            });
+        }
+        app.rewind.sending = true;
+        app.compacting = true;
+        summary_refused(&mut app, "session-id", "keep the API");
+        assert!(!app.rewind.open);
+        assert!(!app.rewind.sending);
+        assert!(!app.compacting);
+        assert!(!matches!(app.rewind.step, Step::StopProcesses(_)));
+        let raw = app
+            .view
+            .transcript
+            .entry_raw("status-1")
+            .expect("status row");
+        assert_eq!(raw["content"][0]["text"], "Error: Cannot summarize yet.");
+    }
+}
+
+/// Press Enter on the stop offer while a turn runs: nothing is sent and the offer stays.
+async fn enter_on_the_stop_offer_while_a_turn_runs(app: &mut App) {
+    let (client, mut frames) = Client::stub_silent();
+    let client = Arc::new(client);
+    app.set_status(Status::Generating {
+        since: crate::clock::now(),
+    });
+
+    enter(app, &client);
+    crate::clock::sleep_real(std::time::Duration::from_millis(50)).await;
+
+    assert!(app.rewind.open);
+    assert!(matches!(app.rewind.step, Step::StopProcesses(_)));
+    assert!(!app.rewind.sending);
+    assert_eq!(std::iter::from_fn(|| frames.try_recv().ok()).count(), 0);
+}
+
+#[tokio::test]
+async fn the_summary_stop_offer_sends_nothing_while_a_turn_runs() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    summary_refused(&mut app, "session-id", "");
+    enter_on_the_stop_offer_while_a_turn_runs(&mut app).await;
+    assert_eq!(
+        notice_text(&app),
+        Some("Wait for the current job to finish to summarize.")
+    );
+}
+
+#[tokio::test]
+async fn the_rewind_stop_offer_sends_nothing_while_a_turn_runs() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    selected(&mut app, false);
+    app.rewind.step = Step::Persistence;
+    processes_running(&mut app, "entry-1");
+    enter_on_the_stop_offer_while_a_turn_runs(&mut app).await;
+    assert_eq!(
+        notice_text(&app),
+        Some("Wait for the current job to finish to rewind.")
+    );
+}
+
+#[tokio::test]
+async fn a_summarize_option_sends_nothing_while_a_turn_runs() {
+    let (client, mut frames) = Client::stub_silent();
+    let client = Arc::new(client);
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    summary_refused(&mut app, "session-id", "keep the API");
+    handle_key(
+        &mut app,
+        &client,
+        KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+    );
+    app.set_status(Status::Generating {
+        since: crate::clock::now(),
+    });
+
+    enter(&mut app, &client);
+    crate::clock::sleep_real(std::time::Duration::from_millis(50)).await;
+
+    assert!(app.rewind.open);
+    assert_eq!(summary::highlighted(&app), Some(summary::Scope::UpToHere));
+    assert_eq!(app.rewind.instructions, "keep the API");
+    assert_eq!(std::iter::from_fn(|| frames.try_recv().ok()).count(), 0);
+    assert_eq!(
+        notice_text(&app),
+        Some("Wait for the current job to finish to summarize.")
+    );
+}
+
+#[tokio::test]
+async fn the_persistence_step_sends_no_rewind_while_a_turn_runs() {
+    let (client, mut frames) = Client::stub_silent();
+    let client = Arc::new(client);
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    selected(&mut app, false);
+    app.rewind.step = Step::Persistence;
+    app.set_status(Status::Generating {
+        since: crate::clock::now(),
+    });
+
+    enter(&mut app, &client);
+    crate::clock::sleep_real(std::time::Duration::from_millis(50)).await;
+
+    assert!(app.rewind.open);
+    assert!(!app.rewind.sending);
+    assert_eq!(rewinds_sent(&mut frames), 0);
+    assert_eq!(
+        notice_text(&app),
+        Some("Wait for the current job to finish to rewind.")
+    );
+}
+
+#[test]
+fn a_summary_refused_for_running_processes_scrolls_to_its_message() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    for (id, text) in [("entry-0", "hi"), ("entry-1", "fix the parser")] {
+        app.view.transcript.add(&serde_json::json!({"entry": {
+            "id": id,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "text", "text": text}],
+        }}));
+    }
+    summary_refused(&mut app, "session-id", "");
+    assert_eq!(app.view.scroll_to_entry, Some(1));
+}
+
+#[test]
+fn a_summary_refusal_for_a_session_left_meanwhile_only_settles_its_status_row() {
+    let mut app = App::default();
+    app.session.session_id = Some("another-session".into());
+    app.rewind.sending = true;
+    summary_refused(&mut app, "session-id", "");
+    assert!(!app.rewind.open);
+    assert!(!app.rewind.sending);
+    assert!(!matches!(app.rewind.step, Step::StopProcesses(_)));
+    let raw = app
+        .view
+        .transcript
+        .entry_raw("status-1")
+        .expect("status row");
+    assert_eq!(raw["content"][0]["text"], "Error: Cannot summarize yet.");
+}
+
+#[tokio::test]
+async fn the_summary_stop_offer_sends_the_summary_again_stopping_processes() {
+    let (client, mut frames) = Client::stub_silent();
+    let client = Arc::new(client);
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    summary_refused(&mut app, "session-id", "keep the API ");
+
+    enter(&mut app, &client);
+    crate::clock::sleep_real(std::time::Duration::from_millis(50)).await;
+
+    assert!(!app.rewind.open);
+    assert!(app.rewind.sending);
+    let summaries: Vec<serde_json::Value> = std::iter::from_fn(|| frames.try_recv().ok())
+        .filter(|frame| frame["method"] == crate::server::method::SESSION_REWIND_SUMMARIZE)
+        .collect();
+    let [summary] = &summaries[..] else {
+        panic!("one summary sent: {summaries:?}");
+    };
+    assert_eq!(
+        summary["params"],
+        serde_json::json!({
+            "sessionId": "session-id",
+            "entryId": "entry-1",
+            "scope": "up_to_here",
+            "extraInstructions": "keep the API",
+            "stopBackgroundProcesses": true,
+        })
+    );
 }
 
 #[test]

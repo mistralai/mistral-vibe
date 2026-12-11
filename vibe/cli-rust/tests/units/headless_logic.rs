@@ -60,6 +60,13 @@ fn a_session_that_does_not_open_is_classified_for_the_export() {
         RunOutcome::UsageError
     );
     assert_eq!(
+        open_failure(&rpc_error(
+            "conflict",
+            Some(json!({"harnessCode": "session_exists"}))
+        )),
+        RunOutcome::UsageError
+    );
+    assert_eq!(
         open_failure(&rpc_error("internal_error", None)),
         RunOutcome::InfrastructureFailure
     );

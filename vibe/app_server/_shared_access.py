@@ -24,7 +24,10 @@ while it was checked, since its pid may name another process by then
 (:func:`_peer_process.connected_peer`). The checks read the OS on threads of
 their own (:class:`CheckThreads`), a few at most: a read that hangs holds one
 until it ends, never the event loop or the threads the server's other work
-uses, and while all are held new peers are refused.
+uses. While all are held, a new check waits for one in turn, as when several
+CLIs start at once; each of a connection's two checks may wait so. A check
+that cannot get one in time, or finds too many waiting already, refuses its
+peer as ``overloaded``, which says nothing about who it is.
 
 These checks stop the simple cases, not a process of the user set on getting
 around them. Not covered (security review VIBE-6440, before the shared server
@@ -140,7 +143,13 @@ from vibe.app_server._peer_process import (
     session_id,
     windows_in_job,
 )
-from vibe.app_server._shared_hello import HelloIntent, HelloPeer, NotAllowedReason
+from vibe.app_server._shared_hello import (
+    HELLO_TIMEOUT_S,
+    ChecksOverloaded,
+    HelloIntent,
+    HelloPeer,
+    NotAllowedReason,
+)
 from vibe.app_server._shared_server import TEST_CLI_ENV
 from vibe.observability.logging import logger
 
@@ -149,6 +158,23 @@ _CLI_NAMES = frozenset({"vibe-rs", "vibe-rs.exe"})
 # How many checks may read the OS at once. Each read is short; a thread is
 # held longer only by a read that hangs.
 CHECK_THREADS: Final = 4
+# How many checks may wait for a thread meanwhile, in turn; one more is
+# refused at once. Far more than the CLIs a user starts together.
+CHECK_WAITERS: Final = 64
+
+
+def check_wait_s(hello_timeout_s: float) -> float:
+    """How long one check may wait for a thread, given the hello timeout
+    that bounds each check, its wait and its read together: less, so that a
+    peer that got no thread is refused as ``overloaded`` rather than with
+    the check's own reason, with time left for the read of one that got one.
+    A connection runs two checks, each with its own wait.
+    """
+    return hello_timeout_s * 0.8
+
+
+# 4 s with the hello's 5 s.
+CHECK_WAIT_S: Final = check_wait_s(HELLO_TIMEOUT_S)
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,32 +295,50 @@ class AccessChecks:
         return None
 
 
-class CheckThreadsBusy(Exception):
-    """Every check thread is held: the peer is refused, not queued."""
+class CheckThreadsBusy(ChecksOverloaded):
+    """No check thread came free in time, or too many checks wait for one."""
 
 
 class CheckThreads:
     """Runs the checks' blocking reads, at most ``limit`` at once, each on a
-    daemon thread of its own.
+    daemon thread of its own. A check that finds them all held waits for one,
+    in turn, behind at most ``waiters`` others and for at most ``wait_s``.
 
     A check the hello timeout gave up on keeps its thread until its read
     ends: it holds one of these, not a thread of the default executor, which
     the server's other work shares, and not the process at exit.
     """
 
-    def __init__(self, limit: int = CHECK_THREADS) -> None:
-        self._slots = threading.BoundedSemaphore(limit)
+    def __init__(
+        self,
+        limit: int = CHECK_THREADS,
+        *,
+        waiters: int = CHECK_WAITERS,
+        wait_s: float = CHECK_WAIT_S,
+    ) -> None:
+        # Taken and given back on the event loop: a thread that ends hands
+        # its slot back through ``call_soon_threadsafe``.
+        self._slots = asyncio.Semaphore(limit)
+        self._max_waiters = waiters
+        self._wait_s = wait_s
+        self._waiters = 0
+
+    @property
+    def wait_s(self) -> float:
+        """How long one check may wait for a thread."""
+        return self._wait_s
 
     async def run[T](self, read: Callable[[], T]) -> T:
-        """``read``'s result, read on a check thread. Raises
-        :class:`CheckThreadsBusy` at once when every thread is held.
+        """``read``'s result, read on a check thread once one is free.
+        Raises :class:`CheckThreadsBusy` when none came free within
+        ``wait_s``, or at once when ``waiters`` checks wait already.
         """
-        if not self._slots.acquire(blocking=False):
-            raise CheckThreadsBusy
+        await self._take_slot()
         loop = asyncio.get_running_loop()
         done: asyncio.Future[T] = loop.create_future()
 
         def settle(outcome: Callable[[], None]) -> None:
+            self._slots.release()
             if not done.done():  # Given up on otherwise.
                 outcome()
 
@@ -302,10 +346,8 @@ class CheckThreads:
             try:
                 result = read()
             except BaseException as e:
-                self._slots.release()
                 outcome = functools.partial(done.set_exception, e)
             else:
-                self._slots.release()
                 outcome = functools.partial(done.set_result, result)
             # The loop may be closed by then: no one waits any more.
             with contextlib.suppress(RuntimeError):
@@ -317,6 +359,25 @@ class CheckThreads:
             self._slots.release()
             raise
         return await done
+
+    async def _take_slot(self) -> None:
+        if not self._slots.locked():
+            await self._slots.acquire()  # Free: taken without waiting.
+            return
+        if self._waiters >= self._max_waiters:
+            raise CheckThreadsBusy(
+                f"{self._waiters} checks already wait for a check thread"
+            )
+        self._waiters += 1
+        try:
+            async with asyncio.timeout(self._wait_s):
+                await self._slots.acquire()
+        except TimeoutError:
+            raise CheckThreadsBusy(
+                f"no check thread came free within {self._wait_s:g}s"
+            ) from None
+        finally:
+            self._waiters -= 1
 
 
 class SharedPeerChecks:
@@ -330,6 +391,13 @@ class SharedPeerChecks:
     ) -> None:
         self._access = access
         self._threads = threads or CheckThreads()
+
+    @property
+    def wait_s(self) -> float:
+        """How long one check may wait for a check thread: less than the
+        hello timeout the server gives each check.
+        """
+        return self._threads.wait_s
 
     async def before_hello(self, peer: HelloPeer) -> NotAllowedReason | None:
         return await self._threads.run(
@@ -404,10 +472,13 @@ def this_builds_cli() -> Path | None:
 
 __all__ = [
     "CHECK_THREADS",
+    "CHECK_WAITERS",
+    "CHECK_WAIT_S",
     "AccessChecks",
     "CheckThreads",
     "CheckThreadsBusy",
     "SharedPeerChecks",
+    "check_wait_s",
     "is_source_checkout_build",
     "this_builds_cli",
 ]

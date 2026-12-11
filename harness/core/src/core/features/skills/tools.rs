@@ -29,7 +29,7 @@ macro_rules! description {
 const DESCRIPTION: &str = description!("your system prompt");
 
 /// [`DESCRIPTION`] for a Session whose catalogs are instructions.
-const INSTRUCTIONS_CATALOG_DESCRIPTION: &str = description!("`<available-skills>`");
+const INSTRUCTIONS_CATALOG_DESCRIPTION: &str = description!("`## Skill catalog`");
 
 #[derive(JsonSchema)]
 #[schemars(deny_unknown_fields)]

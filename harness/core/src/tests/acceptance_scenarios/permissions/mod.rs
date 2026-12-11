@@ -150,7 +150,7 @@ fn rejects_permission_policy_replacement_removal_and_addition() {
                     "code": "invalid_command",
                     "message": "settings.tools.permissions cannot be reconfigured after session creation",
                     "retryable": false,
-                    "details": null,
+                    "details": {"field": "settings.tools.permissions"},
                 },
             }),
         );

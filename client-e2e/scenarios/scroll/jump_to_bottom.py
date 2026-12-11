@@ -6,7 +6,7 @@ from e2e.app_server.events import assistant_msg, turn_completed, turn_started, u
 from e2e.app_server.scenario import Timeline, take_snapshot
 
 _WHEEL_UP = "\x1b[<64;60;20M"
-_CHIP_CLICK = "\x1b[<0;60;32M\x1b[<0;60;32m"
+_CHIP_CLICK = "\x1b[<0;60;35M\x1b[<0;60;35m"
 
 
 def _tall_reply(tag: str, lines: int) -> str:

@@ -160,7 +160,14 @@ async fn the_paused_header_drops_its_shortcuts_while_queue_mode_rebinds_them() {
 async fn saving_an_edit_keeps_the_paused_queue_held() {
     let mut wired = paused(Wired::ready());
     assert!(mq::enter(&mut wired.app));
-    mq::edit_selected(&mut wired.app);
+    mq::edit_selected(&mut wired.app, &wired.client);
+    next_request(&mut wired, "session/turn/queue/edit/start").await;
+    let Ok(Some(UiEvent::Queue(started))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), wired.events.recv()).await
+    else {
+        panic!("the edit hold settles");
+    };
+    mq::apply_event(&mut wired.app, &wired.client, started);
 
     assert!(!wired.submit(""), "an emptied edit");
     assert!(
@@ -171,8 +178,8 @@ async fn saving_an_edit_keeps_the_paused_queue_held() {
 
     assert!(!wired.submit("edited prompt"));
 
-    let replace = next_request(&mut wired, "session/turn/queue/replace").await;
-    assert_eq!(replace["params"]["queueItemId"], "q-2");
+    let save = next_request(&mut wired, "session/turn/queue/edit/save").await;
+    assert_eq!(save["params"]["queueItemId"], "q-2");
     assert!(wired.app.queue.paused, "the edit is saved, not sent");
     assert!(wired.app.queue.selected.is_none());
     assert_eq!(queued_texts(&wired.app), ["edited prompt"]);
@@ -187,7 +194,14 @@ async fn held_after_a_deferred_prompt(paused_first: bool) -> bool {
         busy(wired)
     };
     assert!(mq::enter(&mut wired.app));
-    mq::edit_selected(&mut wired.app);
+    mq::edit_selected(&mut wired.app, &wired.client);
+    next_request(&mut wired, "session/turn/queue/edit/start").await;
+    let Ok(Some(UiEvent::Queue(started))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), wired.events.recv()).await
+    else {
+        panic!("the edit hold settles");
+    };
+    mq::apply_event(&mut wired.app, &wired.client, started);
     assert!(!wired.submit("edited prompt"));
     assert!(!wired.submit("follow-up"));
     if !paused_first {
@@ -198,7 +212,7 @@ async fn held_after_a_deferred_prompt(paused_first: bool) -> bool {
         wired.app.queue.paused,
         "held while the replace is in flight"
     );
-    next_request(&mut wired, "session/turn/queue/replace").await;
+    next_request(&mut wired, "session/turn/queue/edit/save").await;
     let settled =
         tokio::time::timeout(std::time::Duration::from_secs(5), wired.events.recv()).await;
     let Ok(Some(UiEvent::Queue(event))) = settled else {

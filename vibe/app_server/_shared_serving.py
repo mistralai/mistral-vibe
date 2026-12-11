@@ -61,7 +61,12 @@ from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._peer_process import move_to_own_cgroup
 from vibe.app_server._process_services import ProcessServices, StartupTiming
 from vibe.app_server._run_dir import RunDirRejected, boot_id, machine_id
-from vibe.app_server._shared_access import AccessChecks, SharedPeerChecks
+from vibe.app_server._shared_access import (
+    AccessChecks,
+    CheckThreads,
+    SharedPeerChecks,
+    check_wait_s,
+)
 from vibe.app_server._shared_exit_report import (
     EXIT_REPORT_NEEDS_S,
     ExitReason,
@@ -94,6 +99,7 @@ from vibe.app_server._termination import (
 from vibe.app_server._turns_in_flight_peers import SharedRegistration
 from vibe.app_server.transport import JsonRpcTransport
 from vibe.observability.logging import logger
+from vibe.utils.api_keys import process_keyring_reads
 
 # How often a server with no client looks again whether a session runs a turn.
 _IDLE_POLL_S = 0.5
@@ -150,6 +156,16 @@ class SharedListenerServer:
         self._queued: set[asyncio.Task[None]] = set()
         # The connections still in their hello: neither clients nor gone yet.
         self._greeting: set[asyncio.Task[None]] = set()
+        if (
+            isinstance(peer_checks, SharedPeerChecks)
+            and peer_checks.wait_s >= hello_timeout_s
+        ):
+            # A peer that waited for a check thread past the hello timeout
+            # would be refused with the check's reason, not ``overloaded``.
+            raise ValueError(
+                f"A check waits up to {peer_checks.wait_s:g}s for a thread, "
+                f"not less than the {hello_timeout_s:g}s hello timeout"
+            )
         self._hello_timeout_s = hello_timeout_s
         # Held by the idle exit while it takes the endpoint down and maybe
         # binds it again, and by each self-check: neither sees the other's
@@ -533,6 +549,8 @@ def _start_services(services: ProcessServices, setup: SharedServerEndpoint) -> N
     services.turns_in_flight_peers.register_as_shared(_registration(setup))
     # Only a session's holder connection writes to it.
     services.open_sessions.enforce_ownership()
+    # No keyring read stalls every connection; stopped as it winds down.
+    process_keyring_reads().keep_off_loop(on_read=services.config_changes.publish)
 
 
 def _exit_past_deadline() -> threading.Timer:
@@ -596,10 +614,13 @@ def _time_left_to_report(deadline_armed_at: list[float]) -> bool:
     return elapsed + EXIT_REPORT_NEEDS_S < TERMINATION_DEADLINE_S
 
 
-def _peer_checks(setup: SharedServerEndpoint) -> SharedPeerChecks:
-    """The checks of the server's peers. It moves to its own cgroup first
-    (Linux, where it may make one), so call it before the process starts any
-    other: every process it starts then stays in that cgroup.
+def _peer_checks(
+    setup: SharedServerEndpoint, *, hello_timeout_s: float
+) -> SharedPeerChecks:
+    """The checks of the server's peers, each given ``hello_timeout_s``. It
+    moves to its own cgroup first (Linux, where it may make one), so call it
+    before the process starts any other: every process it starts then stays
+    in that cgroup.
     """
     own_cgroup = move_to_own_cgroup()
     if own_cgroup is not None:
@@ -610,7 +631,8 @@ def _peer_checks(setup: SharedServerEndpoint) -> SharedPeerChecks:
             test_cli=setup.test_cli,
             cgroup=own_cgroup,
             job=setup.session_job,
-        )
+        ),
+        CheckThreads(wait_s=check_wait_s(hello_timeout_s)),
     )
 
 
@@ -671,7 +693,8 @@ async def serve_shared(
     )
     try:
         # Before the process starts any other.
-        peer_checks = _peer_checks(setup)
+        hello_timeout_s = HELLO_TIMEOUT_S
+        peer_checks = _peer_checks(setup, hello_timeout_s=hello_timeout_s)
         # The server read and removed its private variables before it served
         # (``_shared_server``), but the Vibe home's ``.env``, loaded since, may
         # have put some back: none may reach a process it starts.
@@ -709,6 +732,7 @@ async def serve_shared(
                     on_wind_down=arm_deadline,
                     sessions=lambda: read_open_sessions(services.open_sessions),
                     peer_checks=peer_checks,
+                    hello_timeout_s=hello_timeout_s,
                 )
 
                 def on_sigterm() -> None:
@@ -739,6 +763,9 @@ async def serve_shared(
                 deadline_armed_at=deadline_armed_at,
             )
         finally:
+            process_keyring_reads().stop_keeping_off_loop(
+                on_read=services.config_changes.publish
+            )
             if sampling is not None:
                 sampling.cancel()
             await services.close()

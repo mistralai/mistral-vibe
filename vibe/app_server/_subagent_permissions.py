@@ -19,13 +19,14 @@ import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mistralai_vibe_local_harness.vibe._permissions import (
     PermissionOutcome,
     PermissionResolver,
 )
 from vibe.app_server._unified_permissions import (
+    _SCOPED_CLIENT_PREFLIGHT_CACHE,
     PermissionConfig,
     UnifiedPermissionResolver,
 )
@@ -81,13 +82,20 @@ class SubagentPermissions:
         config: ConfigOrchestrator[VibeConfigSchema],
         tools_for: ToolsFactory,
         cwd: Callable[[], Path] | None = None,
+        web_fetch_source_of: Callable[
+            [str | None], Literal["local", "connector", "off"]
+        ]
+        | None = None,
     ) -> None:
         self._session = session
         self._config = config
         self._tools_for = tools_for
         self._cwd = cwd
+        self._web_fetch_source_of = web_fetch_source_of
 
-    def resolver_for(self, overrides: Mapping[str, Any]) -> PermissionResolver:
+    def resolver_for(
+        self, overrides: Mapping[str, Any], *, session_id: str | None = None
+    ) -> PermissionResolver:
         # Built on the first call rather than here: every bind resolves every
         # declared profile, and most of them never spawn a child. Rebuilt once
         # the session's configuration is replaced (a reload, a config write) or
@@ -101,23 +109,48 @@ class SubagentPermissions:
             builtin: str, arguments: Mapping[str, Any]
         ) -> PermissionOutcome:
             nonlocal built_from, profile
-            outcome = await self._session.resolve(builtin, arguments)
-            if outcome.decision == "deny":
-                return outcome
-            async with lock:
-                current = (
-                    self._config.config,
-                    None if self._cwd is None else self._cwd(),
+            source = (
+                self._web_fetch_source_of(session_id)
+                if self._web_fetch_source_of is not None
+                else None
+            )
+            session_resolver = (
+                self._session.with_web_fetch_source(source)
+                if source is not None
+                else self._session
+            )
+            if session_id is not None:
+                session_resolver = session_resolver.for_session(session_id)
+            token = _SCOPED_CLIENT_PREFLIGHT_CACHE.set({})
+            try:
+                outcome = await session_resolver.resolve(builtin, arguments)
+                if outcome.decision == "deny":
+                    return outcome
+                async with lock:
+                    current = (
+                        self._config.config,
+                        None if self._cwd is None else self._cwd(),
+                    )
+                    if (
+                        profile is None
+                        or built_from is None
+                        or built_from[0] is not current[0]
+                        or built_from[1] != current[1]
+                    ):
+                        profile = await asyncio.to_thread(self._profile, overrides)
+                        built_from = current
+                scoped_profile = (
+                    profile.with_web_fetch_source(source)
+                    if source is not None
+                    else profile
                 )
-                if (
-                    profile is None
-                    or built_from is None
-                    or built_from[0] is not current[0]
-                    or built_from[1] != current[1]
-                ):
-                    profile = await asyncio.to_thread(self._profile, overrides)
-                    built_from = current
-            return narrower(outcome, await profile.resolve(builtin, arguments))
+                if session_id is not None:
+                    scoped_profile = scoped_profile.for_session(session_id)
+                return narrower(
+                    outcome, await scoped_profile.resolve(builtin, arguments)
+                )
+            finally:
+                _SCOPED_CLIENT_PREFLIGHT_CACHE.reset(token)
 
         return resolve
 

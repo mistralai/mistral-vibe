@@ -36,7 +36,11 @@ from vibe.app_server._local_projects import LocalProject
 from vibe.app_server._loop_prompt import project_loop_preview, project_loop_queue
 from vibe.app_server._mcp_apps import SessionMcpApps, recorded_mcp_apps
 from vibe.app_server._model import ProtocolModel, validate_backend_wire
-from vibe.app_server._plugin_mention import plugin_hint_indices, public_user_preview
+from vibe.app_server._plugin_mention import (
+    is_plugin_hint_context_entry,
+    plugin_hint_indices,
+    public_user_preview,
+)
 from vibe.app_server._plugin_owners import SessionPluginOwners, recorded_owners
 from vibe.app_server._projector import EventProjector, ProjectedUpdate
 from vibe.app_server._session_backend_port import (
@@ -66,7 +70,7 @@ from vibe.app_server._tool_approvals import (
     recorded_approvals,
 )
 from vibe.app_server._unified_history_projection import (
-    project_history_entry,
+    project_callback_entry,
     project_raw_history_entry,
 )
 from vibe.app_server._unified_scheduled_loops import ScheduledPrompt
@@ -399,7 +403,11 @@ class HistoryProjections:
         self._display_roots: tuple[Path, ...] = ()
 
     def project(
-        self, window: Sequence[Mapping[str, Any]], display_roots: tuple[Path, ...]
+        self,
+        window: Sequence[Mapping[str, Any]],
+        display_roots: tuple[Path, ...],
+        *,
+        session_id: str,
     ) -> list[PublicHistoryEntry]:
         previous, self._by_id = self._by_id, {}
         # Displayed paths depend on the roots, so a moved workspace reprojects.
@@ -409,14 +417,20 @@ class HistoryProjections:
         for raw_entry in window:
             entry_id = raw_entry.get("id")
             if not isinstance(entry_id, str):
-                history.extend(project_raw_history_entry(raw_entry, display_roots))
+                history.extend(
+                    project_raw_history_entry(
+                        raw_entry, display_roots, session_id=session_id
+                    )
+                )
                 continue
             projected = previous.get(entry_id)
             if projected is None or projected.source is not raw_entry:
                 public_entries = (
                     projected.history
                     if projected is not None and projected.source == raw_entry
-                    else project_raw_history_entry(raw_entry, display_roots)
+                    else project_raw_history_entry(
+                        raw_entry, display_roots, session_id=session_id
+                    )
                 )
                 # The Harness rebuilds an entry once when it persists it, then
                 # repeats that object: keep the newer one to match it by identity.
@@ -488,10 +502,14 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             [
                 entry
                 for raw_entry in window
-                for entry in project_raw_history_entry(raw_entry, display_roots)
+                for entry in project_raw_history_entry(
+                    raw_entry, display_roots, session_id=snapshot.state.session.id
+                )
             ]
             if projections is None
-            else projections.project(window, display_roots)
+            else projections.project(
+                window, display_roots, session_id=snapshot.state.session.id
+            )
         )
     history = with_app_server_entries(
         history,
@@ -685,13 +703,11 @@ def display_roots_for(
 def _public_active_callbacks(
     raw_callbacks: Sequence[object], display_roots: Sequence[Path]
 ) -> list[PublicCallbackEntry]:
-    callbacks: list[PublicCallbackEntry] = []
-    for raw_callback in raw_callbacks:
-        callback = project_history_entry(raw_callback, display_roots)
-        if not isinstance(callback, PublicCallbackEntry):
-            raise_unsupported("an active Harness callback with a non-callback entry")
-        callbacks.append(callback)
-    return callbacks
+    return [
+        callback
+        for raw_callback in raw_callbacks
+        if (callback := project_callback_entry(raw_callback, display_roots)) is not None
+    ]
 
 
 def harness_event_watermark(event: dict[str, Any]) -> int:
@@ -728,6 +744,19 @@ def _vibe_token_usage(usage: HarnessTokenUsage | None) -> VibeTokenUsage | None:
     return validate_backend_wire(
         VibeTokenUsage, usage.model_dump(mode="json", by_alias=True)
     )
+
+
+def _preview_of(session: HarnessPublicSession, metadata: SessionMetadata | None) -> str:
+    """The first prompt the app server recorded for a target Session, as a local
+    Session's preview is; else the runtime's preview, which is its last reply.
+    """
+    if (
+        metadata is not None
+        and metadata.runtime == "target"
+        and metadata.first_prompt_preview
+    ):
+        return metadata.first_prompt_preview
+    return session.preview
 
 
 def public_preview(preview: str) -> str:
@@ -773,7 +802,7 @@ def public_session(
         parent_session_id=session.parent_session_id,
         started_by_session_id=started_by_session_id,
         title=session.title,
-        preview=public_preview(session.preview),
+        preview=public_preview(_preview_of(session, metadata)),
         status=public_session_status(session.status),
         created_at=session.created_at,
         updated_at=session.updated_at,
@@ -1330,6 +1359,7 @@ def public_turn_queue(queue: object) -> PublicTurnQueue:
                             _project_queued_entry(entry)
                             for entry in item.entries
                             if not is_invoked_skill_context_entry(entry)
+                            and not is_plugin_hint_context_entry(entry)
                         ]
                     }
                 )

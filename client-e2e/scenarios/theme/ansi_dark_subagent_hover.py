@@ -17,7 +17,7 @@ handshake = {
     "runtime/read": {"runtime": {"config": {"theme": "ansi-dark"}}},
 }
 _PROMPT = "delegate the investigation"
-_HOVER_CHILD = "\x1b[<35;10;37M"
+_HOVER_CHILD = "\x1b[<35;10;38M"
 
 timeline: Timeline = [
     f"{_PROMPT}\r",

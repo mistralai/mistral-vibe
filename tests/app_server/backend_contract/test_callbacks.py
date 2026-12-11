@@ -11,8 +11,10 @@ import pytest
 import respx
 
 from tests.app_server.backend_contract.conftest import (
+    BackendContractConnection,
     connect_backend_contract_client,
     connect_backend_contract_host,
+    read_session,
 )
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess, create_harness_server
@@ -34,6 +36,7 @@ from vibe.app_server.models import (
     CompletedEffectState,
     PublicCallbackEntry,
     PublicEffectEntry,
+    PublicMessageEntry,
     PublicTurnStatus,
     TextContentBlock,
     UserAnswer,
@@ -161,6 +164,75 @@ async def test_user_input_callback_round_trips_through_the_backend(
     )
     # Every reader of the Session applies the answer's batch.
     assert "could not apply a batch" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_open_question_stays_reported_after_a_message_is_steered_in(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: A Turn whose model asked a question and waits for the answer.
+    *Do*: Steer a message into the Turn, as a subagent's reply is, then read.
+    *Assert*: The read still reports the question as open and the Session as
+        blocked on it, and answering it still reaches the model.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            _user_question_response(backend_contract_mistral_response),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    callback_id: str | None = None
+    read_after_steer = None
+
+    # Do
+    async for event in backend_contract_session.act("ask me"):
+        if isinstance(event, CallbackRequested):
+            callback_id = event.callback.callback_id
+            await backend_contract_session.inject_user_context(
+                "A message that arrives while the question is open",
+                require_active_turn=True,
+            )
+            read_after_steer = await read_session(
+                backend_contract_connection.client, backend_contract_session.session_id
+            )
+            await backend_contract_session.respond_to_callback(
+                callback_id, _user_answer("Yes")
+            )
+
+    # Assert
+    assert callback_id is not None and read_after_steer is not None
+    state = read_after_steer.state
+    assert [callback.callback_id for callback in state.active_callbacks] == [
+        callback_id
+    ]
+    assert state.session.status.type == "blocked"
+    [question] = state.active_callbacks
+    history = state.history or []
+    [steer] = [
+        entry
+        for entry in history
+        if isinstance(entry, PublicMessageEntry)
+        and entry.role == "user"
+        and entry.source == "turn_steer"
+    ]
+    [turn] = [turn for turn in state.turns or [] if turn.id == steer.turn_id]
+    [question_entry] = [
+        entry
+        for entry in history
+        if isinstance(entry, PublicCallbackEntry) and entry.callback_id == callback_id
+    ]
+    assert steer.turn_id == question.turn_id
+    assert question.input_entry_id == turn.input_entry_id != steer.id
+    assert question_entry.generation_status == "in_progress"
+    body = json.loads(backend_contract_mistral_api.calls[-1].request.content)
+    [tool_message] = [m for m in body["messages"] if m["role"] == "tool"]
+    assert json.loads(tool_message["content"]) == _user_answer("Yes").result.model_dump(
+        mode="json", by_alias=True
+    )
 
 
 @pytest.mark.one_path

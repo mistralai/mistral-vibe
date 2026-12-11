@@ -15,9 +15,11 @@ def _wide_reply(lines: int) -> str:
     )
 
 
-_INPUT_SELECT = "\x1b[<0;4;36M\x1b[<32;12;36M\x1b[<0;12;36m"
-_CHAT_SELECT = "\x1b[<0;4;18M\x1b[<32;40;18M\x1b[<0;40;18m"
+_INPUT_SELECT = "\x1b[<0;4;38M\x1b[<32;12;38M\x1b[<0;12;38m"
+_CHAT_SELECT = "\x1b[<0;4;19M\x1b[<32;40;19M\x1b[<0;40;19m"
 _SCROLL_UP = "\x1b[1;2A"
+
+screen_contains = ("Copied",)
 
 timeline: Timeline = [
     "show me every UI element\r",

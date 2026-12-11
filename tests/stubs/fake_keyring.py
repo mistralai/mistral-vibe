@@ -30,3 +30,26 @@ class FakeKeyring(KeyringBackend):
 
     def delete_password(self, service: str, username: str) -> None:
         self.store.pop((service, username), None)
+
+
+class FakeWindowsCredentialError(Exception):
+    """Mirrors ``pywintypes.error``, which is not a ``KeyringError``."""
+
+    def __init__(self, winerror: int, funcname: str, strerror: str) -> None:
+        super().__init__(winerror, funcname, strerror)
+        self.winerror = winerror
+        self.funcname = funcname
+        self.strerror = strerror
+
+
+class FakeWindowsKeyring(FakeKeyring):
+    """Windows Credential Manager: a secret is a UTF-16 blob of at most 2560 bytes."""
+
+    MAX_SECRET_LENGTH = 1280
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        if len(password) > self.MAX_SECRET_LENGTH:
+            raise FakeWindowsCredentialError(
+                1783, "CredWrite", "The stub received bad data."
+            )
+        super().set_password(service, username, password)

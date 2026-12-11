@@ -4,12 +4,12 @@ use std::process::Child;
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::BufReader;
-use tokio::net::UnixStream;
 
 use super::attempt::{self, Attempt};
+use super::endpoint::{SharedEndpoint, SharedStream};
 use super::hello::HELLO_TIMEOUT;
 use super::outcome::{FallbackReason, Outcome};
-use super::run_dir::{self, Endpoint, SpawnLock};
+use super::run_dir::{self, Rendezvous, SpawnLock};
 use super::spawn::{self, SpawnParams, EXIT_LOST_ELECTION, EXIT_REFUSED};
 use crate::clock;
 
@@ -22,13 +22,16 @@ const POLL_MAX: Duration = Duration::from_millis(200);
 
 /// A hello `ok`, and whether this CLI started the server.
 pub struct Found {
-    pub stream: BufReader<UnixStream>,
+    pub stream: BufReader<SharedStream>,
     pub spawned: bool,
 }
 
 /// What the election needs from its caller.
 pub struct Election<'a> {
-    pub endpoint: &'a Endpoint,
+    /// The run directory and key: where the spawn lock is.
+    pub rendezvous: &'a Rendezvous,
+    /// Where the server is found: the socket, or the published pipe name.
+    pub address: &'a SharedEndpoint,
     pub build: &'a str,
     pub spawn: SpawnParams<'a>,
     pub deadline: Instant,
@@ -65,7 +68,7 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
         } else {
             HELLO_TIMEOUT.min(remaining(election.deadline))
         };
-        match attempt::connect(&election.endpoint.socket(), election.build, wait).await {
+        match attempt::connect(election.address, election.build, wait).await {
             Attempt::Accepted { stream, pid } => {
                 let spawned = started
                     .as_ref()
@@ -75,7 +78,7 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
             Attempt::Refused(error) => break Err(FallbackReason::HelloRefused(clean(&error))),
             Attempt::WrongOwner => break Err(FallbackReason::WrongOwner),
             Attempt::NoAnswer if !starting => {
-                match run_dir::try_spawn_lock(&election.endpoint.spawn_lock()) {
+                match run_dir::try_spawn_lock(&election.rendezvous.spawn_lock()) {
                     // Another CLI is starting this server: wait for it as for one's own.
                     Ok(None) => {
                         starting = true;
@@ -96,13 +99,12 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
                     started = None;
                 }
                 Ok(Some(status)) if status.code() == Some(EXIT_REFUSED) => {
-                    let log = if spawn::runs_through_uv(election.spawn.launch) {
-                        spawn::RefusalLog::Since(server.at)
-                    } else {
-                        spawn::RefusalLog::Pid(server.child.id())
-                    };
-                    let reason =
-                        spawn::refusal_reason(election.spawn.vibe_home, election.build, log);
+                    let reason = spawn::refusal_reason(
+                        election.spawn.vibe_home,
+                        election.build,
+                        server.child.id(),
+                        server.at,
+                    );
                     break Err(FallbackReason::Refused(reason));
                 }
                 Ok(Some(status)) => break Err(FallbackReason::ServerExited(status.code())),
@@ -115,7 +117,7 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
         }
         if started.is_none() && !held_off && may_start(spawns, lost_at) {
             if lock.is_none() {
-                lock = match run_dir::try_spawn_lock(&election.endpoint.spawn_lock()) {
+                lock = match run_dir::try_spawn_lock(&election.rendezvous.spawn_lock()) {
                     Ok(lock) => lock,
                     Err(error) => break Err(FallbackReason::RunDirRejected(error.to_string())),
                 };
@@ -133,7 +135,7 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
                         started = Some(Started { child, at });
                         spawns += 1;
                     }
-                    Err(error) => break Err(FallbackReason::SpawnFailed(error.to_string())),
+                    Err(error) => break Err(spawn::spawn_failure(&error)),
                 }
             }
         }
@@ -154,10 +156,40 @@ fn remaining(deadline: Instant) -> Duration {
         .max(POLL_MAX)
 }
 
-/// Whether the server that answered with `pid` is the child this CLI started, or that
-/// child's own child (`uv run` starts the server as its child).
+/// How many parents of the answering server may stand between it and the child this CLI
+/// started: `uv run`; or, on Windows, a console script's trampoline then a venv's `python.exe`.
+const LAUNCHER_DEPTH: usize = 3;
+
+/// Whether the server that answered with `pid` is the child this CLI started, or runs under it
+/// through launchers.
 fn is_our_server(pid: Option<u32>, child: u32) -> bool {
-    pid.is_some_and(|pid| pid == child || parent_pid(pid) == Some(child))
+    pid.is_some_and(|pid| descends_from(pid, child, LAUNCHER_DEPTH, parent_pid))
+}
+
+/// Whether `ancestor` is `pid` or one of its first `depth` parents, as `parent_of` tells them.
+pub fn descends_from(
+    pid: u32,
+    ancestor: u32,
+    depth: usize,
+    parent_of: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    let mut current = pid;
+    for _ in 0..=depth {
+        if current == ancestor {
+            return true;
+        }
+        match parent_of(current) {
+            // Pid 0 (Windows' idle process, or no parent) ends the walk.
+            Some(parent) if parent != 0 && parent != current => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    super::win::parent_pid(pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -178,7 +210,7 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
     (filled == size).then_some(info.pbi_ppid)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn parent_pid(pid: u32) -> Option<u32> {
     // `pid (comm) state ppid ...`; `comm` may hold spaces and parentheses.
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -208,5 +240,6 @@ pub fn outcome(found: &Found) -> Outcome {
     }
 }
 
-#[cfg(test)]
+// POSIX only: it prepares a socket run dir under `/tmp`.
+#[cfg(all(test, unix))]
 mod tests;

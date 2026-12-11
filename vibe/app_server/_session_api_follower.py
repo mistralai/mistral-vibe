@@ -76,7 +76,7 @@ class SessionApiFeed:
     def _attach_follower_from_path(
         self, follower: SessionFollower, state: ApiSessionState
     ) -> None:
-        if self._closed:
+        if self._closed or self._follower is follower:
             return
         self._state = state
         self._ledger = EntryLedger()

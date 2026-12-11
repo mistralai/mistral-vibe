@@ -32,6 +32,7 @@ from vibe.app_server._model_catalog_service import ModelCatalogService
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._org_config_service import OrgConfigService
 from vibe.app_server._platform_credential_lenders import PlatformCredentialLenders
+from vibe.app_server._pull_request_cache import close_pull_request_cache
 from vibe.app_server._remote_value_service import AccountKey
 from vibe.app_server._scheduled_loop_registry import ScheduledLoopRegistry
 from vibe.app_server._session_config_cache import SessionConfigCache
@@ -269,6 +270,8 @@ class ProcessServices:
             await self.session_leases.close()
             await self.session_configs.close()
             await self.http_pool.close()
+            # Its refreshes and its timer forgetting departed accounts.
+            await close_pull_request_cache()
             self.workspace_assets.clear()
             self.plugin_stores.clear()
         finally:

@@ -15,8 +15,6 @@ import threading
 import time
 from typing import Literal
 
-import httpx2
-
 from vibe.core.platform_auth import (
     AuthTelemetry,
     PlatformCredentialIdentity,
@@ -26,7 +24,7 @@ from vibe.core.platform_auth import (
     PlatformCredentialTarget,
     TelemetryAuthMechanismSource,
 )
-from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+from vibe.setup.auth._oidc_config import OidcConfig, OidcError, normalized_origin
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
     OidcStorageError,
@@ -495,9 +493,13 @@ class CliOidcPlatformCredentialProvider:
             and self._clock() < self._refreshed[1] + _JUST_REFRESHED_S
         )
 
+    def read_stored_tokens(self) -> OidcTokens | None:
+        """Read the stored OIDC session, propagating storage/config errors."""
+        return self._stored_tokens()
+
     def has_credential(self) -> bool:
         try:
-            return self._stored_tokens() is not None
+            return self.read_stored_tokens() is not None
         except (OidcError, OidcStorageError):
             return False
 
@@ -571,18 +573,18 @@ def _is_transient_oidc_failure(exc: OidcError) -> bool:
 
 
 def destination_allowed(config: OidcConfig, url: str) -> bool:
-    """Whether ``url`` is the audience or a registered first-party web origin."""
-    destination = httpx2.URL(url)
-    scheme = {"wss": "https", "ws": "http"}.get(destination.scheme, destination.scheme)
+    """Whether ``url`` is the audience, a registered regional API origin, or a
+    registered first-party web origin.
+    """
+    destination = normalized_origin(url, bare_origin=False, allow_websocket=True)
+    if destination is None:
+        return False
     allowed = {
-        _origin(httpx2.URL(origin)) for origin in (config.audience, *config.web_origins)
+        origin
+        for raw in (config.audience, *config.regional_api_origins, *config.web_origins)
+        if (origin := normalized_origin(raw, bare_origin=False)) is not None
     }
-    return _origin(destination.copy_with(scheme=scheme)) in allowed
-
-
-def _origin(url: httpx2.URL) -> tuple[str, str | None, int | None]:
-    default_port = {"http": 80, "https": 443}.get(url.scheme)
-    return url.scheme, url.host, url.port if url.port is not None else default_port
+    return destination in allowed
 
 
 def _user(tokens: OidcTokens) -> str:

@@ -26,7 +26,10 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
     ConfigReadResponse,
     ConfigWriteResponse,
+    ContextMessage,
     EventsReadParams,
+    MessageSendParams,
+    MessageSendResponse,
     SessionReadParams,
     SessionReadResponse,
     TurnStartParams,
@@ -395,6 +398,8 @@ class _LateReadAttachment:
     async def request(self, method: str, params: Any, result: object) -> _Dumped:
         if method == "app_server/session/turn/start":
             return _Dumped(TurnStartResponse(turn=TURN, last_event_id="event-2"))
+        if method == "app_server/session/message/send":
+            return _Dumped(MessageSendResponse(turn_id="turn-2", steered=True))
         await self.release.wait()
         state = SessionState(
             session=Session(
@@ -802,3 +807,95 @@ async def test_a_later_read_clears_a_followed_subagents_turn_a_late_read_left() 
     # Assert
     assert left
     assert cleared
+
+
+class _MessageAttachment:
+    def __init__(self, *, steered: bool = False) -> None:
+        self.sent: list[str] = []
+        self.steered = steered
+
+    async def request(self, method: str, params: object, result: object) -> _Dumped:
+        self.sent.append(method)
+        if method == "app_server/session/message/send":
+            return _Dumped(MessageSendResponse(turn_id="turn-2", steered=self.steered))
+        return _Dumped(TurnStartResponse(turn=TURN, last_event_id="event-1"))
+
+
+def _context_only() -> MessageSendParams:
+    return MessageSendParams(
+        session_id=SESSION_ID,
+        context_messages=[ContextMessage(content=[TextContentBlock(text="event")])],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_context_only_turn_start_is_refused_while_its_own_turn_runs() -> None:
+    """The Session API would steer the context into the running Turn: the first
+    start records its Turn before the admission is released.
+    """
+    # Prepare
+    attachment = _MessageAttachment()
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, attachment), SESSION_ID, start=None
+    )
+    idle = await transport.send_context_turn(_context_only())
+    attachment.sent.clear()
+
+    # Do
+    with pytest.raises(_transport.SessionTurnActiveError) as refused:
+        await transport.send_context_turn(_context_only())
+
+    # Assert
+    assert idle.turn_id == "turn-2"
+    assert refused.value.active_turn_id == "turn-2"
+    assert attachment.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_context_that_joined_a_turn_the_transport_had_not_seen_is_refused() -> (
+    None
+):
+    """The Session API steered it: no Turn started, and the next start is refused."""
+    # Prepare
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, _MessageAttachment(steered=True)), SESSION_ID, start=None
+    )
+
+    # Do
+    with pytest.raises(_transport.SessionTurnActiveError) as first:
+        await transport.send_context_turn(_context_only())
+    with pytest.raises(_transport.SessionTurnActiveError) as second:
+        await transport.send_context_turn(_context_only())
+
+    # Assert
+    assert first.value.active_turn_id == "turn-2"
+    assert second.value.active_turn_id == "turn-2"
+
+
+@pytest.mark.asyncio
+async def test_a_read_sent_before_a_steered_context_does_not_clear_its_turn() -> None:
+    """The Turn the context joined is known from then on, whatever an older
+    read says.
+    """
+    # Prepare
+    attachment = _LateReadAttachment()
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, attachment), SESSION_ID, start=None
+    )
+    read = asyncio.create_task(
+        transport.request(
+            "app_server/session/read",
+            SessionReadParams(session_id=SESSION_ID),
+            SessionReadResponse,
+        )
+    )
+    await asyncio.sleep(0)
+
+    # Do
+    with pytest.raises(_transport.SessionTurnActiveError):
+        await transport.send_context_turn(_context_only())
+    attachment.release.set()
+    await read
+
+    # Assert
+    assert transport.active_turn_id == "turn-2"

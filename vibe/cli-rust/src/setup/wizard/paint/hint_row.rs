@@ -3,24 +3,38 @@
 use ratatui::layout::Rect;
 use ratatui::Frame;
 
-use super::browser_sign_in;
-use crate::setup::wizard::SignInVariant;
+use crate::hints::{self, action, key};
+use crate::setup::wizard::{BrowserSignInState, SignInVariant};
 use crate::ui::hint_line;
 
 /// The hint line's copy, one flavor per screen family.
 pub(in crate::setup::wizard::paint) enum Hint {
     /// Shortcut hints, left-aligned.
-    Keys(&'static [crate::hints::Hint]),
-    /// The browser sign-in's centered variant hint.
-    Browser(SignInVariant),
+    Keys(&'static [hints::Hint]),
+    /// Shortcut hints, centered (empty reserves one blank row).
+    CenteredKeys(&'static [hints::Hint]),
 }
 
 impl Hint {
+    /// Centered sign-in hint matching the active phase: quit while finalizing, keys otherwise.
+    pub fn for_sign_in(state: &BrowserSignInState) -> Self {
+        const API_KEY: hints::Hint = ("m", action::API_KEY);
+        const FINISHING: &[hints::Hint] = &[(key::CTRL_C, action::QUIT)];
+        const PENDING: &[hints::Hint] = &[API_KEY, hints::BACK];
+        const ERROR: &[hints::Hint] = &[("r", action::RETRY), API_KEY, hints::BACK];
+        if state.is_finishing() {
+            Self::CenteredKeys(FINISHING)
+        } else if state.variant == SignInVariant::Error {
+            Self::CenteredKeys(ERROR)
+        } else {
+            Self::CenteredKeys(PENDING)
+        }
+    }
+
     /// The rows the hint takes at the panel's content `width`.
     pub fn height(&self, width: u16) -> u16 {
         match self {
-            Hint::Keys(keys) => hint_line::height(keys, width).max(1),
-            Hint::Browser(variant) => browser_sign_in::hint_height(*variant, width),
+            Hint::Keys(keys) | Hint::CenteredKeys(keys) => hint_line::height(keys, width).max(1),
         }
     }
 
@@ -28,7 +42,13 @@ impl Hint {
     pub fn draw(&self, f: &mut Frame, area: Rect) {
         match self {
             Hint::Keys(keys) => hint_line::draw(f, area, keys),
-            Hint::Browser(variant) => browser_sign_in::draw_hint(f, area, *variant),
+            Hint::CenteredKeys(keys) => {
+                for (y, line) in (area.y..area.bottom()).zip(hint_line::lines(keys, area.width)) {
+                    let x = area.x + area.width.saturating_sub(line.width() as u16) / 2;
+                    f.buffer_mut()
+                        .set_line(x, y, &line, area.right().saturating_sub(x));
+                }
+            }
         }
     }
 }

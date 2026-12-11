@@ -16,9 +16,15 @@ from vibe.core.telemetry.types import AttachmentKind, TelemetryCallType
 
 if TYPE_CHECKING:
     from vibe.core.skills.models import SkillSource
-    from vibe.core.subscriptions.models import GuardVerdict, PauseReason
+    from vibe.core.subscriptions.models import GuardVerdict
 
-__all__ = ["SessionTelemetry"]
+__all__ = ["AutoFixPauseReason", "SessionTelemetry"]
+
+# Not the stored ``PauseReason``: a stall and the wake-turn limit both store
+# ``budget_exhausted``, and the older budget's data keeps that name.
+type AutoFixPauseReason = Literal[
+    "stalled", "wake_limit", "checkout_mismatch", "superseded"
+]
 
 
 class SessionTelemetry:
@@ -360,7 +366,7 @@ class SessionTelemetry:
         )
 
     def record_auto_fix_paused(
-        self, *, subscription_id: str, pause_reason: PauseReason
+        self, *, subscription_id: str, pause_reason: AutoFixPauseReason
     ) -> None:
         self._client.send_telemetry_event(
             "vibe.auto_fix.paused",

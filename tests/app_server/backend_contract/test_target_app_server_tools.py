@@ -2,9 +2,7 @@
 
 The app server declares them in ``AgentConfig.tools`` and answers their
 ``client_tool`` callbacks, as on a local Session on the Session API path, so the
-model gets the same tools and reads the same results. The tools that move the
-Session from a Turn are left out: the target runtime moves a Session only
-between Turns.
+model gets the same tools and reads the same results.
 """
 
 from __future__ import annotations
@@ -16,6 +14,7 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
+from git import Repo
 import httpx
 from mistralai.vibe.harness.app_server.session.transport import (
     SessionTurnActiveError as TargetSessionTurnActiveError,
@@ -38,15 +37,23 @@ from tests.app_server.backend_contract.conftest import (
     until_idle,
 )
 from vibe.app_server import _target_session_store
+from vibe.app_server._config_writer import SessionConfigWriter
+from vibe.app_server._local_projects import LocalProjectStore
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._provided_tools import USER_QUESTION, VIBE_PROVIDED_TOOL_NAMES
 from vibe.app_server._session_api_commands import SessionApiCommands
 from vibe.app_server._target_runtime_session import TargetRuntimeSession
+from vibe.app_server._unified_harness_backend_adapter import (
+    UnifiedHarnessBackendAdapter,
+)
 from vibe.app_server._unified_scratchpad import SCRATCHPAD_TOOL_NAME
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.models import (
     CompletedEffectState,
+    PublicCheckpointEntry,
     PublicEffectEntry,
+    PublicEntryGenerationStatus,
+    PublicSessionProject,
     TextContentBlock,
     UserAnswer,
     UserInputCallbackOutput,
@@ -62,12 +69,15 @@ from vibe.app_server.protocol import (
     ClientCapabilities,
     ServerRequest,
     SessionOptions,
+    SessionReadResponse,
     SessionResumeParams,
     SessionSpawnParams,
     SessionSpawnResponse,
     SessionStartParams,
     SessionStartResponse,
+    TurnInterruptParams,
     TurnStartParams,
+    TurnStartResponse,
 )
 
 pytestmark = pytest.mark.one_path
@@ -80,13 +90,6 @@ _DESKTOP = ClientCapabilities(
     agent_projects=True,
 )
 """What Vibe Desktop declares: it starts sessions, and lets agents move theirs."""
-
-_NOT_ON_TARGET = {
-    "enter_worktree",
-    "list_projects",
-    "move_to_project",
-    "compact_context",
-}
 
 _VIBE_TOOLS = {
     *VIBE_PROVIDED_TOOL_NAMES.values(),
@@ -199,8 +202,7 @@ async def test_a_target_session_offers_the_vibe_tools_a_local_session_offers(
 ) -> None:
     """*Prepare*: A client that starts sessions, and lets agents move theirs.
     *Do*: Run a Turn on a local Session, then on a target Session.
-    *Assert*: The target's model is offered every tool the local one is, but
-    the tools that move the Session from a Turn and ``compact_context``.
+    *Assert*: The target's model is offered every tool the local one is.
     """
     # Prepare
     target_model.mock(return_value=backend_contract_mistral_response("Done"))
@@ -220,9 +222,9 @@ async def test_a_target_session_offers_the_vibe_tools_a_local_session_offers(
         "list_sessions",
         "ask_user_question",
         "cron",
+        "enter_worktree",
     } <= on_target
-    assert _NOT_ON_TARGET <= on_local
-    assert on_local - on_target == _NOT_ON_TARGET
+    assert on_local <= on_target
 
 
 @pytest.mark.asyncio
@@ -278,6 +280,116 @@ async def test_a_vibe_tool_runs_on_a_target_session_and_reads_as_on_local(
             {"id": "1", "content": "Ship it", "status": "pending", "priority": "medium"}
         ]
     }
+
+
+async def _read_until(
+    client: AppServerClient,
+    session_id: str,
+    done: Callable[[SessionReadResponse], bool],
+) -> SessionReadResponse:
+    async with asyncio.timeout(10):
+        while not done(read := await read_session(client, session_id)):
+            await asyncio.sleep(0.05)
+    return read
+
+
+@pytest.mark.asyncio
+async def test_the_agent_moves_a_target_session_to_a_project_when_its_turn_ends(
+    desktop: AppServerClient,
+    workspace: Path,
+    tmp_path: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session, and a project in another folder.
+    *Do*: Its model moves the Session to the project and ends its Turn, then
+    the next Turn reads a file of the project by a relative path.
+    *Assert*: The Session runs in the project's folder, stamped with the
+    project, as a local Session moves.
+    """
+    # Prepare
+    folder = (tmp_path / "repo").resolve()
+    folder.mkdir()
+    (folder / "only-here.txt").write_text("found it")
+    project = LocalProjectStore().create(name="repo", root_path=folder)
+    session_id = await _start(desktop, workspace, monkeypatch)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "move_to_project",
+                {"project_id": project.id},
+            ),
+            backend_contract_mistral_response("Moving"),
+            _tool_call(
+                backend_contract_mistral_response,
+                "read_file",
+                {"path": "only-here.txt"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    await _run_turn(desktop, session_id, "work on my repo")
+    moved = await _read_until(
+        desktop, session_id, lambda read: read.state.session.project is not None
+    )
+    await _run_turn(desktop, session_id, "read it")
+
+    # Assert
+    assert moved.state.session.cwd == str(folder)
+    assert moved.state.session.project == PublicSessionProject(
+        kind="local", id=project.id
+    )
+    assert "found it" in json.dumps(_tool_results(target_model.calls[-1].request))
+
+
+@pytest.mark.asyncio
+async def test_the_agent_compacts_a_target_sessions_context_when_its_turn_ends(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session whose model asks to compact its context.
+    *Do*: Run the Turn.
+    *Assert*: Once the Turn ends, the Session compacts with the model's
+    instructions, as a local Session does.
+    """
+    # Prepare
+    session_id = await _start(desktop, workspace, monkeypatch)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "compact_context",
+                {"extra_instructions": "Keep the file list"},
+            ),
+            backend_contract_mistral_response("Compacting"),
+            backend_contract_mistral_response("The summary"),
+        ]
+    )
+
+    # Do
+    await _run_turn(desktop, session_id, "compact the context")
+
+    # Assert: the compaction's entry shows as soon as its summary is asked
+    # for, and completes once the summary is in
+    await _read_until(
+        desktop,
+        session_id,
+        lambda read: any(
+            isinstance(entry, PublicCheckpointEntry)
+            and entry.kind == "compaction"
+            and entry.generation_status is PublicEntryGenerationStatus.COMPLETED
+            for entry in read.state.history or []
+        ),
+    )
+    assert len(target_model.calls) == 3
+    assert "Keep the file list" in target_model.calls[-1].request.content.decode()
 
 
 @pytest.mark.asyncio
@@ -343,6 +455,481 @@ async def test_start_session_on_a_target_session_asks_the_client_to_start_it(
     assert "worker-1" in result
     effect = await _only_effect(desktop, session_id)
     assert isinstance(effect.state, CompletedEffectState)
+
+
+def _git_checkout(folder: Path) -> None:
+    repo = Repo.init(folder, initial_branch="main")
+    repo.config_writer().set_value("user", "name", "Tester").release()
+    repo.config_writer().set_value("user", "email", "t@example.com").release()
+    (folder / "file.txt").write_text("hello\n")
+    repo.index.add(["file.txt"])
+    repo.index.commit("initial")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [True, False], ids=["target", "local"])
+async def test_the_step_after_enter_worktree_edits_the_worktree_on_both_runtimes(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+    target: bool,
+) -> None:
+    """*Prepare*: A Session in a git checkout whose model enters a worktree,
+    then, at its next step, writes ``note.txt`` by a relative path.
+    *Do*: Run the Turn.
+    *Assert*: The Session runs in the worktree, the note is written there and
+    not in the user's checkout, the model read where it moved, and history
+    shows no move row, on a target Session as on a local one.
+    """
+    # Prepare
+    _git_checkout(workspace)
+    session_id = await _start(desktop, workspace, monkeypatch, target=target)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response, "enter_worktree", {"name": "note"}
+            ),
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "in the worktree\n"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    await _run_turn(desktop, session_id, "write a note in a worktree")
+
+    # Assert
+    cwd = Path((await read_session(desktop, session_id)).state.session.cwd or "")
+    assert cwd.resolve() != workspace.resolve()
+    assert (cwd / "note.txt").read_text() == "in the worktree\n"
+    assert not (workspace / "note.txt").exists()
+    [entered, _written] = _tool_results(target_model.calls[-1].request)
+    assert f"From your next step, commands and relative paths run in {cwd}" in entered
+    history = (await read_session(desktop, session_id)).state.history or []
+    assert not [entry for entry in history if isinstance(entry, PublicCheckpointEntry)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [True, False], ids=["target", "local"])
+async def test_a_second_enter_worktree_in_one_step_is_refused_on_both_runtimes(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+    target: bool,
+) -> None:
+    """*Prepare*: A Session in a git checkout whose model enters two worktrees
+    in one step.
+    *Do*: Run the Turn.
+    *Assert*: The second call is refused and the Session runs in the first
+    worktree, on a target Session as on a local one.
+    """
+    # Prepare
+    _git_checkout(workspace)
+    session_id = await _start(desktop, workspace, monkeypatch, target=target)
+    target_model.mock(
+        side_effect=[
+            backend_contract_mistral_response(
+                "",
+                tool_calls=[
+                    {
+                        "id": f"call_{name}",
+                        "index": index,
+                        "type": "function",
+                        "function": {
+                            "name": "enter_worktree",
+                            "arguments": json.dumps({"name": name}),
+                        },
+                    }
+                    for index, name in enumerate(("first", "second"))
+                ],
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    await _run_turn(desktop, session_id, "enter two worktrees")
+
+    # Assert
+    [first, second] = _tool_results(target_model.calls[-1].request)
+    assert "From your next step" in first
+    assert "already moving into a worktree" in second
+    cwd = Path((await read_session(desktop, session_id)).state.session.cwd or "")
+    assert cwd.name.endswith("first")
+
+
+@pytest.mark.asyncio
+async def test_a_target_move_interrupted_while_announced_stays_whole(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session in a git checkout whose model enters a
+    worktree; the user interrupts the Turn while the app server announces the
+    move.
+    *Do*: Run a next Turn whose model writes ``note.txt``.
+    *Assert*: The Session stays in the worktree, where the app server already
+    followed it: the note is written there without asking, not in the
+    user's checkout.
+    """
+    # Prepare
+    _git_checkout(workspace)
+    session_id = await _start(desktop, workspace, monkeypatch, target=True)
+    announcing = asyncio.Event()
+
+    async def announce_forever(*_args: object, **_kwargs: object) -> None:
+        announcing.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        UnifiedHarnessBackendAdapter, "_landed_in_worktree", announce_forever
+    )
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response, "enter_worktree", {"name": "cut"}
+            ),
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "in the worktree\n"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    started = TurnStartResponse.model_validate(
+        await desktop.request(
+            "turn/start",
+            TurnStartParams(
+                session_id=session_id,
+                message=[TextContentBlock(text="enter a worktree")],
+            ),
+        )
+    )
+    async with asyncio.timeout(60):
+        await announcing.wait()
+    await desktop.request(
+        "turn/interrupt",
+        TurnInterruptParams(session_id=session_id, expected_turn_id=started.turn.id),
+    )
+    await until_idle(desktop, session_id)
+
+    # Do
+    await _run_turn(desktop, session_id, "write a note")
+
+    # Assert
+    cwd = Path((await read_session(desktop, session_id)).state.session.cwd or "")
+    assert cwd.resolve() != workspace.resolve()
+    assert (cwd / "note.txt").read_text() == "in the worktree\n"
+    assert not (workspace / "note.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_target_move_the_runtime_keeps_stays_held(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session in a git checkout whose model enters a
+    worktree; following the move fails in the app server, and the runtime
+    refuses the move back.
+    *Do*: Run the Turn.
+    *Assert*: The call fails, and the Session stays recorded in the worktree
+    the runtime keeps it in, which stays on disk.
+    """
+    # Prepare
+    _git_checkout(workspace)
+    session_id = await _start(desktop, workspace, monkeypatch, target=True)
+    enter_folder = SessionApiCommands.enter_folder
+    writes: list[str] = []
+
+    async def refuse_the_move_back(self: SessionApiCommands, workdir: str) -> None:
+        writes.append(workdir)
+        if len(writes) > 1:
+            raise RuntimeError("the runtime refused the move back")
+        await enter_folder(self, workdir)
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("following the move failed")
+
+    monkeypatch.setattr(SessionApiCommands, "enter_folder", refuse_the_move_back)
+    monkeypatch.setattr(UnifiedHarnessBackendAdapter, "_landed_in_worktree", fail)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response, "enter_worktree", {"name": "kept"}
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    await _run_turn(desktop, session_id, "enter a worktree")
+
+    # Assert
+    [failed] = _tool_results(target_model.calls[-1].request)
+    assert "following the move failed" in failed
+    assert "moving the session back failed" in failed
+    [entered, _back] = writes
+    cwd = Path((await read_session(desktop, session_id)).state.session.cwd or "")
+    assert cwd == Path(entered)
+    assert cwd.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_a_target_move_that_committed_then_failed_is_followed(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session in a git checkout whose model enters a
+    worktree, then writes ``note.txt``; the runtime commits the move, then
+    fails the write, as when only saving its read model fails.
+    *Do*: Run the Turn.
+    *Assert*: The call succeeds and the Session runs in the worktree the
+    runtime moved it to: the note is written there, not in the checkout.
+    """
+    # Prepare
+    _git_checkout(workspace)
+    session_id = await _start(desktop, workspace, monkeypatch, target=True)
+    update = SessionConfigWriter.update
+    failed: list[str] = []
+
+    async def committed_then_failed(
+        self: SessionConfigWriter, change: Any, **kwargs: Any
+    ) -> Any:
+        written = await update(self, change, **kwargs)
+        if (
+            not failed
+            and written.workdir is not None
+            and Path(written.workdir).name == "late"
+        ):
+            failed.append(written.workdir)
+            raise RuntimeError("saving the read model failed")
+        return written
+
+    monkeypatch.setattr(SessionConfigWriter, "update", committed_then_failed)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response, "enter_worktree", {"name": "late"}
+            ),
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "in the worktree\n"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    await _run_turn(desktop, session_id, "write a note in a worktree")
+
+    # Assert
+    assert failed
+    [entered, _written] = _tool_results(target_model.calls[-1].request)
+    assert "From your next step" in entered
+    cwd = Path((await read_session(desktop, session_id)).state.session.cwd or "")
+    assert cwd.name == "late"
+    assert (cwd / "note.txt").read_text() == "in the worktree\n"
+    assert not (workspace / "note.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_target_move_interrupted_after_it_committed_is_followed(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session in a git checkout whose model enters a
+    worktree; the runtime commits the move, and the user interrupts the Turn
+    before the write returns.
+    *Do*: Run a next Turn whose model writes ``note.txt``.
+    *Assert*: The Session follows the move the runtime made: it runs in the
+    worktree, which stays on disk, and the note is written there.
+    """
+    # Prepare
+    _git_checkout(workspace)
+    session_id = await _start(desktop, workspace, monkeypatch, target=True)
+    update = SessionConfigWriter.update
+    committed = asyncio.Event()
+
+    async def committed_then_stuck(
+        self: SessionConfigWriter, change: Any, **kwargs: Any
+    ) -> Any:
+        written = await update(self, change, **kwargs)
+        if (
+            not committed.is_set()
+            and written.workdir is not None
+            and Path(written.workdir).name == "cut"
+        ):
+            committed.set()
+            await asyncio.Event().wait()
+        return written
+
+    monkeypatch.setattr(SessionConfigWriter, "update", committed_then_stuck)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response, "enter_worktree", {"name": "cut"}
+            ),
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "in the worktree\n"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    started = TurnStartResponse.model_validate(
+        await desktop.request(
+            "turn/start",
+            TurnStartParams(
+                session_id=session_id,
+                message=[TextContentBlock(text="enter a worktree")],
+            ),
+        )
+    )
+    async with asyncio.timeout(60):
+        await committed.wait()
+    await desktop.request(
+        "turn/interrupt",
+        TurnInterruptParams(session_id=session_id, expected_turn_id=started.turn.id),
+    )
+    await until_idle(desktop, session_id)
+
+    # Do
+    await _run_turn(desktop, session_id, "write a note")
+
+    # Assert
+    cwd = Path((await read_session(desktop, session_id)).state.session.cwd or "")
+    assert cwd.name == "cut"
+    assert cwd.is_dir()
+    assert (cwd / "note.txt").read_text() == "in the worktree\n"
+    assert not (workspace / "note.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_refused_a_move_stays_where_it_is(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session in a git checkout whose model starts a
+    background process, enters a worktree, then writes ``note.txt``.
+    *Do*: Run the Turn.
+    *Assert*: The target runtime refuses the move while the process runs: the
+    call fails, and the Session and its next step stay in the user's checkout.
+    """
+    # Prepare
+    _git_checkout(workspace)
+    session_id = await _start(desktop, workspace, monkeypatch, target=True)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "run_typescript",
+                {"code": "return await tools.process.start({command: 'sleep 30'});"},
+            ),
+            _tool_call(
+                backend_contract_mistral_response, "enter_worktree", {"name": "busy"}
+            ),
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "in the checkout\n"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    await _run_turn(desktop, session_id, "start a process, then write a note")
+
+    # Assert
+    [_started, refused, _written] = _tool_results(target_model.calls[-1].request)
+    assert "The session could not move into" in refused
+    cwd = Path((await read_session(desktop, session_id)).state.session.cwd or "")
+    assert cwd.resolve() == workspace.resolve()
+    assert (workspace / "note.txt").read_text() == "in the checkout\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [True, False], ids=["target", "local"])
+async def test_a_subagent_cannot_enter_a_worktree_on_both_runtimes(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+    target: bool,
+) -> None:
+    """*Prepare*: A Session in a git checkout whose subagent tries to enter a
+    worktree.
+    *Do*: Run the Turn and wait for the subagent.
+    *Assert*: The subagent's call is refused, and the Session stays in the
+    user's checkout, on a target Session as on a local one.
+    """
+    # Prepare
+    _git_checkout(workspace)
+    session_id = await _start(desktop, workspace, monkeypatch, target=target)
+    child_steps = iter([
+        _tool_call(
+            backend_contract_mistral_response, "enter_worktree", {"name": "mine"}
+        ),
+        backend_contract_mistral_response("child done"),
+    ])
+    root_steps = iter([
+        _tool_call(
+            backend_contract_mistral_response,
+            "run_typescript",
+            {
+                "code": "const h = await tools.agents.spawn("
+                '{instructions:"You help.",name:"helper",message:"child task"});'
+                "return await tools.agents.wait({handles:[h]});"
+            },
+        ),
+        backend_contract_mistral_response("delegated"),
+    ])
+    child_calls: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            child_calls.append(request)
+            return next(child_steps)
+        return next(root_steps)
+
+    target_model.mock(side_effect=answer)
+
+    # Do
+    await _run_turn(desktop, session_id, "delegate")
+    await desktop.request(
+        "session/subagents/wait", {"sessionId": session_id, "timeoutMs": 10_000}
+    )
+
+    # Assert
+    [refused] = _tool_results(child_calls[-1])
+    assert "Only a top-level session can move into a worktree" in refused
+    cwd = Path((await read_session(desktop, session_id)).state.session.cwd or "")
+    assert cwd.resolve() == workspace.resolve()
 
 
 def _is_child_call(request: httpx.Request) -> bool:

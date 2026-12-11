@@ -71,6 +71,7 @@ fn build_resume_argv_omits_start_model_when_resuming_session() {
     let start_model = StartModel {
         model: Some("mistral-large".to_owned()),
         thinking: Some("high".to_owned()),
+        session_id: None,
     };
 
     let resumed = build_resume_argv(&ResumeSpec {
@@ -111,6 +112,7 @@ fn build_resume_argv_keeps_start_model_before_session_is_resumable() {
     let start_model = StartModel {
         model: Some("devstral".to_owned()),
         thinking: Some("medium".to_owned()),
+        session_id: None,
     };
 
     let fresh = build_resume_argv(&ResumeSpec {
@@ -128,6 +130,34 @@ fn build_resume_argv_keeps_start_model_before_session_is_resumable() {
         fresh,
         vec!["vibe", "--model", "devstral", "--thinking", "medium"]
     );
+}
+
+#[test]
+fn build_resume_argv_keeps_the_session_id_until_the_session_is_saved() {
+    let invocation = Invocation::new("vibe");
+    let id = "0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a";
+    let start_model = StartModel {
+        session_id: Some(id.to_owned()),
+        ..StartModel::default()
+    };
+    let agent_config = AgentConfig::default();
+    let spec = |resumable_session_id| ResumeSpec {
+        invocation: &invocation,
+        resumable_session_id,
+        agent_config: &agent_config,
+        start_model: &start_model,
+        active_agent: None,
+        active_policy: None,
+        default_agent: None,
+        default_policy: None,
+        session_bypass: false,
+    };
+
+    let fresh = build_resume_argv(&spec(None));
+    let saved = build_resume_argv(&spec(Some(id)));
+
+    assert_eq!(fresh, vec!["vibe", "--session-id", id]);
+    assert_eq!(saved, vec!["vibe", "--resume", id]);
 }
 
 #[test]

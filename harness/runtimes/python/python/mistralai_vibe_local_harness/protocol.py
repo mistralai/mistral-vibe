@@ -27,9 +27,7 @@ type RustHookPoint = Literal[
     "post_tool_call",
 ]
 
-# Every built-in Core can name in a Step Protocol Action. This Runtime does not
-# enable `agents.list_configs` (see `RustEnabledAgentTools`), so it is absent from
-# `RUNTIME_BUILTIN_TOOL_NAMES`, the built-ins this Runtime implements.
+# Every built-in Core can name in a Step Protocol Action.
 RustRuntimeBuiltinToolName = Literal[
     "self.wait",
     "self.sleep",
@@ -70,6 +68,7 @@ RUNTIME_BUILTIN_TOOL_NAMES: tuple[RustRuntimeBuiltinToolName, ...] = (
     "process.write",
     "process.list",
     "process.stop",
+    "agents.list_configs",
     "agents.list",
     "agents.spawn",
     "subagent.list",
@@ -232,10 +231,26 @@ class RustEnabledRuntimeToolFeature(RustProtocolModel):
     mode: Literal["enabled"] = "enabled"
 
 
+type RustAgentOperation = Literal[
+    "list_configs", "list", "spawn", "send_message", "interrupt"
+]
+
+# Core's `default_operations`, never written: a change to both reaches saved Sessions.
+DEFAULT_AGENT_OPERATIONS: tuple[RustAgentOperation, ...] = (
+    "list_configs",
+    "list",
+    "spawn",
+    "send_message",
+    "interrupt",
+)
+
+
 class RustEnabledAgentTools(RustEnabledRuntimeToolFeature):
     conversation_forking: bool = False
-    operations: list[Literal["list", "spawn", "send_message", "interrupt"]] = Field(
-        default_factory=lambda: ["list", "spawn", "send_message", "interrupt"]
+    # Omitted while default, so a build without `list_configs` reads its own four.
+    operations: list[RustAgentOperation] = Field(
+        default_factory=lambda: list(DEFAULT_AGENT_OPERATIONS),
+        exclude_if=lambda value: sorted(value) == sorted(DEFAULT_AGENT_OPERATIONS),
     )
     idle_message_starts: Literal["direct_children", "none"] = Field(
         default="direct_children", exclude_if=lambda value: value == "direct_children"
@@ -645,6 +660,13 @@ class RustHarnessSettings(RustProtocolModel):
     context: RustContextSettings
     tools: RustToolSettings
     prompts: RustPromptSettings = Field(default_factory=RustPromptSettings)
+
+    def lists_agent_configs(self) -> bool:
+        agents = self.tools.subagents
+        return (
+            isinstance(agents, RustEnabledAgentTools)
+            and "list_configs" in agents.operations
+        )
 
 
 def _reject_core_instructions_key(key: str) -> str:
@@ -2047,6 +2069,9 @@ class RustToolSucceededEvent(RustProtocolModel):
     action_id: str
     call_id: str
     result: RustToolSuccessResult
+    duration_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 class RustToolFailedEvent(RustProtocolModel):
@@ -2054,6 +2079,9 @@ class RustToolFailedEvent(RustProtocolModel):
     action_id: str
     call_id: str
     result: RustToolFailureResult
+    duration_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 class RustFilesystemWriteResult(RustProtocolModel):

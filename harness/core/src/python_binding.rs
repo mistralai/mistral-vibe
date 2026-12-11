@@ -35,18 +35,22 @@ pub(crate) struct PyHarnessSession {
 
 #[pymethods]
 impl PyHarnessSession {
+    /// Creates a Session. `token_usage_json`, when given, is the Session's
+    /// committed token usage so far; Core counts later replies on top of it.
     #[staticmethod]
-    #[pyo3(signature = (config_json, initial_history_json, conversation_json = None))]
+    #[pyo3(signature = (config_json, initial_history_json, conversation_json = None, token_usage_json = None))]
     fn create(
         py: Python<'_>,
         config_json: &str,
         initial_history_json: &str,
         conversation_json: Option<&str>,
+        token_usage_json: Option<&str>,
     ) -> PyResult<Self> {
         let engine = Arc::clone(&SHARED_ENGINE);
         let config_value = config_json.to_string();
         let initial_history_value = initial_history_json.to_string();
         let conversation_value = conversation_json.map(str::to_owned);
+        let token_usage_value = token_usage_json.map(str::to_owned);
         let handle = py
             .detach({
                 let engine = Arc::clone(&engine);
@@ -57,7 +61,16 @@ impl PyHarnessSession {
                         .as_deref()
                         .map(|value| decode_json(value, "conversation seed"))
                         .transpose()?;
-                    engine.create_with_conversation(config, initial_history, conversation)
+                    let token_usage = token_usage_value
+                        .as_deref()
+                        .map(|value| decode_json(value, "token usage"))
+                        .transpose()?;
+                    engine.create_with_conversation(
+                        config,
+                        initial_history,
+                        conversation,
+                        token_usage,
+                    )
                 }
             })
             .map_err(|error| session_error(py, error))?;
@@ -223,6 +236,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(validate_permission_pattern, module)?)?;
+    module.add_function(wrap_pyfunction!(permission_tool_pattern_namespace, module)?)?;
     module.add_function(wrap_pyfunction!(provided_tool_permission_decision, module)?)?;
     module.add_function(wrap_pyfunction!(normalize_image, module)?)
 }
@@ -255,6 +269,14 @@ fn normalize_image<'py>(
 #[pyo3(signature = (pattern, *, arguments = false))]
 fn validate_permission_pattern(pattern: &str, arguments: bool) -> PyResult<()> {
     crate::core::validate_permission_pattern(pattern, arguments).map_err(PyValueError::new_err)
+}
+
+/// The namespace that a permission rule's `tools` pattern names, or `None`;
+/// see `permission_tool_pattern_namespace`. Raises `ValueError` for an
+/// invalid glob.
+#[pyfunction]
+fn permission_tool_pattern_namespace(pattern: &str) -> PyResult<Option<String>> {
+    crate::core::permission_tool_pattern_namespace(pattern).map_err(PyValueError::new_err)
 }
 
 /// The `tools` patterns of a permission policy that name a namespace of

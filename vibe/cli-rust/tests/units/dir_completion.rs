@@ -45,6 +45,14 @@ async fn listed(
     app.chat_input.input = input.into();
     app.chat_input.cursor = input.len();
     vibe_rs::completion_manager::refresh(app);
+    landed(app, rx).await
+}
+
+/// The completion labels once the pending folder read lands.
+async fn landed(
+    app: &mut vibe_rs::app::App,
+    rx: &mut tokio::sync::mpsc::Receiver<vibe_rs::ui_event::UiEvent>,
+) -> Vec<String> {
     let read = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv());
     if let Ok(Some(vibe_rs::ui_event::UiEvent::Dirs(event))) = read.await {
         vibe_rs::dir_completion::apply_event(app, event);
@@ -73,4 +81,25 @@ async fn a_folder_with_a_space_completes_escaped_and_lists_its_subfolders() {
         listed(&mut app, &mut rx, r"cd My\ Folder/").await,
         [r"My\ Folder/inner/"]
     );
+}
+
+/// Tab on a folder moves into it and keeps the list open on its subfolders.
+#[tokio::test]
+async fn tab_on_a_folder_lists_its_subfolders() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["src/alpha", "src/beta", "docs"] {
+        std::fs::create_dir_all(root.path().join(name)).unwrap();
+    }
+    let mut app = vibe_rs::app::App::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    app.events = Some(tx);
+    app.session.cwd = Some(root.path().to_string_lossy().into_owned());
+    app.chat_input.mode = vibe_rs::input_modes::InputMode::Slash;
+    assert_eq!(listed(&mut app, &mut rx, "cd s").await, ["src/"]);
+
+    vibe_rs::completion_manager::tab(&mut app);
+
+    assert_eq!(app.chat_input.input, "cd src/");
+    assert_eq!(app.chat_input.cursor, "cd src/".len());
+    assert_eq!(landed(&mut app, &mut rx).await, ["src/alpha/", "src/beta/"]);
 }

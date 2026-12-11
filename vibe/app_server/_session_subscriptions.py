@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 import secrets
 import time
@@ -16,6 +16,7 @@ from vibe.core.subscriptions import (
     LedgerOutcome,
     PauseReason,
     Subscription,
+    last_delivered,
 )
 from vibe.utils.io import atomic_replace, file_write_lock, read_safe_async
 
@@ -57,7 +58,9 @@ def read_stored_subscriptions(path: Path) -> list[Subscription]:
 
 
 def _pruned(
-    ledger: dict[str, LedgerEntry], recorded: str, live: Callable[[str], bool] | None
+    ledger: dict[str, LedgerEntry],
+    recorded: Collection[str],
+    live: Callable[[str], bool] | None,
 ) -> dict[str, LedgerEntry]:
     """Drop the keys that can no longer come back as events.
 
@@ -66,16 +69,19 @@ def _pruned(
     is a safety net for a ledger recorded without a read (``live`` is
     ``None``); it never drops a live key.
     """
+    # The latest wake-up's keys stay until the next one: whether it made
+    # progress is read from them.
+    held = {*recorded, *last_delivered(ledger)}
     kept = {
         key: entry
         for key, entry in ledger.items()
-        if key == recorded or live is None or live(key)
+        if key in held or live is None or live(key)
     }
     excess = len(kept) - MAX_LEDGER_ENTRIES
     if live is not None or excess <= 0:
         return kept
     oldest = sorted(
-        (key for key in kept if key != recorded), key=lambda key: kept[key].at
+        (key for key in kept if key not in recorded), key=lambda key: kept[key].at
     )
     for key in oldest[:excess]:
         del kept[key]
@@ -87,6 +93,8 @@ def _disowned(subscription: Subscription) -> Subscription:
         "enabled": False,
         "enabled_by": None,
         "default_pending": False,
+        "auto_merge_default_pending": subscription.auto_merge_default_pending
+        and not subscription.default_pending,
     }
     if subscription.state == "paused":
         update |= {"state": "active", "pause_reason": None, "checkout_asked": False}
@@ -94,7 +102,9 @@ def _disowned(subscription: Subscription) -> Subscription:
 
 
 def _forked(subscription: Subscription) -> Subscription:
-    return _disowned(subscription).model_copy(update={"archive_on_merge": None})
+    return _disowned(subscription).model_copy(
+        update={"archive_on_merge": None, "auto_merge_default_pending": False}
+    )
 
 
 class SessionSubscriptions:
@@ -190,6 +200,27 @@ class SessionSubscriptions:
             ),
         )
 
+    async def pause_for_budget(
+        self, subscription_id: str, stalled_wakes: int
+    ) -> Subscription | None:
+        return await self._update(
+            subscription_id,
+            lambda subscription: subscription.model_copy(
+                update={
+                    "state": "paused",
+                    "pause_reason": "budget_exhausted",
+                    "checkout_asked": False,
+                    "stalled_wakes": stalled_wakes,
+                }
+            ),
+        )
+
+    async def clear_stalled_wakes(self, subscription_id: str) -> Subscription | None:
+        return await self._update(
+            subscription_id,
+            lambda subscription: subscription.model_copy(update={"stalled_wakes": 0}),
+        )
+
     async def resume(self, subscription_id: str) -> Subscription | None:
         return await self._update(
             subscription_id,
@@ -216,7 +247,11 @@ class SessionSubscriptions:
         """Turn a subscription on or off. Turning it on is the user taking
         charge again: it resumes, whatever paused it.
         """
-        settled: dict[str, object] = {"enabled_by": by, "default_pending": False}
+        settled: dict[str, object] = {
+            "enabled_by": by,
+            "default_pending": False,
+            "stalled_wakes": 0,
+        }
         return await self._update(
             subscription_id,
             lambda subscription: subscription.model_copy(
@@ -240,6 +275,16 @@ class SessionSubscriptions:
             ),
         )
 
+    async def settle_auto_merge_default(
+        self, subscription_id: str
+    ) -> Subscription | None:
+        return await self._update(
+            subscription_id,
+            lambda subscription: subscription.model_copy(
+                update={"auto_merge_default_pending": False}
+            ),
+        )
+
     async def record(
         self,
         subscription_id: str,
@@ -254,6 +299,35 @@ class SessionSubscriptions:
         ``live`` tells, from the read the event came from, which ledger keys
         may still come back (``Source.is_live``); the others are dropped.
         """
+        return await self._record(subscription_id, [dedupe_key], outcome, live, now)
+
+    async def record_delivery(
+        self,
+        subscription_id: str,
+        dedupe_keys: Sequence[str],
+        *,
+        stalled_wakes: int,
+        live: Callable[[str], bool] | None = None,
+        now: float | None = None,
+    ) -> Subscription | None:
+        return await self._record(
+            subscription_id,
+            dedupe_keys,
+            "delivered",
+            live,
+            now,
+            {"stalled_wakes": stalled_wakes},
+        )
+
+    async def _record(
+        self,
+        subscription_id: str,
+        dedupe_keys: Sequence[str],
+        outcome: LedgerOutcome,
+        live: Callable[[str], bool] | None,
+        now: float | None,
+        update: dict[str, object] | None = None,
+    ) -> Subscription | None:
         async with self._lock:
             subscription = next(
                 (item for item in self._subscriptions if item.id == subscription_id),
@@ -264,12 +338,9 @@ class SessionSubscriptions:
             entry = LedgerEntry(
                 outcome=outcome, at=now if now is not None else time.time()
             )
+            ledger = subscription.ledger | dict.fromkeys(dedupe_keys, entry)
             recorded = subscription.model_copy(
-                update={
-                    "ledger": _pruned(
-                        {**subscription.ledger, dedupe_key: entry}, dedupe_key, live
-                    )
-                },
+                update={"ledger": _pruned(ledger, dedupe_keys, live)} | (update or {}),
                 deep=True,
             )
             await self._commit([

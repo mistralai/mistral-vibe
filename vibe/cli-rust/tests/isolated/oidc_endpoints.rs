@@ -506,3 +506,21 @@ async fn non_browser_proxy_using_mistral_env_var_is_not_blocked_by_oidc() {
         .any(|r| r["method"] == "setup/store-credential"
             && r["params"]["provider"] == "mistral-proxy"));
 }
+
+#[tokio::test]
+async fn abort_sign_in_clears_running_and_armed_completion() {
+    let _sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("headers_server")).await;
+    let mut wizard = OnboardingState::default();
+    wizard.browser_sign_in.running = true;
+    wizard.browser_sign_in.finished = Some((
+        vibe_rs::clock::now(),
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+    ));
+    let close =
+        actions::handle_onboarding_action(&mut wizard, &mut None, &client, Action::AbortSignIn)
+            .await;
+    assert!(close.is_none());
+    assert!(!wizard.browser_sign_in.running);
+    assert!(wizard.browser_sign_in.finished.is_none());
+}

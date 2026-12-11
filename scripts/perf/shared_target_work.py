@@ -12,7 +12,8 @@ the machine. The probes slow the server down, so this pass never feeds the memor
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 import json
 import math
 import os
@@ -41,8 +42,7 @@ METRICS = (
     "core_restores",
     "worker_restores",
 )
-# Reported with the work rows, never budgeted: they follow from the budgeted ones, or vary
-# with the model stream (the number of `json.dumps` calls of a turn does, its volume does not).
+# Reported for diagnosis; budgets protect saved bytes and serialized volume, not call counts.
 INFO_METRICS = ("store_reads", "spawns", "json_dumps", "json_loads")
 # What an attach of a saved session cannot avoid (it reads the record and restores the Core and
 # the Session): a probe that counts none of it is blind. Writes and fsyncs are what the memory
@@ -56,6 +56,67 @@ class WorkProbeMissing(RuntimeError):
 
 class WorkNotQuiet(RuntimeError):
     pass
+
+
+class TextStreamAcks:
+    def __init__(self, timeout_s: float = 10.0) -> None:
+        self.timeout_s = timeout_s
+        self.error: TimeoutError | None = None
+        self._match: Callable[[str, str, dict[str, Any]], None] | None = None
+        self._entry: tuple[str, str, str, str] | None = None
+
+    def notify(self, channel: str, method: str, params: dict[str, Any]) -> None:
+        if self._match is not None:
+            self._match(channel, method, params)
+
+    @asynccontextmanager
+    async def expect(
+        self, kind: str, text: str, append: bool
+    ) -> AsyncGenerator[None, None]:
+        reason = kind == "reasoning_content"
+        method = "history/entryUpdated" if append else "history/entryAdded"
+        done = asyncio.Event()
+
+        def match(channel: str, name: str, params: dict[str, Any]) -> None:
+            if name != method or done.is_set():
+                return
+            scope = (channel, params["sessionId"], params["turnId"])
+            if append:
+                if (*scope, params["entryId"]) != self._entry:
+                    return
+                path = "/text" if reason else "/content/0/text"
+                if not any(
+                    op["op"] == "append"
+                    and op["path"] == path
+                    and op.get("value") == text
+                    for op in params["patch"]
+                ):
+                    return
+            else:
+                entry = params["entry"]
+                if entry.get("generationStatus") != "in_progress":
+                    return
+                if reason:
+                    if entry["type"] != "reasoning" or entry["text"] != text:
+                        return
+                elif (
+                    entry["type"] != "message"
+                    or entry["role"] != "assistant"
+                    or entry["content"] != [{"type": "text", "text": text}]
+                ):
+                    return
+                self._entry = (*scope, entry["id"])
+            done.set()
+
+        self._match = match
+        try:
+            yield
+            await asyncio.wait_for(done.wait(), self.timeout_s)
+        except TimeoutError as error:
+            self.error = TimeoutError(f"work stream: no matching {method} for {kind}")
+            raise self.error from error
+        finally:
+            self._match = None
 
 
 def _sum(
@@ -211,8 +272,19 @@ async def measure(
     home_mod.clone_tree(store / "home", vibe_home)
     control = scratch / "control"
     control.mkdir(parents=True)
+    acks = TextStreamAcks()
+
+    def text_ack_for(role: str | None, has_tools: bool) -> fake_model.TextAck | None:
+        # Utility calls (e.g. compaction) can stream but never publish live text.
+        return acks.expect if role == "bigout" and has_tools else None
+
     model = await fake_model.serve_on(
-        "127.0.0.1", port, scratch / "model.jsonl", seed, speed=spec.model_speed
+        "127.0.0.1",
+        port,
+        scratch / "model.jsonl",
+        seed,
+        speed=spec.model_speed,
+        text_ack_for=text_ack_for,
     )
     try:
         home_mod.set_port(vibe_home, fake_model.bound_port(model))
@@ -240,6 +312,7 @@ async def measure(
             stderr_path=scratch / "server.stderr",
         )
         await app.start()
+        app.on_notification.append(acks.notify)
         try:
             driver = shared._SharedDriver(app, None)
             snapshots = _Snapshots(control, app)
@@ -266,6 +339,8 @@ async def measure(
             return await drive(driver, session_id, project, spec, run_phase)
         finally:
             await app.stop(close_first=True)
+            if acks.error is not None:
+                raise acks.error
     finally:
         model.close()
         await model.wait_closed()

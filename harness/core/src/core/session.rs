@@ -2,12 +2,13 @@ use crate::core::checkpoint::Checkpoint;
 use crate::core::config::{ContextSettings, HarnessConfig};
 use crate::core::conversation::ConversationSeed;
 use crate::core::error::{CoreError, RestoreError};
+use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::state::{ActivePhase, ActiveTurn, HarnessState, StateInspection, TurnState};
 use crate::core::step_protocol::Action;
 use crate::core::step_protocol::{
     HarnessApplyResult, HarnessCommand, HarnessCommandRejection, HarnessInput, Inspection,
     OUTPUT_TYPE_MISMATCH_CODE, STEP_PROTOCOL_VERSION, SessionTransition, coded_invalid_command,
-    invalid_command,
+    invalid_command, invalid_configuration,
 };
 use crate::core::wire::message::{Message, StoredMessage};
 use crate::core::{advance_in_place, initial_state_with_history};
@@ -33,7 +34,7 @@ impl HarnessSession {
         config: HarnessConfig,
         initial_history: Vec<Message>,
     ) -> Result<Self, String> {
-        Self::create_with_conversation(config, initial_history, None)
+        Self::create_with_conversation(config, initial_history, None, None)
             .map_err(|error| error.to_string())
     }
 
@@ -43,10 +44,16 @@ impl HarnessSession {
     /// model facts and compaction model window, by the rules a model switch
     /// applies: a seed the first Turn could not compact to fit is refused with
     /// `ContextDoesNotFit`.
+    ///
+    /// `token_usage`, when given, is the usage the Session committed before
+    /// this Core, such as one a Runtime kept for a Session it continues. The
+    /// Session total starts from it; the Turn total and the context size start
+    /// absent, since no reply of this Core has measured them yet.
     pub(crate) fn create_with_conversation(
         config: HarnessConfig,
         initial_history: Vec<Message>,
         conversation: Option<ConversationSeed>,
+        token_usage: Option<CommittedTokenUsage>,
     ) -> Result<Self, RestoreError> {
         if conversation.is_some() && !initial_history.is_empty() {
             return Err(RestoreError::Invalid(
@@ -58,6 +65,7 @@ impl HarnessSession {
             messages.iter().map(|item| item.message.clone()).collect()
         });
         let mut state = initial_state_with_history(config, initial_history)?;
+        state.committed_token_usage = token_usage;
         if let Some(imported) = imported {
             let mut messages = state.context.messages().to_vec();
             messages.retain(StoredMessage::is_generated_system);
@@ -309,7 +317,8 @@ impl HarnessSession {
 /// Renders a Core failure as a Session Protocol rejection.
 ///
 /// Core owns state and action-correlation decisions. This interface adds the
-/// wire command name and maps all other Core failures to `invalid_command`.
+/// wire command name and maps all other Core failures to `invalid_command`; a
+/// refused configuration names its setting in `details.field`.
 fn core_rejection(error: CoreError, command_type: &'static str) -> HarnessCommandRejection {
     match error {
         CoreError::QueueFull => HarnessCommandRejection::QueueFull,
@@ -327,10 +336,11 @@ fn core_rejection(error: CoreError, command_type: &'static str) -> HarnessComman
         CoreError::OutputTypeMismatch => {
             coded_invalid_command(OUTPUT_TYPE_MISMATCH_CODE, error.detail())
         }
-        CoreError::InvalidCommand { detail }
-        | CoreError::InvalidConfiguration { detail, .. }
-        | CoreError::ContextDoesNotFit { detail, .. }
-        | CoreError::Invariant { detail } => invalid_command(detail),
+        CoreError::InvalidConfiguration { field, detail }
+        | CoreError::ContextDoesNotFit { field, detail } => invalid_configuration(field, detail),
+        CoreError::InvalidCommand { detail } | CoreError::Invariant { detail } => {
+            invalid_command(detail)
+        }
     }
 }
 

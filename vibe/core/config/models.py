@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from enum import StrEnum, auto
 import logging
 from pathlib import Path
@@ -39,21 +39,92 @@ from vibe.utils.session_environment import session_getenv
 logger = logging.getLogger(__name__)
 
 
+_CLI_OIDC_SIGN_IN_EXPIRED_TEMPLATE = (
+    "Your Mistral sign-in has expired. "
+    "Run `vibe --setup` to sign in again, then retry "
+    "(or export {env_key} in the environment for unattended runs)."
+)
+_CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_TEMPLATE = (
+    "Your Mistral sign-in has expired. "
+    "Run `vibe --setup` to sign in again, then retry "
+    "(or use your shell {env_key} with `VIBE_AUTH_MECHANISM=api_key` for one run "
+    "or `/logout`)."
+)
+CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE = _CLI_OIDC_SIGN_IN_EXPIRED_TEMPLATE.format(
+    env_key="MISTRAL_API_KEY"
+)
+CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_MESSAGE = (
+    _CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_TEMPLATE.format(env_key="MISTRAL_API_KEY")
+)
+
+
 class MissingAPIKeyError(RuntimeError):
     def __init__(
-        self, env_key: str, provider_name: str, *, keyring_error: str | None = None
+        self,
+        env_key: str,
+        provider_name: str,
+        *,
+        keyring_error: str | None = None,
+        oidc_expired: bool = False,
+        oidc_unreadable: str | None = None,
+        oidc_config_error: str | None = None,
+        shell_api_key_ignored: bool = False,
     ) -> None:
-        message = f"Missing {env_key} environment variable for {provider_name} provider"
         if keyring_error:
             message = (
                 f"Can't read {env_key} from the system keyring for {provider_name} "
                 f"provider ({keyring_error}). Unlock the system keyring or approve "
                 f"its prompt, or set the {env_key} environment variable"
             )
+        elif oidc_unreadable:
+            fallback = (
+                f"use your shell {env_key} with `VIBE_AUTH_MECHANISM=api_key` for one "
+                "run or `/logout`"
+                if shell_api_key_ignored
+                else f"export {env_key} in the environment for unattended runs"
+            )
+            message = (
+                "Can't read your Mistral sign-in from the credential store "
+                f"({oidc_unreadable}). Unlock the system keyring or approve "
+                f"its prompt, or {fallback}."
+            )
+        elif oidc_config_error:
+            fallback = (
+                f"use your shell {env_key} with `VIBE_AUTH_MECHANISM=api_key` for one "
+                "run or `/logout`"
+                if shell_api_key_ignored
+                else f"export {env_key} in the environment for unattended runs"
+            )
+            message = (
+                f"Invalid Mistral OIDC configuration ({oidc_config_error}). "
+                f"Fix your VIBE_CLI_OIDC_* environment variables, or {fallback}."
+            )
+        elif oidc_expired:
+            if shell_api_key_ignored:
+                message = (
+                    CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_MESSAGE
+                    if env_key == "MISTRAL_API_KEY"
+                    else _CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_TEMPLATE.format(
+                        env_key=env_key
+                    )
+                )
+            else:
+                message = (
+                    CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE
+                    if env_key == "MISTRAL_API_KEY"
+                    else _CLI_OIDC_SIGN_IN_EXPIRED_TEMPLATE.format(env_key=env_key)
+                )
+        else:
+            message = (
+                f"Missing {env_key} environment variable for {provider_name} provider"
+            )
         super().__init__(message)
         self.env_key = env_key
         self.provider_name = provider_name
         self.keyring_error = keyring_error
+        self.oidc_expired = oidc_expired
+        self.oidc_unreadable = oidc_unreadable
+        self.oidc_config_error = oidc_config_error
 
 
 class ProjectContextConfig(BaseSettings):
@@ -177,6 +248,14 @@ class ProviderConfig(BaseModel):
     project_id: str = ""
     region: str = ""
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    # HTTP headers filled from the environment of the client that opened the
+    # session (model-list fetches: the current connection's, else the app
+    # server's): maps HTTP header name -> environment variable name (e.g.
+    # ``{"x-project-id": "MISTRAL_PROJECT_ID"}``). Values are trimmed of spaces
+    # and tabs; unset or empty values, and values that are not printable ASCII
+    # on one line, are omitted. When present, an entry overrides any
+    # case-insensitive match in ``extra_headers``.
+    env_http_headers: dict[str, str] = Field(default_factory=dict)
     # A command, as an argument list run without a shell, that prints the
     # provider's credential on stdout: a bearer token on its own line, or AWS
     # ``credential_process`` JSON for ``bedrock-anthropic``, which signs. When
@@ -184,6 +263,37 @@ class ProviderConfig(BaseModel):
     # provider refuses the credential it printed, so a short-lived token is
     # refreshed without a restart. Vibe never obtains the credential itself.
     credential_command: list[str] = Field(default_factory=list)
+
+    @field_validator("env_http_headers")
+    @classmethod
+    def _validate_env_http_headers(cls, env_headers: dict[str, str]) -> dict[str, str]:
+        _validate_header_names(env_headers)
+        for name, env_var in env_headers.items():
+            if not _ENV_VAR_PATTERN.fullmatch(env_var):
+                raise ValueError(
+                    f"env_http_headers[{name!r}] must be a valid environment variable name"
+                )
+        return env_headers
+
+    def resolved_headers(self, env: Mapping[str, str]) -> dict[str, str]:
+        """Static ``extra_headers`` merged with ``env_http_headers`` read from ``env``."""
+        merged = dict(self.extra_headers)
+        for header_name, env_var in self.env_http_headers.items():
+            value = env.get(env_var, "").strip(" \t")
+            if not value:
+                continue
+            if not _HEADER_VALUE_PATTERN.fullmatch(value):
+                logger.warning(
+                    "Ignored env_http_headers[%r]: its value is not a valid "
+                    "HTTP header value (printable ASCII on one line)",
+                    header_name,
+                )
+                continue
+            target_lower = header_name.lower()
+            for existing in [k for k in merged if k.lower() == target_lower]:
+                del merged[existing]
+            merged[header_name] = value
+        return merged
 
     def _is_legacy_mistral_provider_without_backend(self) -> bool:
         return (
@@ -329,6 +439,19 @@ _LEGACY_STATIC_AUTH_KEYS = (
 )
 _ENV_VAR_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _HEADER_NAME_PATTERN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# httpx encodes header values as ASCII and h11 refuses control characters.
+_HEADER_VALUE_PATTERN = re.compile(r"[\x21-\x7e]+(?:[ \t]+[\x21-\x7e]+)*")
+
+
+def _validate_header_names(names: Iterable[str]) -> None:
+    normalized_names: set[str] = set()
+    for name in names:
+        if not _HEADER_NAME_PATTERN.fullmatch(name):
+            raise ValueError(f"Invalid HTTP header name {name!r}")
+        normalized_name = name.lower()
+        if normalized_name in normalized_names:
+            raise ValueError(f"Duplicate HTTP header {name!r}")
+        normalized_names.add(normalized_name)
 
 
 class MCPStaticAuth(BaseModel):
@@ -361,14 +484,7 @@ class MCPStaticAuth(BaseModel):
     @field_validator("headers")
     @classmethod
     def _validate_headers(cls, headers: dict[str, str]) -> dict[str, str]:
-        normalized_names: set[str] = set()
-        for name in headers:
-            if not _HEADER_NAME_PATTERN.fullmatch(name):
-                raise ValueError(f"Invalid HTTP header name {name!r}")
-            normalized_name = name.lower()
-            if normalized_name in normalized_names:
-                raise ValueError(f"Duplicate HTTP header {name!r}")
-            normalized_names.add(normalized_name)
+        _validate_header_names(headers)
         return headers
 
     @field_validator("api_key_env")

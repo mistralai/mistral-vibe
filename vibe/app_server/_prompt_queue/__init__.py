@@ -8,7 +8,9 @@ the adapter implements, so it runs the same on any runtime.
 from __future__ import annotations
 
 from vibe.app_server._prompt_queue._driver import (
+    NOT_AHEAD,
     WAIT_TOOL_NAMES,
+    AheadStart,
     PromptQueue,
     queue_entry_id,
 )
@@ -31,7 +33,9 @@ from vibe.app_server._prompt_queue._state import (
 from vibe.app_server._prompt_queue._store import InMemoryQueueDocument
 
 __all__ = [
+    "NOT_AHEAD",
     "WAIT_TOOL_NAMES",
+    "AheadStart",
     "InMemoryQueueDocument",
     "PromptQueue",
     "QueueDocumentIO",

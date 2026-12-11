@@ -18,7 +18,7 @@ import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from functools import cache, partial
+from functools import partial
 from pathlib import Path
 import shutil
 import sys
@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, cast
 from mistralai.vibe.harness import sandbox_helpers
 from mistralai.vibe.harness.app_server.session import (
     AgentConfig,
+    BashTimeout,
     HookDefinition,
     PermissionPolicy,
     SubagentBuiltinsConfig,
@@ -41,23 +42,24 @@ from mistralai.vibe.harness.app_server.session.local import (
 )
 from mistralai.vibe.harness.app_server.session.local_manager import (
     LocalSessionBinding,
-    LocalSessionBindingContext,
     LocalSessionManager,
     LocalSessionWorkspace,
 )
-from mistralai.vibe.harness.app_server.session.local_record import LocalSessionRecord
+from mistralai.vibe.harness.app_server.session.local_record import (
+    LocalSessionBindingContext,
+    LocalSessionRecord,
+)
 from mistralai.vibe.harness.app_server.session.local_saved import (
     SavedSessionsPolicy,
-    load_saved_journal,
     with_committed_config,
 )
 from mistralai.vibe.harness.app_server.session.local_store import (
     LocalSessionFiles,
     load_fresh_summary,
-    load_saved_snapshot,
     saved_snapshot_stat,
 )
 from mistralai.vibe.harness.app_server.session.models import (
+    CancelledTermination,
     ListPageRequest,
     MaterializedSkillDefinition,
     Page,
@@ -131,6 +133,7 @@ from mistralai.vibe.harness.runtime.tools.processes import (
 from mistralai.vibe.harness.runtime.tools.sandbox import (
     SandboxFilesystemHandler,
     SandboxToolRequest,
+    StopOutcome,
     build_sandbox_tool_handlers,
 )
 from pydantic import JsonValue
@@ -143,13 +146,28 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessConfigurationRejectedError,
     HarnessForkEntryNotFoundError,
     HarnessSessionBusyError,
+    HarnessSessionExistsError,
+    HarnessTurnConflictError,
     ProviderAuthRequired,
     with_shell_guidance,
 )
+from mistralai_vibe_local_harness.vibe._errors import HarnessSessionNotFoundError
+from mistralai_vibe_local_harness.vibe._session_id import generate_fork_session_id
 from mistralai_vibe_local_harness.vibe._storage import SessionLease
+from mistralai_vibe_local_harness.vibe.plugins import (
+    SessionPluginBinder,
+    SessionPluginBinding,
+    empty_plugin_binding,
+)
 from vibe.app_server._execution import log_failure, raise_if_cancelled, run_to_the_end
 from vibe.app_server._harness_errors import raise_session_backend_error
 from vibe.app_server._host_effect_rows import kept_by_fork
+from vibe.app_server._lease_wait import (
+    _MAINTENANCE_LEASE,
+    _MAINTENANCE_LEASE_RETRY_SECONDS,
+    _acquire_lease,
+    _maintenance_pass,
+)
 from vibe.app_server._plugins import AgentTypesCache
 from vibe.app_server._provided_tools import USER_QUESTION_GROUP, VIBE_TOOL_GROUP
 from vibe.app_server._runtime_host_port import (
@@ -157,6 +175,7 @@ from vibe.app_server._runtime_host_port import (
     OpenedSession,
     OpenRequest,
     RuntimeHost,
+    session_folder_exists,
     target_unsupported,
 )
 from vibe.app_server._session_api_commands import SessionApiCommands, TargetModelWrite
@@ -190,9 +209,21 @@ from vibe.app_server._target_session_pins import (
     TargetSessionPins,
     copy_session_record,
     copy_target_pins,
+    copy_target_plugin_lock,
     evict_target_pins_cache,
+    read_target_plugin_lock,
+    write_target_plugin_lock,
 )
 from vibe.app_server._target_session_transport import TargetSessionApiTransport
+from vibe.app_server._target_tail_reads import (
+    ColdEntries,
+    cold_of,
+    load_reopen_snapshot,
+    load_reopen_state,
+    manager_residency_kwargs,
+    retired_error,
+)
+from vibe.app_server._time import now_ms
 from vibe.app_server._tool_bridge import probe_optional_tool_groups
 from vibe.app_server.approvals import TARGET_PERMISSION_POLICY
 from vibe.app_server.models import ConfigIssue
@@ -200,7 +231,8 @@ from vibe.app_server.protocol import ProtocolErrorCode
 from vibe.core.types import Backend
 from vibe.observability.logging import logger
 from vibe.utils.io import FileSignature, file_signature
-from vibe.utils.session_environment import fallback_cwd
+from vibe.utils.platform import CommandEnvironmentMode, host_command_environment_mode
+from vibe.utils.session_environment import credential_variables, fallback_cwd
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -247,6 +279,7 @@ if TYPE_CHECKING:
         SessionConfig,
         SharedCompletionBudget,
     )
+    from mistralai_vibe_local_harness.vibe._storage import PluginLockV1
     from mistralai_vibe_local_harness.vibe.plugins import (
         DeclaredAgentTypeProfile,
         SessionPluginProjection,
@@ -254,7 +287,10 @@ if TYPE_CHECKING:
     from vibe.app_server._http_pool import TargetHttpTransportPool
     from vibe.app_server._runtime_session_port import RuntimeSessionPort
     from vibe.app_server._skills import SkillProjection
-    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionContext
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedPluginProvider,
+        UnifiedSessionContext,
+    )
     from vibe.core.config import VibeConfigSchema
     from vibe.core.config.models import ProviderConfig
 
@@ -283,10 +319,6 @@ _CATALOG_PAGE = sys.maxsize
 _APPROVAL_DEADLINE = timedelta(hours=24)
 """How long an approval waits before the call fails; the runtime needs a limit."""
 
-# The lease a maintenance pass holds while it holds Sessions' leases, as the
-# local runtime and ``_unified_harness_backend_adapter`` name it.
-_MAINTENANCE_LEASE = "process-output-cleanup"
-_MAINTENANCE_LEASE_RETRY_SECONDS = 0.01
 # How long an open waits for a maintenance pass before it refuses the Session
 # as busy; a pass is brief.
 _MAINTENANCE_WAIT_SECONDS = 5.0
@@ -331,6 +363,10 @@ class TargetSessionStore:
         self._open: dict[str, _OpenState] = {}
         self._transports: dict[str, set[TargetSessionApiTransport]] = {}
         self._runtime: dict[str, _RuntimeState] = {}
+        # The endpoint each root's last move to another provider wrote, which
+        # its loaded workspace keeps behind (``_running_endpoint``); dropped
+        # with the Session, whose next load binds a fresh workspace.
+        self._moved_endpoints: dict[str, Mapping[str, JsonValue]] = {}
         self._bound: dict[str, _BoundConfig] = {}
         # The records a start saves, which outlive a cancelled start: a delete
         # and the close wait for them.
@@ -371,8 +407,16 @@ class TargetSessionStore:
         self, session_id: str, request: OpenRequest, *, create: bool
     ) -> OpenedSession:
         async with self._session_lock(session_id):
+            # A new Session under the ID of one open here: its lease is ours.
+            if create and session_id in self._leases:
+                raise_session_backend_error(HarnessSessionBusyError(session_id))
             try:
                 await self._take_lease(session_id)
+                # Again under the lease: a holder may have saved it meanwhile.
+                if create and await asyncio.to_thread(
+                    session_folder_exists, str(self._sessions.parent), session_id
+                ):
+                    raise_session_backend_error(HarnessSessionExistsError(session_id))
                 return await self._open_locked(session_id, request, create=create)
             finally:
                 await self._release_lease_if_closed(session_id)
@@ -651,23 +695,42 @@ class TargetSessionStore:
         try:
             if not create:
                 saved_message_id = await self._saved_message_id(session_id)
+                opened_at = now_ms()
                 with session_refusals(session_id):
                     # Takes the lock, so a Session another process holds fails here.
-                    async with self._manager.following(session_id) as record:
+                    # A reopen from the files ends the left Turns before they
+                    # call the model; a Session open here keeps its Turns.
+                    async with self._manager.following(
+                        session_id,
+                        interrupt_left_turns=_LEFT_TURN_INTERRUPTED
+                        if request.interrupt_left_turn
+                        else None,
+                    ) as record:
                         left_turn = await self._learn_left_turn(
                             attachment, session_id, record=record
+                        )
+                        reopen_ended = record.state is not None and _ended_since(
+                            record.state.turns, opened_at
                         )
                 if request.interrupt_left_turn:
                     # The root's Turn and its subagents' each run on their own:
                     # a root left idle still carries on its subagents' Turns.
-                    ended_left_turn = await _interrupt_left_turns(
-                        attachment,
-                        [
-                            *([(session_id, left_turn)] if left_turn else []),
-                            *await self._learn_left_subagent_turns(
-                                attachment, session_id
-                            ),
-                        ],
+                    (
+                        left_subagent_turns,
+                        subagent_ended,
+                    ) = await self._learn_left_subagent_turns(
+                        attachment, session_id, ended_since=opened_at
+                    )
+                    ended_left_turn = (
+                        await _interrupt_left_turns(
+                            attachment,
+                            [
+                                *([(session_id, left_turn)] if left_turn else []),
+                                *left_subagent_turns,
+                            ],
+                        )
+                        or reopen_ended
+                        or subagent_ended
                     )
                 if ended_left_turn or left_turn is None:
                     await _sync_context_limits(
@@ -679,6 +742,11 @@ class TargetSessionStore:
             pins = await TargetSessionPins.load(
                 self._sessions / session_id, create=create
             )
+            (
+                plugin_binder,
+                plugin_provider,
+                plugin_lock,
+            ) = await self._bind_session_plugins(session_id, request, create=create)
         except BaseException:
             self._rollback_open_record(session_id, observations, prior_runtime)
             await attachment.close()
@@ -718,6 +786,15 @@ class TargetSessionStore:
             started_by_session_id=request.started_by_session_id,
             ended_left_turn=ended_left_turn,
             on_shutdown=lambda: self._forget(session_id, observations, transport),
+            on_release_plugins=(
+                (
+                    lambda _binder=plugin_binder: self._release_plugin_binder_if_unused(
+                        session_id, _binder
+                    )
+                )
+                if plugin_binder is not None
+                else None
+            ),
             derived=request.derivation.session_config,
             provider=provider,
             observations=observations,
@@ -728,8 +805,22 @@ class TargetSessionStore:
             workspace_roots=request.derivation.adapter_config.workspace.roots,
         )
         session.context = request.context
+        session.move_provider = partial(self._move_provider, session)
+        session.set_plugin_lock(plugin_lock)
+        if plugin_binder is not None:
+            _binder = plugin_binder
+            session.read_plugin_info_fn = lambda: _binder.info(session_id=session_id)
         opened = session
         commands = _commands(session, transport)
+        plugin_session = _PluginSession(
+            binder=plugin_binder,
+            provider=plugin_provider,
+            session=session,
+            commands=commands,
+        )
+        for record in self._open_stack.get(session_id, ()):
+            if record.observations is observations:
+                record.plugin_session = plugin_session
         if not create and session.active_turn_id is None:
             try:
                 await commands.write_mcps(mcp.api_sources())
@@ -737,6 +828,10 @@ class TargetSessionStore:
                 await commands.write_connectors(connectors.api_configuration())
             except BaseException:
                 self._rollback_open_record(session_id, observations, prior_runtime)
+                if plugin_binder is not None:
+                    await self._release_plugin_binder_if_unused(
+                        session_id, plugin_binder
+                    )
                 await attachment.close()
                 await _close_integrations(mcp, connectors)
                 raise
@@ -772,6 +867,10 @@ class TargetSessionStore:
         # Model and credential come from one config read, at start, in the
         # folder the Session last moved to, if any.
         context, derived = session.context, session.derived
+        # Known from here, so a pick of another provider made while it starts
+        # is checked (``_written_model``) and moves it once it started
+        # (``_write_picks_during_start``).
+        session.provider = derived.local.provider
         await session.connectors.read()
         agent_config, started_on = _agent_config(
             context,
@@ -799,9 +898,6 @@ class TargetSessionStore:
             else agent_config
         )
         self._set_credentials(session_id, context, started_on)
-        # Known from here, so a pick of another provider made while it starts
-        # is refused (``check_config_fits``).
-        session.provider = started_on
         try:
             (
                 started,
@@ -905,6 +1001,9 @@ class TargetSessionStore:
                         self._save_provider, session_id, provider
                     ),
                     "save its pins": lambda: session.save_pins(derived),
+                    "save its plugin lock": lambda: self._save_plugin_lock(
+                        session_id, session
+                    ),
                 },
             )
         )
@@ -927,6 +1026,206 @@ class TargetSessionStore:
                 ),
             },
         )
+
+    async def _bind_session_plugins(
+        self, session_id: str, request: OpenRequest, *, create: bool
+    ) -> tuple[SessionPluginBinder | None, UnifiedPluginProvider | None, PluginLockV1]:
+        for record in reversed(self._open_stack.get(session_id, ())):
+            if record.plugin_session is not None:
+                return (
+                    record.plugin_session.binder,
+                    record.plugin_session.provider,
+                    await record.plugin_session.session.read_plugin_lock(),
+                )
+        provider, store = request.context.plugin_provider, request.context.plugin_store
+        if provider is None or store is None:
+            return None, None, empty_plugin_binding().lock
+        binder = SessionPluginBinder(provider, store)
+        try:
+            lock = (
+                request.plugin_lock
+                if create
+                else await asyncio.to_thread(
+                    read_target_plugin_lock, self._sessions / session_id
+                )
+            )
+            if lock is not None:
+                return (
+                    binder,
+                    provider,
+                    (await binder.restore(lock, session_id=session_id)).lock,
+                )
+            requested = request.context.requested_plugins if create else ()
+            return (
+                binder,
+                provider,
+                (await binder.create(requested, session_id=session_id)).lock,
+            )
+        except BaseException:
+            await self._release_plugin_binder_if_unused(session_id, binder)
+            raise
+
+    async def _save_plugin_lock(
+        self, session_id: str, session: TargetRuntimeSession
+    ) -> None:
+        await write_target_plugin_lock(
+            self._sessions / session_id, await session.read_plugin_lock()
+        )
+
+    @staticmethod
+    def _bound_plugin_skill_names(
+        session_id: str,
+        session: TargetRuntimeSession,
+        provider: UnifiedPluginProvider | None = None,
+    ) -> set[str]:
+        if (context := session.context) is None:
+            return set()
+        active_provider = provider if provider is not None else context.plugin_provider
+        bound = (
+            active_provider.bound(session_id) if active_provider is not None else None
+        )
+        return _plugin_skill_names(bound) | _plugin_skill_names(context.plugins)
+
+    async def _push_reloaded_plugins(
+        self,
+        session_id: str,
+        session: TargetRuntimeSession,
+        commands: SessionApiCommands,
+        *,
+        plugin_provider: UnifiedPluginProvider | None = None,
+        previous_plugin_skill_names: set[str] | None = None,
+    ) -> None:
+        if (context := session.context) is None:
+            return
+        active_provider = (
+            plugin_provider if plugin_provider is not None else context.plugin_provider
+        )
+        bound = (
+            active_provider.bound(session_id) if active_provider is not None else None
+        ) or context.plugins
+        derived, config = session.derived, context.config_orchestrator.config
+        provider = next(
+            (p for p in config.providers if p.name == derived.local.provider), None
+        )
+        strip = (previous_plugin_skill_names or set()) | _plugin_skill_names(
+            context.plugins
+        )
+
+        def _build(
+            current: RunningAgentConfig,
+        ) -> tuple[
+            list[MaterializedSkillDefinition], str | None, dict[str, SubagentConfig]
+        ]:
+            skills = [
+                MaterializedSkillDefinition(
+                    name=s.name, description=s.description, path=s.path
+                )
+                for s in current.skills
+                if isinstance(s, RunningMaterializedSkill) and s.name not in strip
+            ]
+            if bound is not None:
+                seen = {s.name for s in skills}
+                skills.extend(
+                    MaterializedSkillDefinition(
+                        name=ps.name,
+                        description=ps.description,
+                        path=str(ps.skill_path),
+                    )
+                    for ps in bound.materialized.resolution.skills.values()
+                    if ps.name not in seen
+                )
+            subagents = (
+                _subagent_configs(
+                    context,
+                    derived,
+                    _Root(
+                        compaction_endpoint=_endpoint(provider), skills=skills or None
+                    ),
+                    plugins=bound,
+                )
+                if config.enable_subagents and provider is not None
+                else {}
+            )
+            return (
+                skills,
+                calculate_skill_catalog_fingerprint(skills) if skills else None,
+                subagents,
+            )
+
+        await commands.write_plugins(_build)
+
+    async def rewrite_session_plugins(
+        self, session_id: str, requested: Sequence[Any]
+    ) -> SessionPluginBinding:
+        """Re-pin a live, idle target Session onto ``requested`` plugins."""
+        async with self._session_lock(session_id):
+            stack = self._open_stack.get(session_id)
+            entry = stack[-1].plugin_session if stack else None
+            if entry is None:
+                raise HarnessSessionNotFoundError(session_id)
+            binder, plugin_provider, session, commands = (
+                entry.binder,
+                entry.provider,
+                entry.session,
+                entry.commands,
+            )
+            if session.active_turn_id is not None:
+                raise HarnessTurnConflictError(session.active_turn_id)
+            if binder is None:
+                if not requested:
+                    return empty_plugin_binding()
+                raise SessionBackendError(
+                    ProtocolErrorCode.INVALID_PARAMS,
+                    "The config requests plugins but no plugin provider is configured.",
+                )
+            previous_lock = await session.read_plugin_lock()
+            previous_skills = self._bound_plugin_skill_names(
+                session_id, session, plugin_provider
+            )
+            binding = await binder.create(requested, session_id=session_id)
+            pushed, new_skills = False, set[str]()
+            try:
+                if session.active_turn_id is not None:
+                    raise HarnessTurnConflictError(session.active_turn_id)
+                session.set_plugin_lock(binding.lock)
+                if not session.ephemeral:
+                    new_skills = self._bound_plugin_skill_names(
+                        session_id, session, plugin_provider
+                    )
+                    await self._push_reloaded_plugins(
+                        session_id,
+                        session,
+                        commands,
+                        plugin_provider=plugin_provider,
+                        previous_plugin_skill_names=previous_skills,
+                    )
+                    pushed = True
+                session_dir = self._sessions / session_id
+                if session_dir.is_dir():
+                    await write_target_plugin_lock(session_dir, binding.lock)
+            except BaseException:
+                session.set_plugin_lock(previous_lock)
+
+                async def _rollback() -> None:
+                    await log_failure(
+                        binder.restore(previous_lock, session_id=session_id),
+                        f"restore previous plugins on target Session {session_id}",
+                    )
+                    if pushed:
+                        await log_failure(
+                            self._push_reloaded_plugins(
+                                session_id,
+                                session,
+                                commands,
+                                plugin_provider=plugin_provider,
+                                previous_plugin_skill_names=new_skills,
+                            ),
+                            f"roll back reloaded plugins on target Session {session_id}",
+                        )
+
+                await run_to_the_end(_rollback(), reraise_cancelled=False)
+                raise
+            return binding
 
     async def delete(
         self, session_id: str, *, owner: object | None = None
@@ -984,15 +1283,36 @@ class TargetSessionStore:
     async def write_title(
         self, session_id: str, title: str, *, closed: ClosedBinding | None = None
     ) -> None:
-        async with self._session_lock(session_id):
-            if not (self._sessions / session_id / TARGET_JOURNAL).is_file():
-                self._titles_before_start[session_id] = title.strip()
+        # A rename of a Session this store does not hold locks it to write its
+        # catalog, so it holds the maintenance lease, before the store lock as a
+        # closed archive takes it before its own: an open elsewhere waits for it
+        # rather than being refused as busy. One that opens meanwhile only makes
+        # the hold needless; one that leaves this store meanwhile is renamed
+        # again with the lease.
+        def held_here() -> bool:
+            return session_id in self._open or (
+                session_id in self._manager.listed_session_ids()
+            )
+
+        while True:
+            skips_maintenance = closed is None or held_here()
+            async with (
+                nullcontext()
+                if skips_maintenance
+                else _maintenance_pass(self._sessions.parent),
+                self._session_lock(session_id),
+            ):
+                if skips_maintenance and closed is not None and not held_here():
+                    continue
+                if not (self._sessions / session_id / TARGET_JOURNAL).is_file():
+                    self._titles_before_start[session_id] = title.strip()
+                    return
+                self._titles_before_start.pop(session_id, None)
+                try:
+                    await self._send_title(session_id, title, closed)
+                finally:
+                    await self._unload_if_closed(session_id, "title write")
                 return
-            self._titles_before_start.pop(session_id, None)
-            try:
-                await self._send_title(session_id, title, closed)
-            finally:
-                await self._unload_if_closed(session_id, "title write")
 
     async def _send_title(
         self, session_id: str, title: str, closed: ClosedBinding | None
@@ -1010,9 +1330,21 @@ class TargetSessionStore:
             )
             return
         await closed()
-        await self._update_closed_catalog(
-            session_id, "app_server/catalog/rename", params
-        )
+        # Vibe's lease of the Session, held while its catalog is written, as the
+        # local runtime's rename of a closed Session holds it: an open elsewhere
+        # waits for it rather than finding the Session's lock held. One another
+        # process has open is refused as busy.
+        held = SessionLease(self._sessions.parent, session_id)
+        try:
+            await _acquire_lease(held)
+        except HarnessSessionBusyError as busy:
+            raise_session_backend_error(busy)
+        try:
+            await self._update_closed_catalog(
+                session_id, "app_server/catalog/rename", params
+            )
+        finally:
+            await asyncio.to_thread(held.release)
 
     async def archive(
         self, session_id: str, archived: bool, *, closed: ClosedBinding | None = None
@@ -1208,6 +1540,10 @@ class TargetSessionStore:
             sink=fan_out(self._observations, self._genai_spans),
             completion_observation_contexts=self._observations.context,
             genai_trace_parents=self._genai_spans.trace_parent,
+            # Data groups a Session with its forks by its ID's last 12
+            # characters, as on the local runtime.
+            fork_session_id_factory=generate_fork_session_id,
+            **manager_residency_kwargs(),
             **manager_kwargs,
         )
 
@@ -1395,6 +1731,7 @@ class TargetSessionStore:
         self._bound.pop(session_id, None)
         if force or session_id not in self._open:
             self._runtime.pop(session_id, None)
+            self._moved_endpoints.pop(session_id, None)
 
     @asynccontextmanager
     async def _using_execution(self, session_id: str) -> AsyncIterator[Any]:
@@ -1467,6 +1804,38 @@ class TargetSessionStore:
         self._runtime[session_id] = updated
         if stack := self._open_stack.get(session_id):
             stack[-1].runtime = updated
+
+    async def _move_provider(
+        self, session: TargetRuntimeSession, provider: str
+    ) -> None:
+        """Run ``session`` on ``provider``'s credential, which the target now
+        calls, and save it as the provider a reopen binds.
+
+        The credential switches before this first awaits, so no model call
+        made after the write that moved the Session uses the old one.
+        """
+        session_id = session.session_id
+        context = session.context
+        self._set_credentials(session_id, context, provider)
+        if (written := _written_endpoint(context, provider)) is not None:
+            self._moved_endpoints[session_id] = written
+        else:
+            self._moved_endpoints.pop(session_id, None)
+        try:
+            await asyncio.to_thread(self._save_provider, session_id, provider)
+        except OSError:
+            logger.warning(
+                "Target Session %s moved to provider %s, but could not save it",
+                session_id,
+                provider,
+                exc_info=True,
+            )
+            # A reopen must not bind the old provider's credential to the new
+            # endpoint: without a record it binds none.
+            with suppress(OSError):
+                await asyncio.to_thread(
+                    (self._sessions / session_id / _PROVIDER).unlink, missing_ok=True
+                )
 
     def _save_provider(self, session_id: str, provider: str) -> None:
         path = self._sessions / session_id / _PROVIDER
@@ -1613,6 +1982,15 @@ class TargetSessionStore:
         if session_id not in self._manager._sessions.records:
             self._runtime.pop(session_id, None)
 
+    async def _release_plugin_binder_if_unused(
+        self, session_id: str, binder: SessionPluginBinder
+    ) -> None:
+        if not any(
+            r.plugin_session is not None and r.plugin_session.binder is not None
+            for r in self._open_stack.get(session_id, ())
+        ):
+            await binder.release(session_id=session_id)
+
     def _forget(
         self,
         session_id: str,
@@ -1684,13 +2062,16 @@ class TargetSessionStore:
         return running
 
     async def _learn_left_subagent_turns(
-        self, attachment: LocalManagerAttachment, session_id: str
-    ) -> list[tuple[str, str]]:
-        """The Turn each subagent of the reopened Session runs, by subagent.
+        self, attachment: LocalManagerAttachment, session_id: str, *, ended_since: int
+    ) -> tuple[list[tuple[str, str]], bool]:
+        """The Turn each subagent of the reopened Session runs, by subagent, and
+        whether the reopen ended one it left (see ``_ended_since``).
 
-        The reopen carries them on too, also when the root is idle.
+        The reopen carries them on too, also when the root is idle, unless it
+        interrupts the left Turns.
         """
         left: list[tuple[str, str]] = []
+        ended = False
         cursor: str | None = None
         with session_refusals(session_id):
             while True:
@@ -1715,9 +2096,10 @@ class TargetSessionStore:
                     if (running := read.state.active_turn_id) is not None:
                         self._observations.remember_turn(item.session.id, running)
                         left.append((item.session.id, running))
+                    ended = ended or _ended_since(read.state.turns, ended_since)
                 cursor = page.next_cursor
                 if cursor is None:
-                    return left
+                    return left, ended
 
     def _completion_metadata(self, session_id: str) -> dict[str, str]:
         """The attribution of the Session's latest open still live."""
@@ -1728,6 +2110,9 @@ class TargetSessionStore:
         session_id: str,
         signature: FileSignature,
         snapshot: LocalSessionSnapshot | None,
+        saved_message_id: str | None,
+        *,
+        current: bool = True,
     ) -> _SavedSnapshotSummary | None:
         if signature is None or snapshot is None:
             self._snapshot_summaries.pop(session_id, None)
@@ -1736,9 +2121,12 @@ class TargetSessionStore:
         summary = _SavedSnapshotSummary(
             signature=signature,
             running_model=model if isinstance(model, str) else None,
-            saved_message_id=_last_user_message_id(snapshot.state.history),
+            saved_message_id=saved_message_id,
             active_turn_id=snapshot.state.active_turn_id,
         )
+        if not current:
+            self._snapshot_summaries.pop(session_id, None)
+            return summary
         if (
             len(self._snapshot_summaries) >= _SNAPSHOT_SUMMARY_MAX
             and session_id not in self._snapshot_summaries
@@ -1756,10 +2144,33 @@ class TargetSessionStore:
         cached = self._snapshot_summaries.get(session_id)
         if cached is not None and cached.signature == signature:
             return cached
-        snapshot = await load_saved_snapshot(
+        _, summary = await self._load_summary(session_id, signature)
+        return summary
+
+    async def _load_summary(
+        self, session_id: str, signature: FileSignature
+    ) -> tuple[LocalSessionSnapshot | None, _SavedSnapshotSummary | None]:
+        """Read the saved read model's tail and remember its summary.
+
+        When the last user message is among the entries left on disk, it is looked up there
+        in a worker thread. If the record changed meanwhile, the summary names no message
+        and is not cached.
+        """
+        record_path = self._sessions / session_id / _SNAPSHOT
+        snapshot, cold = await load_reopen_snapshot(
             self._sessions / session_id / TARGET_JOURNAL, session_id
         )
-        return self._remember_snapshot(session_id, signature, snapshot)
+        message_id = (
+            None if snapshot is None else _last_user_message_id(snapshot.state.history)
+        )
+        current = True
+        if message_id is None and cold is not None:
+            message_id, current = await asyncio.to_thread(
+                _scan_saved_cold, cold, record_path, signature
+            )
+        return snapshot, self._remember_snapshot(
+            session_id, signature, snapshot, message_id, current=current
+        )
 
     async def saved_running_turn(self, session_id: str) -> str | None:
         """The Turn the saved Session ran when its process stopped, else one of
@@ -1774,9 +2185,7 @@ class TargetSessionStore:
             return summary.active_turn_id
         journal = self._sessions / session_id / TARGET_JOURNAL
         try:
-            state = await load_saved_journal(
-                JsonFileSessionJournal(journal), session_id
-            )
+            state = await load_reopen_state(journal, session_id)
         except SessionControlPlaneError:
             # Unreadable: the reopen itself refuses it.
             return None
@@ -1796,14 +2205,11 @@ class TargetSessionStore:
         signature = await asyncio.to_thread(
             file_signature, self._sessions / session_id / _SNAPSHOT
         )
-        snapshot = await load_saved_snapshot(journal, session_id)
-        self._remember_snapshot(session_id, signature, snapshot)
+        snapshot, _ = await self._load_summary(session_id, signature)
         if snapshot is None:
             return None
         try:
-            state = await load_saved_journal(
-                JsonFileSessionJournal(journal), session_id
-            )
+            state = await load_reopen_state(journal, session_id)
         except SessionControlPlaneError:
             # Unreadable: the reopen itself refuses it.
             state = None
@@ -1841,7 +2247,7 @@ class TargetSessionStore:
         """
         record = self._manager._sessions.records.get(session_id)
         if record is not None and record.state is not None:
-            return _last_user_message_id(record.state.history)
+            return await _open_last_user_message_id(record)
         summary = await self._snapshot_summary(session_id)
         return None if summary is None else summary.saved_message_id
 
@@ -1851,8 +2257,6 @@ class TargetSessionStore:
             active_model = state.context().config_orchestrator.config.get_active_model()
             return active_model.alias or active_model.name
         except ValueError:
-            if state.derived is None:
-                return None
             adapter = state.derived()
             return adapter.active_model_alias or adapter.active_model.model
 
@@ -1919,7 +2323,7 @@ class TargetSessionStore:
             if live_context.agents is not None
             else "default"
         )
-        adapter = open_state.derived() if open_state.derived is not None else None
+        adapter = open_state.derived()
         return _DeclaredToolCallbacks(
             registration
             for _, registration in target_hook_registrations(
@@ -1940,11 +2344,10 @@ class TargetSessionStore:
                     active_model=self._hook_active_model(
                         owner, open_state, definition, is_root=root_id is None
                     ),
-                    command_environment=(
-                        adapter.command_environment if adapter is not None else None
-                    ),
-                    shell=adapter.shell if adapter is not None else None,
-                    shell_env=adapter.env if adapter is not None else {},
+                    command_environment=adapter.command_environment,
+                    shell=adapter.shell,
+                    shell_env=adapter.env,
+                    base_env=adapter.base_env,
                     emit_notice=make_notice_emitter(
                         partial(self._push_notice, owner, session_id)
                     ),
@@ -1999,7 +2402,13 @@ class TargetSessionStore:
         definition = definition.with_agent_config(
             definition.agent_config.model_copy(update={"max_iterations": turn_limit})
         )
-        executor = _HostTools(workspace)
+        command_environment_mode = host_command_environment_mode()
+        executor = _HostTools(
+            workspace,
+            windows_shell=(
+                None if command_environment_mode == "unix" else command_environment_mode
+            ),
+        )
         # Reported to clients, which list, follow and stop them.
         processes = BackgroundProcessToolHandler(
             TransportBackgroundProcessGateway(
@@ -2017,7 +2426,6 @@ class TargetSessionStore:
         self._bound[session_id] = _BoundConfig(
             turn_limit=turn_limit, has_credentials=has_credentials
         )
-        provider_name = str(definition.agent_config.completion.get("type") or "")
         registrations = self._hook_registrations(
             session_id,
             owner,
@@ -2027,19 +2435,13 @@ class TargetSessionStore:
             definition,
             binding_context,
         )
-        credentials: target_credentials.ProviderCredentialProvider | None = (
-            _SessionCredentials(self._runtime, owner, provider_name)
-            if has_credentials
-            else None
+        credentials = self._binding_credentials(
+            definition,
+            root,
+            owner,
+            None if open_state is None else open_state.context(),
+            None if runtime_state is None else runtime_state.credentials,
         )
-        if root is not None and open_state is not None:
-            credentials = self._subagent_credentials(
-                definition.agent_config.completion,
-                definition.agent_config.compaction_completion or {},
-                root.definition.agent_config.completion,
-                open_state.context(),
-                credentials,
-            )
         return LocalSessionBinding(
             definition=definition,
             registrations=registrations,
@@ -2047,7 +2449,7 @@ class TargetSessionStore:
                 **build_sandbox_tool_handlers(executor),
                 **build_background_process_tool_handlers(processes),
             },
-            command_environment=core_protocol.UnixCommandEnvironment(),
+            command_environment=_command_environment(command_environment_mode),
             filesystem=SandboxFilesystemHandler(executor),
             skill_host=_HostSkills(workspace),
             background_process_handler=processes,
@@ -2056,6 +2458,45 @@ class TargetSessionStore:
             completion_budget=_SessionBudget(self._runtime, owner),
             mcp_host=_SessionMCPHost(self._runtime, owner),
             connector_host=_SessionConnectorHost(self._runtime, owner),
+        )
+
+    def _binding_credentials(
+        self,
+        definition: SessionDefinition,
+        root: LocalSessionWorkspace | None,
+        owner: str,
+        context: UnifiedSessionContext | None,
+        root_credentials: _TargetCredentials | None,
+    ) -> target_credentials.ProviderCredentialProvider | None:
+        """The credential a bound Session calls its models with: its root's.
+
+        A root loaded again after an idle unload is bound with its own
+        workspace as ``root``: it is no subagent, and runs on its live
+        credential.
+        """
+        root_id = None if root is None else root.definition.session_id
+        subagent = root_id is not None and root_id != definition.session_id
+        credentials: target_credentials.ProviderCredentialProvider | None = (
+            _SessionCredentials(
+                self._runtime,
+                owner,
+                str(definition.agent_config.completion.get("type") or ""),
+                bound=root_credentials if subagent else None,
+            )
+            if root_credentials is not None
+            else None
+        )
+        if not subagent or root is None or context is None:
+            return credentials
+        return self._subagent_credentials(
+            definition.agent_config.completion,
+            definition.agent_config.compaction_completion or {},
+            _running_endpoint(
+                self._moved_endpoints.get(owner),
+                root.definition.agent_config.completion,
+            ),
+            context,
+            credentials,
         )
 
     @staticmethod
@@ -2069,22 +2510,29 @@ class TargetSessionStore:
         """The credential a subagent calls its models with.
 
         Only a Mistral completion reads it, its own model's or its compaction
-        model's, the root's. So it is its root's, unless the subagent runs on
-        a Mistral provider other than its root's: then that provider's (an
-        agent type on another Mistral endpoint than a Mistral root's is not
-        offered, ``_refuse_compaction_credential_conflict``). The provider is
-        looked up in the folder the Session runs in now.
+        model's, the root's when it was spawned. So it is its root's, unless
+        the subagent calls a Mistral provider other than the one its root runs
+        on now: then that provider's (an agent type on another Mistral endpoint
+        than a Mistral root's is not offered,
+        ``_refuse_compaction_credential_conflict``), as for one spawned before
+        its root moved to another provider. The provider is looked up in the
+        folder the Session runs in now.
         """
-        if completion.get("type") != "mistral" or all(
-            completion.get(key) == root_completion.get(key) for key in _ENDPOINT_KEYS
+        calls = completion if completion.get("type") == "mistral" else compaction
+        if calls.get("type") != "mistral" or all(
+            calls.get(key) == root_completion.get(key) for key in _ENDPOINT_KEYS
         ):
             return roots
-        if compaction.get("type") == "mistral" and any(
-            compaction.get(key) != completion.get(key) for key in _ENDPOINT_KEYS
+        if (
+            calls is completion
+            and compaction.get("type") == "mistral"
+            and any(
+                compaction.get(key) != completion.get(key) for key in _ENDPOINT_KEYS
+            )
         ):
             # Its compactions would carry the key to another Mistral endpoint.
             return None
-        name = _provider_of(completion, context.config_orchestrator.config.providers)
+        name = _provider_of(calls, context.config_orchestrator.config.providers)
         if context.provider_credentials is None or name is None:
             return None
         return _target_credentials(context, name)
@@ -2137,10 +2585,17 @@ def _same_folder(first: str, second: str) -> bool:
     return Path(first).resolve() == Path(second).resolve()
 
 
+def _plugin_skill_names(binding: Any | None) -> set[str]:
+    if binding is None:
+        return set()
+    return {s.name for s in binding.materialized.resolution.skills.values()}
+
+
 def _copy_started_records(source_dir: Path, fork_dir: Path) -> None:
-    """Give a fork what its source's start saved: its provider and pins."""
+    """Give a fork what its source's start saved: its provider, pins and plugins."""
     copy_session_record(source_dir, fork_dir, _PROVIDER)
     copy_target_pins(source_dir, fork_dir)
+    copy_target_plugin_lock(source_dir, fork_dir)
 
 
 async def _catalog_request[ResultT: SessionModel](
@@ -2190,8 +2645,8 @@ async def _interrupt_left_turn(
     """End, as interrupted, the Turn a stopped process left running; whether
     it was still running.
 
-    The runtime carries it on when the Session reopens, so this follows right
-    after: a model call it already resent is not taken back.
+    For a Session already open in this process: a reopen from its files ends
+    the Turn itself, before its model call.
     """
     with session_refusals(session_id):
         # A Turn that ended meanwhile has nothing left to stop.
@@ -2207,6 +2662,21 @@ async def _interrupt_left_turn(
             )
             return True
         return False
+
+
+def _ended_since(turns: Page[TurnState] | None, since: int) -> bool:
+    """Whether the latest Turn ended, from ``since`` on, as a left one: the
+    reopen that interrupts the left Turns ends them before they run.
+
+    An earlier reopen ended it before ``since``.
+    """
+    latest = turns.items[-1] if turns is not None and turns.items else None
+    return (
+        latest is not None
+        and isinstance(latest.termination, CancelledTermination)
+        and latest.termination.reason == _LEFT_TURN_INTERRUPTED
+        and (latest.completed_at or 0) >= since
+    )
 
 
 async def _interrupt_left_turns(
@@ -2263,15 +2733,8 @@ def _agent_config(
     once the Session runs it.
     """
     config = context.config_orchestrator.config
-    limits = derived.local
-    provider = next(
-        (known for known in config.providers if known.name == limits.provider), None
-    )
-    if provider is None:
-        raise ValueError(f"Provider '{limits.provider}' not found in configuration.")
-    models = _model_fields(
-        derived, _completion_type(provider), _compaction_window(context, derived)
-    )
+    provider = _provider_config(context, derived)
+    models = _models_on(provider, derived, _compaction_window(context, derived))
     skills = [
         MaterializedSkillDefinition(
             name=skill.name, description=skill.description, path=skill.path
@@ -2279,23 +2742,22 @@ def _agent_config(
         for skill in derived.core.capabilities.skills
     ]
     agent = AgentConfig(
-        completion={**_completion(provider, limits.active_model), **models.completion},
+        completion=models.completion,
         # Vibe's compaction model, the agent's own unless the config names
         # another: without it, compaction would run on ``completion`` and
         # inherit the agent's cap.
-        compaction_completion={
-            **_completion(provider, limits.compaction_model),
-            **models.compaction_completion,
-        },
+        compaction_completion=models.compaction_completion,
         auto_compact_threshold=models.auto_compact_threshold,
         name="vibe",
         instructions=derived.core.system_instructions,
         workdir=workdir,
         sandbox_access="full",
+        first_output_timeout_seconds=config.api_timeout or None,
         # 0 means "as long as the whole request may take".
         stream_idle_timeout_seconds=config.api_stream_idle_timeout
         or config.api_timeout
         or None,
+        bash_timeout=_bash_timeout(derived),
         skills=skills,
         skill_catalog_fingerprint=(
             calculate_skill_catalog_fingerprint(skills) if skills else None
@@ -2334,6 +2796,16 @@ def _agent_config(
     return agent, provider.name
 
 
+def _bash_timeout(derived: SessionConfig) -> BashTimeout | None:
+    """The command tool's default and maximum timeouts for a target Session."""
+    timeout = derived.core.settings.tools.bash_timeout
+    if timeout is None:
+        return None
+    return BashTimeout(
+        default_seconds=timeout.default_seconds, max_seconds=timeout.max_seconds
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _Root:
     """What a root Session's agent types are measured against: the endpoint
@@ -2346,7 +2818,11 @@ class _Root:
 
 
 def _subagent_configs(
-    context: UnifiedSessionContext, derived: SessionConfig, root: _Root
+    context: UnifiedSessionContext,
+    derived: SessionConfig,
+    root: _Root,
+    *,
+    plugins: Any | None = None,
 ) -> dict[str, SubagentConfig]:
     """The agent types of the user's and the project's agents folders, as the
     target runtime's subagent configurations, by name.
@@ -2356,10 +2832,11 @@ def _subagent_configs(
     root's completion; one on another model takes its own, on its own
     provider. An agent file Vibe rejects is not declared, so spawning it fails
     as an unknown configuration; neither is one whose provider a target
-    Session cannot run. Plugins' agents need plugins, which target Sessions do
-    not run yet. A subagent can only narrow the ``root``'s skills.
+    Session cannot run. A subagent can only narrow the ``root``'s skills.
     """
-    profiles = context.plugin_provider.agent_types(context.plugins).agent_profiles
+    profiles = context.plugin_provider.agent_types(
+        plugins if plugins is not None else context.plugins
+    ).agent_profiles
     configs: dict[str, SubagentConfig] = {}
     for profile in profiles:
         try:
@@ -2491,8 +2968,8 @@ def _refuse_compaction_credential_conflict(
     credential: its own provider's when that is a Mistral provider. With a
     root compacting on another Mistral endpoint, its compactions would send
     that key there, so the type is not offered. ``root_endpoint`` is the
-    endpoint the root's compactions call now, which a reload or a move does not
-    change.
+    endpoint the root's compactions call now: a model of another provider,
+    picked or taken with a move to another folder, changes it.
     """
     own = _endpoint(provider_config)
     if own["type"] == root_endpoint.get("type") == "mistral" and any(
@@ -2575,6 +3052,42 @@ def _model_fields(
     )
 
 
+def _provider_config(
+    context: UnifiedSessionContext, derived: SessionConfig
+) -> ProviderConfig:
+    """The provider ``derived`` runs its models on, from the folder's config."""
+    name = derived.local.provider
+    provider = next(
+        (
+            known
+            for known in context.config_orchestrator.config.providers
+            if known.name == name
+        ),
+        None,
+    )
+    if provider is None:
+        raise ValueError(f"Provider '{name}' not found in configuration.")
+    return provider
+
+
+def _models_on(
+    provider: ProviderConfig, derived: SessionConfig, compaction_window: int | None
+) -> _ModelFields:
+    """``_model_fields`` with ``provider``'s type, endpoint and credential
+    variable: what a start, or a move to another provider, writes.
+    """
+    limits = derived.local
+    models = _model_fields(derived, _completion_type(provider), compaction_window)
+    return replace(
+        models,
+        completion={**_completion(provider, limits.active_model), **models.completion},
+        compaction_completion={
+            **_completion(provider, limits.compaction_model),
+            **models.compaction_completion,
+        },
+    )
+
+
 def _compaction_window(
     context: UnifiedSessionContext, derived: SessionConfig
 ) -> int | None:
@@ -2594,7 +3107,7 @@ def _route_fields(
 ) -> dict[str, JsonValue]:
     """``route``'s model, thinking level and sampling in ``completion_type``'s
     keys, where the local runtime sends them and the target's config takes
-    them: only its Mistral config takes ``top_p``.
+    them.
 
     The level goes out as written, "off" included, as the local runtime sends
     it; the target fits it to the model.
@@ -2604,12 +3117,14 @@ def _route_fields(
         return fields
     if completion_type == "anthropic":
         fields["thinking"] = route.thinking
+        if route.top_p is not None:
+            fields["top_p"] = route.top_p
         return fields
     fields["reasoning_effort"] = route.thinking
     if _sampled(completion_type, route):
         fields["temperature"] = route.temperature
-    if completion_type == "mistral" and route.top_p is not None:
-        fields["top_p"] = route.top_p
+        if route.top_p is not None:
+            fields["top_p"] = route.top_p
     return fields
 
 
@@ -2646,28 +3161,46 @@ def _written_model(
     """The model fields a configuration ``derived`` writes to ``session``,
     under the keys of the completion type it runs; None when it writes none.
 
-    The Session keeps its provider. One saved without its provider record
+    A model of another provider moves the Session to that provider: the
+    write also names its type, endpoint and credential variable, for the
+    compaction model too. One saved without its provider record
     keeps the provider and models it runs, and takes only their settings:
     which model names that provider serves is unknown. A configuration that changes the model settings of one it
     cannot take is refused, so the pick is not answered as applied; one
     that changes none of them writes nothing, so a write of other settings
     goes through.
     """
-    if not transport.started:
-        # ``start`` writes what changed while it ran.
-        return None
-    # The model settings only: the Session keeps its provider's settings, so a
-    # provider setting changed since then, even one the target cannot run,
-    # does not fail an apply. The context of the folder the Session runs in,
-    # which a move changes.
+    # The model settings only: a model of the provider the Session runs keeps
+    # that provider's settings, so a provider setting changed since then, even
+    # one the target cannot run, does not fail an apply. The context of the
+    # folder the Session runs in, which a move changes.
     context = session.context
     window = _compaction_window(context, derived)
+
+    def moved_models() -> _ModelFields:
+        try:
+            return _models_on(_provider_config(context, derived), derived, window)
+        except (SessionBackendError, ValueError) as exc:
+            # A provider the target cannot run, or one the folder's config no
+            # longer has: refused as any model it cannot take, so a pick parked
+            # during a Turn is dropped.
+            raise HarnessConfigurationRejectedError(str(exc)) from exc
+
+    if not transport.started:
+        # ``start`` writes what changed while it ran; a move it could not
+        # write is refused now, not answered as applied.
+        if session.provider not in {None, derived.local.provider}:
+            moved_models()
+        return None
 
     def write(current: RunningAgentConfig) -> Mapping[str, JsonValue]:
         running = current.completion
         completion_type = cast(str | None, running.get("type"))
-        fields = _model_fields(derived, completion_type, window).update()
         provider, kept = session.provider, session.derived
+        if provider is not None and provider != derived.local.provider:
+            moved = moved_models()
+            return {**moved.update(), **subagents(current, moved.compaction_completion)}
+        fields = _model_fields(derived, completion_type, window).update()
         if provider == derived.local.provider or (
             provider is None
             and running.get("model") == derived.local.active_model.model
@@ -2680,18 +3213,20 @@ def _written_model(
                 kept, completion_type, _compaction_window(context, kept)
             ).update()
         ):
-            raise model_change_refusal(provider, derived.local.provider)
+            raise model_change_refusal()
         return subagents(current)
 
-    def subagents(current: RunningAgentConfig) -> dict[str, JsonValue]:
+    def subagents(
+        current: RunningAgentConfig, moved: Mapping[str, JsonValue] | None = None
+    ) -> dict[str, JsonValue]:
         # The agent types as the agents folders declare them now: an edited
         # agent file reaches the Session between Turns, with the rest of the
         # settings. A Session started without subagents keeps them off; their
-        # skills and compactions are the root's as it runs them, which a write
-        # of the model does not change.
+        # skills and compactions are the root's as it runs them: a write of
+        # another provider's model moves its compactions (``moved``).
         if not current.builtins.subagents:
             return {}
-        compaction = current.compaction_completion or current.completion
+        compaction = moved or current.compaction_completion or current.completion
         root = _Root(
             compaction_endpoint={
                 key: compaction[key] for key in _ENDPOINT_KEYS if key in compaction
@@ -2822,21 +3357,36 @@ async def _write_picks_during_start(
     and pin it.
 
     The pick was only recorded (the Session counted as unstarted), so it is
-    written before any command runs. A model of another provider, which a
-    pick checked before the start bound the provider can bring, stays unwritten.
+    written before any command runs. A model of another provider moves the
+    Session to that provider, as after the start.
     """
     while (picked := session.derived) is not derived:
         derived = picked
-        if picked.local.provider != provider:
-            continue
-        agent = _with_models(
-            agent,
-            _model_fields(
-                picked,
-                cast(str | None, agent.completion.get("type")),
-                _compaction_window(context, picked),
-            ).update(),
-        )
+        window = _compaction_window(context, picked)
+        moves = picked.local.provider != provider
+        if moves:
+            moved_to = _provider_config(context, picked)
+            agent = _with_models(agent, _models_on(moved_to, picked, window).update())
+            if agent.builtins.subagents:
+                # Its agent types, measured against the endpoint it now
+                # compacts on, as a move after the start measures them.
+                agent = agent.model_copy(
+                    update={
+                        "subagents": _subagent_configs(
+                            context,
+                            picked,
+                            _Root(
+                                compaction_endpoint=_endpoint(moved_to),
+                                skills=agent.skills or None,
+                            ),
+                        )
+                    }
+                )
+        else:
+            fields = _model_fields(
+                picked, cast(str | None, agent.completion.get("type")), window
+            )
+            agent = _with_models(agent, fields.update())
         with session_refusals(session.session_id):
             await attachment.request(
                 "app_server/session/config/write",
@@ -2845,6 +3395,9 @@ async def _write_picks_during_start(
                 ),
                 target_procedures.ConfigWriteResponse,
             )
+        if moves and session.move_provider is not None:
+            provider = session.provider = picked.local.provider
+            await session.move_provider(provider)
         await session.pin_model(picked)
 
 
@@ -2987,15 +3540,18 @@ def _target_tools(tools: Sequence[LocalToolDefinition]) -> list[ToolDefinition]:
 
 
 def _with_models(agent: AgentConfig, fields: Mapping[str, JsonValue]) -> AgentConfig:
-    """``agent`` with the model ``fields`` of ``_model_fields`` written over."""
+    """``agent`` with the model ``fields`` of ``_model_fields`` written over;
+    those of ``_models_on`` also replace its provider.
+    """
     update: dict[str, object] = {}
     for name, value in fields.items():
         if not isinstance(value, dict):
             update[name] = value
             continue
         running = getattr(agent, name) or {}
+        replaced = _MODEL_KEYS | set(_ENDPOINT_KEYS) if "type" in value else _MODEL_KEYS
         update[name] = {
-            **{key: kept for key, kept in running.items() if key not in _MODEL_KEYS},
+            **{key: kept for key, kept in running.items() if key not in replaced},
             **value,
         }
     return agent.model_copy(update=update)
@@ -3040,12 +3596,6 @@ def _completion(
     """
     completion = _endpoint(provider)
     completion_type = cast(str, completion["type"])
-    if (
-        completion_type != "mistral"
-        and _sampled(completion_type, route)
-        and route.top_p is not None
-    ):
-        _warn_top_p_left_out(provider.name, route.model)
     return {**completion, **_route_fields(route, completion_type)}
 
 
@@ -3076,7 +3626,7 @@ def _endpoint(provider: ProviderConfig) -> dict[str, JsonValue]:
             completion["api_key_env_var"] = provider.api_key_env_var
     else:
         # Only the Mistral provider sends the credential, which carries them.
-        if provider.extra_headers:
+        if provider.extra_headers or provider.env_http_headers:
             target_unsupported(f"Extra headers (provider '{provider.name}')")
         if not provider.api_key_env_var:
             target_unsupported(
@@ -3088,6 +3638,38 @@ def _endpoint(provider: ProviderConfig) -> dict[str, JsonValue]:
             "api_key_env_var": provider.api_key_env_var,
         }
     return completion
+
+
+def _written_endpoint(
+    context: UnifiedSessionContext, provider: str
+) -> Mapping[str, JsonValue] | None:
+    """The endpoint a move to ``provider`` just wrote, from the config the
+    write read; None when that provider is gone from it.
+    """
+    configured = next(
+        (
+            known
+            for known in context.config_orchestrator.config.providers
+            if known.name == provider
+        ),
+        None,
+    )
+    if configured is None:
+        return None
+    try:
+        return _endpoint(configured)
+    except SessionBackendError:
+        return None
+
+
+def _running_endpoint(
+    moved: Mapping[str, JsonValue] | None, saved: Mapping[str, JsonValue]
+) -> Mapping[str, JsonValue]:
+    """The endpoint a root calls now: ``moved``, the one its last move to
+    another provider wrote; else ``saved``, the completion its workspace was
+    bound with, which only such a move leaves behind.
+    """
+    return saved if moved is None else moved
 
 
 def _provider_of(
@@ -3104,16 +3686,6 @@ def _provider_of(
         if all(completion.get(key) == endpoint.get(key) for key in _ENDPOINT_KEYS):
             return provider.name
     return None
-
-
-@cache
-def _warn_top_p_left_out(provider: str, model: str) -> None:
-    logger.warning(
-        "top_p of model '%s' (provider '%s') is not sent: target Sessions send "
-        "it only to Mistral providers",
-        model,
-        provider,
-    )
 
 
 def _resolve_pinned_model(config: Any, pinned: str) -> str:
@@ -3192,20 +3764,40 @@ _HOOK_BINDING_PREFIX = HookDefinition(
 _DECLARED_TOOLS = _DeclaredToolCallbacks()
 
 
+def _command_environment(
+    mode: CommandEnvironmentMode,
+) -> core_protocol.CommandEnvironment:
+    """The target-runtime command environment for a host shell mode."""
+    match mode:
+        case "unix":
+            return core_protocol.UnixCommandEnvironment()
+        case "git_bash":
+            return core_protocol.GitBashCommandEnvironment()
+        case "powershell":
+            return core_protocol.PowerShellCommandEnvironment()
+
+
 class _HostTools:
     """Run built-in file tools and ``bash`` in one folder, as on local Sessions."""
 
-    def __init__(self, workspace: Path) -> None:
+    def __init__(self, workspace: Path, *, windows_shell: str | None = None) -> None:
         self._workspace = workspace
+        self._windows_shell = windows_shell
 
     async def execute(self, request: SandboxToolRequest) -> ToolExecutionResult:
         payload = {**request.arguments, "workspace": str(self._workspace)}
+        if request.operation == "bash" and self._windows_shell is not None:
+            payload["command_environment"] = self._windows_shell
         response = await asyncio.to_thread(
             sandbox_helpers.execute,
             request.operation,
             cast(sandbox_helpers.SandboxToolRequest, payload),
         )
         return ToolExecutionResultAdapter.validate_python(response)
+
+    async def stop_call(self, call_key: str) -> StopOutcome:
+        del call_key
+        return "not_running"
 
 
 def without_oversized_skills(
@@ -3292,16 +3884,18 @@ class _HostSkills:
 
 class _TargetCredentials:
     """Vibe's provider credential in the target runtime's credential classes,
-    with the provider's ``extra_headers``, which the runtime sends with it.
+    with the provider's resolved headers, which the runtime sends with it.
     """
 
     def __init__(
         self,
         owner: ProviderCredentialProvider,
         extra_headers: Callable[[], Mapping[str, str]],
+        provider: str,
     ) -> None:
         self._owner = owner
         self._extra_headers = extra_headers
+        self.provider = provider
 
     async def resolve(self) -> target_credentials.ProviderCredentialResult:
         answer = await self._owner.resolve()
@@ -3335,16 +3929,19 @@ def _target_credentials(
     context: UnifiedSessionContext, provider: str
 ) -> _TargetCredentials:
     """The credential of the provider named ``provider``, with its
-    ``extra_headers`` as the config has them at each call.
+    resolved headers as the config has them at each call.
     """
     assert context.provider_credentials is not None
+    owner = context.provider_credentials(provider)
 
     def extra_headers() -> Mapping[str, str]:
         providers = context.config_orchestrator.config.providers
         configured = next((p for p in providers if p.name == provider), None)
-        return {} if configured is None else configured.extra_headers
+        if configured is None:
+            return {}
+        return configured.resolved_headers(credential_variables(owner))
 
-    return _TargetCredentials(context.provider_credentials(provider), extra_headers)
+    return _TargetCredentials(owner, extra_headers, provider)
 
 
 class _TargetBudget:
@@ -3415,7 +4012,7 @@ class _OpenState:
     # The context of the folder the Session runs in now, which a move replaces:
     # its providers, credentials, hooks, and active agent.
     context: Callable[[], UnifiedSessionContext]
-    derived: Callable[[], LocalRuntimeAdapterConfig] | None = None
+    derived: Callable[[], LocalRuntimeAdapterConfig]
 
 
 @dataclass(slots=True)
@@ -3427,26 +4024,20 @@ class _ClosedCalls:
     count: int = 0
 
 
-async def _acquire_lease(lease: SessionLease) -> None:
-    """Take ``lease`` in a thread; a cancelled caller lets go of what the
-    thread still takes. Raises ``HarnessSessionBusyError`` when it is held.
-    """
-    acquiring = asyncio.ensure_future(asyncio.to_thread(lease.acquire))
-    try:
-        await asyncio.shield(acquiring)
-    except asyncio.CancelledError:
-        await asyncio.gather(acquiring, return_exceptions=True)
-        if lease.held:
-            await asyncio.to_thread(lease.release)
-        raise
-
-
 @dataclass(frozen=True, slots=True)
 class _RuntimeState:
     credentials: _TargetCredentials | None = None
     budget: _TargetBudget | None = None
     mcp: TargetSessionMCP | None = None
     connectors: TargetSessionConnectors | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PluginSession:
+    binder: SessionPluginBinder | None
+    provider: UnifiedPluginProvider | None
+    session: TargetRuntimeSession
+    commands: SessionApiCommands
 
 
 @dataclass(slots=True)
@@ -3456,6 +4047,73 @@ class _OpenRecord:
     runtime: _RuntimeState
     genai: _Destination | None
     transport: TargetSessionApiTransport | None = None
+    plugin_session: _PluginSession | None = None
+
+
+_COLD_SCAN_ENTRIES = 8
+
+
+def _last_cold_user_message(cold: ColdEntries) -> str | None:
+    """The newest user message among ``cold``'s entries, read newest first, a few at a time.
+
+    Blocking: call it from a worker thread.
+    """
+    stop = cold.count
+    while stop > 0:
+        start = max(0, stop - _COLD_SCAN_ENTRIES)
+        for entry in reversed(cold.entries(start, stop)):
+            if isinstance(entry, MessageHistoryEntry) and entry.role == "user":
+                return entry.id
+        stop = start
+    return None
+
+
+def _scan_saved_cold(
+    cold: ColdEntries, record_path: Path, signature: FileSignature
+) -> tuple[str | None, bool]:
+    """The last cold user message of a record read without its lock, and whether the record
+    is still the one read. A save in between moves the entries the spans point at, so then
+    there is no answer.
+    """
+    try:
+        message_id = _last_cold_user_message(cold)
+    except (OSError, ValueError):
+        return None, False
+    if file_signature(record_path) != signature:
+        return None, False
+    return message_id, True
+
+
+async def _open_last_user_message_id(record: LocalSessionRecord) -> str | None:
+    """The last user message of a Session open in this process, its cold entries included.
+
+    The harness reads cold entries back into the history (``cold`` then ``None``) before it
+    retires them, so a retired scan, or a scan meanwhile replaced by a read-back, finds the
+    answer in the whole history; otherwise the history holds only entries newer than every
+    cold one. A scan that cannot read names no cold message; the history, read again after it,
+    still answers.
+    """
+    if record.state is None:
+        return None
+    found = _last_user_message_id(record.state.history)
+    cold = cold_of(record)
+    if found is not None or cold is None:
+        return found
+    try:
+        cold_id = await asyncio.to_thread(_last_cold_user_message, cold)
+    except retired_error():
+        cold_id = None
+    except (OSError, ValueError):
+        logger.warning(
+            "Target Session %s: its cold history cannot be read",
+            record.session_id,
+            exc_info=True,
+        )
+        cold_id = None
+    current = _last_user_message_id(record.state.history) if record.state else None
+    if cold_of(record) is not cold or current is not None:
+        return current
+    return cold_id
 
 
 def _last_user_message_id(history: Any) -> str | None:
@@ -3482,16 +4140,39 @@ class _BoundConfig:
 
 
 class _SessionCredentials:
+    """The credential ``session_id`` runs on now, read at each call.
+
+    ``bound`` is the one a subagent was bound with, its root's then: once its
+    root moves to another provider, the subagent keeps calling the endpoints
+    it was given, so it keeps that provider's credential.
+    """
+
     def __init__(
-        self, store: dict[str, _RuntimeState], session_id: str, provider: str
+        self,
+        store: dict[str, _RuntimeState],
+        session_id: str,
+        provider: str,
+        bound: _TargetCredentials | None = None,
     ) -> None:
         self._store = store
         self._session_id = session_id
         self._provider = provider
+        self._bound = bound
 
-    async def resolve(self) -> target_credentials.ProviderCredentialResult:
+    def _current(self) -> _TargetCredentials | None:
         state = self._store.get(self._session_id)
         current = None if state is None else state.credentials
+        bound = self._bound
+        if (
+            current is not None
+            and bound is not None
+            and current.provider != bound.provider
+        ):
+            return bound
+        return current
+
+    async def resolve(self) -> target_credentials.ProviderCredentialResult:
+        current = self._current()
         if current is None:
             return target_credentials.ProviderAuthRequired(
                 reason="missing",
@@ -3506,8 +4187,7 @@ class _SessionCredentials:
         observed_revision: str,
         reason: target_credentials.ProviderRejectionReason,
     ) -> None:
-        state = self._store.get(self._session_id)
-        current = None if state is None else state.credentials
+        current = self._current()
         if current is not None:
             await current.reject(observed_revision=observed_revision, reason=reason)
 

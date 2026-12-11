@@ -22,6 +22,7 @@ from mistralai_vibe_local_harness.vibe._local_actions import (
     HookNoticeData,
     HookNoticeEmitter,
 )
+from mistralai_vibe_local_harness.vibe._runtime_config import this_process_environment
 
 type HookPoint = Literal[
     "pre_tool_call",
@@ -127,9 +128,8 @@ class HookRunContext:
     command_environment: str | None = None
     shell: str | None = None
     shell_env: Mapping[str, str] = field(default_factory=dict[str, str])
-    # The environment a hook starts from, read at each run; ``None`` inherits
-    # this process's (see ``run_hook_command``).
-    base_env: Callable[[], Mapping[str, str]] | None = None
+    # The environment a hook starts from, read at each run.
+    base_env: Callable[[], Mapping[str, str]] = this_process_environment
     emit_notice: Callable[[HookNoticeEvent], Awaitable[None]] | None = None
 
 
@@ -188,6 +188,8 @@ class PreAgentDecision:
     rewritten_prompt: str | None = None
     additional_context: str | None = None
     reason: str = ""
+    # A skip that also hides the user's message (``hide_message``).
+    hide_message: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -714,23 +716,45 @@ def _pre_agent_fail(
     return PreAgentDecision(kind="continue"), _HookNotice(failure_reason, "warning")
 
 
-def _interpret_pre_agent(
+def _interpret_pre_agent(  # noqa: PLR0911 - one early return per stdout shape
     stdout: str,
     *,
     strict: bool,
     rewrites_prompt: bool,
     has_typed_text: bool,
     typed_text: str,
+    can_hide_message: bool = False,
 ) -> tuple[PreAgentDecision, _HookNotice | None]:
+    """Map exit-0 stdout to a decision + notice. Empty stdout lets the message through.
+
+    A turn that context started has no prompt, so a ``prompt`` rewrite and
+    ``hide_message`` are ignored there; a deny or added context still applies.
+    Only a runtime whose public history drops a hidden message (the local one)
+    passes ``can_hide_message``; elsewhere ``hide_message`` is a plain deny.
+    """
     parsed = _parsed_stdout(stdout)
     if parsed is None:
         return PreAgentDecision(kind="continue"), None
     if isinstance(parsed, str):
         return _pre_agent_fail(strict, failure_reason=parsed)
     system_message = _system_message(parsed)
+    hook_output = parsed.get("hook_specific_output")
     if parsed.get("decision") == "deny":
         reason = parsed.get("reason")
         reason_text = str(reason) if reason else None
+        if (
+            can_hide_message
+            and rewrites_prompt
+            and isinstance(hook_output, dict)
+            and hook_output.get("hide_message") is True
+        ):
+            # A hidden message leaves no line, not even a ``system_message``: the
+            # skipped Turn's reason still records why.
+            return PreAgentDecision(
+                kind="skip",
+                reason=reason_text or _PRE_AGENT_DENY_REASON,
+                hide_message=True,
+            ), None
         return (
             PreAgentDecision(kind="skip", reason=reason_text or _PRE_AGENT_DENY_REASON),
             _HookNotice(
@@ -745,7 +769,6 @@ def _interpret_pre_agent(
         )
     changes: list[str] = []
     rewritten_prompt: str | None = None
-    hook_output = parsed.get("hook_specific_output")
     prompt = hook_output.get("prompt") if isinstance(hook_output, dict) else None
     if isinstance(prompt, str) and rewrites_prompt:
         changed = (prompt != typed_text) if has_typed_text else bool(prompt)
@@ -779,6 +802,7 @@ async def run_pre_agent_hook(
     typed_text: str,
     context_text: str = "",
     resolver_context: Any | None = None,
+    can_hide_message: bool = False,
 ) -> PreAgentDecision:
     payload: dict[str, Any] = {
         **_turn_payload(context, _PRE_AGENT_EVENT_NAME),
@@ -801,6 +825,7 @@ async def run_pre_agent_hook(
             rewrites_prompt=input_kind == "user",
             has_typed_text=has_typed_text,
             typed_text=typed_text,
+            can_hide_message=can_hide_message,
         ),
         on_failure=lambda reason: _pre_agent_fail(spec.strict, failure_reason=reason),
     )

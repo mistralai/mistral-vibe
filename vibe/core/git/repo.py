@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 from typing import TYPE_CHECKING, Self
 
 # GitPython resolves the git executable at import time and raises when it is
@@ -25,6 +27,7 @@ from vibe.core.git.errors import (
 from vibe.core.git.fetch import UnsafeGitFetchError, fetch_remote
 from vibe.core.git.remote import GitHubRemoteInfo, find_github_remote, find_remote_url
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
+from vibe.observability.logging import logger
 from vibe.utils.platform import (
     configure_git_python_executable,
     git_python_import_environment,
@@ -153,6 +156,50 @@ def import_git_python() -> None:
     """
     with suppress(GitUnavailableError):
         _git_python()
+
+
+async def prewarm_git_python(timeout: float) -> None:
+    """Run :func:`import_git_python` and wait for it, ``timeout`` seconds at
+    most. A failure or a timeout is logged, never raised: the import then
+    happens at the first git operation, as without the warm-up.
+
+    The import runs on a daemon thread, not on the loop's executor: closing
+    the loop waits for the executor's threads, so a ``git version`` that
+    hangs would hold up the process's exit. The wait ends as soon as the
+    import does, however it ends.
+    """
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[None] = loop.create_future()
+
+    def finish() -> None:
+        if not done.done():
+            done.set_result(None)
+
+    def run() -> None:
+        try:
+            import_git_python()
+        except Exception:
+            logger.warning("Could not import GitPython ahead of use", exc_info=True)
+        finally:
+            try:
+                loop.call_soon_threadsafe(finish)
+            except RuntimeError:  # The loop closed while git ran.
+                pass
+
+    try:
+        threading.Thread(target=run, name="vibe-git-import", daemon=True).start()
+    except RuntimeError:  # No thread left: "can't start new thread".
+        logger.warning(
+            "Could not start importing GitPython ahead of use", exc_info=True
+        )
+        return
+    try:
+        # Shielded: a timeout leaves the import running on its thread.
+        await asyncio.wait_for(asyncio.shield(done), timeout)
+    except TimeoutError:
+        logger.warning(
+            "GitPython is still importing after %ss; carrying on without it", timeout
+        )
 
 
 @dataclass(frozen=True)

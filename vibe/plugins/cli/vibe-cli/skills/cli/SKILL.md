@@ -89,7 +89,7 @@ Other keys in the main view:
 | `Shift+PgUp/PgDn` | Page the transcript, less the rows the pinned prompt covers |
 | `Home` / `End` on an empty prompt, `Ctrl+Home` / `Ctrl+End` | Jump to the top / bottom of the transcript (in a resumed session, the view stays on the top while older history loads, up to the transcript's 60,000-row limit; `End` or scrolling down stops it) |
 | `Ctrl+O` | Expand or collapse every tool group and result |
-| `Ctrl+X` | Navigation mode. It starts on the conversation's newest item, its whole block tinted (inside an open group, from the item's own column): `↑↓` (or `jk`) walk messages, tool calls, groups and `Worked for` groups, `→`/`l` unfolds an item then steps into an open group, `←`/`h` folds it then steps back to its group, `Space`/`Enter` folds or unfolds (on a subagent call, `Enter` opens its view and `Space` folds it; on an interrupt marker offering `/retry`, `Enter` retries; on a prompt holding long pastes, they collapse them all when one shows in full, else show them all), `c` copies the item as shown, `m` copies an answer's Markdown, `r` rewinds to a prompt; in a resumed session, `↑` on the oldest loaded item pages older history in, as scrolling to the top does. `↓` past the newest item reaches the status rail chips (their jump letters work throughout), then the input box's model, thinking level and mode, then the footer's working directory and context gauge, where `Enter` opens the chip, `/model`, `/thinking`, the mode picker or `/context`, or copies the working directory. Throughout the mode a letter leads each of these targets, shifting them by two cells: `e` model, `i` thinking level, `a` mode, `w` copies the working directory, `x` context; like the chips' letters they work from anywhere in the mode, the conversation included, and closing what a letter opened (or a copy) puts the cursor back where it was, on the message, chip or target. `Esc` leaves. Without mouse capture, the empty input box shows `Ctrl+X navigate` |
+| `Ctrl+X` | Navigation mode. It starts on the newest item on screen without scrolling (when none shows, the nearest one scrolls in), its whole block tinted (inside an open group, from the item's own column): `↑↓` (or `jk`) walk messages, tool calls, groups and `Worked for` groups, `→`/`l` unfolds an item then steps into an open group, `←`/`h` folds it then steps back to its group, `Space`/`Enter` folds or unfolds (on a subagent call, `Enter` opens its view and `Space` folds it; on an interrupt marker offering `/retry`, `Enter` retries; on a prompt holding long pastes, they collapse them all when one shows in full, else show them all), `c` copies the item as shown, `m` copies an answer's Markdown, `r` rewinds to a prompt; in a resumed session, `↑` on the oldest loaded item pages older history in, as scrolling to the top does. `↓` past the newest item reaches the status rail chips (their jump letters work throughout), then the input box's model, thinking level and mode, then the footer's working directory and context gauge, where `Enter` opens the chip, `/model`, `/thinking`, the mode picker or `/context`, or copies the working directory. Throughout the mode a letter leads each of these targets, shifting them by two cells: `e` model, `i` thinking level, `a` mode, `w` copies the working directory, `x` context; like the chips' letters they work from anywhere in the mode, the conversation included, and closing what a letter opened (or a copy) puts the cursor back where it was, on the message, chip or target. `Esc` leaves. Without mouse capture, the empty input box shows `Ctrl+X navigate` |
 | `Ctrl+T` | Start or stop voice recording (with voice mode on) |
 | `Cmd+\`, `Alt+\` | Dock the todo list on the right |
 | `Ctrl+\` | Toggle the debug console |
@@ -100,7 +100,9 @@ Vibe never updates silently. With `enable_update_checks = true` (default), it
 checks for a newer `mistral-vibe` daily and prompts on the next launch when
 one exists. uv tool installs ask `uv tool list --outdated`, so uv settings such
 as `exclude-newer` apply; other installs, and uv older than 0.10.10, poll PyPI. Accepting runs
-`uv tool upgrade mistral-vibe`, then `brew upgrade mistral-vibe` as a fallback. On
+`uv tool upgrade mistral-vibe`, then `brew upgrade mistral-vibe` as a fallback,
+while the dialog shows the package manager's last few output lines (uv reports only its downloads
+before it finishes). On
 Windows, accepting prints the upgrade command to run after closing every Vibe
 session instead, since a running Vibe locks its own files. With
 `enable_system_trust_store = true`, the check and the upgrade run uv with
@@ -126,6 +128,14 @@ Python versions the dependencies ship no wheels for yet, such as 3.15).
   value means "no terminal" (folder rule only).
 - `vibe --resume [SESSION_ID]`: specific session; without an id, opens the
   Sessions page once the session is ready.
+- `vibe --session-id UUID`: starts the new session under that ID (a hyphenated
+  UUID, any case), so a launcher can reopen it later with `vibe --resume UUID`.
+  Works with `-p` too (a saved ID exits 1, an ID open elsewhere exits 2); not
+  with `-c`/`--resume`.
+  Startup fails when a saved session already has the ID, or a session open
+  elsewhere holds it. Nothing is saved before the first message, so a session
+  closed before one cannot be resumed: start it again with the same
+  `--session-id`.
 - In-session: `←` on an empty prompt, `/sessions`, or `/resume` (alias
   `/continue`) open the Sessions page. Whenever `←` opens the page, a
   `← sessions` hint leads the working directory in the footer (dropped first on
@@ -133,7 +143,8 @@ Python versions the dependencies ship no wheels for yet, such as 3.15).
 - Terminal program resume (OSC 7577): when the terminal sets `OSC7577_TOKEN`
   (scrubbed from the environment at startup so child processes never inherit
   it), Vibe reports the command needed to reopen the active session
-  (`vibe … --resume <id>` once persisted) and updates it on session, flag,
+  (`vibe … --resume <id>` once persisted, `vibe … --session-id <id>` before
+  for a session started with that flag) and updates it on session, flag,
   or working-directory changes. User-initiated exits (`/exit`, `Ctrl+C`,
   `Ctrl+D`, `SIGINT`) emit `clear=1` to clear the terminal's record;
   `SIGTERM`, `SIGHUP`, and losing the terminal keep the record so the
@@ -149,15 +160,19 @@ Python versions the dependencies ship no wheels for yet, such as 3.15).
 Behind the `vibe_cli_oidc_migration` GrowthBook rollout flag (locally
 overridable with `VIBE_CLI_OIDC_MIGRATION_ENABLED=1` or `0`, unless CLI OIDC is
 disabled via `VIBE_CLI_OIDC_ENABLED=0`), interactive CLI users running a fresh
-session with a configured public Mistral SaaS provider holding a locally stored
-Vibe chat-plan API key (OS keyring or `~/.vibe/.env`, not an explicit shell
-`MISTRAL_API_KEY`, not CI, and not a workspace/API/enterprise or custom-console
-key) see a one-time-per-session prompt offering to switch to Mistral account
-sign-in (OIDC). This also applies when `active_model` is currently set to
-another provider (such as a gateway or third-party provider); pure third-party
-users without a stored Mistral Vibe key and setups where another non-Mistral
-provider (such as a generic proxy) reuses `MISTRAL_API_KEY` are not prompted,
-and migration never touches third-party provider keys.
+session with a configured public Mistral SaaS provider holding a Vibe chat-plan
+API key (stored in the OS keyring or `~/.vibe/.env`, or exported in the shell
+as `MISTRAL_API_KEY` — not CI, not `vibe -p`, not `VIBE_AUTH_MECHANISM=api_key`,
+and not a private-org or custom-console key) see a one-time-per-session prompt
+offering to switch to Mistral account sign-in (OIDC). Pay-as-you-go API-plan
+keys (`AccountPlanKind.API`) are excluded by default unless the separate
+`vibe_cli_oidc_migration_include_payg` flag (overridable with
+`VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG=1` or `0`) is also enabled, in which case
+the prompt uses non-deprecation copy. This also applies when `active_model` is
+currently set to another provider (such as a gateway or third-party provider);
+pure third-party users without a Mistral key and setups where another
+non-Mistral provider (such as a generic proxy) reuses `MISTRAL_API_KEY` are not
+prompted, and migration never touches third-party provider keys.
 
 The compact single-option prompt (`Switch now`) only opens on an empty composer
 and guards `Enter` and `Esc` for 400 ms after opening. Typing any printable
@@ -167,9 +182,13 @@ the input straight to the composer:
 
 - **`Enter` (`Switch now`)** — starts browser or device-code OIDC sign-in in
   place of the composer (`Esc` cancels the sign-in; if it had already
-  completed, the switch still applies). After OIDC sign-in succeeds, Vibe
-  compares the signed-in account's `customer_id` against the API key's account:
-  if they match, the local `MISTRAL_API_KEY` is removed from the OS keyring and
+  completed, the switch still applies). Explicit OIDC sign-in persists
+  `ignore_shell_api_key: true` in `$VIBE_HOME/auth_mechanism.json` so
+  interactive Vibe stays on OIDC while leaving any exported shell
+  `MISTRAL_API_KEY` untouched for other tools (and never deletes an unrelated
+  local stored key). After OIDC sign-in succeeds, Vibe compares the signed-in
+  account's `customer_id` against the API key's account: if they match, a
+  matching local `MISTRAL_API_KEY` is removed from the OS keyring and
   `~/.vibe/.env` (the key is never revoked remotely, and an explicit shell
   environment variable is never removed). If the signed-in account belongs to a
   different customer or ownership cannot be verified, OIDC still becomes active
@@ -238,6 +257,14 @@ In Insert mode `Esc` enters Normal mode, so `Ctrl+C` interrupts a running turn.
 Other shortcuts (`Ctrl+A`, `Ctrl+G`, ...) work in both modes. There is no visual
 mode, yank/paste, count or `:` command.
 
+### Math in Answers
+
+TeX math in answers (`$…$`, `\(…\)`, `$$…$$`, `\[…\]`) shows as Unicode text:
+`α² + β₁₀`, `ℝⁿ`, and in display math stacked fractions, sums with limits and
+matrices. Unsupported TeX, a layout too wide for the terminal, code, links,
+prices like `$5` and shell variables like `$HOME` stay as written. It is always
+on; `/raw` shows the TeX source.
+
 ### Copy and Text Selection
 
 - **Copy shortcuts**: `Ctrl+Y` and `Ctrl+Shift+C` both copy the current selection to the clipboard. On macOS and Linux, with nothing selected, `Ctrl+Y` yanks (pastes back) the text the last `Ctrl+K`, `Ctrl+Shift+K`, `Ctrl+U`, `Ctrl+W`, `Alt+D` or word delete removed from the input box. Each kill replaces the previous one. When autocopy is enabled (default), releasing the mouse over a selection also copies automatically, as does a drag that ends without a release (the terminal losing focus, or a key other than `Esc`, which aborts the drag without copying). Each successful copy flashes a brief inline "Copied to clipboard" notice, on the row above the status rail while the rail shows.
@@ -290,6 +317,7 @@ vibe --add-dir DIR                  # Extra working dir loaded for context (repe
 vibe --trust                        # Trust cwd for this invocation only (not persisted). Skips the trust prompt.
 vibe -c / --continue                # Continue this terminal's last session in cwd, else the latest in cwd
 vibe --resume [SESSION_ID]          # Resume a specific session
+vibe --session-id UUID              # Start the new session under this ID, to resume it later with --resume
 vibe -v / --version                 # Show version
 vibe --setup                        # Run onboarding/setup
 vibe logout                         # Sign out of Mistral Vibe and clear stored credentials
@@ -386,7 +414,8 @@ A text run whose agent finishes without an answer says so on stderr.
 - `/raw [on|off]` - Show agent messages as their raw Markdown source, without
   padding, bullets, boxed code blocks or tables, so a selection copies the
   source text (wrapped lines rejoin). Without an argument it toggles. Lasts
-  for the current session only; also works while a turn runs.
+  for the current session only; also works while a turn runs. TeX math shows
+  as its source.
 - `/paste-image` - Paste an image from the OS clipboard into the prompt.
   **macOS only** — the command is not registered on Linux or Windows.
 - `/voice` - Configure voice settings. With voice mode on, `Ctrl+T` starts or stops recording
@@ -463,7 +492,9 @@ A text run whose agent finishes without an answer says so on stderr.
   files. While a summarize option is highlighted, typed text goes into its
   "add context (optional)" field, which guides the summary. The transcript
   shows a `Conversation summarized` row that `Ctrl+O` or a click unfolds to
-  show the summary.
+  show the summary. While background processes run, a rewind or a summary
+  lists them and offers "Stop them and rewind" or "Stop them and summarize"
+  (keeping the typed context); `Esc` goes back to the previous choice.
 - `/branch` (alias `/fork`) - Fork the current conversation into a new resumable
   session, leaving this session unchanged. A panel in place of the input shows
   the `vibe --resume <id>` command that resumes the copy; `Esc` or `Enter`
@@ -714,7 +745,7 @@ filters them by name or display name. Only plugins a mention reaches are
 listed: one `/plugins` shows that is off, clashes with another plugin or was
 uninstalled since the session pinned it is left out. The list is read on the first `@` of each session, and again after
 `/reload-plugins`. Only a bare word after whitespace names a plugin (`@dev`,
-not `mail@dev` or `@dev/`). Plugins are offered even when
+not `mail@dev` or `@dev/`), and never in a `!` shell command. Plugins are offered even when
 `enable_file_autocomplete` is off.
 
 Tab or Enter inserts `@<plugin-name>` as one colored chip: the caret jumps
@@ -741,11 +772,24 @@ non-ignored untracked paths, including nested `.gitignore` rules; outside Git
 the picker falls back to the project tree. A path starting with `/`, `~/`,
 `./` or `../` lists that one directory instead, like a shell's Tab
 completion: typing filters its entries, hidden ones only after a `.`.
+Vibe builds no file index in the home folder, its `Desktop`, `Documents`,
+`Downloads`, `Library`, `Movies`, `Music` and `Pictures` folders, `/` or a
+Windows drive root such as `C:\`, `/Applications/`, `/Library/`, `/System/`,
+`/usr/` and `/private/`: there, `@` only lists a typed path starting with `./`,
+`../`, `~/` or `/`.
 Enter inserts the chosen path and closes the picker; Tab on a folder inserts
 it and keeps the picker open on its entries. A query ending in a folder's `/`
 lists that folder itself first, preselected, so Enter keeps it; typing a name
 drops that row. Paths with spaces are inserted
-quoted (`@'~/My Folder/'`). Your message text is sent as-is (the `@path` stays in the prompt);
+quoted (`@'~/My Folder/'`). In a `!` shell command the picker lists files only:
+Tab inserts the path without `@` (`cat src/main.rs`), quoted when it holds
+a space or shell character for the shell that runs it: single quotes for sh,
+bash, zsh and Git Bash (`~/'My Docs/a.md'`), double quotes, backslashes and the
+home folder for `~` for cmd.exe on Windows without Git Bash (a quoted path does
+not run there yet). A name starting
+with `-` gets `./` so it never reads as a flag. Enter runs the
+command as typed, taking the path only when the typed one already names it
+(`@src/` after Tab into a folder) or the arrows picked an entry. Your message text is sent as-is (the `@path` stays in the prompt);
 behavior then depends on the mention kind:
 
 - **Text files** trigger a synthetic `read_file` tool call injected right

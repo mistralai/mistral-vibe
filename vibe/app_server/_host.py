@@ -16,6 +16,7 @@ from vibe.app_server._config_errors import USER_CONFIG_ERRORS, user_config_error
 from vibe.app_server._config_introspect import (
     PR_ARCHIVE_DEFAULT_FIELD,
     PR_AUTO_FIX_DEFAULT_FIELD,
+    PR_AUTO_MERGE_DEFAULT_FIELD,
     TELEMETRY_FIELD,
     pr_automation_defaults_view,
     telemetry_setting_view,
@@ -56,6 +57,7 @@ from vibe.app_server._session_config_cache import (
 )
 from vibe.app_server._session_model import active_model_is_pinned
 from vibe.app_server._setup import SetupRequestHandler, _launch_context
+from vibe.app_server._sign_in_endpoints import build_session_orchestrator
 from vibe.app_server._state import build_stored_public_state, history_page
 from vibe.app_server._storage_usage.files import touch_stale_marker
 from vibe.app_server._trusted_folders import (
@@ -121,7 +123,7 @@ from vibe.app_server.protocol import (
     WorktreeRemoveOutcome,
 )
 from vibe.core.agents.manager import AgentManager
-from vibe.core.config import VibeConfigSchema, build_default_orchestrator
+from vibe.core.config import VibeConfigSchema
 from vibe.core.config._self_hosted import (
     crash_reports_allowed,
     log_self_hosted_services,
@@ -916,6 +918,7 @@ class HostRequestHandler:
             (field, value, setting)
             for field, value, setting in (
                 (PR_AUTO_FIX_DEFAULT_FIELD, params.auto_fix, current.auto_fix),
+                (PR_AUTO_MERGE_DEFAULT_FIELD, params.auto_merge, current.auto_merge),
                 (
                     PR_ARCHIVE_DEFAULT_FIELD,
                     params.archive_on_merge,
@@ -990,7 +993,9 @@ class HostRequestHandler:
     async def _build_config(
         self, session_files: HarnessFilesManager, *, org_config: bool = True
     ) -> BuiltSessionConfig:
-        orchestrator = await build_default_orchestrator(harness_files=session_files)
+        orchestrator = await build_session_orchestrator(
+            harness_files=session_files, credentials=self._credentials
+        )
         pre_org_config = orchestrator.config
         org_service = self._org_config if org_config else None
         key, tried, failure = await apply_cached_layers(

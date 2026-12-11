@@ -21,6 +21,7 @@ from vibe.app_server.models import (
     AccountStatus,
     AccountView,
 )
+from vibe.app_server.provider_auth import ProviderCredentialSourceKind
 from vibe.core.config import DEFAULT_VIBE_BASE_URL, VibeConfigSchema
 from vibe.core.config._vibe_base_url import resolve_vibe_base_url
 from vibe.core.config.orchestrator import ConfigOrchestrator
@@ -489,6 +490,7 @@ class AccountController:
         config: VibeConfigSchema,
         provider: ProviderConfig,
         whoami: WhoAmIResult,
+        credential_source: ProviderCredentialSourceKind | None = None,
     ) -> bool:
         if self._client_entrypoint is None or self._client_entrypoint() != "cli":
             return False
@@ -515,12 +517,14 @@ class AccountController:
             provider=provider,
             whoami=whoami,
             auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=credential_source,
             orchestrator=self._agent_loop.config_orchestrator,
             environ=_client_environ(),
         )
 
     async def check_oidc_migration_eligibility(self) -> OidcMigrationEligibility:
         """Re-evaluate OIDC soft-migration eligibility against current session state."""
+        from vibe.app_server._provider_auth import active_credential_source
         from vibe.setup.auth._oidc_config import oidc_enabled
         from vibe.setup.auth._oidc_migration import (
             OidcMigrationEligibility,
@@ -552,12 +556,20 @@ class AccountController:
         )
         if whoami is None:
             return ineligible
+        source = await active_credential_source(mistral.provider, uses_cli_oidc=False)
         if not await self._is_oidc_migration_eligible(
-            config=runtime_config, provider=mistral.provider, whoami=whoami
+            config=runtime_config,
+            provider=mistral.provider,
+            whoami=whoami,
+            credential_source=source,
         ):
             return ineligible
         customer_id = (whoami.customer_id or "").strip() or None
-        return OidcMigrationEligibility(eligible=True, expected_customer_id=customer_id)
+        return OidcMigrationEligibility(
+            eligible=True,
+            expected_customer_id=customer_id,
+            is_process_env=source is ProviderCredentialSourceKind.PROCESS_ENV,
+        )
 
     async def _read_billing(
         self,

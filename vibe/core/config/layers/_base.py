@@ -21,6 +21,7 @@ from vibe.core.config.models import (
 )
 from vibe.core.config.types import EMPTY_CONFIG_SNAPSHOT, LayerConfigSnapshot
 from vibe.core.utils.file_lock import async_file_lock, lock_path_for
+from vibe.utils.io import decode_bom_or_utf8
 from vibe.utils.toml_writer import dump_toml
 
 _LOCK_TIMEOUT_SECONDS = 10.0
@@ -88,7 +89,11 @@ def _read_toml_snapshot(path: Path) -> LayerConfigSnapshot:
     if not path.exists():
         return EMPTY_CONFIG_SNAPSHOT
     with open_fingerprinted_file(path) as (file, fingerprint):
-        data = tomllib.load(file)
+        raw = file.read()
+    # Windows editors and PowerShell 5.1 (`Out-File`, `>`, `Set-Content
+    # -Encoding UTF8`) save with a byte-order mark, or as UTF-16, which
+    # tomllib refuses. The next save writes plain UTF-8.
+    data = tomllib.loads(decode_bom_or_utf8(raw))
     return LayerConfigSnapshot(
         data=_internal_toml_document(data), fingerprint=fingerprint
     )

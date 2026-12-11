@@ -868,6 +868,20 @@ async def test_a_process_that_cannot_answer_is_named_with_why(
     broken = await asyncio.start_server(nonsense, "127.0.0.1", 0)
     closed = await asyncio.start_server(silent, "127.0.0.1", 0)
     closed_port = closed.sockets[0].getsockname()[1]
+    open_connection = asyncio.open_connection
+    refused = 0
+
+    async def refuse_closed_peer(
+        host: Any = None, port: Any = None, **kwargs: Any
+    ) -> Any:
+        nonlocal refused
+        if host == "127.0.0.1" and port == closed_port:
+            refused += 1
+            raise ConnectionRefusedError("The registered peer is not listening")
+        return await open_connection(host, port, **kwargs)
+
+    # Refuse this endpoint even if another listener reuses its released port.
+    monkeypatch.setattr(asyncio, "open_connection", refuse_closed_peer)
     closed.close()
     await closed.wait_closed()
     server = _Resuming(process_services)
@@ -896,6 +910,7 @@ async def test_a_process_that_cannot_answer_is_named_with_why(
         {"processId": 102, "reason": "unreachable"},
         {"processId": 103, "reason": "failed"},
     ]
+    assert refused == 2  # One read and one interrupt reached the connection boundary.
     assert read["sessions"] == []
     assert sorted(read["unanswered"], key=lambda u: u["processId"]) == expected
     assert sorted(stopped["unanswered"], key=lambda u: u["processId"]) == expected

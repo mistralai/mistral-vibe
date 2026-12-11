@@ -13,11 +13,11 @@ _ANSWER = "\n\n".join(
     for index in range(1, 31)
 )
 
-# Three wheel steps up show reports 13 to 27; the jump-to-bottom hint covers the end of 27's URL and the start of its notes.
+# Three wheel steps up show reports 11 to 27; the jump-to-bottom hint covers the end of 27's URL and the start of its notes.
 screen_hyperlinks = (
     *(
         link
-        for index in range(13, 27)
+        for index in range(11, 27)
         for link in (
             (_URL.format(index), _URL.format(index)),
             (f"notes {index}", f"https://docs.mistral.ai/n{index}"),

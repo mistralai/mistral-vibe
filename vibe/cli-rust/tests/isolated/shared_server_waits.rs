@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use vibe_rs::shared_server::hello::HELLO_TIMEOUT;
-use vibe_rs::shared_server::{endpoint_for, run_dir, spawn, FallbackReason, Outcome};
+use vibe_rs::shared_server::{rendezvous_for, run_dir, spawn, FallbackReason, Outcome};
 
 use super::shared_server::{attempt, fake_launch, fallback, server_pid, Home, BUILD};
 use super::shared_server_fake::{self as fake, alive, started};
@@ -25,19 +25,22 @@ async fn ok_then_end_of_stream_starts_a_new_server() {
 async fn a_running_server_that_never_answers_is_left_after_the_hello_timeout() {
     let home = Home::new("hang");
     // Already running, started by nobody waiting for it.
-    let endpoint = endpoint_for(BUILD, &home.path(), unsafe { libc::geteuid() });
-    run_dir::prepare(&endpoint.run_dir, &home.path(), unsafe { libc::geteuid() }).unwrap();
+    let rendezvous = rendezvous_for(BUILD, &home.path(), &unsafe { libc::geteuid() }.to_string());
+    run_dir::prepare(&rendezvous.run_dir, &home.path(), unsafe {
+        libc::geteuid()
+    })
+    .unwrap();
     let launch = fake_launch();
     let child = spawn::spawn_detached(&spawn::SpawnParams {
         launch: &launch,
         build: BUILD,
-        run_dir: &endpoint.run_dir,
+        run_dir: &rendezvous.run_dir,
         vibe_home: &home.path(),
-        cwd: &endpoint.run_dir,
+        cwd: &rendezvous.run_dir,
     })
     .unwrap();
     spawn::reap_in_background(child);
-    wait_until(|| endpoint.socket().exists()).await;
+    wait_until(|| rendezvous.socket().exists()).await;
     let started_at = vibe_rs::clock::real_now();
     assert_eq!(fallback(&attempt().await), &FallbackReason::NotResponding);
     // Left after the plain hello timeout, not the start deadline.
@@ -79,14 +82,14 @@ async fn servers_that_always_close_before_initialize_are_given_up() {
 async fn a_lost_election_waits_then_starts_once_more() {
     use std::os::unix::io::AsRawFd;
     let home = Home::new("serve");
-    let endpoint = endpoint_for(BUILD, &home.path(), unsafe { libc::geteuid() });
-    vibe_rs::shared_server::run_dir::prepare(&endpoint.run_dir, &home.path(), unsafe {
+    let rendezvous = rendezvous_for(BUILD, &home.path(), &unsafe { libc::geteuid() }.to_string());
+    vibe_rs::shared_server::run_dir::prepare(&rendezvous.run_dir, &home.path(), unsafe {
         libc::geteuid()
     })
     .unwrap();
     // A server still draining holds the lifetime lock for a while.
     let lock =
-        std::fs::File::create(endpoint.run_dir.join(format!("{}.lock", endpoint.key))).unwrap();
+        std::fs::File::create(rendezvous.run_dir.join(format!("{}.lock", rendezvous.key))).unwrap();
     // SAFETY: a descriptor this test owns.
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
     let release = async {

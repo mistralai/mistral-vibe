@@ -56,7 +56,12 @@ def uses_cli_oidc(
 ) -> bool:
     if not _is_cli(client) or not _is_mistral_env_var(api_key_env_var):
         return False
-    resolved = mechanism if mechanism is not None else effective_cli_auth_mechanism()
+    entrypoint = client.entrypoint if client is not None else None
+    resolved = (
+        mechanism
+        if mechanism is not None
+        else effective_cli_auth_mechanism(entrypoint=entrypoint)
+    )
     return resolved is AuthMechanism.OIDC
 
 
@@ -178,7 +183,8 @@ class ConnectionCredentialSelection:
                 self._cli_mechanism = cli_mechanism
                 self._cli_mechanism_source = cli_mechanism_source
             else:
-                resolved = resolve_cli_auth_mechanism()
+                entrypoint = client.entrypoint if client is not None else None
+                resolved = resolve_cli_auth_mechanism(entrypoint=entrypoint)
                 if (
                     resolved.mechanism is AuthMechanism.API_KEY
                     and read_persisted_auth_mechanism() is AuthMechanism.OIDC
@@ -246,7 +252,12 @@ class ConnectionCredentialSelection:
             self._client, has_connection_credentials=self._connection is not None
         ):
             return None
-        binding = resolved if resolved is not None else resolve_cli_auth_mechanism()
+        entrypoint = self._client.entrypoint if self._client is not None else None
+        binding = (
+            resolved
+            if resolved is not None
+            else resolve_cli_auth_mechanism(entrypoint=entrypoint)
+        )
         self._cli_mechanism = binding.mechanism
         self._cli_mechanism_source = binding.source
         self._cli_oidc = None

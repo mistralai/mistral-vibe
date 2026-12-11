@@ -19,7 +19,10 @@ see ``vibe.core.tools.builtins._shell_read_allowlist``); then the classifier
 judges it. A line off the allowlist is held whenever main's scan would hold
 it; the scan also tries each relative word joined to every literal directory
 a ``cd`` or ``pushd`` on the line moves to (``cd .git && echo x >> config``),
-which only adds holds. A shell write it still does not see
+which only adds holds. A word in a ``.vibe/scratch/<id>`` folder is judged
+by this guard instead when the line is literal words that cannot leave it or
+name what Vibe loads in it (``_may_escape_scratch``). A shell
+write it still does not see
 (``.agents/skills``, a ``cd`` to a computed directory) is the classifier's,
 as on main. File tools are judged by their path.
 """
@@ -28,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 import fnmatch
+import functools
 import posixpath
 import re
 
@@ -98,7 +102,9 @@ from vibe.app_server.smart_approve import _protected_paths_main_scan as _main_sc
 # main's whole-line scan, unless it is on the Host's read allowlist, frozen
 # verbatim in
 # ``_protected_paths_main_scan`` (all of ``.vibe`` but ``worktrees/``, git hooks
-# and config, shell startup files), plus ``_BEYOND_MAIN``.
+# and config, shell startup files), plus ``_BEYOND_MAIN``. A word in
+# ``.vibe/scratch/<id>`` is judged by this list instead, unless the line may
+# leave it.
 _VIBE_LOADED_FOLDERS = frozenset({
     "skills",
     "agents",
@@ -480,7 +486,7 @@ def _whole_line_match(tool_name: str, text_argument: str, text: str) -> str | No
         (
             token
             for token in tokens
-            if _main_scan.protected_target(tool_name, {text_argument: token})
+            if _main_scan_holds(tool_name, text_argument, token, text)
             or any(_BEYOND_MAIN.search(form) for form in _normalisations(token))
         ),
         None,
@@ -489,6 +495,86 @@ def _whole_line_match(tool_name: str, text_argument: str, text: str) -> str | No
     if token is None:
         return None
     return _names_protected_path(token) or token.strip(_GLUED) or token
+
+
+def _main_scan_holds(tool_name: str, text_argument: str, token: str, text: str) -> bool:
+    """Whether main's scan holds ``token``. A projectless session works in
+    ``.vibe/scratch/<id>``, which main's scan holds like the rest of ``.vibe``:
+    a word only there is judged by this guard, unless ``text`` may escape it.
+    """
+    if _only_in_scratch(token) and not _may_escape_scratch(text):
+        return _names_protected_path(token.strip(_QUOTES_AROUND)) is not None
+    return _main_scan.protected_target(tool_name, {text_argument: token}) is not None
+
+
+_QUOTES_AROUND = "'\""
+_VIBE_WORD = re.compile(r"(?<![\w.-])\.vibe(?![\w-])", re.IGNORECASE)
+# A folder below ``scratch``, not the scratch root, ``.`` or ``..``.
+_SCRATCH_BELOW = re.compile(
+    r"[/\\]scratch[/\\]+(?!\.\.?(?:[/\\]|$))[^/\\]", re.IGNORECASE
+)
+_CONTINUATION = re.compile(r"\\\r?\n")
+# A line the scratch exemption reads: literal words, quoted or not, with no
+# expansion, glob, brace, subshell or comment, which may compute any path.
+_LITERAL_LINE = re.compile(r"[\w.@%+,/:=~\\\s'\"<>|&;-]*")
+# Once quotes and backslashes are gone: an append, which may build a path;
+# a move to ``OLDPWD`` (a ``-`` word, also glued to an operator) or the
+# directory stack; or a variable ``cd`` or ``~`` reads.
+_SCRATCH_MOVES = re.compile(
+    r"\+=|(?<![^\s;&|<>])-(?![^\s;&|<>])|~[-+]"
+    r"|\b(?:pushd|popd|HOME|CDPATH|OLDPWD|PWD)\b"
+)
+_OPTION_CLIMB = re.compile(r"-\w+\.\.")
+_UNSPELLING = re.compile(r"['\"\\]")
+_QUOTE_MARKS = re.compile(r"['\"]")
+
+
+def _only_in_scratch(token: str) -> bool:
+    """Whether every ``.vibe`` that any spelling of ``token`` names is a
+    projectless session's folder in ``scratch``, which Vibe never loads.
+    """
+    forms = list(_normalisations(token.strip(_QUOTES_AROUND)))
+    found = [(form, match) for form in forms for match in _VIBE_WORD.finditer(form)]
+    return bool(found) and all(
+        _SCRATCH_BELOW.match(form, match.end()) for form, match in found
+    )
+
+
+@functools.lru_cache(maxsize=16)
+def _may_escape_scratch(text: str) -> bool:
+    """Whether ``text`` may leave a scratch folder or write what Vibe loads in
+    it: anything but literal words, a ``..`` (alone or glued to a short
+    option, with ``/`` or ``\\`` as separator), a move ``_SCRATCH_MOVES``
+    names, a protected path however it is quoted, or a name in
+    ``_VIBE_LOADED_ANYWHERE``.
+    """
+    text = _CONTINUATION.sub("", text)
+    if not _LITERAL_LINE.fullmatch(text):
+        return True
+    plain = _UNSPELLING.sub("", text)
+    if _SCRATCH_MOVES.search(plain):
+        return True
+    # A protected name spelled with quotes or backslashes, which main's scan
+    # matches only as written, also glued to a scratch path by an operator.
+    if any(
+        not _only_in_scratch(word)
+        and (
+            _main_scan.protected_target("file_system.bash", {"command": word})
+            or _BEYOND_MAIN.search(word)
+        )
+        for word in re.split(r"[\s;&|<>]+", plain)
+    ):
+        return True
+    segments = {
+        *re.split(r"[\s/;&|<>=:]+", plain),
+        *re.split(r"[\s/\\;&|<>=:]+", _QUOTE_MARKS.sub("", text)),
+    }
+    return any(
+        segment == ".."
+        or _OPTION_CLIMB.fullmatch(segment)
+        or segment.lower() in _VIBE_LOADED_ANYWHERE
+        for segment in segments
+    )
 
 
 _GLUED = ";&|)},'\""

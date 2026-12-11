@@ -1,6 +1,4 @@
-//! The browser sign-in step tracker: three
-//! boxed step cards with the active one marked, the URL copy help, and the
-//! centered wizard hints.
+//! Browser sign-in step tracker, URL copy help, and centered wizard hints.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -10,22 +8,19 @@ use ratatui::Frame;
 
 use super::panel::{render, Hint, Row, Subtitle};
 use crate::app::App;
-use crate::hints::{self, action};
 use crate::setup::wizard::sign_in::{
     max_detail_lines, step_detail_lines, BrowserSignInState, SignInStep, SignInVariant, STEP_TITLES,
 };
 use crate::setup::wizard::OnboardingState;
-use crate::ui::{hint_line, theme};
-use unicode_width::UnicodeWidthStr;
+use crate::ui::theme;
 
 /// The sign-in URL fallback prefix that precedes the raw URL once the copy key revealed it.
 const URL_FALLBACK_PREFIX: &str =
     "If copying to the clipboard was not successful, copy the following URL:";
 
-/// The URL row is visible once the copy help delay passed, or right after a
-/// copy reveals it.
+/// The URL row is visible once the copy help delay passed, or right after a copy reveals it.
 fn url_help_visible(state: &BrowserSignInState) -> bool {
-    state.variant != SignInVariant::Success
+    !state.is_finishing()
         && state.sign_in_url.is_some()
         && (state.show_url_help
             || state
@@ -33,9 +28,7 @@ fn url_help_visible(state: &BrowserSignInState) -> bool {
                 .is_some_and(|at| crate::clock::since(at) >= std::time::Duration::from_secs(4)))
 }
 
-/// The revealed URL text: the fallback prefix, the raw
-/// URL, and the native-copy hint, wrapped to the URL widget's content width,
-/// paired with soft-wrap fold gaps so selecting across wrapped lines rejoins them.
+/// The revealed URL fallback lines with soft-wrap fold gaps for selection.
 fn reveal_lines(state: &BrowserSignInState) -> Vec<(String, Option<u16>)> {
     let Some(url) = state.sign_in_url.as_deref() else {
         return Vec::new();
@@ -47,8 +40,7 @@ fn reveal_lines(state: &BrowserSignInState) -> Vec<(String, Option<u16>)> {
     crate::selection::fold::wrap_hard(&format!("{URL_FALLBACK_PREFIX} {url}. {hint}."), 68)
 }
 
-/// Draw the browser sign-in step tracker screen (or the device-flow screen when
-/// an RFC 8628 device flow is active).
+/// Draw the browser sign-in step tracker (or device-flow screen when active).
 pub(super) fn draw(
     app: &mut App,
     wizard: &mut OnboardingState,
@@ -70,10 +62,7 @@ pub(super) fn draw(
         SignInStep::Confirm => 1,
         SignInStep::Finish => 2,
     };
-    // The URL row is always reserved:
-    // one blank row when there is nothing to say, the help line once the
-    // delay passed, and the wrapped fallback text after a copy. The hint
-    // keeps the two blank rows every panel screen uses before it.
+    // Always reserve the URL row; keep two blank rows before the bottom hint.
     let mut rows = vec![
         Row::Blank(1),
         Row::Steps {
@@ -88,7 +77,7 @@ pub(super) fn draw(
         None => rows.push(Row::Blank(1)),
     }
     rows.push(Row::Blank(2));
-    rows.push(Row::Hint(Hint::Browser(state.variant)));
+    rows.push(Row::Hint(Hint::for_sign_in(&state)));
     render(
         app,
         wizard,
@@ -101,9 +90,7 @@ pub(super) fn draw(
     );
 }
 
-/// The three boxed step cards, stacked without gaps inside the row's `area`;
-/// the active card grows by its wrapped detail lines, clamped so the cards
-/// fit the `budget` rows the panel gave the stack.
+/// Draw the three boxed step cards stacked within `budget` rows.
 pub(super) fn draw_step_cards(
     app: &mut App,
     f: &mut Frame,
@@ -132,8 +119,7 @@ pub(super) fn draw_step_cards(
     }
 }
 
-/// One step card: a boxed card whose title and detail restate the step,
-/// recolored by its done/active/idle class.
+/// One boxed step card styled by its done/active/idle state.
 #[allow(clippy::too_many_arguments)]
 fn draw_step_card(
     app: &mut App,
@@ -158,8 +144,7 @@ fn draw_step_card(
         .add_modifier(Modifier::BOLD);
     let detail = theme::muted_style();
     if index < step_idx {
-        // A finished step keeps its border but shows its done detail, with a
-        // success left edge.
+        // Finished steps keep their border with a green left edge and done detail.
         let success = Style::default().fg(theme::success());
         f.buffer_mut().set_string(card.x, card.y + 1, "│", success);
         f.buffer_mut().set_string(card.x, card.y + 2, "│", success);
@@ -257,38 +242,6 @@ pub(super) fn draw_url_help(f: &mut Frame, x: u16, y: u16) {
             (").", text),
         ],
     );
-}
-
-/// The variant's keys; none once sign-in succeeded and setup finishes.
-fn hint_keys(variant: SignInVariant) -> &'static [hints::Hint] {
-    const API_KEY: hints::Hint = ("m", action::API_KEY);
-    match variant {
-        SignInVariant::Success => &[],
-        SignInVariant::Error => &[("r", action::RETRY), API_KEY, hints::BACK],
-        SignInVariant::Pending => &[API_KEY, hints::BACK],
-    }
-}
-
-/// The rows the bottom hint takes at `width`.
-pub(super) fn hint_height(variant: SignInVariant, width: u16) -> u16 {
-    hint_line::height(hint_keys(variant), width).max(1)
-}
-
-/// The bottom hint, each wrapped row centered in `area` (Esc goes back to the
-/// sign-in target, it does not cancel the wizard).
-pub(super) fn draw_hint(f: &mut Frame, area: Rect, variant: SignInVariant) {
-    if variant == SignInVariant::Success {
-        let text = "Finishing setup...";
-        let x = area.x + area.width.saturating_sub(text.width() as u16) / 2;
-        f.buffer_mut()
-            .set_string(x, area.y, text, theme::muted_style());
-        return;
-    }
-    for (y, line) in (area.y..area.bottom()).zip(hint_line::lines(hint_keys(variant), area.width)) {
-        let x = area.x + area.width.saturating_sub(line.width() as u16) / 2;
-        f.buffer_mut()
-            .set_line(x, y, &line, area.right().saturating_sub(x));
-    }
 }
 
 /// Write styled segments left to right on one row, returning the end column.

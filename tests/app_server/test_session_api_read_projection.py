@@ -46,9 +46,9 @@ def _recording_projection(
     threads: list[threading.Thread] = []
     project = module.project_raw_history_entry
 
-    def recording(raw: Any, display_roots: Any) -> Any:
+    def recording(raw: Any, display_roots: Any, *, session_id: str) -> Any:
         threads.append(threading.current_thread())
-        return project(raw, display_roots)
+        return project(raw, display_roots, session_id=session_id)
 
     monkeypatch.setattr(module, "project_raw_history_entry", recording)
     return threads

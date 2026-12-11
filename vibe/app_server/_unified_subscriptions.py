@@ -7,17 +7,17 @@ lost: one that finds the session busy, or that a crash cut before the ledger,
 is delivered again at the session's next idle moment.
 
 The session's own file stores whether auto-fix is on, the ledger, and a pause:
-the checkout left the PR branch, or the wake-ups since the user last wrote are
-spent (counted from the session's history). Only the session writes it. Which
-session owns a PR lives in the subscription index; any other session shows as
-superseded.
+the checkout left the PR branch, or the wake-ups stopped solving anything
+(read from what the ledger's latest delivery handled) or ran too long since
+the user last wrote (counted from the session's history). Only the session
+writes it. Which session owns a PR lives in the subscription index; any other
+session shows as superseded.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 import hashlib
@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Literal
 
 from giturlparse import parse as parse_git_url
 
+from vibe.app_server._context_turn import ContextTurnStartParams
 from vibe.app_server._pr_archive_on_merge import (
     SetPrArchiveOnMergeArgs,
     SetPrArchiveOnMergeResult,
@@ -65,11 +66,9 @@ from vibe.app_server._subscription_index import (
     SubscriptionIndexError,
     subscription_index,
 )
-from vibe.app_server._untyped_prompts import (
-    NOT_TYPED_BY_USER,
-    SUBSCRIPTION_EVENT_DISPLAY_BLOCK,
-)
+from vibe.app_server._untyped_prompts import SUBSCRIPTION_EVENT_DISPLAY_BLOCK
 from vibe.app_server._utils import now_ms
+from vibe.app_server._wake_entry import WakeEntry
 from vibe.app_server.models import TextContentBlock
 from vibe.app_server.protocol import (
     ProtocolErrorCode,
@@ -86,7 +85,8 @@ from vibe.core.git.forge_sync import GitHubPullRequestRef, PullRequestSnapshot
 from vibe.core.git.repo import GitRepo
 from vibe.core.session.artifacts import GitHubPullRequestDetails
 from vibe.core.subscriptions import (
-    MAX_CONSECUTIVE_WAKEUPS,
+    MAX_STALLED_WAKES,
+    MAX_WAKE_TURNS,
     EnabledBy,
     GitHubPullRequestSource,
     GuardVerdict,
@@ -94,6 +94,8 @@ from vibe.core.subscriptions import (
     SubscriptionEvent,
     evaluate_guards,
     github_pull_request_routing_key,
+    last_delivered,
+    wake_progress,
 )
 from vibe.observability.logging import logger
 from vibe.user_content import UserDisplayContent
@@ -123,19 +125,11 @@ __all__ = [
     "project_subscription",
     "publish_subscribed_keys",
     "pull_request_routing_keys",
-    "wake_turns_since_user",
 ]
 
 _SOURCE = GitHubPullRequestSource()
 _CHECKOUT_MISMATCH_KIND = "pull_request.checkout_mismatch"
-# The history read to find the user's last message, doubled until it is found.
-_BUDGET_FIRST_WINDOW = 200
-# Past this, a session with no message of the user's in reach counts as spent.
-_BUDGET_SCAN_CAP = 3200
-# What one wake turn reads at most; the events past it wait for the next turn.
-_MAX_TURN_EVENTS = 20
 _CREATION_DETECTION_WINDOW = timedelta(minutes=15)
-_MAX_TURN_CHARS = 40_000
 
 
 def project_subscription(
@@ -181,69 +175,6 @@ def archive_due(subscriptions: Sequence[Subscription]) -> bool:
     return bool(checked) and all(
         archive.pull_request_state == "merged" for archive in checked
     )
-
-
-def wake_turns_since_user(entries: Sequence[Mapping[str, object]]) -> tuple[int, bool]:
-    """How many turns auto-fix started after the user last wrote to the
-    session, and whether that message is among ``entries``.
-
-    A prompt a scheduled loop fired, or a message another session sent, is not
-    the user writing.
-    """
-    woken: set[str] = set()
-    for entry in reversed(entries):
-        is_user_message = entry.get("type") == "message" and entry.get("role") == "user"
-        if not is_user_message:
-            continue
-        if entry.get("source") in {"turn_start", "turn_steer"}:
-            if not _display_markers(entry) & NOT_TYPED_BY_USER:
-                return len(woken), True
-            continue
-        turn_id = entry.get("turnId")
-        if isinstance(turn_id, str) and SUBSCRIPTION_EVENT_DISPLAY_BLOCK in (
-            _display_markers(entry)
-        ):
-            woken.add(turn_id)
-    return len(woken), False
-
-
-@dataclass(frozen=True, slots=True)
-class _BudgetScan:
-    newest_id: object
-    turns: int
-
-
-def _newest_id(entries: Sequence[Mapping[str, object]]) -> object:
-    return entries[-1].get("id") if entries else None
-
-
-def _continued_scan(
-    entries: Sequence[Mapping[str, object]], previous: _BudgetScan | None
-) -> _BudgetScan | None:
-    """The count since the user last wrote, from the entries newer than where
-    ``previous`` ended; ``None`` when that point is not among ``entries`` (a
-    first scan, or a rewind dropped it).
-    """
-    if previous is None or previous.newest_id is None:
-        return None
-    ids = [entry.get("id") for entry in entries]
-    if previous.newest_id not in ids:
-        return None
-    newer = entries[ids.index(previous.newest_id) + 1 :]
-    turns, found_user = wake_turns_since_user(newer)
-    return _BudgetScan(
-        _newest_id(entries), turns if found_user else previous.turns + turns
-    )
-
-
-def _display_markers(entry: Mapping[str, object]) -> set[object]:
-    display = entry.get("userDisplayContent")
-    if not isinstance(display, Mapping):
-        return set()
-    content = display.get("content")
-    if not isinstance(content, list):
-        return set()
-    return {part.get("type") for part in content if isinstance(part, Mapping)}
 
 
 async def publish_subscribed_keys(index: SubscriptionIndex) -> None:
@@ -441,6 +372,7 @@ class SubscriptionsAdapter:
     _subscriptions: SessionSubscriptions
     _subscriptions_lock: asyncio.Lock
     _subscription_tasks: set[asyncio.Task[None]]
+    _auto_merge_default_asking: set[str]
     # While the session follows config changes: whether it offered auto-fix
     # last, and how to stop following.
     _subscriptions_offered: bool
@@ -448,8 +380,7 @@ class SubscriptionsAdapter:
     # The session this one replaces on screen, until this one is saved: the
     # source keeps its claims till then, and this session delivers for it.
     _carried_from: str | None
-    # Where the last budget scan ended, so the next reads only what came since.
-    _budget_scan: _BudgetScan | None
+    _wake_entry: WakeEntry
     # Whether an open session carries this one, set by the host that holds both.
     _carried_elsewhere: Callable[[], bool]
     _last_subscriptions_update: tuple[bool, list[PublicSubscription], list[str]] | None
@@ -494,13 +425,7 @@ class SubscriptionsAdapter:
 
         def _runs_in_desktop(self) -> bool: ...
 
-        def _runs_on_local_runtime(self) -> bool: ...
-
         def _config_changes(self) -> ConfigChanges: ...
-
-        async def _recent_user_messages(
-            self, window: int
-        ) -> tuple[list[Mapping[str, object]], bool]: ...
 
         async def _emit_artifact_created(self, artifact: SessionArtifact) -> None: ...
 
@@ -516,8 +441,6 @@ class SubscriptionsAdapter:
             config.enable_pr_monitoring
             and config.experimental_enable_pr_auto_fix
             and self._runs_in_desktop()
-            # The target runtime refuses turns with Vibe display content.
-            and self._runs_on_local_runtime()
         )
 
     def _archived(self) -> bool:
@@ -664,7 +587,7 @@ class SubscriptionsAdapter:
         await self._publish_to_index()
         self.evaluate_cached_subscriptions()
 
-    def evaluate_cached_subscriptions(self) -> None:
+    def evaluate_cached_subscriptions(self, *, after_turn: bool = False) -> None:
         """Evaluate each subscribed PR from its last read: an event read while
         the session was not loaded is delivered now.
         """
@@ -676,22 +599,28 @@ class SubscriptionsAdapter:
                 not subscription.is_evaluated
                 and not archive_waiting(subscription)
                 and not subscription.default_pending
+                and not subscription.auto_merge_default_pending
             ):
                 continue
             entry = cache.get(subscription.external_key)
             if entry is not None:
-                self.subscription_read(entry)
+                self.subscription_read(entry, replayed=after_turn)
 
-    def subscription_read(self, entry: CachedPullRequest) -> None:
+    def subscription_read(
+        self, entry: CachedPullRequest, *, replayed: bool = False
+    ) -> None:
         subscription = self._subscriptions.find(entry.external_key)
         if subscription is None or self._closed:
             return
-        if subscription.default_pending:
+        if subscription.default_pending or subscription.auto_merge_default_pending:
             self._spawn_subscription_task(self._apply_defaults(entry))
-            return
+            if subscription.default_pending:
+                return
         if subscription.is_evaluated:
             self._spawn_subscription_task(
-                self._evaluate_subscription(entry.external_key, entry.snapshot)
+                self._evaluate_subscription(
+                    entry.external_key, entry.snapshot, replayed=replayed
+                )
             )
         if not archive_waiting(subscription):
             return
@@ -757,7 +686,7 @@ class SubscriptionsAdapter:
         # A failed or stopped turn is left for the user: the events that came
         # meanwhile wait for the next evaluation. A merge it held back does not.
         if completed:
-            self.evaluate_cached_subscriptions()
+            self.evaluate_cached_subscriptions(after_turn=True)
         else:
             await self._recheck_archive()
 
@@ -1261,7 +1190,11 @@ class SubscriptionsAdapter:
     async def mark_defaults_pending(self, artifacts: Sequence[SessionArtifact]) -> None:
         config = self._subscriptions_config()
         if (
-            not (config.pr_auto_fix_new_prs or config.pr_archive_on_merge_new_prs)
+            not (
+                config.pr_auto_fix_new_prs
+                or config.pr_auto_merge_new_prs
+                or config.pr_archive_on_merge_new_prs
+            )
             or not self.subscriptions_available()
             or self._archived()
         ):
@@ -1295,6 +1228,7 @@ class SubscriptionsAdapter:
                         update={
                             "enabled": False,
                             "default_pending": True,
+                            "auto_merge_default_pending": config.pr_auto_merge_new_prs,
                             "default_created_since": created_since,
                         }
                     )
@@ -1304,34 +1238,56 @@ class SubscriptionsAdapter:
         external_key, snapshot = entry.external_key, entry.snapshot
         async with self._subscriptions_lock:
             subscription = self._subscriptions.find(external_key)
-            if (
-                subscription is None
-                or not subscription.default_pending
-                or not self._acts()
-            ):
+            if subscription is None or not self._acts():
                 return
-            takes = await self._takes_defaults(entry, subscription)
+            takes = (
+                await self._settle_defaults(entry, subscription)
+                if subscription.default_pending
+                else True
+            )
             if takes is None:
                 return
-            try:
-                if takes:
-                    await self._apply_default_settings(subscription)
-                if self._default_pending(external_key):
-                    await self._subscriptions.settle_default(subscription.id)
-            except (SubscriptionStoreError, SubscriptionIndexError):
-                logger.warning(
-                    "Could not apply PR defaults, session_id=%s pull_request=%s",
-                    self.session_id,
-                    external_key,
-                    exc_info=True,
+            asks_github = (
+                subscription.auto_merge_default_pending
+                and await self._auto_merge_default_asks_github(
+                    entry, subscription, takes=takes
                 )
-            if not self._default_pending(external_key):
-                await settle_default_in_index(external_key)
+            )
             current = self._subscriptions.find(external_key)
             enabled = current is not None and current.enabled
+        if asks_github:
+            try:
+                if await self._github_answered_auto_merge_default(external_key):
+                    async with self._subscriptions_lock:
+                        await self._settle_auto_merge_default(external_key)
+            finally:
+                self._auto_merge_default_asking.discard(external_key)
         await self._emit_subscriptions_updated()
         if enabled:
             await self._evaluate_subscription(external_key, snapshot)
+
+    async def _settle_defaults(
+        self, entry: CachedPullRequest, subscription: Subscription
+    ) -> bool | None:
+        external_key = entry.external_key
+        takes = await self._takes_defaults(entry, subscription)
+        if takes is None:
+            return None
+        try:
+            if takes:
+                await self._apply_default_settings(subscription)
+            if self._default_pending(external_key):
+                await self._subscriptions.settle_default(subscription.id)
+        except (SubscriptionStoreError, SubscriptionIndexError):
+            logger.warning(
+                "Could not apply PR defaults, session_id=%s pull_request=%s",
+                self.session_id,
+                external_key,
+                exc_info=True,
+            )
+        if not self._default_pending(external_key):
+            await settle_default_in_index(external_key)
+        return takes
 
     def _default_pending(self, external_key: str) -> bool:
         subscription = self._subscriptions.find(external_key)
@@ -1348,6 +1304,10 @@ class SubscriptionsAdapter:
             or await subscription_index().default_settled(external_key)
         ):
             return False
+        return await self._may_take_a_default(entry)
+
+    async def _may_take_a_default(self, entry: CachedPullRequest) -> bool | None:
+        external_key, snapshot = entry.external_key, entry.snapshot
         if snapshot.source_repository is None:
             return False if entry.head_repository_read else None
         pushed = await self._pushes_branch_here(snapshot)
@@ -1355,6 +1315,65 @@ class SubscriptionsAdapter:
             return pushed
         holder = await subscription_index().holder(external_key)
         return holder is None or self._owns(holder)
+
+    async def _auto_merge_default_asks_github(
+        self, entry: CachedPullRequest, subscription: Subscription, *, takes: bool
+    ) -> bool:
+        snapshot = entry.snapshot
+        if entry.external_key in self._auto_merge_default_asking:
+            return False
+        wanted = takes and self._subscriptions_config().pr_auto_merge_new_prs
+        if wanted and snapshot.state == "draft":
+            return False
+        eligible = (
+            wanted
+            and snapshot.state == "open"
+            and _created_in_window(snapshot, subscription)
+            and entry.external_key in dict(self._pull_request_keys())
+            and await self._may_take_a_default(entry)
+        )
+        if eligible is None:
+            return False
+        if eligible and snapshot.is_auto_merge_enabled is not True:
+            self._auto_merge_default_asking.add(entry.external_key)
+            return True
+        await self._settle_auto_merge_default(entry.external_key)
+        return False
+
+    async def _settle_auto_merge_default(self, external_key: str) -> None:
+        subscription = self._subscriptions.find(external_key)
+        if subscription is None or not subscription.auto_merge_default_pending:
+            return
+        try:
+            await self._subscriptions.settle_auto_merge_default(subscription.id)
+        except SubscriptionStoreError:
+            logger.warning(
+                "Could not settle the auto-merge default, session_id=%s pull_request=%s",
+                self.session_id,
+                external_key,
+                exc_info=True,
+            )
+
+    async def _github_answered_auto_merge_default(self, external_key: str) -> bool:
+        artifact = next(
+            (
+                item
+                for item in self._artifact_service.list_artifacts()
+                if item.external_key == external_key
+            ),
+            None,
+        )
+        if artifact is None:
+            return True
+        try:
+            await set_auto_merge(artifact, enabled=True)
+        except AutoMergeError as exc:
+            logger.info(
+                "GitHub did not turn auto-merge on by default",
+                extra={"external_key": external_key, "reason": str(exc)},
+            )
+            return exc.refused
+        return True
 
     async def _pushes_branch_here(self, snapshot: PullRequestSnapshot) -> bool | None:
         return await asyncio.to_thread(
@@ -1387,11 +1406,17 @@ class SubscriptionsAdapter:
     # --- Delivery ------------------------------------------------------------
 
     async def _evaluate_subscription(
-        self, external_key: str, snapshot: PullRequestSnapshot
+        self,
+        external_key: str,
+        snapshot: PullRequestSnapshot,
+        *,
+        replayed: bool = False,
     ) -> None:
         async with self._subscriptions_lock:
             try:
-                changed = await self._deliver_events(external_key, snapshot)
+                changed = await self._deliver_events(
+                    external_key, snapshot, replayed=replayed
+                )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1460,43 +1485,18 @@ class SubscriptionsAdapter:
             await self._emit_subscriptions_updated(archived_after_merge=True)
 
     async def _deliver_events(
-        self, external_key: str, snapshot: PullRequestSnapshot
+        self,
+        external_key: str,
+        snapshot: PullRequestSnapshot,
+        *,
+        replayed: bool = False,
     ) -> bool:
         """Deliver the subscription's new events; returns whether the
         subscription may show differently.
         """
-        subscription = self._deliverable(external_key)
-        if subscription is None:
-            return False
-        lifted = False
-        # Checked before the events: the pause lifts once the checkout is back,
-        # whether or not a new event came since.
-        if subscription.pause_reason == "checkout_mismatch":
-            if not await self._checkout_matches(snapshot):
-                await self._ask_for_checkout(subscription, snapshot)
-                return False
-            subscription = (
-                await self._subscriptions.resume(subscription.id) or subscription
-            )
-            await self._publish_to_index()
-            lifted = True
-
-        def live(key: str) -> bool:
-            return _SOURCE.is_live(key, snapshot)
-
-        subscription, trusted = await self._new_trusted_events(
-            subscription, snapshot, live
-        )
-        if not trusted:
-            return lifted
-        # The events wait, unrecorded, for the user's next message.
-        if await self._apply_budget():
-            return True
-        if not lifted and not await self._checkout_matches(snapshot):
-            await self._pause_for_checkout(subscription, snapshot)
-            return True
-        await self._deliver_owned(subscription, _turn_batch(trusted), live, snapshot)
-        return True
+        read = _PullRequestRead(self, snapshot, replayed=replayed)
+        had_events = await self._wake_entry.notify(read, external_key, "wake")
+        return read.changed or had_events
 
     async def _pause_for_checkout(
         self,
@@ -1543,7 +1543,11 @@ class SubscriptionsAdapter:
             return
         try:
             owner = await subscription_index().owner(subscription.external_key)
-            if not self._owns(owner) or await self._budget_spent():
+            turns = await self._wake_entry.wake_turns()
+            if (
+                not self._owns(owner)
+                or _held_back(subscription.stalled_wakes, turns) is not None
+            ):
                 return
             await self._prepare_subscription_turn()
             if await self._checkout_matches(snapshot):
@@ -1593,78 +1597,6 @@ class SubscriptionsAdapter:
         return await asyncio.to_thread(
             _checkout_matches, self.cwd, snapshot, self._worktree_trust_store
         )
-
-    async def _deliver_owned(
-        self,
-        subscription: Subscription,
-        events: Sequence[SubscriptionEvent],
-        live: Callable[[str], bool],
-        snapshot: PullRequestSnapshot,
-    ) -> None:
-        await self._prepare_subscription_turn()
-        superseded = f"superseded:{subscription.id}"
-        # Read, not locked: holding the machine-wide index while the turn
-        # starts would stall every other process's index writes. A claim
-        # moved meanwhile costs one more delivery here at most.
-        if not self._owns(await subscription_index().owner(subscription.external_key)):
-            # Turning auto-fix on in another session took the PR over;
-            # this session's own file still has it on.
-            if superseded not in self._auto_fix_reported:
-                self._auto_fix_reported.add(superseded)
-                self._session_telemetry.record_auto_fix_paused(
-                    subscription_id=subscription.id, pause_reason="superseded"
-                )
-            return
-        if superseded in self._auto_fix_reported:
-            self._auto_fix_reported.discard(superseded)
-            # Read while another session had the PR, so not reported then.
-            self._record_detected(
-                subscription,
-                [
-                    (
-                        event,
-                        evaluate_guards(
-                            _SOURCE.guards(event.kind), subscription, event
-                        ),
-                    )
-                    for event in events
-                ],
-            )
-        # Read again: the wait above can outlast a checkout of another branch.
-        if not await self._checkout_matches(snapshot):
-            await self._pause_for_checkout(subscription, snapshot)
-            return
-        finish = await self._start_subscription_turn(
-            _event_turn(self.session_id, subscription, events)
-        )
-        if finish is None:
-            return
-        self._session_telemetry.record_auto_fix_triggered(
-            subscription_id=subscription.id,
-            event_kinds=sorted({event.kind for event in events}),
-            nb_events=len(events),
-        )
-        try:
-            await finish()
-        except asyncio.CancelledError:
-            # Abandoned: the events start a turn again later.
-            raise
-        except Exception:
-            # The turn runs even when its session failed to save.
-            await asyncio.shield(self._record_delivered(subscription, events, live))
-            raise
-        await asyncio.shield(self._record_delivered(subscription, events, live))
-
-    async def _record_delivered(
-        self,
-        subscription: Subscription,
-        events: Sequence[SubscriptionEvent],
-        live: Callable[[str], bool],
-    ) -> None:
-        for event in events:
-            await self._subscriptions.record(
-                subscription.id, event.dedupe_key, "delivered", live=live
-            )
 
     def _acts(self) -> bool:
         return (
@@ -1741,51 +1673,48 @@ class SubscriptionsAdapter:
                 verdict=verdict,
             )
 
-    async def _apply_budget(self) -> bool:
-        """Pause the subscriptions while the wake-ups since the user last wrote
-        are spent, and resume them once the user wrote again; returns whether
-        they are spent. Callers hold ``_subscriptions_lock``.
+    async def _apply_budget(self) -> None:
+        """Pause the subscriptions whose wake-ups stalled or ran too long since
+        the user last wrote, and resume them once the user wrote again, with
+        their stalls forgotten. Callers hold ``_subscriptions_lock``.
         """
         counted = [
             item
             for item in self._subscriptions.snapshot()
             if item.enabled
-            and (item.state == "active" or item.pause_reason == "budget_exhausted")
+            and (
+                item.state == "active"
+                or item.pause_reason == "budget_exhausted"
+                or item.stalled_wakes
+            )
         ]
         if not counted:
-            return False
-        spent = await self._budget_spent()
+            return
+        turns = await self._wake_entry.wake_turns()
         changed = False
         for item in counted:
-            if spent and item.state == "active":
-                await self._subscriptions.pause(item.id, "budget_exhausted")
-                self._session_telemetry.record_auto_fix_paused(
-                    subscription_id=item.id, pause_reason="budget_exhausted"
-                )
+            if turns == 0 and item.stalled_wakes:
+                item = await self._subscriptions.clear_stalled_wakes(item.id) or item
+            held_back = _held_back(item.stalled_wakes, turns)
+            if held_back is not None and item.state == "active":
+                await self._pause_for_budget(item, item.stalled_wakes, held_back)
                 changed = True
-            elif not spent and item.pause_reason == "budget_exhausted":
+            elif held_back is None and item.pause_reason == "budget_exhausted":
                 await self._subscriptions.resume(item.id)
                 changed = True
         if changed:
             await self._publish_to_index()
-        return spent
 
-    async def _budget_spent(self) -> bool:
-        window = _BUDGET_FIRST_WINDOW
-        while True:
-            entries, has_older = await self._recent_user_messages(window)
-            scan = _continued_scan(entries, self._budget_scan)
-            if scan is None:
-                turns, found_user = wake_turns_since_user(entries)
-                if not found_user and has_older:
-                    if window < _BUDGET_SCAN_CAP:
-                        window *= 2
-                        continue
-                    # No message of the user's in reach: fail closed.
-                    turns = MAX_CONSECUTIVE_WAKEUPS
-                scan = _BudgetScan(_newest_id(entries), turns)
-            self._budget_scan = scan
-            return scan.turns >= MAX_CONSECUTIVE_WAKEUPS
+    async def _pause_for_budget(
+        self,
+        subscription: Subscription,
+        stalled_wakes: int,
+        reason: Literal["stalled", "wake_limit"],
+    ) -> None:
+        await self._subscriptions.pause_for_budget(subscription.id, stalled_wakes)
+        self._session_telemetry.record_auto_fix_paused(
+            subscription_id=subscription.id, pause_reason=reason
+        )
 
     async def _projected_subscriptions(self) -> list[PublicSubscription]:
         subscriptions = self._subscriptions.snapshot()
@@ -1865,6 +1794,166 @@ class SubscriptionsAdapter:
         task = asyncio.create_task(logged(work, self.session_id))
         self._subscription_tasks.add(task)
         task.add_done_callback(self._subscription_tasks.discard)
+
+
+class _PullRequestRead:
+    """One read of a subscribed PR, as a source of the session's wake entry.
+    Auto-fix's budget lives here: a PR pauses once its wake-ups stop solving
+    what they handled, or once the session ran too many since the user wrote.
+    """
+
+    def __init__(
+        self,
+        adapter: SubscriptionsAdapter,
+        snapshot: PullRequestSnapshot,
+        *,
+        replayed: bool,
+    ) -> None:
+        self._adapter = adapter
+        self._snapshot = snapshot
+        self._replayed = replayed
+        self._subscription: Subscription | None = None
+        self._stalled_wakes = 0
+        # The read paused or resumed the subscription.
+        self.changed = False
+
+    def _live(self, key: str) -> bool:
+        return _SOURCE.is_live(key, self._snapshot)
+
+    def _held(self) -> Subscription:
+        assert self._subscription is not None
+        return self._subscription
+
+    async def pending(self, key: str) -> list[SubscriptionEvent]:
+        adapter = self._adapter
+        subscription = adapter._deliverable(key)
+        if subscription is None:
+            return []
+        # Checked before the events: the pause lifts once the checkout is back,
+        # whether or not a new event came since.
+        lifted = False
+        if subscription.pause_reason == "checkout_mismatch":
+            if not await adapter._checkout_matches(self._snapshot):
+                await adapter._ask_for_checkout(subscription, self._snapshot)
+                return []
+            subscription = (
+                await adapter._subscriptions.resume(subscription.id) or subscription
+            )
+            await adapter._publish_to_index()
+            lifted = self.changed = True
+        # Read before the events are recorded: recording prunes the ledger.
+        handled = last_delivered(subscription.ledger)
+        subscription, trusted = await adapter._new_trusted_events(
+            subscription, self._snapshot, self._live
+        )
+        self._subscription = subscription
+        if not trusted:
+            return []
+        turns = await adapter._wake_entry.wake_turns()
+        # A read during a turn predates what the turn does, and so does one
+        # replayed from the cache once it ends: the wake-up is judged neither
+        # stalled nor solved.
+        progress = (
+            None
+            if self._replayed or adapter._session.active_turn_id is not None
+            else wake_progress(handled, self._snapshot)
+        )
+        self._stalled_wakes = _stalled_wakes(
+            subscription.stalled_wakes, turns, progress
+        )
+        held_back = _held_back(self._stalled_wakes, turns)
+        if held_back is not None:
+            # The events wait, unrecorded, for the user's next message.
+            await adapter._pause_for_budget(
+                subscription, self._stalled_wakes, held_back
+            )
+            await adapter._publish_to_index()
+            self.changed = True
+            return []
+        if not lifted and not await adapter._checkout_matches(self._snapshot):
+            await adapter._pause_for_checkout(subscription, self._snapshot)
+            self.changed = True
+            return []
+        return trusted
+
+    async def ready(self, key: str, batch: Sequence[SubscriptionEvent]) -> bool:
+        adapter = self._adapter
+        subscription = self._held()
+        superseded = f"superseded:{subscription.id}"
+        # Read, not locked: holding the machine-wide index while the turn
+        # starts would stall every other process's index writes. A claim
+        # moved meanwhile costs one more delivery here at most.
+        if not adapter._owns(await subscription_index().owner(key)):
+            # Turning auto-fix on in another session took the PR over;
+            # this session's own file still has it on.
+            if superseded not in adapter._auto_fix_reported:
+                adapter._auto_fix_reported.add(superseded)
+                adapter._session_telemetry.record_auto_fix_paused(
+                    subscription_id=subscription.id, pause_reason="superseded"
+                )
+            return False
+        if superseded in adapter._auto_fix_reported:
+            adapter._auto_fix_reported.discard(superseded)
+            # Read while another session had the PR, so not reported then.
+            adapter._record_detected(
+                subscription,
+                [
+                    (
+                        event,
+                        evaluate_guards(
+                            _SOURCE.guards(event.kind), subscription, event
+                        ),
+                    )
+                    for event in batch
+                ],
+            )
+        # The wait can outlast a checkout of another branch.
+        if not await adapter._checkout_matches(self._snapshot):
+            await adapter._pause_for_checkout(subscription, self._snapshot)
+            return False
+        if self._stalled_wakes and await adapter._wake_entry.wake_turns() == 0:
+            self._stalled_wakes = 0
+        return True
+
+    def message(self, event: SubscriptionEvent) -> str:
+        return _SOURCE.message(event)
+
+    def turn(self, key: str, batch: Sequence[SubscriptionEvent]) -> TurnStartParams:
+        return _event_turn(self._adapter.session_id, self._held(), batch)
+
+    def started(self, key: str, batch: Sequence[SubscriptionEvent]) -> None:
+        self._adapter._session_telemetry.record_auto_fix_triggered(
+            subscription_id=self._held().id,
+            event_kinds=sorted({event.kind for event in batch}),
+            nb_events=len(batch),
+        )
+
+    async def delivered(self, key: str, batch: Sequence[SubscriptionEvent]) -> None:
+        await self._adapter._subscriptions.record_delivery(
+            self._held().id,
+            [event.dedupe_key for event in batch],
+            stalled_wakes=self._stalled_wakes,
+            live=self._live,
+        )
+
+
+def _stalled_wakes(previous: int, turns: int | None, progress: bool | None) -> int:
+    if turns == 0 or progress:
+        return 0
+    return previous if progress is None else previous + 1
+
+
+def _held_back(
+    stalled_wakes: int, turns: int | None
+) -> Literal["stalled", "wake_limit"] | None:
+    """Why a PR's events wait for the user's next message, if they do.
+    ``turns`` is ``None`` when no message of the user's is in reach.
+    """
+    if turns is None or turns >= MAX_WAKE_TURNS:
+        return "wake_limit"
+    if turns and stalled_wakes >= MAX_STALLED_WAKES:
+        return "stalled"
+    return None
 
 
 async def clear_archive_on_merge_at(path: Path) -> None:
@@ -2004,8 +2093,26 @@ async def apply_set(
     if subscription is None:
         raise SubscriptionStoreError("Nothing to set")
     if pending:
+        if subscription.auto_merge_default_pending and await _default_settled_elsewhere(
+            params.external_key
+        ):
+            subscription = (
+                await store.settle_auto_merge_default(subscription.id) or subscription
+            )
         await settle_default_in_index(params.external_key)
     return subscription
+
+
+async def _default_settled_elsewhere(external_key: str) -> bool:
+    try:
+        return await subscription_index().default_settled(external_key)
+    except SubscriptionIndexError:
+        logger.warning(
+            "Could not read the settled PR defaults, pull_request=%s",
+            external_key,
+            exc_info=True,
+        )
+        return True
 
 
 async def _found_or_new(
@@ -2068,24 +2175,10 @@ def _detected_key(subscription: Subscription, event: SubscriptionEvent) -> str:
     return f"detected:{subscription.id}:{event.dedupe_key}"
 
 
-def _turn_batch(events: Sequence[SubscriptionEvent]) -> list[SubscriptionEvent]:
-    batch: list[SubscriptionEvent] = []
-    size = 0
-    for event in events:
-        length = len(_SOURCE.message(event))
-        if batch and (
-            len(batch) >= _MAX_TURN_EVENTS or size + length > _MAX_TURN_CHARS
-        ):
-            break
-        batch.append(event)
-        size += length
-    return batch
-
-
 def _event_turn(
     session_id: str, subscription: Subscription, events: Sequence[SubscriptionEvent]
 ) -> TurnStartParams:
-    return _ContextTurnStartParams(
+    return ContextTurnStartParams(
         session_id=session_id,
         message=[
             TextContentBlock(
@@ -2126,7 +2219,7 @@ def _checkout_turn(
         "",
         advice,
     ])
-    return _ContextTurnStartParams(
+    return ContextTurnStartParams(
         session_id=session_id,
         message=[TextContentBlock(text=text)],
         user_display_content=UserDisplayContent(
@@ -2141,10 +2234,6 @@ def _checkout_turn(
             ],
         ),
     )
-
-
-class _ContextTurnStartParams(TurnStartParams):
-    as_context: bool = True
 
 
 async def logged(

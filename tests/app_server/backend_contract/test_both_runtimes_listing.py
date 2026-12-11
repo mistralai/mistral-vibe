@@ -14,21 +14,34 @@ import json
 from pathlib import Path
 from typing import Any
 
+from git import Repo
 import httpx
 from mistralai.vibe.harness.app_server.session.models import Session as CatalogSession
 import pytest
 import respx
 
+from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    PageRequest,
+)
+from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+    SessionTurnsListParams,
+    SessionTurnsListResponse,
+)
 from mistralai_vibe_local_harness.vibe import (
     HarnessSessionNotFoundError,
     UnifiedHarnessSessionBackendHost,
 )
 from tests.app_server.backend_contract.conftest import (
+    add_alternate_model,
     connect_backend_contract_client,
     read_session,
     refused,
     stop_session,
     until_idle,
+)
+from vibe.app_server import (
+    _target_runtime_session as target_session,
+    _unified_harness_backend_adapter as adapter,
 )
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server._process_services import ProcessServices
@@ -36,23 +49,31 @@ from vibe.app_server._runtime_host_port import sessions_dir
 from vibe.app_server._target_runtime import TargetRuntimeHost
 from vibe.app_server._target_session_store import TargetSessionStore
 from vibe.app_server.client import AppServerClient
-from vibe.app_server.models import TextContentBlock
+from vibe.app_server.models import PublicMessageEntry, TextContentBlock
 from vibe.app_server.protocol import (
     AgentConfig,
     ClientCapabilities,
+    ModelConfigWriteParams,
     ProtocolErrorCode,
     SessionArchiveParams,
     SessionArchiveResponse,
     SessionContinueParams,
     SessionContinueResponse,
+    SessionHistoryListParams,
+    SessionHistoryListResponse,
     SessionListParams,
     SessionListResponse,
+    SessionMarkAsSeenParams,
     SessionOptions,
+    SessionPinParams,
+    SessionPinResponse,
     SessionReadParams,
     SessionRelocateParams,
     SessionRelocateResponse,
     SessionResumeParams,
     SessionResumeResponse,
+    SessionRewindParams,
+    SessionRewindResponse,
     SessionStartParams,
     SessionStartResponse,
     SessionTitleUpdateParams,
@@ -86,9 +107,11 @@ def cwd(tmp_path: Path) -> Path:
 
 
 @asynccontextmanager
-async def _client(process_services: ProcessServices) -> AsyncIterator[AppServerClient]:
+async def _client(
+    process_services: ProcessServices, *, enabled_tools: list[str] | None = None
+) -> AsyncIterator[AppServerClient]:
     client = await connect_backend_contract_client(
-        session_options=SessionOptions(),
+        session_options=SessionOptions(enabled_tools=enabled_tools),
         capabilities=ClientCapabilities(),
         process_services=process_services,
     )
@@ -244,6 +267,492 @@ async def test_a_target_session_is_listed_previewed_and_resumed_with_its_history
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target", [False, True], ids=["local", "target"])
+async def test_an_untitled_session_shows_its_first_prompt_as_its_preview(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    cwd: Path,
+    target: bool,
+) -> None:
+    """*Prepare*: A Session saved after one Turn: ``persist me``, answered ``Done``.
+    *Do*: List it, read it closed, and resume it, in another app server.
+    *Assert*: Its preview is its first prompt on both runtimes, not its last reply.
+    """
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=target)
+
+    # Do
+    async with _client(process_services) as client:
+        [row] = (await _listing(client)).items
+        closed = await read_session(client, session_id)
+        resumed = await _resumed(client, session_id)
+        await _run_turn(client, session_id, "again")
+        later = (await _listing(client)).items[0]
+
+    # Assert
+    assert row.preview == "persist me"
+    assert closed.state.session.preview == "persist me"
+    assert resumed.state.session.preview == "persist me"
+    assert later.preview == "persist me"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_backfill_lookup_does_not_clear_a_recorded_first_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    cwd: Path,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A target Session whose first prompt is not read while its
+        first Turn runs, so the end of that Turn schedules a backfill; the
+        backfill runs late, and its lookup fails.
+    *Do*: Let the Turn end, and save the Session (a rename) before the backfill
+        runs.
+    *Assert*: The first prompt that save recorded stays in the metadata and on
+        the row.
+    """
+    # Prepare
+    monkeypatch.setenv(_OPT_IN, "true")
+    read_first_prompt = target_session.TargetRuntimeSession.first_prompt_preview
+    recorded = False
+
+    async def first_prompt_preview(
+        self: target_session.TargetRuntimeSession,
+    ) -> str | None:
+        nonlocal recorded
+        if recorded:
+            raise RuntimeError("history is down")
+        turns = await self._transport.request(
+            "app_server/session/turns/list",
+            SessionTurnsListParams(
+                session_id=self.session_id, page=PageRequest(limit=1)
+            ),
+            SessionTurnsListResponse,
+        )
+        if any(turn.status == "running" for turn in turns.page.items):
+            return None
+        preview = await read_first_prompt(self)
+        recorded = preview is not None
+        return preview
+
+    refresh = adapter._UnifiedSessionMetadataAdapter._refresh_first_prompt_preview
+
+    async def late_refresh(self: Any, **kwargs: Any) -> None:
+        await asyncio.sleep(1)
+        await refresh(self, **kwargs)
+
+    monkeypatch.setattr(
+        target_session.TargetRuntimeSession,
+        "first_prompt_preview",
+        first_prompt_preview,
+    )
+    monkeypatch.setattr(
+        adapter._UnifiedSessionMetadataAdapter,
+        "_refresh_first_prompt_preview",
+        late_refresh,
+    )
+    async with _client(process_services) as client:
+        session_id = (await _started(client, cwd, "titled")).state.session.id
+
+        # Do
+        await _run_turn(client, session_id, "persist me")
+        await client.request(
+            "session/rename",
+            SessionTitleUpdateParams(session_id=session_id, title="Renamed"),
+        )
+        await asyncio.sleep(2)
+
+        # Assert
+        assert _meta(tmp_path, session_id)["first_prompt_preview"] == "persist me"
+        assert (await _listing(client)).items[0].preview == "persist me"
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_records_its_first_prompt_when_its_first_turn_ends(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    cwd: Path,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A target Session whose first prompt is not in its history
+    yet when the Turn it starts is saved.
+    *Do*: Let the Turn end, then read it: no stop, no later Turn.
+    *Assert*: The read and the saved metadata name the first prompt, not the
+    last reply.
+    """
+    # Prepare
+    monkeypatch.setenv(_OPT_IN, "true")
+    read_first_prompt = target_session.TargetRuntimeSession.first_prompt_preview
+
+    async def first_prompt_preview(
+        self: target_session.TargetRuntimeSession,
+    ) -> str | None:
+        turns = await self._transport.request(
+            "app_server/session/turns/list",
+            SessionTurnsListParams(
+                session_id=self.session_id, page=PageRequest(limit=1)
+            ),
+            SessionTurnsListResponse,
+        )
+        if any(turn.status == "running" for turn in turns.page.items):
+            return None
+        return await read_first_prompt(self)
+
+    monkeypatch.setattr(
+        target_session.TargetRuntimeSession,
+        "first_prompt_preview",
+        first_prompt_preview,
+    )
+    async with _client(process_services) as client:
+        updates: list[Any] = []
+
+        async def collect() -> None:
+            async for message in client.incoming():
+                if getattr(message, "method", None) == "session/updated":
+                    updates.append(message)
+
+        collector = asyncio.create_task(collect())
+        session_id = (await _started(client, cwd, "titled")).state.session.id
+        await _run_turn(client, session_id, "persist me")
+
+        # Do
+        preview: str | None = None
+        for _ in range(20):
+            preview = (await read_session(client, session_id)).state.session.preview
+            if preview == "persist me":
+                break
+            await asyncio.sleep(0.1)
+
+        await asyncio.sleep(0.3)
+        collector.cancel()
+
+        # Assert
+        assert preview == "persist me"
+        assert _meta(tmp_path, session_id)["first_prompt_preview"] == "persist me"
+        assert any(
+            operation["path"] == "/preview" and operation["value"] == "persist me"
+            for update in updates
+            for operation in update.params["patch"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_saved_before_its_first_prompt_was_kept_lists_its_last_reply(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    cwd: Path,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A target Session whose ``meta.json`` has no first prompt.
+    *Do*: List it; then resume it and run a Turn.
+    *Assert*: It lists the best text the runtime has, its last reply, until a
+        Turn of its own records the first prompt.
+    """
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=True)
+    meta_file = tmp_path / "sessions" / "unified" / session_id / "meta.json"
+    meta = json.loads(meta_file.read_text())
+    assert meta.pop("first_prompt_preview") == "persist me"
+    meta_file.write_text(json.dumps(meta))
+
+    # Do
+    async with _client(process_services) as client:
+        before = (await _listing(client)).items[0].preview
+        await _resumed(client, session_id)
+        await _run_turn(client, session_id, "again")
+        after = (await _listing(client)).items[0].preview
+
+    # Assert
+    assert before == "Done"
+    assert after == "persist me"
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_records_its_first_prompt_not_a_later_one(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    cwd: Path,
+    tmp_path: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: A target Session saved without a first prompt, whose history
+        holds a later Turn that called a tool.
+    *Do*: Resume it.
+    *Assert*: It records its first prompt, not a later one, however long the
+        history is.
+    """
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=True)
+    todos = {
+        "action": "write",
+        "todos": [{"id": "1", "content": "Ship it", "status": "pending"}],
+    }
+    call = {"id": "call-1", "index": 0}
+    call["function"] = {"name": "todo", "arguments": json.dumps(todos)}
+    target_model.mock(
+        side_effect=[
+            backend_contract_mistral_response("", tool_calls=[call]),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    async with _client(process_services, enabled_tools=["todo"]) as client:
+        await _resumed(client, session_id)
+        await _run_turn(client, session_id, "plan it")
+        await stop_session(client, session_id)
+    meta_file = tmp_path / "sessions" / "unified" / session_id / "meta.json"
+    meta = json.loads(meta_file.read_text())
+    del meta["first_prompt_preview"]
+    meta_file.write_text(json.dumps(meta))
+
+    # Do
+    async with _client(process_services) as client:
+        await _resumed(client, session_id)
+        preview = (await _listing(client)).items[0].preview
+
+    # Assert
+    assert json.loads(meta_file.read_text())["first_prompt_preview"] == "persist me"
+    assert preview == "persist me"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_first_prompt_lookup_does_not_fail_a_save_and_is_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    cwd: Path,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A target Session saved without a first prompt preview, in an
+        app server whose lookup of it fails.
+    *Do*: Resume it and run a Turn.
+    *Assert*: Saves still work and list the last reply; each save tries again.
+    """
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=True)
+    meta_file = tmp_path / "sessions" / "unified" / session_id / "meta.json"
+    meta = json.loads(meta_file.read_text())
+    del meta["first_prompt_preview"]
+    meta_file.write_text(json.dumps(meta))
+    lookups = 0
+
+    async def first_prompt_preview(_self: object) -> str:
+        nonlocal lookups
+        lookups += 1
+        raise RuntimeError("history/list is down")
+
+    monkeypatch.setattr(
+        target_session.TargetRuntimeSession,
+        "first_prompt_preview",
+        first_prompt_preview,
+    )
+
+    # Do
+    async with _client(process_services) as client:
+        await _resumed(client, session_id)
+        await _run_turn(client, session_id, "again")
+        preview = (await _listing(client)).items[0].preview
+
+    # Assert
+    assert preview == "Done"
+    assert lookups > 1
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_rewound_to_its_first_prompt_lists_the_one_sent_instead(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices, cwd: Path
+) -> None:
+    """*Prepare*: A target Session saved after one Turn, ``persist me``.
+    *Do*: Rewind it to that message, send ``other`` instead, and list it.
+    *Assert*: The row shows ``other``: the prompt it recorded is gone.
+    """
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=True)
+
+    # Do
+    async with _client(process_services) as client:
+        await _resumed(client, session_id)
+        first = next(
+            entry
+            for entry in (await read_session(client, session_id)).state.history or []
+            if isinstance(entry, PublicMessageEntry) and entry.text == "persist me"
+        )
+        await client.request(
+            "session/rewind",
+            SessionRewindParams(
+                session_id=session_id,
+                entry_id=first.id,
+                inplace=True,
+                restore_files=False,
+            ),
+        )
+        await _run_turn(client, session_id, "other")
+        preview = (await _listing(client)).items[0].preview
+
+    # Assert
+    assert preview == "other"
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_rewound_after_its_first_prompt_keeps_listing_it(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices, cwd: Path
+) -> None:
+    """*Prepare*: A target Session saved after two Turns: ``persist me``, ``second``.
+    *Do*: Rewind it to ``second``, and list it.
+    *Assert*: The rewind's own answer and the row still show ``persist me``.
+    """
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=True)
+
+    # Do
+    async with _client(process_services) as client:
+        await _resumed(client, session_id)
+        await _run_turn(client, session_id, "second")
+        second = next(
+            entry
+            for entry in (await read_session(client, session_id)).state.history or []
+            if isinstance(entry, PublicMessageEntry) and entry.text == "second"
+        )
+        rewound = SessionRewindResponse.model_validate(
+            await client.request(
+                "session/rewind",
+                SessionRewindParams(
+                    session_id=session_id,
+                    entry_id=second.id,
+                    inplace=True,
+                    restore_files=False,
+                ),
+            )
+        )
+        preview = (await _listing(client)).items[0].preview
+
+    # Assert
+    assert rewound.state.session.preview == "persist me"
+    assert preview == "persist me"
+
+
+@pytest.mark.asyncio
+async def test_a_rewind_whose_first_prompt_lookup_fails_clears_it_until_the_next_save(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices, cwd: Path
+) -> None:
+    """*Prepare*: A target Session open in a client, which was told its first
+        prompt, and an app server whose lookup of it fails during a rewind only.
+    *Do*: Rewind it to its second message, list it, then run a Turn and list it.
+    *Assert*: The rewind goes through; the client is told the preview is the
+        last reply again, and the row shows no recorded prompt (the rewind may
+        have cut it) until the next save reads it again.
+    """
+    # Prepare
+    monkeypatch.setenv(_OPT_IN, "true")
+    original = target_session.TargetRuntimeSession.first_prompt_preview
+
+    async def first_prompt_preview(_self: object) -> str | None:
+        raise RuntimeError("history/list is down")
+
+    def previews(updates: list[Any]) -> list[Any]:
+        return [
+            operation["value"]
+            for update in updates
+            for operation in update.params["patch"]
+            if operation["path"] == "/preview"
+        ]
+
+    # Do
+    async with _client(process_services) as client:
+        updates: list[Any] = []
+
+        async def collect() -> None:
+            async for message in client.incoming():
+                if getattr(message, "method", None) == "session/updated":
+                    updates.append(message)
+
+        collector = asyncio.create_task(collect())
+        session_id = (await _started(client, cwd, "titled")).state.session.id
+        await _run_turn(client, session_id, "persist me")
+        await _run_turn(client, session_id, "second")
+        second = next(
+            entry
+            for entry in (await read_session(client, session_id)).state.history or []
+            if isinstance(entry, PublicMessageEntry) and entry.text == "second"
+        )
+        told = previews(updates)
+        monkeypatch.setattr(
+            target_session.TargetRuntimeSession,
+            "first_prompt_preview",
+            first_prompt_preview,
+        )
+        await client.request(
+            "session/rewind",
+            SessionRewindParams(
+                session_id=session_id,
+                entry_id=second.id,
+                inplace=True,
+                restore_files=False,
+            ),
+        )
+        monkeypatch.setattr(
+            target_session.TargetRuntimeSession, "first_prompt_preview", original
+        )
+        await asyncio.sleep(0.3)
+        collector.cancel()
+        cleared = (await _listing(client)).items[0].preview
+        await _run_turn(client, session_id, "again")
+        reread = (await _listing(client)).items[0].preview
+
+    # Assert
+    assert told[-1:] == ["persist me"]
+    assert previews(updates)[len(told) :] == ["Done"]
+    assert cleared == "Done"
+    assert reread == "persist me"
+
+
+@pytest.mark.asyncio
+async def test_a_long_first_prompt_is_cut_as_on_a_local_session(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices, cwd: Path
+) -> None:
+    # Prepare
+    long = "word " * 120
+    previews = {}
+    for target in (False, True):
+        if target:
+            monkeypatch.setenv(_OPT_IN, "true")
+        async with _client(process_services) as client:
+            started = SessionStartResponse.model_validate(
+                await client.request(
+                    "session/start",
+                    SessionStartParams(agent_config=AgentConfig(cwd=str(cwd))),
+                )
+            )
+            await _run_turn(client, started.state.session.id, long)
+            await stop_session(client, started.state.session.id)
+        monkeypatch.delenv(_OPT_IN, raising=False)
+        async with _client(process_services) as client:
+            previews[target] = {
+                row.id: row.preview for row in (await _listing(client)).items
+            }[started.state.session.id]
+
+    # Assert
+    assert previews[True] == previews[False]
+    assert previews[True].startswith("word word")
+
+
+@pytest.mark.asyncio
+async def test_a_local_sessions_metadata_records_no_first_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    cwd: Path,
+    tmp_path: Path,
+) -> None:
+    """The field is a target Session's: a local Session's ``meta.json`` leaves it
+    null, as it does every optional field it does not use.
+    """
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=False)
+
+    # Assert
+    assert _meta(tmp_path, session_id).get("first_prompt_preview") is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target", [True, False], ids=["target", "local"])
 async def test_a_closed_session_is_previewed_when_its_folder_config_is_broken(
     monkeypatch: pytest.MonkeyPatch,
@@ -378,6 +887,40 @@ async def test_a_closed_session_moved_to_another_folder_keeps_the_session_that_s
 
     # Assert
     assert moved.state.session.started_by_session_id == starter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [False, True], ids=["local", "target"])
+async def test_a_closed_session_moved_to_another_folder_answers_as_a_read_does(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    cwd: Path,
+    tmp_path: Path,
+    target: bool,
+) -> None:
+    """The move's answer previews the Session by its first prompt and names the
+    repository it moved into, as the next read does, on either runtime.
+    """
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=target)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    Repo.init(elsewhere)
+
+    # Do
+    async with _client(process_services) as client:
+        moved = SessionRelocateResponse.model_validate(
+            await client.request(
+                "session/relocate",
+                SessionRelocateParams(session_id=session_id, cwd=str(elsewhere)),
+            )
+        )
+        read = await read_session(client, session_id)
+
+    # Assert
+    assert moved.state.session.preview == "persist me"
+    assert read.state.session.repository_root is not None
+    assert moved.state.session.repository_root == read.state.session.repository_root
 
 
 @pytest.mark.asyncio
@@ -776,3 +1319,588 @@ async def test_a_short_id_resolves_in_the_store_of_the_resumed_folder(
     # Assert
     assert (project_store / "unified" / session_id).is_dir()
     assert resumed.state.session.id == session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [False, True], ids=["local", "target"])
+async def test_closed_session_history_and_mark_as_seen_match_across_runtimes(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    cwd: Path,
+    target: bool,
+) -> None:
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=target)
+
+    # Do
+    async with _client(process_services) as client:
+        history = SessionHistoryListResponse.model_validate(
+            await client.request(
+                "session/history/list", SessionHistoryListParams(session_id=session_id)
+            )
+        )
+        await client.request(
+            "session/markAsSeen", SessionMarkAsSeenParams(session_id=session_id)
+        )
+
+    # Assert
+    texts = [
+        block.text
+        for entry in history.items
+        if hasattr(entry, "content")
+        for block in getattr(entry, "content", [])
+        if isinstance(block, TextContentBlock)
+    ]
+    assert texts == ["persist me", "Done"]
+    assert _meta(tmp_path, session_id).get("seen_at") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [False, True], ids=["local", "target"])
+async def test_closed_session_pin_rebuilds_missing_metadata_across_runtimes(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    config_dir: Path,
+    tmp_path: Path,
+    cwd: Path,
+    target: bool,
+) -> None:
+    # Prepare
+    session_id = await _saved(monkeypatch, process_services, cwd, target=target)
+    if target:
+        add_alternate_model(config_dir)
+        async with _client(process_services) as client:
+            await _resumed(client, session_id)
+            await client.request(
+                "config/model/write",
+                ModelConfigWriteParams(
+                    session_id=session_id, model_alias="alternate", session_only=True
+                ),
+            )
+            await stop_session(client, session_id)
+    meta_path = tmp_path / "sessions" / "unified" / session_id / "meta.json"
+    meta_path.unlink()
+
+    # Do
+    async with _client(process_services) as client:
+        pinned = SessionPinResponse.model_validate(
+            await client.request(
+                "session/pin", SessionPinParams(session_id=session_id, pinned=True)
+            )
+        )
+
+    # Assert
+    assert pinned.pinned_at is not None
+    metadata = _meta(tmp_path, session_id)
+    assert metadata.get("pinned_at") is not None
+    if target:
+        assert metadata.get("context_usage") is None
+        assert metadata["runtime"] == "target"
+        async with _client(process_services) as client:
+            (listed,) = (await _listing(client)).items
+        assert listed.context_usage is None
+        async with _client(process_services) as client:
+            resumed = await _resumed(client, session_id)
+            assert resumed.state.session.model == "alternate"
+            await stop_session(client, session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [False, True], ids=["local", "target"])
+async def test_saved_listing_keeps_the_actual_model_and_measured_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    config_dir: Path,
+    cwd: Path,
+    target: bool,
+) -> None:
+    add_alternate_model(config_dir)
+    if target:
+        monkeypatch.setenv(_OPT_IN, "true")
+    async with _client(process_services) as client:
+        started = await _started(client, cwd, "Measured")
+        session_id = started.state.session.id
+        await client.request(
+            "config/model/write",
+            ModelConfigWriteParams(
+                session_id=session_id, model_alias="alternate", session_only=True
+            ),
+        )
+        await _run_turn(client, session_id, "first")
+        first = (await read_session(client, session_id)).state.session
+        await _run_turn(client, session_id, "second")
+        second = (await read_session(client, session_id)).state.session
+        await stop_session(client, session_id)
+    monkeypatch.delenv(_OPT_IN, raising=False)
+
+    async with _client(process_services) as client:
+        (listed,) = (await _listing(client)).items
+        # Change the default in a different Session, not the saved one's model.
+        other = await _started(client, cwd, "Default")
+        await client.request(
+            "config/model/write",
+            ModelConfigWriteParams(
+                session_id=other.state.session.id, model_alias="devstral-latest"
+            ),
+        )
+        again = next(
+            row for row in (await _listing(client)).items if row.id == session_id
+        )
+
+    assert listed.model == second.model == "alternate"
+    assert again.model == listed.model
+    assert first.token_usage is not None
+    assert second.token_usage is not None
+    assert second.token_usage.total_tokens > first.token_usage.total_tokens
+    assert listed.token_usage == second.token_usage
+    assert again.token_usage == second.token_usage
+    if target:
+        assert listed.context_usage == second.context_usage
+        assert again.context_usage == second.context_usage
+    else:
+        # The local catalog retains its measured split; Session API reads use
+        # the whole context size as input (see _harness_usage).
+        assert listed.context_usage is not None
+        assert second.context_usage is not None
+        assert listed.context_usage.total_tokens == second.context_usage.total_tokens
+        assert again.context_usage == listed.context_usage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "compact", [False, True], ids=["kept-reading", "compaction-zero"]
+)
+async def test_listing_saves_the_followed_context_when_the_raw_read_has_no_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    config_dir: Path,
+    tmp_path: Path,
+    cwd: Path,
+    compact: bool,
+) -> None:
+    import tomllib
+
+    import tomli_w
+
+    from vibe.app_server.protocol import SessionCompactParams
+
+    add_alternate_model(config_dir)
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text())
+    config["models"][-1]["auto_compact_threshold"] = 1000
+    config_file.write_text(tomli_w.dumps(config))
+    monkeypatch.setenv(_OPT_IN, "true")
+    async with _client(process_services) as client:
+        started = await _started(client, cwd, "Context")
+        session_id = started.state.session.id
+        await _run_turn(client, session_id, "measure")
+        if compact:
+            await client.request(
+                "session/compact", SessionCompactParams(session_id=session_id)
+            )
+        await client.request(
+            "config/model/write",
+            ModelConfigWriteParams(
+                session_id=session_id, model_alias="alternate", session_only=True
+            ),
+        )
+        before = (await read_session(client, session_id)).state.session
+        assert before.context_usage is not None
+        assert before.context_usage.total_tokens == (0 if compact else 150)
+        await stop_session(client, session_id)
+    monkeypatch.delenv(_OPT_IN)
+    async with _client(process_services) as client:
+        (listed,) = (await _listing(client)).items
+    assert listed.context_usage == before.context_usage
+
+    folder = tmp_path / "sessions" / "unified" / session_id
+    metadata = _meta(tmp_path, session_id)
+    future = {"nested": [1, {"kept": True}]}
+    for name in ("token_usage", "context_usage"):
+        metadata[name]["future"] = future
+    (folder / "meta.json").write_text(json.dumps(metadata))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    # read_snapshot in _target_runtime_session builds a fresh ApiSessionState;
+    # _harness_usage synthesizes zero when the model switch removes context.
+    async with _client(process_services) as client:
+        moved = SessionRelocateResponse.model_validate(
+            await client.request(
+                "session/relocate",
+                SessionRelocateParams(session_id=session_id, cwd=str(elsewhere)),
+            )
+        )
+    async with _client(process_services) as client:
+        (relocated,) = (await _listing(client)).items
+    assert moved.state.session.id == session_id
+    assert relocated.cwd == str(elsewhere.resolve())
+    assert relocated.model == "alternate"
+    assert relocated.token_usage == before.token_usage
+    assert relocated.context_usage == before.context_usage
+    saved = _meta(tmp_path, session_id)
+    assert saved["runtime"] == "target"
+    for name in ("token_usage", "context_usage"):
+        assert saved[name] == metadata[name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pin", "saved_model", "expected"),
+    [
+        (None, "saved-provider-model", "saved-provider-model"),
+        ("future-model", "conflicting-model", "future-model"),
+        ("", "saved-provider-model", "saved-provider-model"),
+        (None, "", None),
+        (None, None, None),
+        (None, 42, None),
+    ],
+    ids=[
+        "original-repro",
+        "pin-wins-unknown",
+        "empty-pin",
+        "empty-saved",
+        "absent",
+        "invalid-saved",
+    ],
+)
+async def test_target_listing_uses_saved_model_not_the_configured_default(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    cwd: Path,
+    pin: str | None,
+    saved_model: str | int | None,
+    expected: str | None,
+) -> None:
+    session_id = await _saved(monkeypatch, process_services, cwd, target=True)
+    folder = tmp_path / "sessions" / "unified" / session_id
+    metadata = _meta(tmp_path, session_id)
+    config: dict[str, str | int] = {"active_model": "not-a-saved-provider-model"}
+    metadata["config"] = config
+    if saved_model is not None:
+        config["model_name"] = saved_model
+    metadata.pop("token_usage", None)
+    metadata.pop("context_usage", None)
+    (folder / "meta.json").write_text(json.dumps(metadata))
+    # TargetSessionPins._write persists raw pin values, and read_target_pins
+    # retains strings without resolving them through today's model catalogue.
+    pins = {} if pin is None else {"active_model": pin}
+    pins["reasoning_effort"] = "future-effort"
+    (folder / "target" / "pins.json").write_text(json.dumps(pins))
+
+    async with _client(process_services) as client:
+        (listed,) = (await _listing(client)).items
+    assert listed.model == expected
+    assert listed.reasoning_effort == "future-effort"
+    assert listed.token_usage is None
+    assert listed.context_usage is None
+
+
+@pytest.mark.asyncio
+async def test_target_listing_refreshes_pins_and_measurements_without_loading_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    cwd: Path,
+) -> None:
+    import vibe.app_server._target_runtime as target_runtime
+    from vibe.app_server._target_runtime_session import TargetRuntimeSession
+
+    session_id = await _saved(monkeypatch, process_services, cwd, target=True)
+    folder = tmp_path / "sessions" / "unified" / session_id
+    meta_path = folder / "meta.json"
+    metadata = _meta(tmp_path, session_id)
+    metadata["token_usage"] = {
+        "input_tokens": 20,
+        "output_tokens": 4,
+        "total_tokens": 24,
+        "cached_input_tokens": 7,
+        "future": {"kept": True},
+    }
+    metadata["context_usage"] = {
+        "input_tokens": 10,
+        "output_tokens": 3,
+        "total_tokens": 13,
+        "cached_input_tokens": 2,
+        "future": [1],
+    }
+    meta_path.write_text(json.dumps(metadata))
+    pins_path = folder / "target" / "pins.json"
+    pins_path.write_text(
+        json.dumps({"active_model": "first-model", "reasoning_effort": "high"})
+    )
+    reads: list[Path] = []
+    read_record = target_runtime._read_record
+
+    def counted(folder: Path) -> Any:
+        reads.append(folder)
+        return read_record(folder)
+
+    def no_session_load(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("listing loaded or read an individual target Session")
+
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def no_journal_bytes(path: Path) -> bytes:
+        assert path != folder / "target" / "session.json"
+        return read_bytes(path)
+
+    def no_journal_text(path: Path, *args: Any, **kwargs: Any) -> str:
+        assert path != folder / "target" / "session.json"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(target_runtime, "_read_record", counted)
+    monkeypatch.setattr(TargetRuntimeSession, "read", no_session_load)
+    monkeypatch.setattr(TargetSessionStore, "open", no_session_load)
+    monkeypatch.setattr(TargetSessionStore, "running_model", no_session_load)
+    monkeypatch.setattr(Path, "read_bytes", no_journal_bytes)
+    monkeypatch.setattr(Path, "read_text", no_journal_text)
+    async with _client(process_services) as client:
+        (first,) = (await _listing(client)).items
+        (cached,) = (await _listing(client)).items
+        assert first == cached
+        assert len(reads) == 1
+        unchanged = meta_path.stat().st_mtime_ns
+        pins_path.write_text(
+            json.dumps({"active_model": "second-model", "reasoning_effort": ""})
+        )
+        (picked,) = (await _listing(client)).items
+        assert meta_path.stat().st_mtime_ns == unchanged
+        assert len(reads) == 1
+        assert picked.model == "second-model"
+        assert picked.reasoning_effort is None
+        metadata["token_usage"]["output_tokens"] = 9
+        metadata["token_usage"]["total_tokens"] = 29
+        meta_path.write_text(json.dumps(metadata))
+        (updated,) = (await _listing(client)).items
+        assert len(reads) == 2
+        assert updated.token_usage is not None
+        assert updated.token_usage.output_tokens == 9
+        assert updated.token_usage.total_tokens == 29
+
+    assert first.model == "first-model"
+    assert first.reasoning_effort == "high"
+    assert first.token_usage is not None
+    assert first.token_usage.model_dump(by_alias=False) == {
+        "input_tokens": 20,
+        "output_tokens": 4,
+        "total_tokens": 24,
+        "cached_input_tokens": 7,
+    }
+    assert first.context_usage is not None
+    assert first.context_usage.model_dump(by_alias=False) == {
+        "input_tokens": 10,
+        "output_tokens": 3,
+        "total_tokens": 13,
+        "cached_input_tokens": 2,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_context", ["measured", "zero", "unknown"])
+async def test_marking_a_closed_target_session_seen_keeps_measured_context(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    config_dir: Path,
+    tmp_path: Path,
+    cwd: Path,
+    saved_context: str,
+) -> None:
+    add_alternate_model(config_dir)
+    monkeypatch.setenv(_OPT_IN, "true")
+    async with _client(process_services) as client:
+        started = await _started(client, cwd, "Measured context")
+        session_id = started.state.session.id
+        await _run_turn(client, session_id, "measure")
+        measured = (await read_session(client, session_id)).state.session.context_usage
+        assert measured is not None
+        assert measured.total_tokens == 150
+        await client.request(
+            "config/model/write",
+            ModelConfigWriteParams(
+                session_id=session_id, model_alias="alternate", session_only=True
+            ),
+        )
+        await stop_session(client, session_id)
+    metadata = _meta(tmp_path, session_id)
+    assert metadata["context_usage"]["total_tokens"] == 150
+    if saved_context != "measured":
+        measured = (
+            measured.model_copy(update={"input_tokens": 0, "total_tokens": 0})
+            if saved_context == "zero"
+            else None
+        )
+        metadata["context_usage"] = (
+            measured.model_dump(by_alias=False) if measured is not None else None
+        )
+        path = tmp_path / "sessions" / "unified" / session_id / "meta.json"
+        path.write_text(json.dumps(metadata))
+
+    async with _client(process_services) as client:
+        await client.request(
+            "session/markAsSeen", SessionMarkAsSeenParams(session_id=session_id)
+        )
+    async with _client(process_services) as client:
+        (listed,) = (await _listing(client)).items
+    assert _meta(tmp_path, session_id).get("seen_at") is not None
+    assert listed.context_usage == measured
+
+
+@pytest.mark.asyncio
+async def test_without_a_followed_reading_metadata_keeps_the_saved_context(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    cwd: Path,
+) -> None:
+    from vibe.app_server._session_api_path import SessionApiPath
+
+    monkeypatch.setenv(_OPT_IN, "true")
+    async with _client(process_services) as client:
+        started = await _started(client, cwd, "Saved context")
+        session_id = started.state.session.id
+        assert started.state.session.token_usage is None
+        assert started.state.session.context_usage is None
+        await _run_turn(client, session_id, "measure")
+        before = (await read_session(client, session_id)).state.session
+        # Save while the gauge is followed, before exercising a save without it.
+        await client.request(
+            "session/rename",
+            SessionTitleUpdateParams(session_id=session_id, title="Saved"),
+        )
+        assert _meta(tmp_path, session_id)["context_usage"]["total_tokens"] == 150
+        monkeypatch.setattr(SessionApiPath, "shown_context", lambda _self: None)
+        await stop_session(client, session_id)
+    monkeypatch.delenv(_OPT_IN)
+    async with _client(process_services) as client:
+        (listed,) = (await _listing(client)).items
+    assert listed.context_usage == before.context_usage
+
+
+@pytest.mark.asyncio
+async def test_repeated_large_target_listing_keeps_pin_reads_cached(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sessions = tmp_path / "unified"
+    catalog = []
+    for index in range(128):
+        session_id = f"session-{index}"
+        folder = sessions / session_id / "target"
+        folder.mkdir(parents=True)
+        (folder / "pins.json").write_text(
+            json.dumps({"active_model": f"model-{index}"})
+        )
+        catalog.append(
+            CatalogSession(
+                id=session_id,
+                root_session_id=session_id,
+                status="running",
+                created_at=index,
+                updated_at=index,
+            )
+        )
+    reads = []
+    read_text = Path.read_text
+
+    def counted(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path.name == "pins.json":
+            reads.append(path)
+        return read_text(path, *args, **kwargs)
+
+    async def listed(_self: TargetSessionStore) -> list[CatalogSession]:
+        return catalog
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    monkeypatch.setattr(TargetSessionStore, "catalog", listed)
+    host = TargetRuntimeHost(str(tmp_path))
+    host._loaded()
+    try:
+        first = await host.list_sessions()
+        assert len(reads) == 128
+        reads.clear()
+        assert await host.list_sessions() == first
+        assert reads == []
+        path = sessions / "session-64" / "target" / "pins.json"
+        path.write_text(json.dumps({"active_model": "changed-model"}))
+        changed = await host.list_sessions()
+        assert changed[64].active_model == "changed-model"
+        assert reads == [path]
+        reads.clear()
+        path.write_text(json.dumps({"active_model": "after-retry"}))
+        failed = False
+
+        def temporarily_unreadable(file: Path, *args: Any, **kwargs: Any) -> str:
+            nonlocal failed
+            if file == path and not failed:
+                failed = True
+                raise PermissionError("temporarily locked")
+            return counted(file, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", temporarily_unreadable)
+        unavailable = await host.list_sessions()
+        assert unavailable[64].active_model is None
+        retried = await host.list_sessions()
+        assert retried[64].active_model == "after-retry"
+        assert reads == [path]
+        path.unlink()
+        missing = await host.list_sessions()
+        assert missing[64].active_model is None
+        path.write_text(json.dumps({"active_model": "recreated"}))
+        recreated = await host.list_sessions()
+        assert recreated[64].active_model == "recreated"
+        catalog.pop(64)
+        assert len(await host.list_sessions()) == 127
+        assert path not in host._pins
+    finally:
+        await host.close()
+
+
+@pytest.mark.asyncio
+async def test_project_stamp_rebuild_keeps_target_owner_and_unknown_context(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    config_dir: Path,
+    tmp_path: Path,
+    cwd: Path,
+) -> None:
+    from vibe.app_server._local_projects import LocalProjectStore
+
+    add_alternate_model(config_dir)
+    session_id = await _saved(monkeypatch, process_services, cwd, target=True)
+    async with _client(process_services) as client:
+        await _resumed(client, session_id)
+        await client.request(
+            "config/model/write",
+            ModelConfigWriteParams(
+                session_id=session_id, model_alias="alternate", session_only=True
+            ),
+        )
+        await stop_session(client, session_id)
+    meta_path = tmp_path / "sessions" / "unified" / session_id / "meta.json"
+    broken = _meta(tmp_path, session_id)
+    del broken["username"]
+    meta_path.write_text(json.dumps(broken))
+    project = LocalProjectStore().create(name="Project", root_path=cwd.resolve())
+
+    async with _client(process_services) as client:
+        await _listing(client)
+        host = next(
+            host
+            for host in process_services.open_sessions._hosts
+            if isinstance(host, adapter.UnifiedHarnessBackendHostAdapter)
+        )
+        await host._write_closed_stamp(
+            str(tmp_path / "sessions"),
+            session_id,
+            adapter.SessionProject(kind="local", id=project.id),
+        )
+
+    rebuilt = _meta(tmp_path, session_id)
+    assert rebuilt["project"] == {"kind": "local", "id": project.id}
+    assert rebuilt["runtime"] == "target"
+    assert rebuilt.get("context_usage") is None
+    async with _client(process_services) as client:
+        resumed = await _resumed(client, session_id)
+        assert resumed.state.session.model == "alternate"
+        await stop_session(client, session_id)

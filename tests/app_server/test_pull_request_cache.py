@@ -5,6 +5,7 @@ from contextlib import suppress
 from dataclasses import replace
 import json
 from pathlib import Path
+import time
 
 import pytest
 import watchfiles
@@ -16,6 +17,7 @@ from vibe.app_server._pull_request_cache import (
     PullRequestCache,
     Read,
     ReadFailure,
+    close_pull_request_cache,
 )
 from vibe.core.git.forge_sync import (
     ForgeSyncError,
@@ -1154,7 +1156,7 @@ def test_a_rate_limited_client_is_paused_and_another_is_not(
     # Prepare
     client_a = SessionEnvironment.from_client({"GH_TOKEN": "a"})
     client_b = SessionEnvironment.from_client({"GH_TOKEN": "b"})
-    cache._host(_details(1), client_a).paused_until = 4_102_444_800.0
+    cache._host_state("github:github.com", client_a).paused_until = 4_102_444_800.0
 
     # Do
     with using_session_environment(client_a):
@@ -1214,3 +1216,266 @@ async def test_a_failed_read_now_is_heard_only_by_the_clients_environment(
     assert read is None
     assert client_a.states() == [("ForgeSyncError", False)]
     assert client_b.states() == []
+
+
+def _tokens_held(cache: PullRequestCache) -> set[str]:
+    """The GitHub tokens the cache keeps host state for."""
+    return {
+        value
+        for _host_key, environment_key in cache._hosts
+        for name, value in environment_key or ()
+        if name == "GH_TOKEN"
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_departed_clients_token_leaves_the_cache(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Two clients with different GitHub tokens each watch a PR;
+      a pass reads both and records each account's quota.
+    *Do*: Release client A (it disconnected).
+    *Assert*: The cache keeps no host state with A's token; B's stays.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    github = _GitHub(monkeypatch)
+    github.quota = GitHubQuota(remaining=4000, limit=5000, reset_at=4_102_444_800.0)
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "a"})):
+        client_a = _Owner(cache)
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "b"})):
+        client_b = _Owner(cache)
+    client_a.watch("s1", 1)
+    client_b.watch("s2", 2)
+    await _pass(cache)
+    assert _tokens_held(cache) == {"a", "b"}
+
+    # Do
+    cache.release(client_a)
+
+    # Assert
+    assert _tokens_held(cache) == {"b"}
+
+
+@pytest.mark.asyncio
+async def test_a_departed_clients_pause_lasts_until_its_end(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Client A's token is rate limited for a fraction of a second.
+    *Do*: Release A, then wait for the end of the pause.
+    *Assert*: A stays paused until the end (a client back at once would hit
+      the limit again); then the cache keeps nothing of A.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    github = _GitHub(monkeypatch)
+    client_a_env = SessionEnvironment.from_client({"GH_TOKEN": "a"})
+    with using_session_environment(client_a_env):
+        client_a = _Owner(cache)
+    client_a.watch("s1", 1)
+    # The pause ends one second after the reset: 0.3 s from now.
+    github.error = RateLimitedSyncError("rate limited", reset_at=time.time() - 0.7)
+    await _pass(cache)
+
+    # Do
+    cache.release(client_a)
+    with using_session_environment(client_a_env):
+        paused_after_release = cache.paused(_details(1))
+    deadline = time.monotonic() + 5.0
+    while cache._hosts and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+
+    # Assert
+    assert paused_after_release
+    assert cache._hosts == {}
+    assert cache._forget_timer is None or cache._forget_timer.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_read_that_ends_in_a_rate_limit_is_forgotten(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Client A reads a PR now; its ``gh`` call hangs, then hits
+      a rate limit that pauses A for a fraction of a second.
+    *Do*: Cancel the read (A disconnected) and release A while the reader
+      thread still runs; then let the thread end.
+    *Assert*: The pause the thread records after A left is kept until its
+      end, then forgotten: no token of A stays.
+    """
+    import threading
+
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    _GitHub(monkeypatch)
+    started = threading.Event()
+    gate = threading.Event()
+
+    def hanging_read(*args, **kwargs):
+        started.set()
+        gate.wait(5.0)
+        # The pause ends one second after the reset: 0.3 s from now.
+        raise RateLimitedSyncError("rate limited", reset_at=time.time() - 0.7)
+
+    monkeypatch.setattr(cache_module, "read_github_checks", hanging_read)
+    monkeypatch.setattr(cache_module, "read_github_pull_requests", hanging_read)
+    client_a_env = SessionEnvironment.from_client({"GH_TOKEN": "a"})
+    with using_session_environment(client_a_env):
+        client_a = _Owner(cache)
+        read = asyncio.create_task(cache.read_now(_key(1), _details(1)))
+    assert await asyncio.to_thread(started.wait, 5.0)
+
+    # Do
+    read.cancel()
+    with suppress(asyncio.CancelledError):
+        await read
+    cache.release(client_a)
+    gate.set()
+    deadline = time.monotonic() + 5.0
+    while cache._forget_timer is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    held_during_pause = _tokens_held(cache)
+    while cache._hosts and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+
+    # Assert
+    assert held_during_pause == {"a"}
+    assert _tokens_held(cache) == set()
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_owns_nothing_leaves_no_host_state(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A client with a GitHub token that owns no watches.
+    *Do*: It asks whether its reads are paused, then reads a PR now.
+    *Assert*: The cache keeps no host state for it.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    github = _GitHub(monkeypatch)
+    github.quota = GitHubQuota(remaining=4000, limit=5000, reset_at=4_102_444_800.0)
+
+    # Do
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "c"})):
+        paused = cache.paused(_details(1))
+        read = await cache.read_now(_key(1), _details(1))
+
+    # Assert
+    assert not paused
+    assert read is not None
+    assert cache._hosts == {}
+
+
+@pytest.mark.asyncio
+async def test_a_pass_forgets_an_account_whose_pause_ended(
+    cache: PullRequestCache,
+) -> None:
+    """*Prepare*: The cache holds the ended pause of a client that left (its
+      timer never ran: no loop was running then).
+    *Do*: Run a refresh pass with nothing to read.
+    *Assert*: The pass forgets it.
+    """
+    from vibe.utils.session_environment import SessionEnvironment
+
+    # Prepare
+    departed = SessionEnvironment.from_client({"GH_TOKEN": "a"})
+    cache._host_state("github:github.com", departed).paused_until = time.time() - 1
+
+    # Do
+    await _pass(cache)
+
+    # Assert
+    assert cache._hosts == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", ["aclose", "close_pull_request_cache"])
+async def test_closing_the_cache_cancels_its_forget_timer(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch, close: str
+) -> None:
+    """*Prepare*: A departed client's pause runs until 2100: a timer waits
+      to forget it.
+    *Do*: Close the cache (``ProcessServices.close`` calls
+      ``close_pull_request_cache``).
+    *Assert*: The timer is cancelled.
+    """
+    from vibe.utils.session_environment import SessionEnvironment
+
+    # Prepare
+    # The running loop's cache, as ``pull_request_cache()`` returns it.
+    monkeypatch.setitem(cache_module._CACHES, asyncio.get_running_loop(), cache)
+    departed = SessionEnvironment.from_client({"GH_TOKEN": "a"})
+    cache._host_state("github:github.com", departed).paused_until = 4_102_444_800.0
+    cache.release(object())
+    timer = cache._forget_timer
+    assert timer is not None
+
+    # Do
+    if close == "aclose":
+        await cache.aclose()
+    else:
+        await close_pull_request_cache()
+
+    # Assert
+    assert timer.cancelled()
+    assert cache._forget_timer is None
+
+
+@pytest.mark.asyncio
+async def test_closing_during_a_pass_leaves_no_forget_timer(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A departed client's pause runs until 2100, and the refresh
+      task is in a pass.
+    *Do*: Close the cache.
+    *Assert*: The pass's end, which arms the timer again, does not outlive
+      the close: no timer is left.
+    """
+    from vibe.utils.session_environment import SessionEnvironment
+
+    # Prepare
+    departed = SessionEnvironment.from_client({"GH_TOKEN": "a"})
+    cache._host_state("github:github.com", departed).paused_until = 4_102_444_800.0
+    in_pass = asyncio.Event()
+
+    async def read_due() -> None:
+        in_pass.set()
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(cache, "_read_due", read_due)
+    cache._task = asyncio.create_task(cache._run())
+    await in_pass.wait()
+
+    # Do
+    await cache.aclose()
+
+    # Assert
+    assert cache._forget_timer is None
+
+
+@pytest.mark.asyncio
+async def test_closing_without_a_cache_creates_none() -> None:
+    """*Do*: Close the cache of a loop that never used one.
+    *Assert*: No cache was created for it.
+    """
+    # Do
+    await close_pull_request_cache()
+
+    # Assert
+    assert asyncio.get_running_loop() not in cache_module._CACHES

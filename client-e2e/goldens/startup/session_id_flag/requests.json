@@ -1,0 +1,13 @@
+[
+ {
+  "method": "session/start",
+  "params": {
+   "agentConfig": {
+    "cwd": "<cwd>",
+    "terminalKey": "e2e-terminal"
+   },
+   "historyLimit": 200,
+   "sessionId": "0b6c3f9e-2d4a-4e8b-9c1f-5a7d3e2b1c0a"
+  }
+ }
+]

@@ -126,13 +126,18 @@ async def test_the_handshake_lists_the_servers_tools_without_a_sandbox(
     """
     # Prepare
     bare: dict[str, JsonValue] = {"name": "ping"}
-    async with FakeAgentServer(socket_path, None, tools=[_LOOKUP, bare]):
+    gated: dict[str, JsonValue] = {
+        "namespace": "browser",
+        "name": "click",
+        "defaultPermission": "ask",
+    }
+    async with FakeAgentServer(socket_path, None, tools=[_LOOKUP, bare, gated]):
         # Do
         agent = await connect_agent_socket(socket_path)
 
     # Assert
     assert agent.sandbox is None
-    lookup, ping = agent.tools
+    lookup, ping, click = agent.tools
     assert lookup == ClientToolDefinition(
         namespace="kb",
         name="lookup",
@@ -143,6 +148,10 @@ async def test_the_handshake_lists_the_servers_tools_without_a_sandbox(
     assert ping == ClientToolDefinition(name="ping")
     assert ping.namespace == "client"
     assert ping.model_access == "programmatic"
+    assert ping.default_permission == "always"
+    assert click == ClientToolDefinition(
+        namespace="browser", name="click", default_permission="ask"
+    )
 
 
 @pytest.mark.asyncio
