@@ -81,7 +81,8 @@ pub async fn run(launch: Launch) -> ExitCode {
 
 async fn run_command(launch: Launch) -> Result<LogoutResponse> {
     let mut shutdown = signal::install()?;
-    let (client, child, _notifications, _crash) = Client::spawn(launch).await?;
+    let (client, child, _notifications, _crash) =
+        Client::spawn(launch.without_target_preload()).await?;
     client.set_deny_callbacks(true);
     let result = tokio::select! {
         biased;

@@ -14,10 +14,15 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     ResolvedMCPServerConfig as HarnessMCPServerConfig,
 )
 from mistralai_vibe_local_harness.vibe._mcp_naming import build_route_snapshot
-from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
+from vibe.app_server._dispatch import (
+    DispatchResult,
+    RequestFailure,
+    method_not_found,
+    validate_params,
+)
 from vibe.app_server._mcp_add import persist_mcp_add
 from vibe.app_server._mcp_auth import MCPAuthenticationService
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._session_backend_port import (
     ResolvedMCPCatalog,
     ResolvedMCPServerConfig,
@@ -70,6 +75,7 @@ from vibe.core.tools.mcp_settings import persist_mcp_toggle
 from vibe.utils.mcp import format_tool_display_description
 
 if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo
     from vibe.app_server._plugin_mcp import (
         PluginMCPCatalog,
         PluginMCPServerEntry,
@@ -270,11 +276,12 @@ class MCPCatalogService:
         *,
         root: SessionBackend | None,
         notify: Notify,
+        desktop_client_info: Callable[[], MCPClientInfo | None] | None = None,
     ) -> DispatchResult:
         canonical = _ALIASES.get(method, method)
         match canonical:
             case "mcp_catalog/read":
-                params = validate_wire(MCPReadParams, raw_params)
+                params = validate_params(MCPReadParams, raw_params)
                 context = await self._target(params.session_id, root)
                 session_state = await context.require_control().read_mcp()
                 response: ProtocolModel = MCPReadResponse(
@@ -282,7 +289,7 @@ class MCPCatalogService:
                 )
                 runtime_updated = False
             case "mcp_catalog/refresh":
-                params = validate_wire(MCPRefreshParams, raw_params)
+                params = validate_params(MCPRefreshParams, raw_params)
                 context = await self._target(params.session_id, root)
                 await context.orchestrator.reload()
                 state = await self._converge(
@@ -305,19 +312,24 @@ class MCPCatalogService:
                 )
                 runtime_updated = True
             case "mcp_catalog/toggle":
-                params = validate_wire(MCPToggleParams, raw_params)
+                params = validate_params(MCPToggleParams, raw_params)
                 response, runtime_updated = await self._toggle(params, root)
             case "mcp_catalog/add":
-                params = validate_wire(MCPAddParams, raw_params)
+                params = validate_params(MCPAddParams, raw_params)
                 response, runtime_updated = await self._add(params, root)
             case "mcp_catalog/remove":
-                params = validate_wire(MCPRemoveParams, raw_params)
+                params = validate_params(MCPRemoveParams, raw_params)
                 response, runtime_updated = await self._remove(params, root)
             case "mcp_catalog/login":
-                params = validate_wire(MCPLoginParams, raw_params)
-                response, runtime_updated = await self._login(params, root, notify)
+                params = validate_params(MCPLoginParams, raw_params)
+                response, runtime_updated = await self._login(
+                    params,
+                    root,
+                    notify,
+                    client_info=desktop_client_info() if desktop_client_info else None,
+                )
             case "mcp_catalog/logout":
-                params = validate_wire(MCPLogoutParams, raw_params)
+                params = validate_params(MCPLogoutParams, raw_params)
                 response, runtime_updated = await self._logout(params, root)
             case _:
                 raise method_not_found(method)
@@ -473,7 +485,12 @@ class MCPCatalogService:
         )
 
     async def _login(
-        self, params: MCPLoginParams, root: SessionBackend | None, notify: Notify
+        self,
+        params: MCPLoginParams,
+        root: SessionBackend | None,
+        notify: Notify,
+        *,
+        client_info: MCPClientInfo | None,
     ) -> tuple[MCPCatalogMutationResponse, bool]:
         context = await self._mutation_target(params.session_id, root)
         if not context.orchestrator.config.enable_mcp:
@@ -497,7 +514,11 @@ class MCPCatalogService:
 
         try:
             descriptor_revision = await self._authentication.login(
-                params.name, on_url=publish_url, owner=owner, principal_scope=scope
+                params.name,
+                on_url=publish_url,
+                owner=owner,
+                principal_scope=scope,
+                desktop_client_info=client_info,
             )
         except (MCPOAuthError, ValueError) as exc:
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc

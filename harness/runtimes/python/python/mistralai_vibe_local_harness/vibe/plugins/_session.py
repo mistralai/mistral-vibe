@@ -224,10 +224,20 @@ class SessionPluginBinder:
     """Runs create and restore over one provider and one package store."""
 
     def __init__(
-        self, provider: SessionPluginProvider, store: PluginPackageStore
+        self,
+        provider: SessionPluginProvider,
+        store: PluginPackageStore,
+        *,
+        bounded_release: bool = True,
     ) -> None:
+        """``bounded_release=False`` waits every release out instead of giving
+        up after ``RELEASE_TIMEOUT_SECONDS``, for a caller that binds again in
+        the same place next: a release still running would delete what that
+        bind stages. A cancelled waiter still stops waiting.
+        """
         self._provider = provider
         self._store = store
+        self._bounded_release = bounded_release
 
     async def create(
         self, requested: Sequence[ResolvedPluginDefinition], *, session_id: str
@@ -352,7 +362,10 @@ class SessionPluginBinder:
         """Close the provider's session state. Never raises, never cancelled."""
         closing = asyncio.ensure_future(self._provider.release(session_id=session_id))
         try:
-            await asyncio.wait_for(asyncio.shield(closing), RELEASE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(
+                asyncio.shield(closing),
+                RELEASE_TIMEOUT_SECONDS if self._bounded_release else None,
+            )
         except (TimeoutError, asyncio.CancelledError):
             logger.warning(
                 "Plugin provider release did not finish in time",

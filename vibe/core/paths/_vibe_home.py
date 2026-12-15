@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import functools
+from pathlib import Path
+import sys
+from typing import Any
+
 from vibe import VIBE_ROOT
 from vibe.core.experiments._constants import (
     EVAL_CACHE_FILE_NAME,
@@ -14,6 +19,7 @@ VIBE_HOME = GlobalPath(get_vibe_home)
 GLOBAL_ENV_FILE = GlobalPath(lambda: VIBE_HOME.path / ".env")
 AUTH_MECHANISM_FILE = GlobalPath(lambda: VIBE_HOME.path / "auth_mechanism.json")
 OIDC_TOKENS_FILE = GlobalPath(lambda: VIBE_HOME.path / "oidc_tokens.json")
+OIDC_SEALED_TOKENS_FILE = GlobalPath(lambda: VIBE_HOME.path / "oidc_tokens.sealed.json")
 MCP_OAUTH_TOKENS_FILE = GlobalPath(lambda: VIBE_HOME.path / "mcp_oauth_tokens.json")
 SESSION_LOG_DIR = GlobalPath(lambda: VIBE_HOME.path / "logs" / "session")
 WORKTREES_DIR = GlobalPath(lambda: VIBE_HOME.path / "worktrees")
@@ -41,6 +47,69 @@ EXPERIMENT_HELD_EVAL_CACHE_FILE = GlobalPath(
 MANAGED_CONFIG_CACHE_FILE = GlobalPath(
     lambda: VIBE_HOME.path / "managed_config_cache.json"
 )
+
+
+_WINDOWS_PROGRAM_DATA_FALLBACK = Path(r"C:\ProgramData")
+
+
+def _query_windows_program_data() -> str:
+    """Resolve FOLDERID_ProgramData via Win32 SHGetKnownFolderPath without trusting env."""
+    if sys.platform != "win32":
+        raise OSError("Only Windows has this API")
+    import ctypes
+    from ctypes import wintypes
+    import uuid
+
+    shell32: Any = ctypes.WinDLL("shell32")
+    ole32: Any = ctypes.WinDLL("ole32")
+    shell32.SHGetKnownFolderPath.restype = wintypes.LONG
+    shell32.SHGetKnownFolderPath.argtypes = (
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    ole32.CoTaskMemFree.restype = None
+    ole32.CoTaskMemFree.argtypes = (ctypes.c_void_p,)
+    folder_id = uuid.UUID("{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}").bytes_le
+    guid_buf = ctypes.create_string_buffer(folder_id, 16)
+    path_ptr = ctypes.c_void_p()
+    hr = shell32.SHGetKnownFolderPath(guid_buf, 0, None, ctypes.byref(path_ptr))
+    if hr != 0 or not path_ptr.value:
+        raise OSError(f"SHGetKnownFolderPath failed with HRESULT {hr:#x}")
+    try:
+        value = ctypes.wstring_at(path_ptr.value)
+    finally:
+        ole32.CoTaskMemFree(path_ptr)
+    if not value:
+        raise OSError("SHGetKnownFolderPath returned an empty path")
+    return value
+
+
+@functools.cache
+def _windows_program_data() -> Path:
+    """Return Windows ProgramData without consulting the user-mutable ProgramData env var."""
+    try:
+        return Path(_query_windows_program_data())
+    except Exception:
+        return _WINDOWS_PROGRAM_DATA_FALLBACK
+
+
+def default_local_managed_dir() -> Path:
+    """Platform-native directory for MDM-deployed local managed Vibe files."""
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/MistralVibe")
+    if is_windows():
+        return _windows_program_data() / "MistralVibe"
+    return Path("/etc/mistral-vibe")
+
+
+LOCAL_MANAGED_DIR = GlobalPath(default_local_managed_dir)
+LOCAL_MANAGED_CONFIG_FILE = GlobalPath(
+    lambda: LOCAL_MANAGED_DIR.path / "managed_config.toml"
+)
+LOCAL_MANAGED_HOOKS_FILE = GlobalPath(lambda: LOCAL_MANAGED_DIR.path / "hooks.toml")
+LOCAL_MANAGED_HOOKS_DIR = GlobalPath(lambda: LOCAL_MANAGED_DIR.path / "hooks.d")
 MODEL_CATALOG_CACHE_FILE = GlobalPath(
     lambda: VIBE_HOME.path / "model_catalog_cache.json"
 )

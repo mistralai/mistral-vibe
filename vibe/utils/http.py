@@ -552,17 +552,16 @@ def get_user_agent(backend: str | None) -> str:
     return user_agent
 
 
-# The `clientInfo.name` of the MCP `initialize` requests vibe builds itself (legacy
-# tool listing, OAuth login probe); the version is `__version__`. It must stay the
-# `mistral-vibe` distribution name, which the Harness sends for every session it
-# opens, so a server sees one client.
+# Default identity for MCP handshakes Vibe builds itself.
 MCP_CLIENT_NAME = "mistral-vibe"
 
 
-def mcp_user_agent(entrypoint: AgentEntrypoint) -> str:
+def mcp_user_agent(
+    entrypoint: AgentEntrypoint, *, desktop_version: str | None = None
+) -> str:
     """connectors-gateway attributes MCP calls by this prefix; non-Desktop stays CLI."""
     if entrypoint == "desktop":
-        return f"MistralAI-VibeDesktop/{__version__}"
+        return f"MistralAI-VibeDesktop/{desktop_version or __version__}"
     return f"MistralAI-VibeCLI/{__version__}"
 
 

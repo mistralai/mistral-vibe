@@ -16,13 +16,18 @@ from collections.abc import Iterable, Mapping, Sequence
 import logging
 
 from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._left_turns import Owner
 from vibe.app_server._session_backend_port import SessionBackend, SessionBackendError
 from vibe.app_server._session_hosts import SessionHosts
+from vibe.app_server._settled_callbacks import SettledCallbacksStore
+from vibe.app_server._time import now_ms
 from vibe.app_server.models import (
+    AnsweredCallbackState,
     ApprovalCallbackDetail,
     ApprovalCallbackOutput,
     OpenCallbackState,
     PublicCallbackEntry,
+    PublicEntryGenerationStatus,
     PublicSession,
     PublicSessionState,
     UserInputCallbackDetail,
@@ -51,6 +56,38 @@ def listed_session(session: PublicSession, hosts: SessionHosts) -> bool:
         session.parent_session_id is None
         and session.archived_at is None
         and hosts.of(session.started_by_session_id) is None
+    )
+
+
+def is_settled_callback(callback: PublicCallbackEntry, session_id: str) -> bool:
+    return (
+        callback.session_id == session_id
+        and not isinstance(callback.state, OpenCallbackState)
+        and isinstance(
+            callback.detail, ApprovalCallbackDetail | UserInputCallbackDetail
+        )
+    )
+
+
+def settled_entry(
+    session: PublicSession,
+    callback: PublicCallbackEntry,
+    *,
+    closed_at: int | None = None,
+) -> PendingCallbackEntry:
+    resolved_at = (
+        closed_at
+        if closed_at is not None
+        else callback.updated_at or callback.created_at
+    )
+    return PendingCallbackEntry(
+        session_id=session.id,
+        title=session.title or session.preview or None,
+        cwd=session.cwd,
+        project=session.project,
+        callback=callback,
+        opened_at=callback.created_at,
+        closed_at=resolved_at,
     )
 
 
@@ -174,6 +211,9 @@ async def answer_pending_callback(
     roots: Mapping[str, SessionBackend],
     hosts: SessionHosts,
     params: PendingCallbackAnswerParams,
+    *,
+    settled: SettledCallbacksStore | None = None,
+    owner: Owner | None = None,
 ) -> PendingCallbackAnswerResponse:
     """Answers a listed callback of ``roots`` as ``callback/result`` does,
     after the same checks as the list; a refusal says why.
@@ -185,6 +225,7 @@ async def answer_pending_callback(
     refusal = _refusal(state, hosts, params)
     if refusal is not None:
         return _refused(refusal)
+    callback = _open_callback(state, params.callback_id)
     try:
         result = await root.respond_to_callback(
             CallbackResultParams(
@@ -202,6 +243,25 @@ async def answer_pending_callback(
         return _refused("invalid_output")
     if result.after_response is not None:
         result.after_response()
+    if settled is not None and owner is not None and callback is not None:
+        closed_at = now_ms()
+        answered = callback.model_copy(
+            update={
+                "updated_at": closed_at,
+                "generation_status": PublicEntryGenerationStatus.COMPLETED,
+                "state": AnsweredCallbackState(output=params.output),
+            }
+        )
+        try:
+            await settled.record(
+                owner, settled_entry(state.session, answered, closed_at=closed_at)
+            )
+        except Exception:
+            logger.warning(
+                "Could not record settled callback %s",
+                params.callback_id,
+                exc_info=True,
+            )
     return PendingCallbackAnswerResponse(answered=True)
 
 
@@ -231,8 +291,10 @@ def merged_answer(
 
 __all__ = [
     "answer_pending_callback",
+    "is_settled_callback",
     "listed_session",
     "merged_answer",
     "oldest_first",
     "read_pending_callbacks",
+    "settled_entry",
 ]

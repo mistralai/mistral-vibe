@@ -12,6 +12,23 @@
 # (#95886): the history stays on disk and a record save copies the cold range; lane builds 447498,
 # 448675 and 448693 (six reports, worst of the pooled medians plus headroom). They go back to
 # their old values when the history log replaces those saves (each row's reason is in [why]).
+# Re-baselined for the one-arena server (MALLOC_ARENA_MAX=1, HAR-1898) from 5 lane reports of one head (15
+# repeats, builds 474552, 474700, 474807, 474918, 475043): the attach, turn and reopen peaks, every
+# held row and the turn CPU rows come down to the worst median of 3 plus headroom (CPU: x 1.5 and
+# 0.2 s); no limit was raised (README, "A steady measurement").
+# `t12_reopen_store_read_mib` was raised once more for the input read-back of a window that
+# starts inside a Turn (#97535): dashboard-prs build 457493 measured 61.2; limit at that plus 1 %.
+# `[target/subagents] peak_open_fds` was raised for the released-session collector (VIBE-6483):
+# its full collection after sessions close costs two file descriptors at the subagents peak,
+# measured 30.
+# `[runtimes.target.history] steady_gc_objects_per_session` was raised with Harness 0.1.44 for #98493:
+# a reopened target Session holds its newest saved events (up to 2,000) as a live one does, and
+# frees them on close. dashboard-prs builds 475504 and 473484 measured 9548 and 9522, four local
+# runs 9511 to 9542 (0.1.40: 7464); limit at the worst plus 25 %.
+# The turn and reopen peak rows changed meaning (the highest level over the level before the session
+# was touched, not the rise over the phase's start) and were metered again: 3 lane reports of one
+# head (build 477979, 9 repeats), worst median of 3 plus headroom. The attach rows, the quiet-phase
+# peaks and the held, CPU and work rows are as before.
 
 [why]
 total_http_clients = "Each httpx/httpx2 client builds its own connection pool and TLS context instead of reusing the process-shared transport."
@@ -26,7 +43,7 @@ steady_gc_objects_per_session = "Live Python objects each extra session (and its
 gc_objects_per_child_loaded = "Live Python objects each settled, loaded subagent holds (subagent_memory, `<history>_<children>_` prefix)."
 children_loaded_after_close = "Subagent Sessions still loaded after the root closed: a subagent that outlives its session shows here."
 open_fds_per_child_loaded = "File descriptors each settled, loaded subagent keeps open."
-peak_mib = "The highest the app server's memory went during the phase and the second after it, over its level just before the phase (macOS: physical footprint; Linux: peak resident set, `VmHWM`). `attach` is `session/resume`, `turn` one turn with big tool outputs, `reopen` an attach after a close."
+peak_mib = "The highest the app server's memory went from the start of the phase until its steady level was sampled, over its level before the session was touched, the baseline of `held` (macOS: physical footprint; Linux: peak resident set, `VmHWM`, and a 2 ms `VmRSS` sampler). An absolute mark: a phase that starts lower because the one before freed more does not read a bigger peak. For `idle`, `close` and `reopen_close` it is the rise over the phase's own start. `attach` is `session/resume`, `turn` one turn with big tool outputs, `reopen` an attach after a close."
 held_mib = "What the app server still holds after the phase, over its level before the session was touched: memory the session keeps, or the allocator does not give back."
 cpu_s = "Seconds of process CPU (user + system, all threads) in the phase and the second after it, median of 3 fresh app servers. Loose: a phase that costs 2x what it did shows here; the limit sits above the highest build seen on Linux CI."
 store_read_mib = "MiB the app server opened for reading from the saved session (`target/session.json` and `session.record.json`) in the phase: the same session parsed again shows here."
@@ -37,7 +54,7 @@ json_dump_kib = "KiB of text `json.dumps` produced in Python in the phase: model
 core_restores = "Times the Core was rebuilt from a saved record (`HarnessSession.restore`) in the phase: a restore on a turn, or a second one on attach, shows here."
 worker_restores = "Times a Session was re-bound to its Runtime (`LocalSessionExecution.restore`) in the phase."
 t12_attach_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
-t12_reopen_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
+t12_reopen_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves. The input read-back of a window that starts inside a Turn (at most about 2 MiB, #97535) stays."
 t12_turn_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
 t96_attach_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
 t96_reopen_store_read_mib = "The app server keeps the saved history on disk instead of in memory (the bounded reopen, #95886), so a record save copies the cold range from the previous file; the memory is lower, the reads are more. The limit goes back to its old value when the history log replaces these saves."
@@ -136,14 +153,14 @@ counts = [1, 3]
 peak_open_fds = 20
 post_close_live_children = 2
 post_close_open_fds = 17
-steady_gc_objects_per_session = 8133
+steady_gc_objects_per_session = 11935
 steady_open_fds_per_session = 3
 total_http_clients = 3
 turns = 20
 
 [runtimes.target.subagents]
 counts = [1, 3]
-peak_open_fds = 28
+peak_open_fds = 34
 post_close_live_children = 2
 post_close_open_fds = 19
 steady_gc_objects_per_session = 12013
@@ -156,9 +173,9 @@ shapes_turns = [12, 96]
 t12_attach_core_restores = 2
 t12_attach_cpu_s = 0.8
 t12_attach_fsyncs = 5
-t12_attach_held_mib = 166
+t12_attach_held_mib = 74
 t12_attach_json_dump_kib = 6344
-t12_attach_peak_mib = 166
+t12_attach_peak_mib = 74
 t12_attach_store_read_mib = 63.2
 t12_attach_store_writes = 3
 t12_attach_store_written_mib = 15.8
@@ -166,7 +183,7 @@ t12_attach_worker_restores = 1
 t12_close_core_restores = 0
 t12_close_cpu_s = 0.3
 t12_close_fsyncs = 2
-t12_close_held_mib = 218
+t12_close_held_mib = 122
 t12_close_json_dump_kib = 5
 t12_close_peak_mib = 8
 t12_close_store_read_mib = 0.0
@@ -176,7 +193,7 @@ t12_close_worker_restores = 0
 t12_idle_core_restores = 0
 t12_idle_cpu_s = 0.3
 t12_idle_fsyncs = 0
-t12_idle_held_mib = 218
+t12_idle_held_mib = 122
 t12_idle_json_dump_kib = 2
 t12_idle_peak_mib = 8
 t12_idle_store_read_mib = 0.0
@@ -186,7 +203,7 @@ t12_idle_worker_restores = 0
 t12_reopen_close_core_restores = 0
 t12_reopen_close_cpu_s = 0.3
 t12_reopen_close_fsyncs = 2
-t12_reopen_close_held_mib = 324
+t12_reopen_close_held_mib = 122
 t12_reopen_close_json_dump_kib = 5
 t12_reopen_close_peak_mib = 8
 t12_reopen_close_store_read_mib = 0.0
@@ -196,19 +213,19 @@ t12_reopen_close_worker_restores = 0
 t12_reopen_core_restores = 2
 t12_reopen_cpu_s = 0.8
 t12_reopen_fsyncs = 5
-t12_reopen_held_mib = 324
+t12_reopen_held_mib = 122
 t12_reopen_json_dump_kib = 6632
-t12_reopen_peak_mib = 139
-t12_reopen_store_read_mib = 58.4
+t12_reopen_peak_mib = 75
+t12_reopen_store_read_mib = 61.8
 t12_reopen_store_writes = 3
 t12_reopen_store_written_mib = 16.2
 t12_reopen_worker_restores = 1
 t12_turn_core_restores = 0
-t12_turn_cpu_s = 2.3
+t12_turn_cpu_s = 2.0
 t12_turn_fsyncs = 57
-t12_turn_held_mib = 218
+t12_turn_held_mib = 122
 t12_turn_json_dump_kib = 13739
-t12_turn_peak_mib = 94
+t12_turn_peak_mib = 122
 t12_turn_store_read_mib = 94.6
 t12_turn_store_writes = 51
 t12_turn_store_written_mib = 266.4
@@ -216,9 +233,9 @@ t12_turn_worker_restores = 0
 t96_attach_core_restores = 2
 t96_attach_cpu_s = 1.4
 t96_attach_fsyncs = 5
-t96_attach_held_mib = 479
+t96_attach_held_mib = 172
 t96_attach_json_dump_kib = 43706
-t96_attach_peak_mib = 534
+t96_attach_peak_mib = 172
 t96_attach_store_read_mib = 294.6
 t96_attach_store_writes = 3
 t96_attach_store_written_mib = 49.2
@@ -226,7 +243,7 @@ t96_attach_worker_restores = 1
 t96_close_core_restores = 0
 t96_close_cpu_s = 0.3
 t96_close_fsyncs = 2
-t96_close_held_mib = 562
+t96_close_held_mib = 245
 t96_close_json_dump_kib = 5
 t96_close_peak_mib = 8
 t96_close_store_read_mib = 0.0
@@ -236,7 +253,7 @@ t96_close_worker_restores = 0
 t96_idle_core_restores = 0
 t96_idle_cpu_s = 0.3
 t96_idle_fsyncs = 0
-t96_idle_held_mib = 562
+t96_idle_held_mib = 246
 t96_idle_json_dump_kib = 2
 t96_idle_peak_mib = 8
 t96_idle_store_read_mib = 0.0
@@ -246,7 +263,7 @@ t96_idle_worker_restores = 0
 t96_reopen_close_core_restores = 0
 t96_reopen_close_cpu_s = 0.3
 t96_reopen_close_fsyncs = 2
-t96_reopen_close_held_mib = 697
+t96_reopen_close_held_mib = 246
 t96_reopen_close_json_dump_kib = 5
 t96_reopen_close_peak_mib = 8
 t96_reopen_close_store_read_mib = 0.0
@@ -256,19 +273,19 @@ t96_reopen_close_worker_restores = 0
 t96_reopen_core_restores = 2
 t96_reopen_cpu_s = 1.1
 t96_reopen_fsyncs = 5
-t96_reopen_held_mib = 723
+t96_reopen_held_mib = 246
 t96_reopen_json_dump_kib = 42551
-t96_reopen_peak_mib = 252
+t96_reopen_peak_mib = 272
 t96_reopen_store_read_mib = 175.8
 t96_reopen_store_writes = 3
 t96_reopen_store_written_mib = 25.7
 t96_reopen_worker_restores = 1
 t96_turn_core_restores = 0
-t96_turn_cpu_s = 7.5
+t96_turn_cpu_s = 5.8
 t96_turn_fsyncs = 93
-t96_turn_held_mib = 562
+t96_turn_held_mib = 246
 t96_turn_json_dump_kib = 28749
-t96_turn_peak_mib = 341
+t96_turn_peak_mib = 487
 t96_turn_store_read_mib = 1133.5
 t96_turn_store_writes = 85
 t96_turn_store_written_mib = 1531.9

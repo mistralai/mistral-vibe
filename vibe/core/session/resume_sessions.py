@@ -20,6 +20,7 @@ class ResumeSessionInfo:
     end_time: str | None = None
     bumped_at: str | None = None
     pinned_at: str | None = None
+    archived_at: str | None = None
     updated_at: str = ""
     parent_session_id: str | None = None
 
@@ -41,6 +42,7 @@ def list_local_resume_sessions(
             end_time=session.get("end_time"),
             bumped_at=session.get("bumped_at"),
             pinned_at=session.get("pinned_at"),
+            archived_at=session.get("archived_at"),
             updated_at=session["updated_at"],
         )
         for session in SessionLoader.list_sessions(config.session_logging, cwd=cwd)

@@ -51,8 +51,10 @@ from mistralai_vibe_local_harness.vibe import (
     DeferredTurnStartCapability,
     DeferredTurnStartParams as HarnessDeferredTurnStartParams,
     DeferredTurnStartResult as HarnessDeferredTurnStartResult,
+    UnifiedHarnessSessionBackendHost,
 )
 from mistralai_vibe_local_harness.vibe._storage import SessionLease
+from tests.app_server._hop_time import FakeHopTime
 from tests.app_server._runtime_hosts import LOCAL_RUNTIME, LocalTestRuntime
 from tests.conftest import build_test_vibe_config
 from tests.constants import (
@@ -120,6 +122,7 @@ from vibe.app_server._pr_archive_on_merge import SET_PR_ARCHIVE_ON_MERGE_TOOL_NA
 from vibe.app_server._pr_auto_fix import SET_PR_AUTO_FIX_TOOL_NAME
 from vibe.app_server._pr_auto_merge import SET_PR_AUTO_MERGE_TOOL_NAME
 from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._process_wake import ProcessEnd
 from vibe.app_server._project_moves import PROJECT_TOOL_NAMES
 from vibe.app_server._provided_tool_executor import provided_tool_executor_factory
 from vibe.app_server._provided_tools import VIBE_TOOL_GROUP
@@ -151,10 +154,10 @@ from vibe.app_server._session_lease_poll import SharedSessionLeases
 from vibe.app_server._session_peers import (
     PeerContext,
     SendToSessionArgs,
-    SessionPeerError,
     run_send_to_session,
 )
 from vibe.app_server._session_spawn import (
+    HOP_PACE_SECONDS,
     MAX_SESSION_HOPS,
     SessionSpawnError,
     StartSessionArgs,
@@ -262,6 +265,7 @@ from vibe.app_server.protocol import (
     SessionArchiveResponse,
     SessionContinueParams,
     SessionDeleteParams,
+    SessionEmbeddedResourceContentBlock,
     SessionForkParams,
     SessionHistoryClearParams,
     SessionHistoryClearResponse,
@@ -392,6 +396,7 @@ from vibe.utils import AgentEntrypoint
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.session_protocol import JsonObject
     from mistralai_vibe_local_harness.vibe._storage import SessionPin
+    from vibe.app_server._runtime_host_port import RuntimeType
 
     # Imported for typing only: the module pulls in the optional Harness
     # extra, and these tests skip rather than fail when it is absent.
@@ -475,10 +480,9 @@ class _RecordingSession:
         self.recovered_turn_ended.set()
 
     history_images = False
-    queued_images = False
 
     async def holds_images(self) -> bool:
-        return self.history_images or self.queued_images
+        return self.history_images
 
     async def check_config_fits(self, config: object) -> None:
         """A double with no context: every model fits it."""
@@ -1922,25 +1926,31 @@ async def test_unified_sessions_present_the_configured_client_certificate(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("entrypoint", "product"),
-    [("desktop", "VibeDesktop"), ("cli", "VibeCLI"), ("acp", "VibeCLI")],
+    ("entrypoint", "client_name", "version", "product"),
+    [
+        ("desktop", "vibe_desktop", "1.8.0", "VibeDesktop"),
+        ("cli", "mistral-vibe", __version__, "VibeCLI"),
+        ("acp", "mistral-vibe", __version__, "VibeCLI"),
+    ],
 )
-async def test_unified_sessions_name_their_product_in_the_mcp_user_agent(
+async def test_unified_sessions_use_the_product_identity_for_plugin_mcp_discovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
-    entrypoint: str,
+    entrypoint: AgentEntrypoint,
+    client_name: str,
+    version: str,
     product: str,
 ) -> None:
-    """MCP servers and the connector gateway see whether Desktop or the CLI called."""
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     import httpx2
 
+    from vibe.app_server._launch_context import client_launch_context
     from vibe.core.config import MCPHttp
     from vibe.core.plugins import PluginMCPDiscoveryError, PluginMCPServerDefinition
     from vibe.core.tools.mcp import tools as mcp_tools
 
-    sent: list[str | None] = []
+    handshakes: list[tuple[object, str | None]] = []
     original = mcp_tools.create_vibe_mcp_http_client
 
     def build_client(
@@ -1950,7 +1960,12 @@ async def test_unified_sessions_name_their_product_in_the_mcp_user_agent(
         user_agent: str | None = None,
     ) -> httpx2.AsyncClient:
         def respond(request: httpx2.Request) -> httpx2.Response:
-            sent.append(request.headers.get("User-Agent"))
+            payload = json.loads(request.content)
+            if payload["method"] == "initialize":
+                handshakes.append((
+                    payload["params"]["clientInfo"],
+                    request.headers.get("User-Agent"),
+                ))
             return httpx2.Response(503, request=request)
 
         client = original(headers, auth=auth, user_agent=user_agent)
@@ -1965,8 +1980,16 @@ async def test_unified_sessions_name_their_product_in_the_mcp_user_agent(
             lambda _env: ApiKeyPlatformCredentialProvider.from_api_key("test-key")
         )
     try:
+        # Desktop local-app-server.ts sends vibe_desktop and app.getVersion().
+        hello = ClientInfo(
+            name="vibe_desktop" if entrypoint == "desktop" else "terminal",
+            version="1.8.0",
+            entrypoint=entrypoint,
+        )
         context = await process.build_unified_session_context(
-            SessionOptions(cwd=str(tmp_path)), entrypoint=cast(Any, entrypoint)
+            SessionOptions(cwd=str(tmp_path)),
+            entrypoint=entrypoint,
+            launch_context=client_launch_context(hello),
         )
         server = MCPHttp(
             name="plugin_records", transport="http", url="https://plugin.test/mcp"
@@ -1985,10 +2008,10 @@ async def test_unified_sessions_name_their_product_in_the_mcp_user_agent(
     finally:
         await process.close()
 
-    expected = f"MistralAI-{product}/{__version__}"
-    assert context.mcp_user_agent == expected
-    assert sent
-    assert set(sent) == {expected}
+    # connectors-gateway/helpers/caller.py attributes these headers by prefix alone.
+    user_agent = f"MistralAI-{product}/{version}"
+    assert context.mcp_user_agent == user_agent
+    assert handshakes == [({"name": client_name, "version": version}, user_agent)]
 
 
 @pytest.mark.asyncio
@@ -2237,6 +2260,8 @@ async def test_unified_runtime_declares_the_vibe_tool_group(
         "cron",
         "web_fetch",
         "compact_context",
+        "attach_pull_request",
+        "detach_pull_request",
         "get_goal",
         "create_goal",
         "update_goal",
@@ -2524,6 +2549,8 @@ async def test_unified_runtime_offers_start_session_only_with_a_spawner(
             "cron",
             "web_fetch",
             "compact_context",
+            "attach_pull_request",
+            "detach_pull_request",
             *goal_tools,
         ],
         [
@@ -2533,6 +2560,8 @@ async def test_unified_runtime_offers_start_session_only_with_a_spawner(
             "web_fetch",
             "start_session",
             "compact_context",
+            "attach_pull_request",
+            "detach_pull_request",
             *goal_tools,
         ],
     ]
@@ -2687,6 +2716,75 @@ def test_mcp_catalog_carries_the_global_tool_globs() -> None:
     assert catalog.tool_filter is enabled
 
     assert _mcp_tool_filter(build_test_vibe_config()) is None
+
+
+@pytest.mark.parametrize(
+    ("platform", "server_env", "expected"),
+    [
+        ("win32", {}, "C:\\client\\bin"),
+        ("win32", {"Path": "C:\\configured"}, "C:\\configured"),
+        ("darwin", {}, "C:\\client\\bin"),
+        ("darwin", {"PATH": "/configured"}, "/configured"),
+    ],
+)
+def test_a_client_sessions_stdio_command_is_looked_up_on_its_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    platform: str,
+    server_env: dict[str, str],
+    expected: str,
+) -> None:
+    """*Prepare*: A client session's stdio defaults carrying the client's
+        ``PATH``, and a stdio server whose config may set its own.
+    *Do*: Build the harness MCP catalog on Windows, then on macOS.
+    *Assert*: On every OS the command is looked up on the ``PATH`` the server
+        starts with (on Windows the MCP SDK would search this process's, and
+        the Runtime keys the server's tools by the program found there), and a
+        config ``PATH`` replaces the client's rather than sitting beside it.
+        A private session sets none: the server inherits this process's.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._session_backend_port import (
+        MCPAuthorizationRef,
+        ResolvedMCPServerConfig,
+    )
+    from vibe.app_server._unified_harness_backend_adapter import (
+        _harness_mcp_catalog,
+        _MCPStdioDefaults,
+    )
+
+    monkeypatch.setattr(sys, "platform", platform)
+    server = ResolvedMCPServerConfig(
+        name="tools",
+        transport="stdio",
+        url=None,
+        command="npx",
+        args=(),
+        cwd=None,
+        env=server_env,
+        authorization=MCPAuthorizationRef("tools", "fp", "none", "r"),
+        prompt=None,
+        startup_timeout_s=30.0,
+        tool_timeout_s=300.0,
+        sampling_enabled=False,
+        disabled=False,
+        disabled_tools=frozenset(),
+    )
+
+    client = _harness_mcp_catalog(
+        ResolvedMCPCatalog(revision="test", servers=(server,)),
+        None,
+        stdio=_MCPStdioDefaults(cwd=tmp_path, env={"PATH": "C:\\client\\bin"}),
+    )
+    private = _harness_mcp_catalog(
+        ResolvedMCPCatalog(revision="test", servers=(server,)), None
+    )
+
+    assert client.servers[0].command_search_path == expected
+    assert private.servers[0].command_search_path is None
+    # One spelling, so the PATH the server starts with is the one searched.
+    paths = [v for k, v in client.servers[0].env.items() if k.upper() == "PATH"]
+    assert paths == [expected]
 
 
 @pytest.mark.asyncio
@@ -3280,53 +3378,142 @@ class _UnreachableSpawner:
         raise AssertionError(f"Asked the client to start {params.prompt!r}")
 
 
+class _RecordingSpawner:
+    def __init__(self) -> None:
+        self.requests: list[SessionSpawnParams] = []
+
+    async def spawn_session(self, params: SessionSpawnParams) -> SessionSpawnResponse:
+        self.requests.append(params)
+        return SessionSpawnResponse(session_id="spawned-1", title=params.title)
+
+
+def _start_args() -> StartSessionArgs:
+    return StartSessionArgs(
+        prompt="Fix the next one", placement="current_checkout", link="detached"
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("started_by", "refusal", "reports_back"),
-    [("parent", "session_depth", True), (None, "session_hops", False)],
-    ids=["attached", "detached"],
-)
-async def test_a_session_started_at_the_hop_limit_cannot_start_another(
-    tmp_path: Path, started_by: str | None, refusal: str, reports_back: bool
+async def test_a_session_attached_to_its_starter_cannot_start_sessions_at_the_hop_cap(
+    tmp_path: Path,
 ) -> None:
-    """*Prepare*: A session started with a task at the hop limit, attached to
-        its starter or detached from it.
-    *Do*: Run the task's turn, then call start_session from it.
-    *Assert*: The attached one reports back and may not start sessions at
-    all; the detached one does not report back, but keeps the chain's hops
-    through the task, so a chain of detached sessions still stops at the
-    limit.
-    """
-    # Prepare
+    """The attached one reports back and may not start sessions at all."""
     host = cast(Any, _persisting_host(tmp_path))
     task = SessionStartTurn(message=[TextContentBlock(text="Fix it")])
     started = await host.start(
         SessionStartParams(
-            started_by_session_id=started_by, first_turn=task, hops=MAX_SESSION_HOPS
+            started_by_session_id="parent", first_turn=task, hops=MAX_SESSION_HOPS
         )
     )
     backend = started.backend
     backend._start_turn = AsyncMock()
-
-    # Do
     await backend.start_turn(
         TurnStartParams(session_id=backend.session_id, message=task.message)
     )
+
     with pytest.raises(SessionSpawnError) as refused:
         await run_start_session(
-            StartSessionArgs(
-                prompt="Fix the next one", placement="current_checkout", link="detached"
-            ),
+            _start_args(),
             parent_session_id=backend.session_id,
             invocation_id="call-1",
             origin_of=host.spawn_origin,
             spawner=_UnreachableSpawner(),
         )
 
-    # Assert
-    assert refused.value.reason == refusal
+    assert refused.value.reason == "session_depth"
     [handed] = (call.args[0].message for call in backend._start_turn.await_args_list)
-    assert ("<started_by_session " in handed[-1].text) is reports_back
+    assert "<started_by_session " in handed[-1].text
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_detached_session_at_the_hop_cap_starts_sessions_at_a_pace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session started detached with a task at the hop cap, whose
+    task arrived 4 s ago.
+    *Do*: Run the task's turn, then call start_session from it twice.
+    *Assert*: It keeps the chain's hops through the task, so the chain stays
+    paced: the first start waits out the rest of the pace, the second finds
+    it passed; both hand over the cap and none is refused.
+    """
+    import vibe.app_server._unified_harness_backend_adapter as adapter_module
+
+    time = FakeHopTime()
+    monkeypatch.setattr(adapter_module, "HopPacer", time.pacer)
+    host = cast(Any, _persisting_host(tmp_path))
+    task = SessionStartTurn(message=[TextContentBlock(text="Fix it")])
+    started = await host.start(
+        SessionStartParams(first_turn=task, hops=MAX_SESSION_HOPS)
+    )
+    backend = started.backend
+    backend._start_turn = AsyncMock()
+    await backend.start_turn(
+        TurnStartParams(session_id=backend.session_id, message=task.message)
+    )
+    time.now += 4
+    spawner = _RecordingSpawner()
+
+    for call in ("call-1", "call-2"):
+        await run_start_session(
+            _start_args(),
+            parent_session_id=backend.session_id,
+            invocation_id=call,
+            origin_of=host.spawn_origin,
+            spawner=spawner,
+        )
+
+    assert [request.hops for request in spawner.requests] == [MAX_SESSION_HOPS] * 2
+    assert time.sleeps == [HOP_PACE_SECONDS - 4]
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_late_capped_message_paces_a_fresh_turn_once_and_the_user_clears_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session whose user just wrote (no hops), and a report from
+    a long chain that reaches it after, carrying the cap.
+    *Do*: Start sessions from it, wait past the pace, start another, then let
+    the user write again.
+    *Assert*: The late report delays the first start by what is left of the
+    pace and does not refuse it; nothing waits once the pace passed; the user
+    writing clears it.
+    """
+    import vibe.app_server._unified_harness_backend_adapter as adapter_module
+
+    time = FakeHopTime()
+    monkeypatch.setattr(adapter_module, "HopPacer", time.pacer)
+    host = cast(Any, _persisting_host(tmp_path))
+    started = await host.start(SessionStartParams())
+    backend = started.backend
+    _turns_start(backend)
+    late = _a_session_message(backend, "child", MAX_SESSION_HOPS, reply=True)
+    await backend._start_session_message_turn(late, late.entries[0], "m-late")
+    time.now += 10
+    spawner = _RecordingSpawner()
+
+    async def start(call: str) -> None:
+        await run_start_session(
+            _start_args(),
+            parent_session_id=backend.session_id,
+            invocation_id=call,
+            origin_of=host.spawn_origin,
+            spawner=spawner,
+        )
+
+    await start("late")
+    time.now += 100
+    await start("after")
+    backend._message_hops = 0
+    await start("user")
+
+    assert time.sleeps == [HOP_PACE_SECONDS - 10]
+    assert [request.hops for request in spawner.requests] == [
+        MAX_SESSION_HOPS,
+        MAX_SESSION_HOPS,
+        1,
+    ]
     await host.shutdown()
 
 
@@ -3845,7 +4032,7 @@ class _SentMessages:
         self.sent: list[SessionPeerSendParams] = []
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
         self.sent.append(params)
         return SessionPeerSendResponse(
@@ -3862,6 +4049,7 @@ async def _send_from(host: Any, session_id: str, peers: _SentMessages) -> int:
         peers=cast(Any, peers),
         peer=PeerContext(
             hops_of=host.message_hops,
+            pace_hops=host.pace_message_hops,
             hosts=NO_SESSION_HOSTS,
             starter_of=lambda _session_id: "child",
         ),
@@ -3914,36 +4102,38 @@ async def test_a_scheduled_loop_briefing_a_session_each_round_is_never_refused(
 
 
 @pytest.mark.asyncio
-async def test_two_sessions_waking_each_other_are_refused_at_the_hop_limit(
-    tmp_path: Path,
+async def test_two_sessions_waking_each_other_are_paced_at_the_hop_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """*Prepare*: Two sessions, nothing scheduled, no user writing.
     *Do*: One sends the other a message, whose reply comes back and starts a
-        turn that sends the next one, until a send fails.
-    *Assert*: `send_to_session` refuses once the chain reaches `MAX_SESSION_HOPS`.
+        turn that sends the next one, for eight rounds past the cap.
+    *Assert*: No send is refused; hops never pass `MAX_SESSION_HOPS`, and each
+    send at the cap waited for the pace through the real wiring.
     """
-    # Prepare
+    import vibe.app_server._unified_harness_backend_adapter as adapter_module
+
+    time = FakeHopTime()
+    monkeypatch.setattr(adapter_module, "HopPacer", time.pacer)
     host = cast(Any, _persisting_host(tmp_path))
     pair = [(await host.start(SessionStartParams())).backend for _ in range(2)]
     for backend in pair:
         _turns_start(backend)
     peers = _SentMessages()
 
-    # Do
-    with pytest.raises(SessionPeerError) as refused:
-        for hop in range(MAX_SESSION_HOPS + 1):
-            sender, receiver = pair[hop % 2], pair[(hop + 1) % 2]
-            hops = await _send_from(host, sender.session_id, peers)
-            message = _a_session_message(
-                receiver, sender.session_id, hops, reply=hop % 2 == 1
-            )
-            await receiver._start_session_message_turn(
-                message, message.entries[0], f"m-{hop}"
-            )
+    for hop in range(MAX_SESSION_HOPS + 8):
+        sender, receiver = pair[hop % 2], pair[(hop + 1) % 2]
+        hops = await _send_from(host, sender.session_id, peers)
+        message = _a_session_message(
+            receiver, sender.session_id, hops, reply=hop % 2 == 1
+        )
+        await receiver._start_session_message_turn(
+            message, message.entries[0], f"m-{hop}"
+        )
 
-    # Assert
-    assert refused.value.reason == "session_hops"
-    assert [send.hops for send in peers.sent] == list(range(1, MAX_SESSION_HOPS + 1))
+    sent = [send.hops for send in peers.sent]
+    assert sent == [*range(1, MAX_SESSION_HOPS + 1)] + [MAX_SESSION_HOPS] * 8
+    assert time.sleeps == [HOP_PACE_SECONDS] * 8
     await host.shutdown()
 
 
@@ -7981,18 +8171,21 @@ async def test_enable_subagents_switches_the_subagent_feature(
     assert derivation.core_config.settings.tools.subagents.mode == expected
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    ("enabled", "expected"), [(None, "enabled"), (False, "disabled"), (True, "enabled")]
+)
 @pytest.mark.asyncio
-async def test_bash_descriptions_follow_the_experiment_config(
+async def test_bash_descriptions_default_on_and_follow_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     config_dir: Path,
-    enabled: bool,
+    enabled: bool | None,
+    expected: str,
     process_services: ProcessServices,
 ) -> None:
-    """*Prepare*: A config with `experimental_enable_bash_descriptions` off or on.
+    """*Prepare*: A config with `experimental_enable_bash_descriptions` unset, off, or on.
     *Do*: Derive a Unified Harness session's Core configuration.
-    *Assert*: The Core's bash descriptions setting follows the config.
+    *Assert*: The Core's bash descriptions setting defaults to enabled and follows explicit config.
     """
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
@@ -8001,7 +8194,10 @@ async def test_bash_descriptions_follow_the_experiment_config(
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    config["experimental_enable_bash_descriptions"] = enabled
+    if enabled is None:
+        config.pop("experimental_enable_bash_descriptions", None)
+    else:
+        config["experimental_enable_bash_descriptions"] = enabled
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
     process = runtime_module.HarnessProcess(services=process_services)
 
@@ -8012,7 +8208,6 @@ async def test_bash_descriptions_follow_the_experiment_config(
     derivation = context.derive(UnifiedSessionSettings())
 
     # Assert
-    expected = "enabled" if enabled else "disabled"
     assert derivation.core_config.settings.tools.bash.descriptions.mode == expected
 
 
@@ -9073,21 +9268,15 @@ async def _settled_image_warning(adapter: Any) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("history_images", "queued_images"),
-    [(True, False), (False, True), (False, False)],
-    ids=["history", "queued", "no-images"],
-)
+@pytest.mark.parametrize("history_images", [True, False], ids=["history", "no-images"])
 async def test_switching_to_a_text_only_model_warns_when_history_holds_images(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     history_images: bool,
-    queued_images: bool,
     process_services: ProcessServices,
 ) -> None:
     """*Prepare*: An announced session on a model that reads images.
-    *Do*: Adopt a derivation whose model does not, with images in history, in
-    queued input, or nowhere.
+    *Do*: Adopt a derivation whose model does not, with images in history or nowhere.
     *Assert*: The user is told about ``[Image]`` once, only when the session holds an image.
     """
     # Prepare
@@ -9113,7 +9302,6 @@ async def test_switching_to_a_text_only_model_warns_when_history_holds_images(
     )
     session = cast(Any, _RecordingSession())
     session.history_images = history_images
-    session.queued_images = queued_images
     notices: list[str] = []
     adapter = UnifiedHarnessBackendAdapter(
         session,
@@ -9137,9 +9325,125 @@ async def test_switching_to_a_text_only_model_warns_when_history_holds_images(
 
     # Assert
     assert IMAGES_REPLACED.message not in before_switch
-    assert notices.count(IMAGES_REPLACED.message) == (
-        1 if history_images or queued_images else 0
+    assert notices.count(IMAGES_REPLACED.message) == (1 if history_images else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("block", "warns"),
+    [
+        (SessionImageContentBlock(uri="file:///tmp/img.png"), True),
+        (
+            SessionEmbeddedResourceContentBlock(
+                uri="file:///tmp/img.png", media_type="image/png", blob="aW1hZ2U="
+            ),
+            True,
+        ),
+        (
+            SessionEmbeddedResourceContentBlock(
+                uri="file:///tmp/img.png", media_type="IMAGE/PNG", blob="aW1hZ2U="
+            ),
+            True,
+        ),
+        (
+            SessionEmbeddedResourceContentBlock(
+                uri="file:///tmp/doc.pdf", media_type="application/pdf", blob="cGRm"
+            ),
+            False,
+        ),
+        (
+            SessionEmbeddedResourceContentBlock(
+                uri="file:///tmp/note.txt", media_type="image/png", text="not a blob"
+            ),
+            False,
+        ),
+        (
+            SessionEmbeddedResourceContentBlock(uri="file:///tmp/x", blob="aW1hZ2U="),
+            False,
+        ),
+        (SessionTextContentBlock(text="no image"), False),
+    ],
+    ids=[
+        "image",
+        "embedded-image",
+        "upper-case-embedded-image",
+        "pdf",
+        "text-resource",
+        "no-media-type",
+        "text",
+    ],
+)
+async def test_an_image_queued_on_the_session_api_path_warns_the_way_history_images_do(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    block: Any,
+    warns: bool,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: An announced session on a model that reads images, with a prompt in the app
+    server's queue and nothing in history.
+    *Do*: Adopt a derivation whose model does not read images.
+    *Assert*: The user is told about ``[Image]`` once when the queued prompt holds an image or an
+    embedded resource whose media type names one, whatever its case, as Core replaces it, and
+    not otherwise.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.vibe.completion_profile import IMAGES_REPLACED
+    from vibe.app_server._prompt_queue import InMemoryQueueDocument, PromptQueue
+    from vibe.app_server._prompt_queue_bridge import QueueBridge
+    from vibe.app_server._runtime import HarnessProcess
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+        UnifiedSessionSettings,
+        _built_from,
+        _remote_values_of,
     )
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    context = await HarnessProcess(
+        services=process_services
+    ).build_unified_session_context(SessionOptions(cwd=str(tmp_path)))
+    derivation = _built_from(
+        context.derive(UnifiedSessionSettings()), _remote_values_of(context)
+    )
+    session = cast(Any, _RecordingSession())
+    notices: list[str] = []
+    adapter = UnifiedHarnessBackendAdapter(
+        session,
+        context,
+        _with_image_input(derivation, image_input=True),
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
+    )
+    cast(Any, adapter)._publish_notice = lambda message, level="warning": (
+        notices.append(message)
+    )
+    bridge = QueueBridge(adapter)
+    queue = PromptQueue(
+        session.session_id,
+        runtime=bridge,
+        host=bridge,
+        document=InMemoryQueueDocument(),
+    )
+    queue.state.enqueue(
+        (TurnUserInputEntry(content=[block]),),
+        idempotency_key=None,
+        params_digest="digest",
+        created_at=0,
+    )
+    adapter._prompt_queue = queue  # pyright: ignore[reportPrivateUsage]
+    adapter.mark_announced()
+    await _settled_image_warning(adapter)
+
+    # Do
+    adapter._adopt_derivation(  # pyright: ignore[reportPrivateUsage]
+        _with_image_input(derivation, image_input=False)
+    )
+    await _settled_image_warning(adapter)
+
+    # Assert
+    assert notices.count(IMAGES_REPLACED.message) == (1 if warns else 0)
 
 
 @pytest.mark.asyncio
@@ -14448,6 +14752,266 @@ def _agent_mode_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+@pytest.mark.asyncio
+async def test_overlapping_agent_notes_record_the_agent_the_later_one_runs() -> None:
+    """A turn ending and a switch can note the running agent together.
+
+    The note that runs second has to leave the marker on the instructions it
+    wrote. A marker for the other agent makes the next idle check return
+    early and keep those instructions.
+    """
+    from vibe.agents import AgentSafety
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+    from vibe.core.agents.models import AgentProfile
+
+    def profile(name: str, instructions: str) -> AgentProfile:
+        return AgentProfile(
+            name=name,
+            display_name=name,
+            description="",
+            safety=AgentSafety.NEUTRAL,
+            instructions=instructions,
+        )
+
+    class _Session:
+        def __init__(self) -> None:
+            self.instructions_agent: str | None = None
+            self.active_turn_id: str | None = None
+            self.entered = 0
+            self.release = asyncio.Event()
+            self.first_waiting = asyncio.Event()
+
+        async def persist_instructions_agent(self, agent: str | None) -> None:
+            self.entered += 1
+            if self.entered == 1:
+                self.first_waiting.set()
+                await self.release.wait()
+            self.instructions_agent = agent
+
+    class _Commands:
+        def __init__(self) -> None:
+            self.writes: list[str | None] = []
+
+        async def write_agent_instructions(self, content: str | None) -> None:
+            self.writes.append(content)
+
+    class _Agents:
+        def __init__(self, agent: AgentProfile) -> None:
+            self.active_agent = agent
+
+    reviewer = profile("reviewer", "Review the code.")
+    reader = profile("reader", "Only read.")
+    session = _Session()
+    commands = _Commands()
+    holder = SimpleNamespace(
+        _prompt_agent="default",
+        _noted_agent=None,
+        _noted_agent_known=True,
+        _prompt_rebuilt=False,
+        _noting_agent=asyncio.Lock(),
+        _closed=False,
+        _session=session,
+        _api_path=SimpleNamespace(commands=commands),
+        _context=SimpleNamespace(agents=_Agents(reviewer)),
+    )
+
+    # Prepare: the turn-end note is inside its pin write, still for reviewer.
+    first = asyncio.create_task(
+        UnifiedHarnessBackendAdapter._note_running_agent(cast(Any, holder))
+    )
+    await session.first_waiting.wait()
+    holder._context.agents.active_agent = reader
+    second = asyncio.create_task(
+        UnifiedHarnessBackendAdapter._note_running_agent(cast(Any, holder))
+    )
+    await asyncio.sleep(0)
+
+    # Do: the switch's note waits out the turn-end note, then records reader.
+    assert session.entered == 1
+    session.release.set()
+    await first
+    await second
+
+    # Assert
+    assert session.entered == 2
+    assert holder._noted_agent == "reader"
+    assert holder._noted_agent_known is True
+    last = commands.writes[-1]
+    assert last is not None
+    assert "Only read." in last
+
+
+@pytest.mark.asyncio
+async def test_a_move_waits_for_an_agent_note_in_flight() -> None:
+    """A Turn end's note still writing the key when a move starts lands first:
+    the move then knows the key is held, and the next boundary drops it.
+    """
+    from vibe.agents import AgentSafety
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+    from vibe.core.agents.models import AgentProfile
+
+    reviewer = AgentProfile(
+        name="reviewer",
+        display_name="reviewer",
+        description="",
+        safety=AgentSafety.NEUTRAL,
+        instructions="Review the code.",
+    )
+
+    class _Session:
+        started = True
+        active_turn_id: str | None = None
+
+        def __init__(self) -> None:
+            self.instructions_agent: str | None = None
+            self.context: object = "before"
+
+        async def persist_instructions_agent(self, agent: str | None) -> None:
+            self.instructions_agent = agent
+
+        def moved_to(self, cwd: str, context: object, derivation: object) -> None:
+            self.context = context
+
+        async def follow_provider(self, config: object) -> None:
+            return None
+
+    class _Commands:
+        def __init__(self) -> None:
+            self.release = asyncio.Event()
+            self.writing = asyncio.Event()
+            self.moves: list[str] = []
+
+        async def write_agent_instructions(self, content: str | None) -> None:
+            self.writing.set()
+            await self.release.wait()
+
+        async def move_to(self, workdir: str, config: object) -> None:
+            self.moves.append(workdir)
+
+    session = _Session()
+    commands = _Commands()
+    holder = SimpleNamespace(
+        _closed=False,
+        _prompt_agent="default",
+        _noted_agent=None,
+        _noted_agent_known=True,
+        _prompt_rebuilt=False,
+        _noting_agent=asyncio.Lock(),
+        _session=session,
+        _api_path=SimpleNamespace(commands=commands),
+        _context=SimpleNamespace(agents=SimpleNamespace(active_agent=reviewer)),
+    )
+
+    # Prepare: the Turn end's note for reviewer is writing the key.
+    note = asyncio.create_task(
+        UnifiedHarnessBackendAdapter._note_running_agent(cast(Any, holder))
+    )
+    await commands.writing.wait()
+
+    # Do
+    move = asyncio.create_task(
+        UnifiedHarnessBackendAdapter.move_on_target(
+            cast(Any, holder),
+            Path("/moved"),
+            cast(Any, SimpleNamespace(agents=SimpleNamespace(active_agent=reviewer))),
+            cast(Any, SimpleNamespace(session_config=None)),
+        )
+    )
+    await asyncio.sleep(0)
+    moved_during_note = bool(commands.moves)
+    commands.release.set()
+    await note
+    await move
+
+    # Assert
+    assert not moved_during_note
+    assert commands.moves == ["/moved"]
+    assert holder._prompt_agent == "reviewer"
+    assert holder._prompt_rebuilt is True
+    assert holder._noted_agent_known is False
+
+
+@pytest.mark.asyncio
+async def test_a_turn_start_waits_for_an_agent_note_queued_behind_another() -> None:
+    """A switch's note waiting behind another note lands before the next Turn
+    starts: the re-note before a Turn waits its turn too.
+    """
+    from vibe.agents import AgentSafety
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+    from vibe.core.agents.models import AgentProfile
+
+    reader = AgentProfile(
+        name="reader",
+        display_name="reader",
+        description="",
+        safety=AgentSafety.NEUTRAL,
+        instructions="Only read.",
+    )
+
+    class _Session:
+        active_turn_id: str | None = None
+        ephemeral = False
+        instructions_agent: str | None = None
+
+        async def persist_instructions_agent(self, agent: str | None) -> None:
+            self.instructions_agent = agent
+
+    class _Commands:
+        def __init__(self) -> None:
+            self.writes: list[str | None] = []
+
+        async def write_agent_instructions(self, content: str | None) -> None:
+            self.writes.append(content)
+
+    commands = _Commands()
+    holder = SimpleNamespace(
+        _closed=False,
+        _prompt_agent="default",
+        _noted_agent=None,
+        _noted_agent_known=True,
+        _prompt_rebuilt=False,
+        _noting_agent=asyncio.Lock(),
+        _notes_pending=0,
+        _session=_Session(),
+        _api_path=SimpleNamespace(commands=commands),
+        _context=SimpleNamespace(agents=SimpleNamespace(active_agent=reader)),
+        runtime_host=SimpleNamespace(runtime_type="target"),
+    )
+    holder._note_running_agent = functools.partial(
+        UnifiedHarnessBackendAdapter._note_running_agent, cast(Any, holder)
+    )
+    holder._tell_running_agent = functools.partial(
+        UnifiedHarnessBackendAdapter._tell_running_agent, cast(Any, holder)
+    )
+
+    # Prepare: another note holds the lock; the switch's waits behind it.
+    await holder._noting_agent.acquire()
+    switch = asyncio.create_task(holder._tell_running_agent())
+    await asyncio.sleep(0)
+
+    # Do
+    before_turn = asyncio.create_task(
+        UnifiedHarnessBackendAdapter._renote_running_agent(
+            cast(Any, holder), "before a Turn"
+        )
+    )
+    await asyncio.sleep(0)
+    returned_early = before_turn.done()
+    holder._noting_agent.release()
+    await asyncio.gather(switch, before_turn)
+
+    # Assert
+    assert not returned_early
+    assert holder._noted_agent == "reader"
+    assert commands.writes and "Only read." in cast(str, commands.writes[-1])
+
+
 def _policy_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         e["properties"]
@@ -18935,6 +19499,229 @@ async def test_worktree_creation_reports_copy_on_write_only_when_asked(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("adoption_fails", [False, True])
+async def test_a_session_started_in_a_worktree_follows_the_moved_plugin_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adoption_fails: bool
+) -> None:
+    """*Prepare*: A repository, and a harness that moves the session's plugins
+    to another provider or fails to.
+    *Do*: Start a session in a new worktree.
+    *Assert*: The session's plugin set is bound through the provider of the
+    context the move built, so its subagents read the configuration the
+    session runs from now on. When the harness fails to move it, the adapter
+    and the harness session both stay on the provider the session opened
+    with, which still holds the set.
+    """
+    # Prepare
+    if adoption_fails:
+
+        async def fail(*_args: object) -> None:
+            raise RuntimeError("bind failed")
+
+        monkeypatch.setattr(
+            UnifiedHarnessSessionBackendHost, "adopt_plugin_provider", fail
+        )
+    repo_root = tmp_path / "repo"
+    with Repo.init(repo_root, initial_branch="main") as repo:
+        repo.config_writer().set_value("user", "name", "Tester").release()
+        repo.config_writer().set_value("user", "email", "t@example.com").release()
+        (repo_root / "file.txt").write_text("initial\n")
+        repo.index.add(["file.txt"])
+        repo.index.commit("initial")
+    config = build_test_vibe_config(
+        session_logging=SessionLoggingConfig(
+            enabled=True, save_dir=str(tmp_path / "sessions")
+        )
+    )
+    host = _harness_backend_host(config)
+
+    # Do
+    started = await host.start(
+        SessionStartParams(
+            agent_config=SessionOptions(
+                cwd=str(repo_root),
+                workspace_roots=[str(repo_root)],
+                worktree=NewWorktreeInput(name="wt", branch="vibe/wt"),
+            )
+        )
+    )
+    backend = cast(Any, started.backend)
+    opened = backend._plugin_provider
+    opened_plugins = backend._plugins
+    await backend._await_deferred_setup()
+
+    # Assert
+    moved = backend._context.plugin_provider
+    assert moved is not opened
+    bound, left = (opened, moved) if adoption_fails else (moved, opened)
+    assert backend._plugin_provider is bound
+    assert backend._session._bound_plugin_provider is bound
+    assert bound.bound(backend.session_id) is not None
+    assert left.bound(backend.session_id) is None
+    if adoption_fails:
+        assert backend._plugins is opened_plugins
+    else:
+        assert backend._plugins is moved.bound(backend.session_id)
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_plugin_provider_adoption_waits_for_a_running_re_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A local session whose new context brought another plugin
+    provider, and a re-pin holding the session's plugin reload lock.
+    *Do*: Follow the plugin provider, as the end of a move does.
+    *Assert*: The harness is asked to adopt the provider only once the re-pin
+    ends, and the adapter then takes the set that provider bound.
+    """
+    # Prepare
+    adoptions: list[object] = []
+
+    async def adopt(*args: object) -> None:
+        adoptions.append(args)
+
+    monkeypatch.setattr(
+        UnifiedHarnessSessionBackendHost, "adopt_plugin_provider", adopt
+    )
+    config = build_test_vibe_config(
+        session_logging=SessionLoggingConfig(
+            enabled=True, save_dir=str(tmp_path / "sessions")
+        )
+    )
+    host = _harness_backend_host(config)
+    started = await host.start(SessionStartParams())
+    backend = cast(Any, started.backend)
+    opened = backend._plugin_provider
+    adopted_set = object()
+    moved = Mock()
+    moved.bound.return_value = adopted_set
+    original = backend._context
+    backend._context = replace(original, plugin_provider=moved)
+    try:
+        # Do
+        async with backend._plugin_reloading:
+            following = asyncio.create_task(backend._follow_plugin_provider())
+            await asyncio.sleep(0.05)
+            assert adoptions == []
+        await following
+
+        # Assert
+        assert len(adoptions) == 1
+        assert backend._plugin_provider is moved
+        assert backend._plugins is adopted_set
+    finally:
+        backend._context = original
+        backend._plugin_provider = opened
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rolled_back", [False, True])
+async def test_a_cancelled_plugin_provider_follow_takes_the_provider_the_harness_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rolled_back: bool
+) -> None:
+    """*Prepare*: A local session whose new context brought another plugin
+    provider that holds a set, and a harness that finishes the swap, or rolls
+    it back, then reports the cancel its caller got.
+    *Do*: Follow the plugin provider, as the end of a move does.
+    *Assert*: The follow ends cancelled, and the adapter takes the provider
+    and set the harness left the session on.
+    """
+    # Prepare
+    config = build_test_vibe_config(
+        session_logging=SessionLoggingConfig(
+            enabled=True, save_dir=str(tmp_path / "sessions")
+        )
+    )
+    host = _harness_backend_host(config)
+    started = await host.start(SessionStartParams())
+    backend = cast(Any, started.backend)
+    opened = backend._plugin_provider
+    opened_set = backend._plugins
+    adopted_set = object()
+    moved = Mock()
+    moved.bound.return_value = adopted_set
+
+    async def adopt(*_args: object) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(
+        UnifiedHarnessSessionBackendHost, "adopt_plugin_provider", adopt
+    )
+    monkeypatch.setattr(
+        UnifiedHarnessSessionBackendHost,
+        "bound_plugin_provider",
+        lambda *_args: opened if rolled_back else moved,
+    )
+    original = backend._context
+    backend._context = replace(original, plugin_provider=moved)
+    try:
+        # Do
+        with pytest.raises(asyncio.CancelledError):
+            await backend._follow_plugin_provider()
+
+        # Assert
+        kept, kept_set = (opened, opened_set) if rolled_back else (moved, adopted_set)
+        assert backend._plugin_provider is kept
+        assert backend._plugins is kept_set
+    finally:
+        backend._context = original
+        backend._plugin_provider = opened
+        await host.shutdown()
+
+
+class _TargetTestRuntime(LocalTestRuntime):
+    @property
+    def runtime_type(self) -> RuntimeType:
+        return "target"
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_leaves_its_plugins_to_the_target_runtime_after_a_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A target-runtime session whose new context brought another
+    plugin provider.
+    *Do*: Follow the plugin provider, as the end of a move does.
+    *Assert*: The local harness is not asked to adopt the provider, and the
+    adapter keeps the one it had.
+    """
+    # Prepare
+    adoptions: list[object] = []
+
+    async def adopt(*args: object) -> None:
+        adoptions.append(args)
+
+    monkeypatch.setattr(
+        UnifiedHarnessSessionBackendHost, "adopt_plugin_provider", adopt
+    )
+    config = build_test_vibe_config(
+        session_logging=SessionLoggingConfig(
+            enabled=True, save_dir=str(tmp_path / "sessions")
+        )
+    )
+    host = _harness_backend_host(config)
+    started = await host.start(SessionStartParams())
+    backend = cast(Any, started.backend)
+    opened = backend._plugin_provider
+    kept = object()
+    backend._plugin_provider = kept
+    backend.runtime_host = _TargetTestRuntime()
+    try:
+        # Do
+        await backend._follow_plugin_provider()
+
+        # Assert
+        assert adoptions == []
+        assert backend._plugin_provider is kept
+    finally:
+        backend._plugin_provider = opened
+        backend.runtime_host = LOCAL_RUNTIME
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_resumed_unified_fork_keeps_root_affinity(tmp_path: Path) -> None:
     config = build_test_vibe_config(
         session_logging=SessionLoggingConfig(enabled=True, save_dir=str(tmp_path))
@@ -20181,6 +20968,173 @@ async def test_a_subagent_loop_follows_what_its_message_did(
     assert len(host.messages) == 1
     assert (await loops.due() is None) == advanced
     assert published == notices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "invalid_store",
+        "failed_clear",
+        "retry_lookup_error",
+        "deleted_during_retry",
+        "deleted_while_clearing",
+        "newer_store",
+        "other_store",
+        "missing_log",
+        "transient_io",
+        "transient",
+    ],
+)
+async def test_a_subagent_loop_stops_only_for_an_invalid_session_store(
+    tmp_path: Path, failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.vibe import HarnessInvalidSessionStoreError
+    from mistralai_vibe_local_harness.vibe._errors import (
+        HarnessStoreRequiresNewerReaderError,
+    )
+
+    class FailingChildHost(_ChildLoopHost):
+        async def message_idle_child(
+            self, root_session_id, child_session_id, message, *, content_meta=None
+        ):
+            result = await super().message_idle_child(
+                root_session_id, child_session_id, message, content_meta=content_meta
+            )
+            if child_session_id != "child-broken":
+                return result
+            # UnifiedSessionStore.load wraps replay and I/O errors alike;
+            # HarnessStoreRequiresNewerReaderError has a distinct code.
+            match failure:
+                case (
+                    "invalid_store"
+                    | "failed_clear"
+                    | "retry_lookup_error"
+                    | "deleted_during_retry"
+                    | "deleted_while_clearing"
+                    | "other_store"
+                ):
+                    session_id = (
+                        child_session_id
+                        if failure != "other_store"
+                        else root_session_id
+                    )
+                    raise HarnessInvalidSessionStoreError(
+                        session_id, "invalid replay"
+                    ) from ValueError("action result has no pending intent")
+                case "missing_log":
+                    raise HarnessInvalidSessionStoreError(
+                        child_session_id, "invalid store"
+                    ) from ValueError("session log is missing")
+                case "transient_io":
+                    raise HarnessInvalidSessionStoreError(
+                        child_session_id, "temporary read failure"
+                    ) from OSError("temporary read failure")
+                case "newer_store":
+                    raise HarnessStoreRequiresNewerReaderError(child_session_id, 999)
+                case _:
+                    raise ConnectionError("connection interrupted")
+
+    host = FailingChildHost({"child-broken": "idle", "child-healthy": "idle"})
+    session = _RecordingSession()
+    session.ephemeral = False
+    adapter = _inert_adapter(session, str(tmp_path), str(tmp_path), host=host)
+    notices: list[str] = []
+    adapter._publish_notice = lambda message, **kwargs: notices.append(message)
+    schedule = ScheduledLoopSchedule(interval_seconds=30, cron=None)
+    broken = await adapter.child_cron_scheduler("child-broken")
+    healthy = await adapter.child_cron_scheduler("child-healthy")
+    for loops, prompt in [(broken, "first"), (broken, "second"), (healthy, "healthy")]:
+        await _made_due(loops, await loops.create_schedule(schedule, prompt))
+    root = adapter.cron_scheduler()
+    await root.create_schedule(schedule, "root")
+
+    retry_cases = {
+        "failed_clear",
+        "retry_lookup_error",
+        "deleted_during_retry",
+        "deleted_while_clearing",
+    }
+    first_clear = broken.clear
+    clock = 100.0
+    child_dir = tmp_path / "unified" / "child-broken"
+    if failure in retry_cases:
+        from vibe.app_server import _unified_harness_backend_adapter as backend
+
+        first_clear = broken.clear
+        monkeypatch.setattr(backend, "time", SimpleNamespace(monotonic=lambda: clock))
+
+        async def fail_clear_once():
+            monkeypatch.setattr(broken, "clear", first_clear)
+            raise ScheduledLoopStoreError("disk unavailable")
+
+        monkeypatch.setattr(broken, "clear", fail_clear_once)
+
+    await adapter._fire_due_child_loops()
+    await adapter._fire_due_child_loops()
+    if failure in retry_cases:
+        assert len(await broken.list()) == 2
+        if failure == "deleted_during_retry":
+            import shutil
+
+            host.states.pop("child-broken")
+            shutil.rmtree(child_dir)
+        if failure == "deleted_while_clearing":
+            import shutil
+
+            async def delete_then_clear():
+                host.states.pop("child-broken")
+                shutil.rmtree(child_dir)
+                return await first_clear()
+
+            monkeypatch.setattr(broken, "clear", delete_then_clear)
+        clock += 30.0
+        if failure == "retry_lookup_error":
+            await _made_due(healthy, (await healthy.list())[0])
+            with monkeypatch.context() as retry_patch:
+                original_lookup = host.child_session_records
+
+                def fail_lookup_once(root_session_id):
+                    retry_patch.setattr(host, "child_session_records", original_lookup)
+                    raise RuntimeError("child lookup failed")
+
+                retry_patch.setattr(host, "child_session_records", fail_lookup_once)
+                await adapter._fire_due_child_loops()
+            assert host.messages[-1][1] == "child-healthy"
+            assert len(host.messages) == 3
+            assert len(await broken.list()) == 2
+        await adapter._fire_due_child_loops()
+
+    if failure in {"deleted_during_retry", "deleted_while_clearing"}:
+        assert not child_dir.exists()
+        assert [message[1] for message in host.messages] == [
+            "child-broken",
+            "child-healthy",
+        ]
+        assert len(notices) == 1
+        return
+
+    reopened = _inert_adapter(session, str(tmp_path), str(tmp_path), host=host)
+    reloaded = await reopened.child_cron_scheduler("child-broken")
+    assert [loop.prompt for loop in await adapter.scheduled_loops()] == ["root"]
+    assert [loop.prompt for loop in await healthy.list()] == ["healthy"]
+    if failure == "retry_lookup_error":
+        assert await broken.list() == await reloaded.list() == []
+        assert [message[1] for message in host.messages].count("child-broken") == 1
+    elif failure in {"invalid_store", "failed_clear"}:
+        assert [message[1] for message in host.messages] == [
+            "child-broken",
+            "child-healthy",
+        ]
+        assert await broken.list() == await reloaded.list() == []
+        assert len(notices) == 1
+        assert "Scheduled loops of subagent agent-child-broken stopped" in notices[0]
+    else:
+        assert (
+            len([entry for entry in host.messages if entry[1] == "child-broken"]) == 2
+        )
+        assert len(await broken.list()) == len(await reloaded.list()) == 2
 
 
 @pytest.mark.asyncio
@@ -22409,7 +23363,6 @@ def test_foreign_hook_definitions_preserve_a_zero_timeout(tmp_path: Path) -> Non
     # 60s default (the `or 60.0` footgun).
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from vibe.app_server._runtime import _foreign_hook_definitions
-    from vibe.core.config.harness_files import HarnessFilesManager
     from vibe.core.hooks.models import HookConfig, HookConfigResult, HookType
 
     result = HookConfigResult(
@@ -22420,10 +23373,7 @@ def test_foreign_hook_definitions_preserve_a_zero_timeout(tmp_path: Path) -> Non
         ],
         issues=[],
     )
-    harness_files = HarnessFilesManager(sources=("project",)).for_session(tmp_path)
-    definitions = _foreign_hook_definitions(
-        result, harness_files=harness_files, cwd=tmp_path
-    )
+    definitions = _foreign_hook_definitions(result, cwd=tmp_path)
     assert definitions[0].timeout_s == 0.0
 
 
@@ -22480,10 +23430,7 @@ def test_user_hooks_are_labelled_user_not_the_session_cwd(tmp_path: Path) -> Non
 
     result = load_hooks_from_fs(harness_files=harness_files)
     sources = {
-        d.name: d.source
-        for d in _foreign_hook_definitions(
-            result, harness_files=harness_files, cwd=tmp_path
-        )
+        d.name: d.source for d in _foreign_hook_definitions(result, cwd=tmp_path)
     }
     assert sources == {"proj-only": str(tmp_path), "user-only": "user"}
 
@@ -22514,9 +23461,7 @@ def test_user_hook_keeps_user_source_when_project_trust_is_lost(tmp_path: Path) 
     result = load_hooks_from_fs(harness_files=harness_files)
     assert [hook.command for hook in result.hooks] == ["user"]
 
-    definitions = _foreign_hook_definitions(
-        result, harness_files=harness_files, cwd=tmp_path
-    )
+    definitions = _foreign_hook_definitions(result, cwd=tmp_path)
     assert definitions[0].source == "user"
 
 
@@ -22656,9 +23601,7 @@ def test_hooks_toml_on_disk_compiles_to_bindings(tmp_path: Path) -> None:
     result = load_hooks_from_fs(harness_files=harness_files)
     assert [hook.name for hook in result.hooks] == ["pre", "post", "agent"]
 
-    definitions = _foreign_hook_definitions(
-        result, harness_files=harness_files, cwd=tmp_path
-    )
+    definitions = _foreign_hook_definitions(result, cwd=tmp_path)
     assert {definition.point for definition in definitions} == {
         "pre_tool",
         "post_tool",
@@ -22696,8 +23639,7 @@ def test_untrusted_workspace_yields_no_hooks(tmp_path: Path) -> None:
     assert result.hooks == []
 
     compiled = compile_foreign_hooks(
-        _foreign_hook_definitions(result, harness_files=harness_files, cwd=tmp_path),
-        tool_catalog=lambda: [],
+        _foreign_hook_definitions(result, cwd=tmp_path), tool_catalog=lambda: []
     )
     assert compiled.bindings == ()
 
@@ -33717,6 +34659,120 @@ async def test_account_host_reconciles_the_experiment_manager_snapshot() -> None
 
 
 @pytest.mark.asyncio
+async def test_unified_account_host_apply_whoami_updates_tenant_ids_when_present() -> (
+    None
+):
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._unified_harness_backend_adapter import (
+        ExperimentsInitGate,
+        UserPlanFallback,
+        _UnifiedAccountHost,
+    )
+    from vibe.core.experiments.active import ExperimentSurface
+    from vibe.core.experiments.manager import ExperimentManager
+    from vibe.core.experiments.models import ExperimentAttributes
+    from vibe.setup.auth.whoami import WhoAmICache, WhoAmIResult
+
+    manager = ExperimentManager()
+    manager.set_attributes(
+        ExperimentAttributes(
+            userId="user-1",
+            entrypoint="cli",
+            harness=ExperimentSurface.UNIFIED,
+            agent_version="0.0.0",
+            os="darwin",
+            organizationId="org-stale",
+            workspaceId="ws-stale",
+            planType=None,
+            planName=None,
+        )
+    )
+    context = cast(
+        Any,
+        SimpleNamespace(
+            whoami_cache=WhoAmICache(),
+            experiment_manager=manager,
+            user_plan_fallback=UserPlanFallback(),
+            experiments_init_gate=ExperimentsInitGate(),
+        ),
+    )
+    host = _UnifiedAccountHost(context)
+
+    await host.apply_account_whoami(
+        console_base_url="https://console.example",
+        principal="oidc:v1:user-1:personal",
+        whoami=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id="org-personal",
+            workspace_id="ws-personal",
+            customer_id="cust-personal",
+            organization_kind="S",
+        ),
+    )
+
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert attributes.organizationId == "org-personal"
+    assert attributes.workspaceId == "ws-personal"
+
+    # API-key /whoami omits org/workspace IDs: preserve existing identity-derived IDs.
+    await host.apply_account_whoami(
+        console_base_url="https://console.example",
+        principal="sk-test",
+        whoami=WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAY_AS_YOU_GO",
+            customer_id="cust-api",
+            organization_kind="S",
+        ),
+    )
+
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert attributes.organizationId == "org-personal"
+    assert attributes.workspaceId == "ws-personal"
+
+    # Partial whoami switching org must clear the stale workspace from the previous org.
+    await host.apply_account_whoami(
+        console_base_url="https://console.example",
+        principal="oidc:v1:user-1:other",
+        whoami=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="TEAM",
+            organization_id="org-other",
+            workspace_id=None,
+            customer_id="cust-other",
+            organization_kind="S",
+        ),
+    )
+
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert attributes.organizationId == "org-other"
+    assert attributes.workspaceId is None
+
+    # An OIDC account-context without tenant IDs never inherits stale IDs.
+    await host.apply_account_whoami(
+        console_base_url="https://console.example",
+        principal="oidc:v1:user-1:empty",
+        whoami=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id=None,
+            workspace_id=None,
+            customer_id="cust-empty",
+            organization_kind="S",
+        ),
+    )
+
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert attributes.organizationId is None
+    assert attributes.workspaceId is None
+
+
+@pytest.mark.asyncio
 async def test_experiments_init_gate_waits_for_the_tracked_task() -> None:
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from vibe.app_server._unified_harness_backend_adapter import ExperimentsInitGate
@@ -36126,14 +37182,14 @@ async def test_archiving_with_started_sessions_skips_the_folder_lookup(
 
 
 @pytest.mark.asyncio
-async def test_archiving_with_started_sessions_leaves_pinned_and_working_ones(
+async def test_archiving_with_started_sessions_takes_working_ones_but_not_pinned(
     tmp_path: Path,
 ) -> None:
     """*Prepare*: A session that started a pinned session, with a session of
         its own, and a working one.
     *Do*: Archive the first with its started sessions.
-    *Assert*: Both stay, the pinned one with what it started, each reported
-        with its reason.
+    *Assert*: The working one is archived, as a manual archive would; the
+        pinned one stays with what it started, reported as pinned.
     """
     # Prepare
     (host,), _ = _channel_hosts(tmp_path, 1)
@@ -36157,12 +37213,12 @@ async def test_archiving_with_started_sessions_leaves_pinned_and_working_ones(
 
     # Assert
     assert response.started_sessions is not None
-    assert response.started_sessions.archived == []
-    assert {
+    assert response.started_sessions.archived == [working.session_id]
+    assert [
         (skipped.session_id, skipped.reason)
         for skipped in response.started_sessions.skipped
-    } == {(pinned.session_id, "pinned"), (working.session_id, "busy")}
-    assert archived == {parent.session_id}
+    ] == [(pinned.session_id, "pinned")]
+    assert archived == {parent.session_id, working.session_id}
     assert under_pinned.session_id not in archived
 
 
@@ -39104,6 +40160,7 @@ async def test_a_resumed_policy_is_saved_only_once_the_open_succeeded(
         "_persist_session_metadata_best_effort",
         "save_open_options",
         "pin_started_agent",
+        "hold_next_enqueue_for_stored_messages",
         "shutdown",
     ):
         setattr(backend, step, AsyncMock())
@@ -39769,6 +40826,217 @@ async def test_unified_pin_updates_legacy_session_and_projects_saved_pin(
         assert error.value.code is ProtocolErrorCode.NOT_FOUND
     finally:
         await host.shutdown()
+
+
+def _write_legacy(save_dir: Path, cwd: Path | None = None) -> tuple[Any, str, Path]:
+    cfg = _legacy_store_config(save_dir)
+    sid = str(uuid4())
+    session_dir = write_historical_session(
+        config=cfg,
+        session_id=sid,
+        messages=[LLMMessage(role=Role.user, content="legacy hello")],
+        cwd=cwd or save_dir,
+    )
+    return cfg, sid, session_dir
+
+
+@contextlib.asynccontextmanager
+async def _legacy_host(
+    save_dir: Path,
+) -> AsyncIterator[tuple[SessionBackendHost, str, Path]]:
+    cfg, sid, session_dir = _write_legacy(save_dir)
+    host = _harness_backend_host(cfg)
+    try:
+        yield host, sid, session_dir
+    finally:
+        await host.shutdown()
+
+
+async def _assert_legacy_archive_restore(
+    host: SessionBackendHost, sid: str, d: Path, *, check_list: bool = True
+) -> None:
+    assert isinstance(host, SessionBackendHostArchive)
+    if check_list:
+        assert [i.id for i in (await host.list(SessionListParams())).items] == [sid]
+    archived = await host.archive(SessionArchiveParams(session_id=sid, archived=True))
+    assert archived.archived_at is not None
+    assert json.loads((d / "meta.json").read_text())["archived_at"] is not None
+    if check_list:
+        listed = (await host.list(SessionListParams(include_archived=True))).items
+        assert [(i.id, i.archived_at) for i in listed] == [(sid, archived.archived_at)]
+    restored = await host.archive(SessionArchiveParams(session_id=sid, archived=False))
+    assert restored.archived_at is None
+    assert json.loads((d / "meta.json").read_text())["archived_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_unified_rename_archive_and_restore_legacy_session(
+    tmp_path: Path,
+) -> None:
+    async with _legacy_host(tmp_path) as (host, sid, d):
+        assert isinstance(host, SessionBackendHostPin)
+        assert isinstance(host, SessionBackendHostArchive)
+        title = "Renamed legacy"
+        renamed = await host.rename(
+            SessionTitleUpdateParams(session_id=sid, title=f"  {title}  ")
+        )
+        assert (renamed.title, renamed.last_event_id) == (title, None)
+        listed = await host.list(SessionListParams(session_ids=[sid]))
+        assert [(i.id, i.title) for i in listed.items] == [(sid, title)]
+        sess = (await host.read(SessionReadParams(session_id=sid))).state.session
+        assert sess.title == title
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+        assert (meta["title"], meta["title_source"]) == (title, "manual")
+        pinned = await host.pin(SessionPinParams(session_id=sid, pinned=True))
+        assert pinned.pinned_at is not None
+        arch = SessionArchiveParams(session_id=sid, archived=True, require_idle=True)
+        archived = await host.archive(arch)
+        assert archived.archived_at is not None
+        assert (await host.archive(arch)).archived_at == archived.archived_at
+        assert (await host.list(SessionListParams())).items == []
+        all_items = (await host.list(SessionListParams(include_archived=True))).items
+        assert [(i.id, i.archived_at, i.pinned_at) for i in all_items] == [
+            (sid, archived.archived_at, None)
+        ]
+        sess = (await host.read(SessionReadParams(session_id=sid))).state.session
+        assert (sess.archived_at, sess.pinned_at) == (archived.archived_at, None)
+        restored = await host.archive(
+            SessionArchiveParams(session_id=sid, archived=False)
+        )
+        assert restored.archived_at is None
+        active = (await host.list(SessionListParams())).items
+        assert [(i.id, i.archived_at) for i in active] == [(sid, None)]
+        for call, code in (
+            (
+                host.rename(SessionTitleUpdateParams(session_id=sid, title="   ")),
+                ProtocolErrorCode.INVALID_PARAMS,
+            ),
+            (
+                host.rename(SessionTitleUpdateParams(session_id="missing", title="No")),
+                ProtocolErrorCode.NOT_FOUND,
+            ),
+            (
+                host.archive(SessionArchiveParams(session_id="missing", archived=True)),
+                ProtocolErrorCode.NOT_FOUND,
+            ),
+        ):
+            with pytest.raises(SessionBackendError) as exc:
+                await call
+            assert exc.value.code is code
+
+
+@pytest.mark.asyncio
+async def test_unified_archive_legacy_uses_default_store_with_open_project_session(
+    tmp_path: Path,
+) -> None:
+    project = (tmp_path / "project").resolve()
+    project.mkdir()
+    default_store, project_store = tmp_path / "default", tmp_path / "project-store"
+    default_cfg, sid, d = _write_legacy(default_store, cwd=project)
+    host = _project_scoped_harness_backend_host(
+        default_cfg, _legacy_store_config(project_store), str(project)
+    )
+    try:
+        started = await host.start(
+            SessionStartParams(agent_config=SessionOptions(cwd=str(project)))
+        )
+        live_id = started.backend.session_id
+        await started.backend.start_turn(
+            TurnStartParams(session_id=live_id, message=[TextContentBlock(text="open")])
+        )
+        await _assert_legacy_archive_restore(host, sid, d, check_list=False)
+        assert isinstance(host, SessionBackendHostArchive)
+        live = await host.archive(
+            SessionArchiveParams(session_id=live_id, archived=True)
+        )
+        assert live.archived_at is not None and not (default_store / "unified").exists()
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_archive_legacy_ignores_broken_project_config(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    default_store, broken = tmp_path / "default", tmp_path / "broken"
+    cfg_file = config_dir / "config.toml"
+    cfg = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+    cfg["session_logging"] = {
+        "enabled": True,
+        "save_dir": str(default_store),
+        "session_prefix": "session",
+    }
+    cfg_file.write_text(tomli_w.dumps(cfg), encoding="utf-8")
+    (broken / ".vibe").mkdir(parents=True)
+    (broken / ".vibe" / "config.toml").write_text("[broken\n", encoding="utf-8")
+    for folder in (broken, broken / ".vibe"):
+        trusted_folders_manager.add_trusted(folder)
+    _, sid, d = _write_legacy(default_store, cwd=broken)
+    process = runtime_module.HarnessProcess(services=process_services)
+    monkeypatch.setattr(
+        process.connector_catalog, "resolve_catalog", AsyncMock(return_value=None)
+    )
+    host = process.create_session_backend_host(cast(Any, FakeSessionBackendServices()))
+    try:
+        await _assert_legacy_archive_restore(host, sid, d)
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_served_session_peers_archive_restore_and_rename_legacy_session(
+    tmp_path: Path,
+) -> None:
+    from vibe.app_server._served_session_peers import ServedSessionPeers
+    from vibe.app_server._session_peer_routing import ChannelPeerRouting
+    from vibe.app_server.protocol import (
+        SessionPeerArchiveParams,
+        SessionPeerListParams,
+        SessionPeerRenameParams,
+        SessionPeerRestoreParams,
+    )
+
+    async with _legacy_host(tmp_path) as (host, sid, _):
+        assert isinstance(host, SessionBackendHostArchive)
+
+        async def _req(method: str, params: dict[str, Any]) -> dict[str, Any]:
+            res: Any = (
+                await host.archive(SessionArchiveParams.model_validate(params))
+                if method == "session/archive"
+                else await host.rename(SessionTitleUpdateParams.model_validate(params))
+            )
+            return res.model_dump(mode="json", by_alias=True)
+
+        async def _none(*_args: Any) -> None:
+            return None
+
+        peers = ServedSessionPeers(
+            ChannelPeerRouting(
+                "caller", None, host.list, _none, _req, None, None, None, None
+            )
+        )
+
+        async def _rows(**kw: Any) -> list[tuple[str, str | None, str]]:
+            page = await peers.list(SessionPeerListParams(limit=20, **kw))
+            return [(s.session_id, s.title, s.status) for s in page.sessions]
+
+        title = "Updated old task"
+        ren = await peers.rename(SessionPeerRenameParams(session_id=sid, title=title))
+        assert (ren.session_id, ren.title) == (sid, title)
+        archived = await peers.archive(SessionPeerArchiveParams(session_ids=[sid]))
+        assert archived.failed == []
+        assert [(i.session_id, i.title) for i in archived.archived] == [(sid, title)]
+        assert await _rows() == []
+        assert await _rows(statuses=["archived"]) == [(sid, title, "archived")]
+        restored = await peers.restore(SessionPeerRestoreParams(session_ids=[sid]))
+        assert restored.failed == []
+        assert [(i.session_id, i.title) for i in restored.restored] == [(sid, title)]
+        assert await _rows() == [(sid, title, "idle")]
 
 
 @pytest.mark.asyncio
@@ -44310,9 +45578,15 @@ async def _start_unified_session(
     notices: list[tuple[str, str]] | None = None,
     *,
     process_services: ProcessServices,
+    entrypoint: AgentEntrypoint = "unknown",
 ) -> tuple[Any, Any, Any, Any]:
     """Start a session; ``notices`` collects what it publishes once open."""
     services = FakeSessionBackendServices()
+    monkeypatch.setattr(
+        services,
+        "client_info",
+        lambda: ClientInfo(name="test", version="1", entrypoint=entrypoint),
+    )
     process = runtime_module.HarnessProcess(services=process_services)
     # The real catalog fetch fails offline and emits its own runtime/updated.
     monkeypatch.setattr(
@@ -48291,12 +49565,36 @@ def _pin_model(config_dir: Path, alias: str) -> None:
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
 
 
+def _missing_corp_key_env_notice() -> str:
+    from vibe.core.paths import GLOBAL_ENV_FILE
+
+    return (
+        f"Corp Model (Gateway) needs CORP_GATEWAY_KEY: set it in "
+        f"{GLOBAL_ENV_FILE.path}, then restart Vibe."
+    )
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entrypoint", "notice"),
+    [
+        (
+            "cli",
+            "Corp Model (Gateway) needs CORP_GATEWAY_KEY: add it "
+            "from the model picker, or set it and restart Vibe.",
+        ),
+        # Desktop's model picker cannot ask for a key: the notice must not
+        # send its users there.
+        ("desktop", None),
+    ],
+)
 async def test_an_org_config_model_without_its_key_starts_under_the_org_config(
     tmp_path: Path,
     config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
+    entrypoint: AgentEntrypoint,
+    notice: str | None,
 ) -> None:
     # The setup flow cannot store a key for an org config provider: dropping
     # the org config would lose every org rule and still leave no way to set
@@ -48315,19 +49613,17 @@ async def test_an_org_config_model_without_its_key_starts_under_the_org_config(
 
     notices: list[tuple[str, str]] = []
     services, process, host, backend = await _start_unified_session(
-        tmp_path, monkeypatch, notices, process_services=process_services
+        tmp_path,
+        monkeypatch,
+        notices,
+        process_services=process_services,
+        entrypoint=entrypoint,
     )
     try:
         context = backend._context
         assert context.agents.active_policy.name == "ask"
         assert context.config_orchestrator.config.get_active_model().alias == "corp"
-        assert notices == [
-            (
-                "Corp Model (Gateway) needs CORP_GATEWAY_KEY: add it "
-                "from the model picker, or set it and restart Vibe.",
-                "warning",
-            )
-        ]
+        assert notices == [(notice or _missing_corp_key_env_notice(), "warning")]
         assert context.provider_credentials is not None
         credential = await context.provider_credentials("corp-gateway").resolve()
         assert credential == ProviderAuthRequired(
@@ -48363,7 +49659,11 @@ async def test_moving_an_org_config_model_without_its_key_keeps_the_org_config(
 
     notices: list[tuple[str, str]] = []
     services, process, host, backend = await _start_unified_session(
-        origin, monkeypatch, notices, process_services=process_services
+        origin,
+        monkeypatch,
+        notices,
+        process_services=process_services,
+        entrypoint="desktop",
     )
     try:
         notices.clear()
@@ -48375,13 +49675,7 @@ async def test_moving_an_org_config_model_without_its_key_keeps_the_org_config(
         context = backend._context
         assert context.agents.active_policy.name == "ask"
         assert context.config_orchestrator.config.get_active_model().alias == "corp"
-        assert notices == [
-            (
-                "Corp Model (Gateway) needs CORP_GATEWAY_KEY: add it "
-                "from the model picker, or set it and restart Vibe.",
-                "warning",
-            )
-        ]
+        assert notices == [(_missing_corp_key_env_notice(), "warning")]
     finally:
         await host.shutdown()
         await process.close()
@@ -50821,7 +52115,11 @@ async def test_a_subagent_s_usage_moves_the_live_goal_counts(
         monkeypatch.setattr(
             backend,
             "_session",
-            SimpleNamespace(active_turn_id="t-1", session_id=backend.session_id),
+            SimpleNamespace(
+                active_turn_id="t-1",
+                session_id=backend.session_id,
+                pin=lambda _pin: None,
+            ),
         )
         child = root.model_copy(
             update={
@@ -50889,7 +52187,11 @@ async def test_an_announcement_during_a_subagent_s_goal_progress_follows_it(
         monkeypatch.setattr(
             backend,
             "_session",
-            SimpleNamespace(active_turn_id="t-1", session_id=backend.session_id),
+            SimpleNamespace(
+                active_turn_id="t-1",
+                session_id=backend.session_id,
+                pin=lambda _pin: None,
+            ),
         )
         backend._child_states["child-1"] = root.model_copy(
             update={
@@ -52122,7 +53424,11 @@ async def test_a_goal_turn_first_seen_ended_is_charged_what_it_spent(
         monkeypatch.setattr(
             backend,
             "_session",
-            SimpleNamespace(active_turn_id=None, session_id=backend.session_id),
+            SimpleNamespace(
+                active_turn_id=None,
+                session_id=backend.session_id,
+                pin=lambda _pin: None,
+            ),
         )
         ended = PublicTurn(
             id="t-1",
@@ -52141,6 +53447,169 @@ async def test_a_goal_turn_first_seen_ended_is_charged_what_it_spent(
         goal = backend._goal.goal
         assert goal.tokens_used == 700
         assert goal.time_used_seconds == 3
+    finally:
+        monkeypatch.undo()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_goal_turn_first_seen_ended_is_not_charged_earlier_subagent_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A fresh adapter, as after a restart, whose session already
+    has a subagent that spent 1M tokens, and an active goal on a $5/M model.
+    *Do*: Observe the update that first shows a continuation, started and
+    ended within it, that spent 100K tokens on the root.
+    *Assert*: The goal is charged the turn's 100K tokens and their $0.50, not
+    the subagent's earlier spend.
+    """
+    # Prepare
+    opus = ModelConfig(
+        name="opus",
+        provider="anthropic",
+        alias="opus",
+        display_name="Claude Opus",
+        input_price=5.0,
+        output_price=25.0,
+    )
+    host, backend = await _goal_backend(tmp_path)
+    try:
+        state = (
+            await backend.read(SessionReadParams(session_id=backend.session_id))
+        ).state
+        monkeypatch.setattr(backend, "_session_model", lambda: opus)
+        child = _with_usage(state, 1_000_000)
+        backend._child_states["child-1"] = child.model_copy(
+            update={"session": child.session.model_copy(update={"id": "child-1"})}
+        )
+        backend._host_turn_origins["t-1"] = TurnOrigin.CONTINUATION
+        await backend._goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+        monkeypatch.setattr(
+            backend,
+            "_session",
+            SimpleNamespace(
+                active_turn_id=None,
+                session_id=backend.session_id,
+                pin=lambda _pin: None,
+            ),
+        )
+        ended = PublicTurn(
+            id="t-1",
+            session_id=backend.session_id,
+            status=PublicTurnStatus.COMPLETED,
+            started_at=10_000,
+            completed_at=13_000,
+        )
+
+        # Do
+        await backend._observe_goal_turn_changes(
+            _with_usage(state, 0),
+            _with_usage(state, 100_000).model_copy(update={"turns": [ended]}),
+        )
+
+        # Assert
+        goal = backend._goal.goal
+        assert goal.tokens_used == 100_000
+        assert goal.cost is not None
+        assert goal.cost.amount_usd == pytest.approx(0.5)
+    finally:
+        monkeypatch.undo()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_goal_s_cost_prices_each_usage_at_the_model_that_spent_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A goal turn that spends 1M input tokens on a priced root
+    model, then 500K more after a switch to an unpriced model, while a
+    subagent on its own priced model spends 1M.
+    *Do*: Observe the updates, the last one ending the turn.
+    *Assert*: The goal costs $5 (root) + $2 (subagent), partial, with every
+    model listed in first-used order and the unpriced one without an amount.
+    """
+    # Prepare
+    from vibe.app_server._subagent_runs import SubagentPricing
+    from vibe.app_server.models import AgentStatsSnapshot
+
+    opus = ModelConfig(
+        name="opus",
+        provider="anthropic",
+        alias="opus",
+        display_name="Claude Opus",
+        input_price=5.0,
+        output_price=25.0,
+    )
+    glm = ModelConfig(name="glm", provider="mistral", alias="glm", display_name="GLM")
+    large = ModelConfig(
+        name="mistral-large",
+        provider="mistral",
+        alias="large",
+        display_name="Mistral Large",
+        input_price=2.0,
+        output_price=6.0,
+        cached_input_price=0.2,
+    )
+    host, backend = await _goal_backend(tmp_path)
+    try:
+        state = (
+            await backend.read(SessionReadParams(session_id=backend.session_id))
+        ).state
+        root_model = [opus]
+        monkeypatch.setattr(backend, "_session_model", lambda: root_model[0])
+        monkeypatch.setattr(
+            backend,
+            "_subagent_pricing",
+            lambda: SubagentPricing(
+                models={"large": large},
+                root_alias=None,
+                root_prices=AgentStatsSnapshot(),
+            ),
+        )
+        backend._context.subagent_steps.count("child-1", "mistral-large")
+        session = SimpleNamespace(
+            active_turn_id="t-1", session_id=backend.session_id, pin=lambda _pin: None
+        )
+        monkeypatch.setattr(backend, "_session", session)
+        backend._host_turn_origins["t-1"] = TurnOrigin.CONTINUATION
+        running = PublicTurn(
+            id="t-1",
+            session_id=backend.session_id,
+            status=PublicTurnStatus.IN_PROGRESS,
+            started_at=10_000,
+        )
+        ended = running.model_copy(
+            update={"status": PublicTurnStatus.COMPLETED, "completed_at": 13_000}
+        )
+        idle = _with_usage(state, 0)
+        started = idle.model_copy(update={"turns": [running]})
+        on_opus = _with_usage(state, 1_000_000).model_copy(update={"turns": [running]})
+        on_glm = _with_usage(state, 1_500_000).model_copy(update={"turns": [ended]})
+        child = _with_usage(state, 1_000_000)
+        child = child.model_copy(
+            update={"session": child.session.model_copy(update={"id": "child-1"})}
+        )
+
+        # Do
+        await backend._observe_goal_turn_changes(idle, started)
+        await backend._observe_goal_turn_changes(started, on_opus)
+        root_model[0] = glm
+        backend._child_states["child-1"] = child
+        session.active_turn_id = None
+        await backend._observe_goal_turn_changes(on_opus, on_glm)
+
+        # Assert
+        cost = backend._goal.goal.cost
+        assert cost is not None
+        assert cost.amount_usd == pytest.approx(5.0 + 2.0)
+        assert cost.is_partial
+        # The subagent and the switch show in one update: the subagent's
+        # usage is booked first, with the usage before the update.
+        assert [(m.model, m.amount_usd) for m in cost.models] == [
+            ("Claude Opus", pytest.approx(5.0)),
+            ("Mistral Large", pytest.approx(2.0)),
+            ("GLM", None),
+        ]
     finally:
         monkeypatch.undo()
         await host.shutdown()
@@ -52315,7 +53784,9 @@ async def _detached_goal_turn(
     monkeypatch.setattr(
         backend,
         "_session",
-        SimpleNamespace(active_turn_id=None, session_id=backend.session_id),
+        SimpleNamespace(
+            active_turn_id=None, session_id=backend.session_id, pin=lambda _pin: None
+        ),
     )
     return host, backend, state
 
@@ -52589,7 +54060,11 @@ async def test_a_goal_turn_replaced_in_the_same_update_is_still_settled(
         monkeypatch.setattr(
             backend,
             "_session",
-            SimpleNamespace(active_turn_id="t-2", session_id=backend.session_id),
+            SimpleNamespace(
+                active_turn_id="t-2",
+                session_id=backend.session_id,
+                pin=lambda _pin: None,
+            ),
         )
 
         # Do
@@ -53965,6 +55440,39 @@ def test_a_pick_back_after_a_retry_reaches_a_subscribed_client_as_info(
     assert "ask-data" in notices[0][0]
 
 
+def test_a_process_wake_held_before_the_client_subscribes_reaches_it_once_it_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = _inert_adapter(_RecordingSession(), None, str(tmp_path))
+    notices: list[str] = []
+    monkeypatch.setattr(
+        adapter, "_publish_notice", lambda message, **_: notices.append(message)
+    )
+    wake = adapter._process_wake  # pyright: ignore[reportPrivateUsage]
+
+    for process_id, reason in (
+        ("p1", "you stopped a turn since your last message"),
+        ("p2", "it already woke 20 times since your last message"),
+        ("p3", "you stopped a turn since your last message"),
+    ):
+        wake._hold(  # pyright: ignore[reportPrivateUsage]
+            [ProcessEnd(process_id, "pnpm test", "failed", 1)], reason
+        )
+    held = list(notices)
+    adapter._publish_startup_notices()  # pyright: ignore[reportPrivateUsage]
+
+    assert held == []
+    assert notices == [
+        "pnpm test failed, exit code 1 (process p1)\n"
+        "pnpm test failed, exit code 1 (process p3)\n"
+        "The agent was not woken to report this: you stopped a turn since your"
+        " last message.\n"
+        "pnpm test failed, exit code 1 (process p2)\n"
+        "The agent was not woken to report this: it already woke 20 times since"
+        " your last message. Send a message to continue."
+    ]
+
+
 def test_a_held_notice_keeps_its_level(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -55315,3 +56823,157 @@ async def test_a_shutdown_ends_a_message_waiting_for_a_release(
 
     # Assert
     await asyncio.wait_for(enqueuing, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_start_leaves_a_saturated_turn_its_pace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session whose turn the cap-carrying message started 40 s
+    ago, so its pace has passed.
+    *Do*: Another message with fewer hops fails to start a turn, as the
+    Session refuses it.
+    *Assert*: The turn keeps its hops and its old arrival time: nothing waits.
+    """
+    import vibe.app_server._unified_harness_backend_adapter as adapter_module
+
+    time = FakeHopTime()
+    monkeypatch.setattr(adapter_module, "HopPacer", time.pacer)
+    host = cast(Any, _persisting_host(tmp_path))
+    backend = (await host.start(SessionStartParams())).backend
+    _turns_start(backend)
+    first = _a_session_message(backend, "child", MAX_SESSION_HOPS, reply=True)
+    await backend._start_session_message_turn(first, first.entries[0], "m-1")
+    time.now += 40
+    backend._start_turn = AsyncMock(side_effect=RuntimeError("refused"))
+    second = _a_session_message(backend, "child", 1, reply=True)
+
+    with pytest.raises(RuntimeError):
+        await backend._start_session_message_turn(second, second.entries[0], "m-2")
+    await backend.pace_hops()
+
+    assert backend.message_hops == MAX_SESSION_HOPS
+    assert time.sleeps == []
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_second_capped_report_joining_a_saturated_turn_keeps_its_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A turn a capped message started 29 s ago.
+    *Do*: Another capped worker report joins the running turn, then the turn
+    starts a session.
+    *Assert*: The pace still ends 30 s after the first message: the start
+    waits one second, not another thirty.
+    """
+    import vibe.app_server._unified_harness_backend_adapter as adapter_module
+
+    time = FakeHopTime()
+    monkeypatch.setattr(adapter_module, "HopPacer", time.pacer)
+    host = cast(Any, _persisting_host(tmp_path))
+    backend = (await host.start(SessionStartParams())).backend
+    _turns_start(backend)
+    first = _a_session_message(backend, "child", MAX_SESSION_HOPS, reply=True)
+    await backend._start_session_message_turn(first, first.entries[0], "m-1")
+    time.now += 29
+    backend._session.active_turn_id = "turn-1"
+    monkeypatch.setattr(
+        backend._commands, "steer_turn", AsyncMock(return_value=None), raising=False
+    )
+    second = _a_session_message(backend, "other-child", MAX_SESSION_HOPS, reply=True)
+
+    await backend._join_running_turn(second, second.entries[0], "m-2")
+    await backend.pace_hops()
+
+    assert time.sleeps == [HOP_PACE_SECONDS - 29]
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_leaves_the_pace_to_its_first_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A capped turn whose pace began 10 s ago: a message that fails to start
+    a turn neither restarts the pace nor clears it.
+    """
+    import vibe.app_server._unified_harness_backend_adapter as adapter_module
+
+    time = FakeHopTime()
+    monkeypatch.setattr(adapter_module, "HopPacer", time.pacer)
+    host = cast(Any, _persisting_host(tmp_path))
+    backend = (await host.start(SessionStartParams())).backend
+    _turns_start(backend)
+    first = _a_session_message(backend, "child", MAX_SESSION_HOPS, reply=True)
+    await backend._start_session_message_turn(first, first.entries[0], "m-1")
+    time.now += 10
+    backend._start_turn = AsyncMock(side_effect=RuntimeError("refused"))
+    failing = _a_session_message(backend, "child", MAX_SESSION_HOPS, reply=True)
+
+    with pytest.raises(RuntimeError):
+        await backend._start_session_message_turn(failing, failing.entries[0], "m-2")
+    await backend.pace_hops()
+
+    assert time.sleeps == [HOP_PACE_SECONDS - 10]
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_user_steer_releases_a_send_waiting_for_the_pace(
+    tmp_path: Path,
+) -> None:
+    """The adapter's own hop reset, which a user's message makes, wakes the
+    sends waiting on the pace.
+    """
+    host = cast(Any, _persisting_host(tmp_path))
+    backend = (await host.start(SessionStartParams())).backend
+    _turns_start(backend)
+    late = _a_session_message(backend, "child", MAX_SESSION_HOPS, reply=True)
+    await backend._start_session_message_turn(late, late.entries[0], "m-late")
+    waiter = asyncio.ensure_future(backend.pace_hops())
+    await asyncio.sleep(0.01)
+    assert not waiter.done()
+
+    backend._message_hops = 0
+    await asyncio.wait_for(waiter, timeout=1)
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_leaves_a_waiting_send_waiting_for_the_pace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A send parked on a capped turn's pace is not released by a capped
+    message that fails to start a turn: it still waits out the first deadline.
+    """
+    from vibe.app_server._session_spawn import HopPacer
+    import vibe.app_server._unified_harness_backend_adapter as adapter_module
+
+    time = FakeHopTime()
+    wake = asyncio.Event()
+
+    async def sleep(_seconds: float) -> None:
+        await wake.wait()
+
+    monkeypatch.setattr(
+        adapter_module, "HopPacer", lambda: HopPacer(clock=time.clock, sleep=sleep)
+    )
+    host = cast(Any, _persisting_host(tmp_path))
+    backend = (await host.start(SessionStartParams())).backend
+    _turns_start(backend)
+    first = _a_session_message(backend, "child", MAX_SESSION_HOPS, reply=True)
+    await backend._start_session_message_turn(first, first.entries[0], "m-1")
+    waiter = asyncio.ensure_future(backend.pace_hops())
+    await asyncio.sleep(0.01)
+    backend._start_turn = AsyncMock(side_effect=RuntimeError("refused"))
+    failing = _a_session_message(backend, "child", MAX_SESSION_HOPS, reply=True)
+
+    with pytest.raises(RuntimeError):
+        await backend._start_session_message_turn(failing, failing.entries[0], "m-2")
+    await asyncio.sleep(0.01)
+
+    assert not waiter.done()
+    time.now += 100
+    wake.set()
+    await asyncio.wait_for(waiter, timeout=1)
+    await host.shutdown()

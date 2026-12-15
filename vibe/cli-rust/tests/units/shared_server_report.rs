@@ -3,7 +3,8 @@
 use vibe_rs::shared_server::hello::{HelloAnswer, HelloFailure, SharedSession};
 use vibe_rs::shared_server::registry::SharedServerEntry;
 use vibe_rs::shared_server::report::{
-    refusal, resume_line, server_line, session_line, unanswered_status, uptime,
+    not_taking_connections, refusal, resume_line, server_line, session_line, status_failure_line,
+    unanswered_status, uptime,
 };
 
 fn entry() -> SharedServerEntry {
@@ -96,4 +97,31 @@ fn status_offers_force_only_for_a_server_stop_can_signal() {
     let other_user = unanswered_status(&entry(), &HelloFailure::OtherUser(501));
     assert!(!other_user.contains("--force"), "{other_user}");
     assert!(other_user.ends_with("It runs as another user: `vibe stop` does not end it."));
+}
+
+#[test]
+fn a_pipe_that_stays_busy_reads_as_not_answering_not_as_starting() {
+    // A stuck server's last pipe instance is taken by the first hello: the next ones see Busy.
+    assert_eq!(
+        not_taking_connections(&entry(), &HelloFailure::Busy),
+        "Shared app server 3.2.0+r.abc (pid 5151) is not answering (every instance of its pipe stayed busy: it takes no connection)."
+    );
+    let gone = HelloFailure::Io(std::io::ErrorKind::NotFound.into());
+    assert_eq!(
+        not_taking_connections(&entry(), &gone),
+        "Shared app server 3.2.0+r.abc (pid 5151) is not taking connections: it is starting or stopping."
+    );
+    // `vibe status` offers to end it, as for a hello that times out.
+    assert_eq!(
+        status_failure_line(&entry(), &HelloFailure::Busy),
+        "Shared app server 3.2.0+r.abc (pid 5151) is not answering (every instance of its pipe stayed busy: it takes no connection). Run `vibe stop --force` to end it."
+    );
+    assert_eq!(
+        status_failure_line(&entry(), &HelloFailure::TimedOut),
+        unanswered_status(&entry(), &HelloFailure::TimedOut)
+    );
+    assert_eq!(
+        status_failure_line(&entry(), &gone),
+        not_taking_connections(&entry(), &gone)
+    );
 }

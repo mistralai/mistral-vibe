@@ -59,7 +59,7 @@ class _MemoryStore(OidcCredentialStore):
     def _save(self, tokens: OidcTokens) -> None:
         self.raw = tokens.model_dump_json()
 
-    def _clear(self) -> None:
+    def _clear(self, *, leftovers: bool = True, keep_sealed: bool = False) -> None:
         self.raw = None
 
 

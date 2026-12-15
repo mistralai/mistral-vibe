@@ -43,6 +43,7 @@ from vibe.app_server._conversation_summary import (
     _PREVIOUS_USER_MESSAGES_PREAMBLE,
     _SUMMARY_PREAMBLE,
 )
+from vibe.app_server._session_api_commands import AGENT_INSTRUCTIONS_KEY
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._time import now_ms
 from vibe.app_server._vibe_annotations import CHECKPOINT_KIND
@@ -294,6 +295,29 @@ def _is_instruction_note(item: core_protocol.ConversationMessage) -> bool:
     )
 
 
+def _without_agent_notes(
+    messages: list[core_protocol.ConversationMessage],
+) -> list[core_protocol.ConversationMessage]:
+    """``messages`` without the agent instructions an agent switch held: the
+    rebuilt Core holds no key, and the app server gives them again under it.
+    """
+    return [item for item in messages if not _is_agent_note(item)]
+
+
+def _is_agent_note(item: core_protocol.ConversationMessage) -> bool:
+    """The agent instructions an agent switch holds, which the app server gives
+    again after the summary (``SessionApiCommands.write_agent_instructions``).
+    """
+    if not _is_instruction_note(item) or not isinstance(
+        item.message, core_protocol.UserMessage
+    ):
+        return False
+    text = _message_text(item.message).strip()
+    return f'<Instructions key="{AGENT_INSTRUCTIONS_KEY}">' in text or text == (
+        f"Instructions `{AGENT_INSTRUCTIONS_KEY}` no longer apply."
+    )
+
+
 def _split_entries(
     entries: list[HistoryEntry], public_anchor: int, scope: SummaryScope
 ) -> tuple[list[HistoryEntry], list[HistoryEntry]]:
@@ -390,13 +414,16 @@ async def summarize(
     expected_last_entry_id: str | None,
 ) -> None:
     runtime, _state = await _settle(execution)
+    # Checked before the lock, which `rewindable` counts as work. Quiescence is checked again
+    # under the lock, for what starts while the lock is waited for.
+    if not runtime.rewindable:
+        raise SessionBackendError(
+            ProtocolErrorCode.CONFLICT,
+            "The conversation changed while summarizing. Try again.",
+            {"reason": "summary_conflict"},
+        )
     async with runtime._input_lock:
-        if not runtime.rewindable:
-            raise SessionBackendError(
-                ProtocolErrorCode.CONFLICT,
-                "The conversation changed while summarizing. Try again.",
-                {"reason": "summary_conflict"},
-            )
+        _require_quiescent(execution)
         entries, public_anchor, plan = _plan_anchor(
             execution, execution.record._require_state(), entry_id
         )
@@ -417,7 +444,7 @@ async def summarize(
             ),
         )
         new_seed = core_protocol.ConversationSeed(
-            messages=(
+            messages=_without_agent_notes(
                 [*seed.messages[:seed_anchor], summary_msg]
                 if scope == "from_here"
                 else [

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,9 @@ from vibe.utils.session_environment import (
 
 _VERSION = 1
 _MISTRAL_API_KEY_ENV = "MISTRAL_API_KEY"
+# The legacy-key probe's name among the keyring reads an app server's loop
+# leaves to a thread (``KeyringReads``): not the key's, which it never reads.
+_MISTRAL_API_KEY_PROBE = f"probe:{_MISTRAL_API_KEY_ENV}"
 AUTH_MECHANISM_ENV_VAR = "VIBE_AUTH_MECHANISM"
 _CI_ENV_VARS: tuple[str, ...] = (
     "CI",
@@ -249,6 +253,53 @@ def _has_cached_keyring_api_key() -> bool:
         return False
 
 
+def _keyring_holds_mistral_api_key() -> bool | None:
+    """Whether the OS keyring holds a legacy ``MISTRAL_API_KEY``; ``None``
+    when it cannot be told yet.
+
+    On an app server's loop the keyring is never read there (``KeyringReads``):
+    the probe runs on a thread, under a name of its own so it is never taken
+    for a read of the key itself, and until it has answered once nothing is
+    known. It reads as ``_has_cached_keyring_api_key`` does: an unreadable
+    keyring is no key, and a miss is never cached for the resolving reads.
+    Elsewhere, ``_has_cached_keyring_api_key`` itself.
+    """
+    from vibe.utils.api_keys import process_keyring_reads
+    from vibe.utils.keyring import (
+        cached_probe_answer,
+        keyring_holds_api_key,
+        probe_generation,
+        refresh_probe_answer,
+        remember_probe_answer,
+    )
+    from vibe.utils.keyring_reads import ReadOutcome
+
+    reads = process_keyring_reads()
+    if not reads.on_its_loop():
+        return _has_cached_keyring_api_key()
+
+    def probe() -> ReadOutcome:
+        # Every connection is told when the answer changed only: an answer
+        # the cache keeps for a short while is probed again as often.
+        if refresh_probe_answer(_MISTRAL_API_KEY_ENV):
+            return ReadOutcome.ANSWERED
+        return ReadOutcome.UNCHANGED
+
+    generation = probe_generation()
+
+    def broken(_error: Exception) -> None:
+        # A backend broken outside ``KeyringError``: no key, as above.
+        remember_probe_answer(_MISTRAL_API_KEY_ENV, False, generation=generation)
+
+    return reads.read_entry(
+        _MISTRAL_API_KEY_PROBE,
+        cached=partial(cached_probe_answer, _MISTRAL_API_KEY_ENV),
+        read=partial(keyring_holds_api_key, _MISTRAL_API_KEY_ENV),
+        fill=probe,
+        remember_failure=broken,
+    )
+
+
 def _infer_legacy_auth_mechanism(
     *, ignore_process_env: bool = False
 ) -> tuple[AuthMechanism | None, bool]:
@@ -273,17 +324,25 @@ def _infer_legacy_auth_mechanism(
           or session for different OIDC settings), keep ``API_KEY`` for this
           run without persisting so a transient read failure cannot permanently
           lock in ``api_key``.
+      - If the keyring cannot tell yet whether it holds one (an app server's
+        loop left its read to a thread), go on as if it did, without
+        persisting: never taken for "no API key".
     - When ``VIBE_CLI_OIDC_ENABLED`` is off:
       - If a matching OIDC session is stored in the OIDC keyring slot (and
         no ambient/``.env`` API key is set), keep ``OIDC`` (and persist it)
         so rolling back the flag never silently drops an existing OIDC user.
     """
     if oidc_enabled():
-        if _env_file_holds_mistral_api_key() or _has_cached_keyring_api_key():
+        holds_api_key = (
+            True
+            if _env_file_holds_mistral_api_key()
+            else _keyring_holds_mistral_api_key()
+        )
+        if holds_api_key is not False:
             oidc_probe = _probe_stored_oidc_session()
             if oidc_probe is True:
-                return AuthMechanism.OIDC, True
-            return AuthMechanism.API_KEY, oidc_probe is False
+                return AuthMechanism.OIDC, holds_api_key is True
+            return AuthMechanism.API_KEY, holds_api_key is True and oidc_probe is False
         return None, False
     # A value loaded from ``$VIBE_HOME/.env`` at start stays in this process's
     # environment after a sign-out removes it from the file: only a shell

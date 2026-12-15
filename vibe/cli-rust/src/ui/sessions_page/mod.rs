@@ -37,6 +37,7 @@ const HINTS: &[Hint] = &[
     ("a", action::ARCHIVE),
     ("r", action::RENAME),
     (key::SPACE, action::FOLD),
+    ("u", action::READ_UNREAD),
     hints::CLOSE,
 ];
 /// The sessions column's keys with no folders column to go to.
@@ -48,6 +49,7 @@ const LIST_HINTS: &[Hint] = &[
     ("a", action::ARCHIVE),
     ("r", action::RENAME),
     (key::SPACE, action::FOLD),
+    ("u", action::READ_UNREAD),
     hints::CLOSE,
 ];
 const FOLDER_HINTS: &[Hint] = &[

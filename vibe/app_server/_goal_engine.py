@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from enum import StrEnum, auto
 from html import escape
 
-from vibe.app_server._goal_state import budget_reached
+from vibe.app_server._goal_cost import GoalSpend
+from vibe.app_server._goal_state import budget_reached, reached_budget
 from vibe.app_server._goal_store import GoalAccounting, GoalTurn
 from vibe.app_server.models import (
     GoalStatus,
@@ -89,8 +90,8 @@ def with_running_turns(
 ) -> PublicGoal | None:
     """The goal with its running turns counted, as clients and the model see it.
 
-    ``tokens_used`` and ``time_used_seconds`` are charged when a turn ends;
-    until then this adds what the goal's running turns spent so far.
+    ``tokens_used``, ``time_used_seconds`` and ``cost`` are charged when a
+    turn ends; until then this adds what the goal's running turns spent so far.
     """
     if goal is None:
         return None
@@ -99,6 +100,9 @@ def with_running_turns(
     ]
     if not running:
         return goal
+    spend = accounting.spend
+    for turn in running:
+        spend = spend.plus(turn.spend)
     # The same rounding as the charge at turn end, so the count never jumps
     # down when a running turn is charged.
     return goal.model_copy(
@@ -106,6 +110,7 @@ def with_running_turns(
             "tokens_used": goal.tokens_used + sum(t.tokens for t in running),
             "time_used_seconds": goal.time_used_seconds
             + (accounting.time_remainder_ms + sum(t.time_ms for t in running)) // 1000,
+            "cost": spend.cost(cost_budgeted=goal.cost_budget_usd is not None),
         }
     )
 
@@ -147,6 +152,7 @@ def observe_usage(
     turn_id: str,
     turn_tokens: int,
     turn_time_ms: int,
+    turn_spend: GoalSpend | None = None,
 ) -> GoalEffects:
     """Record a bound turn's running counts; stop at the budget mid-turn."""
     turn = accounting.turns.get(turn_id)
@@ -154,29 +160,32 @@ def observe_usage(
         return GoalEffects(goal, accounting)
     tokens = max(turn.tokens, turn_tokens)
     time_ms = max(turn.time_ms, turn_time_ms)
-    if (tokens, time_ms) == (turn.tokens, turn.time_ms):
+    spend = turn.spend if turn_spend is None else turn.spend.at_least(turn_spend)
+    if (tokens, time_ms, spend) == (turn.tokens, turn.time_ms, turn.spend):
         return GoalEffects(goal, accounting)
     accounting = accounting.model_copy(
         update={
             "turns": {
                 **accounting.turns,
-                turn_id: turn.model_copy(update={"tokens": tokens, "time_ms": time_ms}),
+                turn_id: turn.model_copy(
+                    update={"tokens": tokens, "time_ms": time_ms, "spend": spend}
+                ),
             }
         }
     )
-    # ``tokens_used`` is charged only when a turn ends, so the live total adds
-    # every bound turn of this goal still running.
-    running = sum(
-        bound.tokens
-        for bound in accounting.turns.values()
-        if bound.goal_id == goal.goal_id
-    )
-    projected = goal.model_copy(update={"tokens_used": goal.tokens_used + running})
-    if goal.status is GoalStatus.ACTIVE and budget_reached(projected):
+    # ``tokens_used`` and ``cost`` are charged only when a turn ends, so the
+    # live totals add every bound turn of this goal still running.
+    projected = with_running_turns(goal, accounting)
+    if (
+        goal.status is GoalStatus.ACTIVE
+        and projected is not None
+        and budget_reached(projected)
+    ):
         stopped = goal.model_copy(
             update={
                 "status": GoalStatus.BUDGET_LIMITED,
                 "status_reason": None,
+                "reached_budget": reached_budget(projected),
                 "revision": goal.revision + 1,
             }
         )
@@ -208,11 +217,15 @@ def end_turn(
         }
     )
     seconds, remainder_ms = divmod(accounting.time_remainder_ms + turn.time_ms, 1000)
-    accounting = accounting.model_copy(update={"time_remainder_ms": remainder_ms})
+    spend = accounting.spend.plus(turn.spend)
+    accounting = accounting.model_copy(
+        update={"time_remainder_ms": remainder_ms, "spend": spend}
+    )
     charged = goal.model_copy(
         update={
             "tokens_used": goal.tokens_used + turn.tokens,
             "time_used_seconds": goal.time_used_seconds + seconds,
+            "cost": spend.cost(cost_budgeted=goal.cost_budget_usd is not None),
         }
     )
     if charged.status is not GoalStatus.ACTIVE:
@@ -225,6 +238,11 @@ def end_turn(
             update={
                 "status": status,
                 "status_reason": reason,
+                "reached_budget": (
+                    reached_budget(charged)
+                    if status is GoalStatus.BUDGET_LIMITED
+                    else None
+                ),
                 "revision": charged.revision + 1,
             }
         )
@@ -257,15 +275,19 @@ def settle_abandoned_turns(
         return goal, accounting
     abandoned = abandoned_turns.values()
     remainder_ms = accounting.time_remainder_ms
+    spend = accounting.spend
     if goal is not None:
         own = [turn for turn in abandoned if turn.goal_id == goal.goal_id]
         seconds, remainder_ms = divmod(
             remainder_ms + sum(turn.time_ms for turn in own), 1000
         )
+        for turn in own:
+            spend = spend.plus(turn.spend)
         goal = goal.model_copy(
             update={
                 "tokens_used": goal.tokens_used + sum(turn.tokens for turn in own),
                 "time_used_seconds": goal.time_used_seconds + seconds,
+                "cost": spend.cost(cost_budgeted=goal.cost_budget_usd is not None),
             }
         )
     charged = [*accounting.charged_turn_ids, *abandoned_turns][-MAX_CHARGED_TURNS:]
@@ -274,6 +296,7 @@ def settle_abandoned_turns(
             "turns": kept,
             "charged_turn_ids": charged,
             "time_remainder_ms": remainder_ms,
+            "spend": spend,
         }
     )
 
@@ -410,11 +433,28 @@ def user_action_note(
 
 def _usage(goal: PublicGoal) -> str:
     if goal.token_budget is None:
-        return f"{goal.tokens_used} tokens used, no token budget"
-    remaining = max(0, goal.token_budget - goal.tokens_used)
+        tokens = f"{goal.tokens_used} tokens used, no token budget"
+    else:
+        remaining = max(0, goal.token_budget - goal.tokens_used)
+        tokens = (
+            f"{goal.tokens_used} of {goal.token_budget} tokens used, "
+            f"{remaining} remaining"
+        )
+    if goal.cost_budget_usd is None:
+        return tokens
+    spent = 0.0 if goal.cost is None else goal.cost.amount_usd
     return (
-        f"{goal.tokens_used} of {goal.token_budget} tokens used, {remaining} remaining"
+        f"{tokens}, about {_dollars(spent)} of the "
+        f"{_dollars(goal.cost_budget_usd)} cost budget spent"
     )
+
+
+# Below a cent, two decimals would read as $0.00.
+_CENT = 0.01
+
+
+def _dollars(amount: float) -> str:
+    return f"${amount:.4f}" if 0 < amount < _CENT else f"${amount:.2f}"
 
 
 def count_tools(

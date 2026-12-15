@@ -559,3 +559,322 @@ async def test_client_transport_eof_kills_a_running_shell_process(
             await stream.aclose()
         with contextlib.suppress(Exception):
             await client.close()
+
+
+def _manual_shell_events(
+    telemetry_events: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    return [
+        event
+        for event in telemetry_events
+        if event["event_name"] == "vibe.command.done"
+    ]
+
+
+@pytest.mark.both_paths
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_manual_shell_command_emits_content_free_telemetry_per_run(
+    backend_contract_session: AppServerSession,
+    telemetry_events: list[dict[str, object]],
+) -> None:
+    """*Prepare*: A session running three manual `!` commands (success, failure,
+    and a repeat success) with sensitive strings in command and output.
+    *Do*: Run all three through ``session/shellCommand``.
+    *Assert*: Three ``vibe.command.done`` events fire (zero
+    ``vibe.tool_call_finished``), with exact status/error_type/timing fields and
+    no command, output, or path leaked.
+    """
+    _ = await _run_manual_shell(
+        backend_contract_session, "printf 'SECRET_STDOUT_TOKEN'"
+    )
+    _ = await _run_manual_shell(
+        backend_contract_session, "printf 'SECRET_STDERR_TOKEN' >&2; exit 3"
+    )
+    _ = await _run_manual_shell(backend_contract_session, "true")
+
+    assert not [
+        e for e in telemetry_events if e["event_name"] == "vibe.tool_call_finished"
+    ]
+    shell_events = _manual_shell_events(telemetry_events)
+    assert len(shell_events) == 3
+
+    expected_outcomes = [
+        ("success", None, False),
+        ("error", "nonzero_exit", True),
+        ("success", None, False),
+    ]
+    for event, (status, error_type, is_exit_nonzero) in zip(
+        shell_events, expected_outcomes, strict=True
+    ):
+        props = event["properties"]
+        assert isinstance(props, dict)
+        assert props["command_kind"] == "manual_shell"
+        assert props["status"] == status
+        assert props["is_exit_nonzero"] is is_exit_nonzero
+        assert props["command_environment"] == "unix"
+        assert isinstance(props["duration_ms"], int)
+        assert not isinstance(props["duration_ms"], bool)
+        assert props["duration_ms"] >= 0
+        assert props["session_id"] == backend_contract_session.session_id
+        assert props["client_name"] == "backend-contract-test"
+        if error_type is None:
+            assert "error_type" not in props
+        else:
+            assert props["error_type"] == error_type
+        serialized = str(props)
+        assert "SECRET_STDOUT_TOKEN" not in serialized
+        assert "SECRET_STDERR_TOKEN" not in serialized
+        assert "printf" not in serialized
+
+
+@pytest.mark.both_paths
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_manual_shell_command_emits_timeout_and_interrupt_telemetry(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    telemetry_events: list[dict[str, object]],
+) -> None:
+    """*Prepare*: A session running one command that times out and one that is
+    interrupted via ``action="interrupt"``.
+    *Do*: Run both through ``session/shellCommand``.
+    *Assert*: Timeout emits ``status="error"`` with ``error_type="timeout"`` and
+    ``is_exit_nonzero=True``; interrupt emits one ``status="cancelled"`` event
+    (none for the interrupt RPC itself).
+    """
+    _ = [
+        event
+        async for event in backend_contract_session.resources.shell.run(
+            "sleep 5", timeout_seconds=0.1
+        )
+    ]
+
+    stream = backend_contract_session.resources.shell.run("printf 'ready'; sleep 30")
+    added = await anext(stream)
+    assert isinstance(added, HistoryEntryAdded), "the terminal has no live effect"
+    operation_id = added.entry.id
+    async for event in stream:
+        if (
+            isinstance(event, HistoryEntryUpdated)
+            and isinstance(event.entry, PublicEffectEntry)
+            and isinstance(event.entry.state, RunningEffectState)
+            and event.entry.state.output_text
+        ):
+            break
+    _ = await backend_contract_connection.client.request(
+        "session/shellCommand",
+        SessionShellCommandParams(
+            session_id=backend_contract_session.session_id,
+            operation_id=operation_id,
+            action="interrupt",
+        ),
+    )
+    _ = [event async for event in stream]
+
+    shell_events = _manual_shell_events(telemetry_events)
+    assert len(shell_events) == 2
+
+    timeout_props = shell_events[0]["properties"]
+    assert isinstance(timeout_props, dict)
+    assert timeout_props["status"] == "error"
+    assert timeout_props["error_type"] == "timeout"
+    assert timeout_props["is_exit_nonzero"] is True
+
+    interrupt_props = shell_events[1]["properties"]
+    assert isinstance(interrupt_props, dict)
+    assert interrupt_props["status"] == "cancelled"
+    assert "error_type" not in interrupt_props
+    assert interrupt_props["is_exit_nonzero"] is None
+
+
+@pytest.mark.both_paths
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_manual_shell_telemetry_skips_rejections_and_resume_replay(
+    backend_contract_persistent_connection: BackendContractConnection,
+    process_services: ProcessServices,
+    telemetry_events: list[dict[str, object]],
+) -> None:
+    """*Prepare*: A persistent session rejecting invalid shell requests, then
+    running one valid command and resuming on a brand-new Host.
+    *Do*: Trigger empty-command and outside-workspace rejections, run one valid
+    command, resume, and retry the same operation id.
+    *Assert*: Only the single executed command emits ``vibe.command.done`` —
+    neither pre-execution rejections nor session resume re-emit.
+    """
+    session = await backend_contract_persistent_connection.host.open_session()
+
+    with pytest.raises(AppServerResponseError):
+        _ = await backend_contract_persistent_connection.client.request(
+            "session/shellCommand",
+            {"sessionId": session.session_id, "command": "   ", "action": "run"},
+        )
+    with pytest.raises(AppServerResponseError, match="outside the workspace"):
+        _ = await backend_contract_persistent_connection.client.request(
+            "session/shellCommand",
+            SessionShellCommandParams(
+                session_id=session.session_id,
+                command="pwd",
+                action="run",
+                cwd=str(Path(Path.cwd().anchor)),
+            ),
+        )
+    assert _manual_shell_events(telemetry_events) == []
+
+    _ = await backend_contract_persistent_connection.client.request(
+        "session/shellCommand",
+        SessionShellCommandParams(
+            session_id=session.session_id,
+            command="true",
+            action="run",
+            operation_id="shell-telemetry-once",
+        ),
+    )
+    assert len(_manual_shell_events(telemetry_events)) == 1
+    session_id = session.session_id
+    await session.close()
+
+    resumed, resumed_connection = await _resume_on_a_new_host(
+        session_id, process_services=process_services
+    )
+    try:
+        assert len(_shell_history(resumed)) == 1
+        assert len(_manual_shell_events(telemetry_events)) == 1
+        with pytest.raises(AppServerResponseError, match="shell-telemetry-once"):
+            _ = await resumed_connection.client.request(
+                "session/shellCommand",
+                SessionShellCommandParams(
+                    session_id=resumed.session_id,
+                    command="true",
+                    action="run",
+                    operation_id="shell-telemetry-once",
+                ),
+            )
+        assert len(_manual_shell_events(telemetry_events)) == 1
+    finally:
+        await resumed.close()
+        await resumed_connection.host.close()
+
+
+@pytest.mark.both_paths
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_manual_shell_command_succeeds_when_telemetry_fails(
+    backend_contract_session: AppServerSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session whose telemetry recorder raises unexpectedly.
+    *Do*: Run a manual `!` command.
+    *Assert*: Telemetry errors are isolated and the command still completes.
+    """
+    from vibe.core.telemetry.session import SessionTelemetry
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("telemetry unavailable")
+
+    monkeypatch.setattr(SessionTelemetry, "record_manual_shell_done", _boom)
+
+    final = await _run_manual_shell(backend_contract_session, "printf 'still ok'")
+
+    assert isinstance(final.state, CompletedEffectState)
+    assert final.state.output_text == "still ok"
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_manual_shell_command_emits_execution_error_without_raw_message(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    telemetry_events: list[dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A shell runner whose spawn fails with an OS error carrying a
+    private path.
+    *Do*: Invoke ``session/shellCommand``.
+    *Assert*: One ``vibe.command.done`` event fires with
+    ``status="error"``, ``error_type="execution_error"``,
+    ``is_exit_nonzero=None``, and no raw error text.
+    """
+    import vibe.app_server._shell as app_shell
+
+    async def _fail_spawn(*_args: object, **_kwargs: object) -> object:
+        raise OSError("PRIVATE_OS_PATH missing")
+
+    monkeypatch.setattr(app_shell, "spawn_shell_command", _fail_spawn)
+
+    with pytest.raises(AppServerResponseError):
+        _ = await backend_contract_connection.client.request(
+            "session/shellCommand",
+            SessionShellCommandParams(
+                session_id=backend_contract_session.session_id,
+                command="printf 'never ran'",
+                action="run",
+            ),
+        )
+
+    shell_events = _manual_shell_events(telemetry_events)
+    assert len(shell_events) == 1
+    props = shell_events[0]["properties"]
+    assert isinstance(props, dict)
+    assert props["command_kind"] == "manual_shell"
+    assert props["status"] == "error"
+    assert props["error_type"] == "execution_error"
+    assert props["is_exit_nonzero"] is None
+    assert "PRIVATE_OS_PATH" not in str(props)
+    assert "never ran" not in str(props)
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_manual_shell_command_emits_cancelled_telemetry_on_task_cancellation(
+    backend_contract_session: AppServerSession,
+    telemetry_events: list[dict[str, object]],
+    opened_backends: list[object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A shell run whose task is cancelled mid-flight while
+    ``_record_shell_effect`` is also cancelled (as during shutdown/teardown).
+    *Do*: Call ``_run_manual_shell`` directly on the opened backend.
+    *Assert*: ``asyncio.CancelledError`` propagates and one
+    ``vibe.command.done`` event fires with ``status="cancelled"``,
+    ``is_exit_nonzero=None``, and no ``error_type``.
+    """
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+    from vibe.app_server.protocol import ShellRunParams
+
+    backend = next(
+        b for b in opened_backends if isinstance(b, UnifiedHarnessBackendAdapter)
+    )
+
+    async def _cancel_run(*_args: object, **_kwargs: object) -> object:
+        raise asyncio.CancelledError
+
+    async def _cancel_record(*_args: object, **_kwargs: object) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(backend._host_shell.controller, "run", _cancel_run)
+    monkeypatch.setattr(backend, "_record_shell_effect", _cancel_record)
+
+    with pytest.raises(asyncio.CancelledError):
+        _ = await backend._run_manual_shell(
+            ShellRunParams(
+                session_id=backend_contract_session.session_id,
+                operation_id="cancelled-shell-op",
+                command="sleep 60",
+                timeout_seconds=30.0,
+            )
+        )
+
+    shell_events = _manual_shell_events(telemetry_events)
+    assert len(shell_events) == 1
+    props = shell_events[0]["properties"]
+    assert isinstance(props, dict)
+    assert props["command_kind"] == "manual_shell"
+    assert props["status"] == "cancelled"
+    assert "error_type" not in props
+    assert props["is_exit_nonzero"] is None
+    assert isinstance(props["duration_ms"], int)
+    assert not isinstance(props["duration_ms"], bool)
+    assert props["duration_ms"] >= 0

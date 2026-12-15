@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::core::config::ImageDeliverySettings;
 use crate::core::model_context::{ModelContext, ModelContextCursor};
-use crate::core::model_input_projection::project_model_input_messages;
+use crate::core::model_input_projection::project_model_input_request;
 use crate::core::step_protocol::DeterminismContext;
 use crate::core::step_protocol::Transition;
 use crate::core::step_protocol::{
@@ -242,7 +242,7 @@ impl StepDelivery {
                     used_compaction_projection = true;
                     ModelMessageUpdate::Replace {
                         revision: source.context.revision(),
-                        messages: project_model_input_messages(
+                        messages: project_model_input_request(
                             projection.messages,
                             source.image_delivery.compaction,
                         ),
@@ -290,7 +290,7 @@ impl StepDelivery {
                 }
                 ModelMessageUpdate::Replace {
                     revision: source.context.revision(),
-                    messages: project_model_input_messages(
+                    messages: project_model_input_request(
                         projection.messages,
                         source.image_delivery.compaction,
                     ),

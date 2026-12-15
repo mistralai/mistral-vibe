@@ -17,6 +17,11 @@ if sys.argv[1:2] == ["--internal-background-worker"]:
     _background_worker_main(sys.argv[1:])
     raise SystemExit(0)
 
+if sys.argv[1:2] == ["--internal-output-discard"]:
+    from vibe.app_server._posix_output_discard import main as _output_discard_main
+
+    raise SystemExit(_output_discard_main(sys.argv[2:]))
+
 from vibe.app_server.stdio import main
 
 if __name__ == "__main__":

@@ -99,6 +99,29 @@ async def update_saved_session_pin(
     return await update_saved_session_pin_at_path(session_dir, pinned_at)
 
 
+async def update_saved_session_archive(
+    session_id: str, archived_at: str | None, session_config: SessionLoggingConfig
+) -> dict[str, Any]:
+    """Archive or restore a saved session, clearing any pin on archive."""
+    session_dir = _resolve_saved_session_dir(session_id, session_config)
+    metadata = _load_raw_metadata(session_dir)
+    existing = metadata.get("archived_at")
+    effective = (
+        existing
+        if archived_at is not None and isinstance(existing, str) and existing
+        else archived_at
+    )
+    if effective == existing and (
+        archived_at is None or metadata.get("pinned_at") is None
+    ):
+        return metadata
+    updated: dict[str, Any] = {**metadata, "archived_at": effective}
+    if archived_at is not None:
+        updated["pinned_at"] = None
+    await persist_metadata(updated, session_dir)
+    return updated
+
+
 async def relocate_saved_session_at_path(
     session_dir: Path, cwd: Path
 ) -> dict[str, Any]:

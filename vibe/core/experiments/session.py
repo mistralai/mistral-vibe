@@ -5,6 +5,7 @@ from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Final
 
 from vibe import __version__
+from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.core.config._self_hosted import experiments_allowed
 from vibe.core.experiments.active import ExperimentSurface
 from vibe.core.experiments.cache import (
@@ -23,6 +24,8 @@ from vibe.setup.auth.whoami import (
     WhoAmIResult,
     derive_user_plan,
     fetch_whoami,
+    resolve_tenant_ids,
+    trusts_identity_tenant,
 )
 
 if TYPE_CHECKING:
@@ -91,6 +94,9 @@ async def _fetch_plan_attributes(
             )
         )
     identity, whoami = identity_lookup.result(), whoami_lookup.result()
+    trust_identity_tenant = await trusts_identity_tenant(
+        mistral.credentials, base_url=config.console_base_url
+    )
     logger.debug(
         "GrowthBook experiment attributes: identity_fetched=%s whoami_fetched=%s",
         identity is not None,
@@ -102,6 +108,7 @@ async def _fetch_plan_attributes(
         harness=harness,
         identity=identity,
         whoami=whoami,
+        trust_identity_tenant=trust_identity_tenant,
         experiment_system_prompt_id=experiment_system_prompt_id,
     )
     return attributes, derive_user_plan(whoami)
@@ -123,7 +130,7 @@ async def resolve_plan_attributes(
     if not experiments_allowed(config):
         # The `vibe` launcher reads this cache without the config, so opting out must drop it.
         await asyncio.to_thread(clear_cached_eval_responses)
-    if not config.enable_telemetry:
+    if is_external_monitoring_disabled() or not config.enable_telemetry:
         return None, None
     return await _fetch_plan_attributes(
         config=config,
@@ -166,7 +173,7 @@ async def initialize_experiments(
         experiment_system_prompt_id=experiment_system_prompt_id,
         credentials=credentials,
     )
-    if not config.enable_telemetry:
+    if is_external_monitoring_disabled() or not config.enable_telemetry:
         return False, None
     if attributes is None:
         # Mistral provider present but key missing — tried but failed.
@@ -217,6 +224,7 @@ def _build_attributes(
     harness: ExperimentSurface,
     identity: IdentityResult | None = None,
     whoami: WhoAmIResult | None = None,
+    trust_identity_tenant: bool = True,
     experiment_system_prompt_id: str | None = None,
 ) -> ExperimentAttributes:
     entrypoint = launch_context.agent_entrypoint if launch_context else "unknown"
@@ -224,14 +232,23 @@ def _build_attributes(
     client_version = launch_context.client_version if launch_context else None
     agent_version = launch_context.agent_version if launch_context else __version__
     terminal_emulator = launch_context.terminal_emulator if launch_context else None
-    organization_id = (
-        identity.organization.id if identity and identity.organization else None
+    organization_id, workspace_id = resolve_tenant_ids(
+        whoami,
+        fallback_organization_id=(
+            identity.organization.id
+            if trust_identity_tenant and identity and identity.organization
+            else None
+        ),
+        fallback_workspace_id=(
+            identity.workspace.id
+            if trust_identity_tenant and identity and identity.workspace
+            else None
+        ),
     )
     organization_kind = whoami.organization_kind if whoami else None
     customer_id = whoami.customer_id if whoami else None
     plan_type = whoami.plan_type.value if whoami else None
     plan_name = whoami.plan_name if whoami else None
-    workspace_id = identity.workspace.id if identity and identity.workspace else None
     user_id = identity.id if identity else None
     return ExperimentAttributes(
         userId=user_id,

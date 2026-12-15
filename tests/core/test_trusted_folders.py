@@ -667,6 +667,31 @@ class TestTrustedFoldersManager:
 
         assert copied.is_trusted(tmp_path) is True
 
+    def test_handed_over_decisions_refuse_a_load_and_ignore_a_refresh(
+        self, tmp_path: Path
+    ) -> None:
+        """*Prepare*: Decisions handed over from another process; the trust
+            file then says the opposite.
+        *Do*: Refresh them, as a check and ``persisted_decisions`` do, and
+            load them.
+        *Assert*: The refresh keeps the handed-over decisions, and the load
+            refuses to read the file.
+        """
+        # Prepare
+        handed = {"trusted": [str(tmp_path.resolve())], "untrusted": []}
+        copied = TrustedFoldersManager.from_decisions(handed)
+        TrustedFoldersManager().add_untrusted(tmp_path)
+
+        # Do
+        copied._decisions.refresh()
+        after_refresh = copied.persisted_decisions()
+
+        # Assert
+        assert after_refresh == handed
+        with pytest.raises(RuntimeError, match="never read the trust file"):
+            copied._decisions.load()
+        assert copied.persisted_decisions() == handed
+
     def test_read_file_raises_on_an_unreadable_file_and_keeps_it(self) -> None:
         TRUSTED_FOLDERS_FILE.path.write_text("trusted = [", encoding="utf-8")
 

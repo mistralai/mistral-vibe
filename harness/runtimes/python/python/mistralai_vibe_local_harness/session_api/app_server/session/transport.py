@@ -376,8 +376,10 @@ died answers ``turn_not_ended``. ``before_compaction`` (in this process only): t
 before the source's latest compaction, which merged every earlier Turn into one; the Turn the
 compaction ran during, or, if it ran between Turns, the last ended Turn, can still be named.
 ``not_in_model_context`` (in this process only): the source cannot place the Turn in its model
-context for a reason no other code names. ``keyed_instructions`` (in this process only): the
-source has keyed instructions, which a fork cannot carry with their keys.
+context for a reason no other code names. ``keyed_instructions``: raised only by
+``mistralai-vibe-harness`` 0.1.40 and earlier (``mistralai-agents`` 1.3.0rc1 and earlier), whose
+fork in this process refused a source with keyed instructions. A fork in this process keeps the
+source's live keyed instructions, under their keys.
 ``source_build_unsupported`` (Agents API only): the source's agent was deployed with a
 ``mistralai-agents`` version too old to open a fork, or without a ``uv.lock`` that pins it; only
 Sessions started after the agent is redeployed or restarted on a newer version, with a

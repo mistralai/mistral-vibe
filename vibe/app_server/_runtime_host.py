@@ -281,6 +281,9 @@ class LocalRuntimeHost:
         del session_id
         return None
 
+    def set_turn_limit(self, session_id: str, turn_limit: int | None) -> None:
+        del session_id, turn_limit
+
     async def rewrite_session_plugins(self, session_id: str, requested: Any) -> Any:
         return await self.host.rewrite_session_plugins(session_id, requested)
 

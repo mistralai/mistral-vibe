@@ -16,6 +16,7 @@ import time
 from typing import Literal
 
 from mistralai_vibe_local_harness.vibe._mcp_cache import MCPDescriptorCache
+from mistralai_vibe_local_harness.vibe._mcp_command import names_a_path, stdio_command
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCP_DESCRIPTOR_CACHE_FORMAT_VERSION,
     MCP_DISCOVERY_PENDING,
@@ -26,6 +27,8 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationRequiredSignal,
     MCPAuthorizationSnapshot,
     MCPCallAdmit,
+    MCPClientInfo,
+    MCPCommandNotFound,
     MCPDescriptorCacheKey,
     MCPDescriptorCachePolicy,
     MCPDescriptorCacheRecordV1,
@@ -69,9 +72,8 @@ type _ServerResolution = tuple[
 type _Discovery = Callable[
     [], Coroutine[object, object, tuple[MCPRemoteToolDescriptor, ...]]
 ]
-# The server, and the credential the discovery runs with: a discovery is only
-# shared by runtimes that would send the same one.
-type _FlightKey = tuple[MCPDescriptorCacheKey, str]
+type _DiscoveryScope = tuple[MCPDescriptorCacheKey, MCPClientInfo | None]
+type _FlightKey = tuple[_DiscoveryScope, str]
 
 
 @dataclass(eq=False)
@@ -89,6 +91,8 @@ class _Failure:
     retry_at: float
     code: str
     message: str
+    # Replayed as such, so a call still says that only the user can fix it.
+    command_not_found: bool = False
 
 
 # Past any useful cap, and far below where a float delay would overflow.
@@ -102,20 +106,17 @@ def _never_closed() -> bool:
 class MCPDiscoveryFlights:
     """Discoveries in progress, shared by the runtimes given the same instance.
 
-    A runtime that would contact a server another one is already discovering,
-    with the same descriptor cache key, joins that discovery instead: sessions
-    opened together contact each server once. Its outcome, a failure included,
-    goes to every runtime that joined, unless it ended for a reason of the
-    starting runtime's own: that runtime closed and the discovery ran over its
-    connections (stdio), or the discovery was cancelled. A runtime still
+    A runtime joins an in-progress discovery under the same key. The outcome,
+    including a failure, goes to every runtime that joined, unless it ended for
+    a reason of the starting runtime's own: it closed while the discovery ran
+    over its stdio connections, or the discovery was cancelled. A runtime still
     waiting then discovers again on its own.
     A runtime that stops waiting leaves the others waiting; the discovery is
     cancelled once no runtime waits for it.
 
-    The key is the descriptor cache key and the credential sent: runtimes
-    that would authenticate differently, one with a token another has just
-    refreshed say, never share a result, so a rejection of one credential is
-    never taken for a rejection of the other.
+    Live discovery and backoff are scoped by descriptor cache key, client
+    identity override and credential. Descriptor cache keys do not include
+    client identity, so an upgrade can still open on the existing cache.
 
     With ``retry_after_s``, a discovery that fails is not started again under
     the same key until a delay has passed, doubling with each failure up to
@@ -144,25 +145,26 @@ class MCPDiscoveryFlights:
         # Dropped once their backoff has long ended, so rotated credentials
         # leave none behind.
         self._failures: dict[_FlightKey, _Failure] = {}
-        # The credential each cache key's latest attempt failed under; a
-        # success under any credential removes it.
-        self._failed_last: dict[MCPDescriptorCacheKey, str] = {}
+        # The credential each scope's latest attempt failed under; a success
+        # under any credential within that scope removes it.
+        self._failed_last: dict[_DiscoveryScope, str] = {}
 
     @property
     def backing_off(self) -> int:
         self._drop_ended_backoffs()
         return len(self._failures)
 
-    def failed_last(self, key: MCPDescriptorCacheKey) -> bool:
-        """Whether the latest discovery under ``key`` failed, whatever
-        credential it sent.
+    def failed_last(
+        self, key: MCPDescriptorCacheKey, *, client_info: MCPClientInfo | None = None
+    ) -> bool:
+        """Whether the latest discovery for this cache key and identity failed.
 
-        A failure counts until a discovery under its key succeeds, under any
+        A failure counts until a discovery in the same scope succeeds, under any
         credential, or long after its backoff ended; with no backoff, until
         such a discovery.
         """
         self._drop_ended_backoffs()
-        return key in self._failed_last
+        return (key, client_info) in self._failed_last
 
     async def aclose(self) -> None:
         tasks = [flight.task for flight in self._flights.values()]
@@ -175,14 +177,17 @@ class MCPDiscoveryFlights:
 
     async def join(
         self,
-        key: _FlightKey,
+        key: tuple[MCPDescriptorCacheKey, str],
         discover: _Discovery,
         *,
         closed: Callable[[], bool],
         explicit: bool = False,
+        client_info: MCPClientInfo | None = None,
     ) -> tuple[MCPRemoteToolDescriptor, ...]:
+        cache_key, credential = key
+        flight_key = ((cache_key, client_info), credential)
         while True:
-            flight = self._flights.get(key)
+            flight = self._flights.get(flight_key)
             # A flight of another event loop, one a test closed say, is never
             # joined: its task cannot be awaited from this one.
             joined = flight is not None and not (
@@ -192,8 +197,8 @@ class MCPDiscoveryFlights:
             )
             if flight is None or not joined:
                 if not explicit:
-                    self._raise_backing_off(key)
-                flight = self._start(key, discover, closed)
+                    self._raise_backing_off(flight_key)
+                flight = self._start(flight_key, discover, closed)
             flight.waiters += 1
             try:
                 return await asyncio.shield(flight.task)
@@ -204,7 +209,7 @@ class MCPDiscoveryFlights:
                 flight.waiters -= 1
                 if not flight.waiters and not flight.task.done():
                     flight.task.cancel()
-                    self._forget(key, flight.task)
+                    self._forget(flight_key, flight.task)
 
     def _start(
         self, key: _FlightKey, discover: _Discovery, closed: Callable[[], bool]
@@ -241,6 +246,8 @@ class MCPDiscoveryFlights:
             failure.count,
             failure.retry_at - self._clock(),
         )
+        if failure.command_not_found:
+            raise MCPCommandNotFound(failure.message)
         raise MCPRuntimeFailure(failure.code, failure.message)
 
     def _back_off(self, key: _FlightKey, error: Exception) -> None:
@@ -260,6 +267,7 @@ class MCPDiscoveryFlights:
                 else "mcp_transport_failed"
             ),
             message=str(error) or type(error).__name__,
+            command_not_found=isinstance(error, MCPCommandNotFound),
         )
 
     def _drop_ended_backoffs(self) -> None:
@@ -308,6 +316,7 @@ class MCPRuntime:
         http_transport_policy: MCPHTTPTransportPolicy = _DEFAULT_HTTP_TRANSPORT_POLICY,
         transport_factory: MCPTransportFactory | None = None,
         stdio_pool: MCPStdioPool | None = None,
+        stdio_client_info: MCPClientInfo | None = None,
         sampling_completion: MCPSamplingCompletion | None = None,
         principal_scope: str = "",
         event_sink: MCPRuntimeEventSink | None = None,
@@ -324,6 +333,7 @@ class MCPRuntime:
         self._http_transport_policy = http_transport_policy
         self._transport_factory = transport_factory
         self._shared_pool = stdio_pool
+        self._stdio_client_info = stdio_client_info
         self._owned_pool: MCPStdioPool | None = None
         self._lease: MCPStdioPoolLease | None = None
         self._sampling_completion = sampling_completion
@@ -362,20 +372,28 @@ class MCPRuntime:
     @property
     def failing_servers(self) -> frozenset[str]:
         """The configured servers whose latest discovery in the process
-        failed, among the runtimes sharing this one's flights: a caller waiting
-        for servers to be found need not wait for those.
+        failed under this runtime's client identity, among runtimes sharing its
+        flights: a caller waiting for servers to be found need not wait for those.
 
         Whatever credential that discovery sent: a server fixed by a new token
         or environment still counts until a discovery under it succeeds, which
         is not held back by the old one's backoff.
+
+        A server whose command the configuration did not find also counts,
+        though no discovery tried it: nothing will find it before the next
+        configuration.
         """
         flights = self._discovery_flights
-        if flights is None:
-            return frozenset()
         return frozenset(
             server.name
             for server in self._configuration.servers
-            if flights.failed_last(_cache_key(server))
+            if server.command_not_found is not None
+            or (
+                flights is not None
+                and flights.failed_last(
+                    _cache_key(server), client_info=self._discovery_client_info(server)
+                )
+            )
         )
 
     @property
@@ -888,6 +906,9 @@ class MCPRuntime:
         cached_only: bool = False,
     ) -> MCPRouteSnapshot:
         _validate_configuration(configuration)
+        # Off the loop: each lookup reads files on every folder of a PATH.
+        # The lock is held throughout, so no other change interleaves.
+        configuration = await asyncio.to_thread(_look_up_programs, configuration)
         previous_configuration = self._configuration
         # This reconfigure decides afresh which servers are due a refresh.
         self._refresh_due.clear()
@@ -1041,7 +1062,9 @@ class MCPRuntime:
             "MCP source %r failed to resolve and was isolated as unavailable: %s",
             server.name,
             code,
-            exc_info=error,
+            # A command not found is the user's to fix, at each reconfigure
+            # until they do: its message says it all, without a traceback.
+            exc_info=None if isinstance(error, MCPCommandNotFound) else error,
         )
         return (
             server,
@@ -1050,7 +1073,11 @@ class MCPRuntime:
                 name=server.name,
                 status="unavailable",
                 descriptor_revision=server.authorization.descriptor_revision,
-                error=code,
+                error=(
+                    _source_error(error)
+                    if isinstance(error, MCPRuntimeFailure)
+                    else code
+                ),
             ),
             None,
         )
@@ -1066,14 +1093,16 @@ class MCPRuntime:
         resolutions: list[_ServerResolution] = []
         for server in configuration.servers:
             if server.name == name:
-                resolutions.append(
-                    await self._resolve_server(
+                try:
+                    resolution = await self._resolve_server(
                         server,
                         force_remote_discovery=True,
                         authorization=authorization,
                         explicit=True,
                     )
-                )
+                except MCPCommandNotFound as exc:
+                    resolution = self._unavailable_resolution(server, error=exc)
+                resolutions.append(resolution)
                 continue
             resolutions.append(self._current_resolution(server))
         return await self._accept_resolutions(
@@ -1145,6 +1174,10 @@ class MCPRuntime:
         cached_only: bool = False,
         explicit: bool = True,
     ) -> _ServerResolution:
+        if server.command_not_found is not None:
+            # Nothing to read, discover or start: its command was not found,
+            # and its key holds no program to keep anything under.
+            raise MCPCommandNotFound(server.command_not_found)
         if cached_only:
             return await self._resolve_from_cache(server)
         authorization_result: MCPAuthorizationSnapshot | MCPAuthorizationRequired = (
@@ -1201,7 +1234,7 @@ class MCPRuntime:
                     name=server.name,
                     status="unavailable",
                     descriptor_revision=authorization.descriptor_revision,
-                    error=exc.code,
+                    error=_source_error(exc),
                 ),
                 None,
             )
@@ -1310,6 +1343,13 @@ class MCPRuntime:
             self._memory_cache[key] = record
         return record
 
+    def _discovery_client_info(
+        self, server: ResolvedMCPServerConfig
+    ) -> MCPClientInfo | None:
+        if server.transport == "stdio":
+            return self._stdio_client_info
+        return self._http_transport_policy.client_info
+
     async def _discover_once(
         self,
         server: ResolvedMCPServerConfig,
@@ -1331,6 +1371,7 @@ class MCPRuntime:
             ),
             closed=self._is_closed if server.transport == "stdio" else _never_closed,
             explicit=explicit,
+            client_info=self._discovery_client_info(server),
         )
 
     async def _discover_and_keep(
@@ -1413,6 +1454,7 @@ class MCPRuntime:
             self._lease = pool.lease(
                 sampling_completion=self._sampling_completion,
                 principal_scope=self._principal_scope,
+                client_info=self._stdio_client_info,
             )
         return self._lease
 
@@ -1454,7 +1496,7 @@ class MCPRuntime:
         key = MCPDescriptorCacheKey(
             format_version=MCP_DESCRIPTOR_CACHE_FORMAT_VERSION,
             naming_version=NAMING_VERSION,
-            server_fingerprint=server.authorization.server_fingerprint,
+            server_fingerprint=_descriptor_fingerprint(server),
             authorization_descriptor_revision=descriptor_revision,
         )
         self._memory_cache.pop(key, None)
@@ -1594,8 +1636,9 @@ class MCPRuntime:
         return candidate
 
     def _invalidate_memory(self, server: ResolvedMCPServerConfig) -> None:
+        fingerprint = _descriptor_fingerprint(server)
         for key in tuple(self._memory_cache):
-            if key.server_fingerprint == server.authorization.server_fingerprint:
+            if key.server_fingerprint == fingerprint:
                 self._memory_cache.pop(key, None)
 
     async def _close_removed_stdio_connections(
@@ -1692,11 +1735,60 @@ def _credential_fingerprint(
     return digest.hexdigest()
 
 
+def _source_error(failure: MCPRuntimeFailure) -> str:
+    """A failed server's source error: its failure's code, or, for a command
+    its search path does not find, the message that names it, which tells
+    the user what to install or where.
+    """
+    return str(failure) if isinstance(failure, MCPCommandNotFound) else failure.code
+
+
+def _look_up_programs(configuration: ResolvedMCPCatalog) -> ResolvedMCPCatalog:
+    """Look each stdio server's bare command up on its search path, once for
+    this configuration: its descriptors, its pooled process and its start all
+    use the program found, so they never disagree. A failed lookup is kept on
+    the server too, so it holds only once this configuration is accepted.
+    """
+    servers: list[ResolvedMCPServerConfig] = []
+    for server in configuration.servers:
+        if (
+            server.transport == "stdio"
+            and server.command
+            and server.command_search_path is not None
+            and not names_a_path(server.command)
+        ):
+            try:
+                program = stdio_command(server.command, server.command_search_path)
+            except MCPCommandNotFound as exc:
+                server = replace(server, program=None, command_not_found=str(exc))
+            else:
+                server = replace(server, program=program, command_not_found=None)
+        servers.append(server)
+    return replace(configuration, servers=tuple(servers))
+
+
+def _descriptor_fingerprint(server: ResolvedMCPServerConfig) -> str:
+    """The fingerprint a server's descriptors are kept and discovered under.
+
+    A stdio server whose command the configuration looked up on a search path
+    also counts the program found: hosts whose search paths find different
+    programs for the same config never take each other's tools.
+    """
+    fingerprint = server.authorization.server_fingerprint
+    if server.program is None:
+        return fingerprint
+    digest = hashlib.sha256()
+    for part in (fingerprint, "program", server.program):
+        digest.update(part.encode())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def _cache_key(server: ResolvedMCPServerConfig) -> MCPDescriptorCacheKey:
     return MCPDescriptorCacheKey(
         format_version=MCP_DESCRIPTOR_CACHE_FORMAT_VERSION,
         naming_version=NAMING_VERSION,
-        server_fingerprint=server.authorization.server_fingerprint,
+        server_fingerprint=_descriptor_fingerprint(server),
         authorization_descriptor_revision=server.authorization.descriptor_revision,
     )
 

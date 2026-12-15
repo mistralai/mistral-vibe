@@ -10,7 +10,12 @@ from vibe.core.config.harness_files import (
     HarnessFilesManager,
     get_harness_files_manager,
 )
-from vibe.core.hooks.models import HookConfig, HookConfigIssue, HookConfigResult
+from vibe.core.hooks.models import (
+    HookConfig,
+    HookConfigIssue,
+    HookConfigResult,
+    HookFileScope,
+)
 from vibe.utils.io import read_safe
 
 
@@ -94,21 +99,27 @@ def load_hooks_from_fs(
 ) -> HookConfigResult:
     all_hooks: list[HookConfig] = []
     all_issues: list[HookConfigIssue] = []
-    seen_names: set[str] = set()
+    scopes: dict[str, HookFileScope] = {}
     mgr = harness_files or get_harness_files_manager()
+    user_file = mgr.user_hook_file
+    scoped_files = [
+        *((HookFileScope.MANAGED, path) for path in mgr.managed_hook_files),
+        *((HookFileScope.PROJECT, path) for path in mgr.project_hook_files),
+        *([(HookFileScope.USER, user_file)] if user_file is not None else []),
+    ]
 
-    for path in mgr.hook_files:
+    for scope, path in scoped_files:
         result = load_hooks_file(path)
         all_issues.extend(result.issues)
         for hook in result.hooks:
-            if hook.name in seen_names:
+            if hook.name in scopes:
                 all_issues.append(
                     HookConfigIssue(
                         file=path, message=f"Duplicate hook name: {hook.name!r}"
                     )
                 )
                 continue
-            seen_names.add(hook.name)
+            scopes[hook.name] = scope
             all_hooks.append(hook)
 
-    return HookConfigResult(hooks=all_hooks, issues=all_issues)
+    return HookConfigResult(hooks=all_hooks, issues=all_issues, scopes=scopes)

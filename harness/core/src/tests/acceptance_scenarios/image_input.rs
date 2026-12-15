@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use super::*;
 use crate::core::testing::{assistant_text, compaction_action_id};
 use crate::core::{CompactionPolicy, InputModality, Message};
@@ -500,4 +502,286 @@ fn reconfiguring_to_a_text_only_model_sends_an_earlier_image_as_a_placeholder() 
     // Assert
     assert_eq!(action["model_input"]["messages"]["type"], "replace");
     assert_image_placeholder(&action);
+}
+
+///
+/// *Prepare*: The agent model has no image limit; two image turns are done.
+/// *Do*: Reconfigure the model to take at most 1 image per request, then queue
+/// a text turn.
+/// *Assert*: Core replaces the Runtime's model messages, with the older image
+/// as a note: the Runtime still holds both images.
+///
+#[test]
+fn reconfiguring_to_an_image_limit_replaces_the_model_messages() {
+    // Prepare
+    let mut config = config();
+    let mut runtime = SynchronousRuntime::new(config.clone());
+    let first = image_turn(&mut runtime, "turn-image-1");
+    runtime.finish_turn_with_text("turn-image-1", &first, "red");
+    let second = image_turn(&mut runtime, "turn-image-2");
+    runtime.finish_turn_with_text("turn-image-2", &second, "red");
+    config.settings.context.model_facts.max_images = NonZeroU32::new(1);
+    runtime.reconfigure_settings(
+        config.settings,
+        completed("turn-image-2", vec![json!({"type": "text", "text": "red"})]),
+    );
+    let turn_id = "turn-text-after-limit";
+
+    // Do
+    let action = runtime
+        .apply(
+            user_message(turn_id, "and now?", "queue"),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(turn_id, "and now?")),
+        )
+        .only_action();
+
+    // Assert
+    assert_eq!(action["model_input"]["messages"]["type"], "replace");
+    assert_eq!(image_count(&action), 1);
+    assert!(model_blocks(&action).contains(&&image_omitted_note(1)));
+}
+
+fn image_omitted_note(max_images: u32) -> Value {
+    json!({
+        "type": "text",
+        "text": format!("[Image omitted: the model reads only the newest images, at most {max_images} per request.]"),
+    })
+}
+
+fn image_count(action: &Value) -> usize {
+    content_types(action)
+        .into_iter()
+        .filter(|kind| *kind == "image")
+        .count()
+}
+
+/// Queues a turn whose user message holds one image, and returns its
+/// completion request.
+fn image_turn(runtime: &mut SynchronousRuntime, turn_id: &str) -> Value {
+    turn_with_image(runtime, turn_id, inline_image())
+}
+
+/// Queues a turn whose user message holds `image`, and returns its completion
+/// request.
+fn turn_with_image(runtime: &mut SynchronousRuntime, turn_id: &str, image: Value) -> Value {
+    let content = json!([image, {"type": "text", "text": "and this one?"}]);
+    runtime
+        .apply(
+            user_message_with_content(turn_id, &content),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started_with_content(turn_id, &content)),
+        )
+        .only_action()
+}
+
+///
+/// *Prepare*: The agent model takes at most 2 images per request.
+/// *Do*: Send three turns, each with one image.
+/// *Assert*: The second request appends its image; the third replaces the
+/// Runtime's messages, with the oldest image as a note and the 2 newest as
+/// images.
+///
+#[test]
+fn a_request_sends_only_the_newest_images_within_the_model_limit() {
+    // Prepare
+    let mut config = config();
+    config.settings.context.model_facts.max_images = NonZeroU32::new(2);
+    let mut runtime = SynchronousRuntime::new(config);
+    let first = image_turn(&mut runtime, "turn-image-1");
+    runtime.finish_turn_with_text("turn-image-1", &first, "red");
+
+    // Do
+    let second = image_turn(&mut runtime, "turn-image-2");
+    runtime.finish_turn_with_text("turn-image-2", &second, "red");
+    let third = image_turn(&mut runtime, "turn-image-3");
+
+    // Assert
+    assert_eq!(second["model_input"]["messages"]["type"], "append");
+    assert_eq!(image_count(&second), 1);
+    assert_eq!(third["model_input"]["messages"]["type"], "replace");
+    assert_eq!(image_count(&third), 2);
+    let blocks = model_blocks(&third);
+    let note = blocks
+        .iter()
+        .position(|block| *block == &image_omitted_note(2))
+        .expect("the oldest image reaches the model as a note");
+    assert!(blocks[..note].iter().all(|block| block["type"] != "image"));
+}
+
+///
+/// *Prepare*: The agent model takes at most 4 images per request; four image
+/// turns are done.
+/// *Do*: Send four more turns, each with one image.
+/// *Assert*: Images leave the request two at a time: the 5th and 7th requests
+/// replace the Runtime's messages, the 6th and 8th append to them.
+///
+#[test]
+fn images_leave_the_request_in_batches_of_half_the_model_limit() {
+    // Prepare
+    let mut config = config();
+    config.settings.context.model_facts.max_images = NonZeroU32::new(4);
+    let mut runtime = SynchronousRuntime::new(config);
+    for turn in 1..=4 {
+        let turn_id = format!("turn-image-{turn}");
+        let action = image_turn(&mut runtime, &turn_id);
+        runtime.finish_turn_with_text(&turn_id, &action, "red");
+    }
+
+    // Do
+    let mut updates = Vec::new();
+    for turn in 5..=8 {
+        let turn_id = format!("turn-image-{turn}");
+        let action = image_turn(&mut runtime, &turn_id);
+        updates.push(action["model_input"]["messages"]["type"].clone());
+        runtime.finish_turn_with_text(&turn_id, &action, "red");
+    }
+
+    // Assert
+    assert_eq!(updates, ["replace", "append", "replace", "append"]);
+}
+
+///
+/// *Prepare*: The agent model takes at most 1 image per request; a turn sent
+/// an image saved to a file.
+/// *Do*: Send a turn with another image.
+/// *Assert*: The file image reaches the model as a note that keeps its file,
+/// so a tool can still open it.
+///
+#[test]
+fn an_omitted_file_image_keeps_its_resource_in_the_note() {
+    // Prepare
+    let mut config = config();
+    config.settings.context.model_facts.max_images = NonZeroU32::new(1);
+    let mut runtime = SynchronousRuntime::new(config);
+    let first = turn_with_image(&mut runtime, "turn-image-1", embedded_file_image());
+    runtime.finish_turn_with_text("turn-image-1", &first, "red");
+
+    // Do
+    let second = image_turn(&mut runtime, "turn-image-2");
+
+    // Assert
+    let note = json!({
+        "type": "text",
+        "text": "[Image omitted: the model reads only the newest images, at most 1 per request.] [resource: file:///workspace/shot.png]",
+    });
+    assert!(model_blocks(&second).contains(&&note));
+}
+
+///
+/// *Prepare*: A model without image input that takes at most 1 image per
+/// request.
+/// *Do*: Send two turns, each with one image.
+/// *Assert*: The second request shows `[Image]` for its image, never an
+/// omitted-image note: the model gets no image, so none is over the limit.
+///
+#[test]
+fn a_model_without_image_input_gets_no_omitted_image_note() {
+    // Prepare
+    let mut config = text_only_agent_config();
+    config.settings.context.model_facts.max_images = NonZeroU32::new(1);
+    let mut runtime = SynchronousRuntime::new(config);
+    let first = image_turn(&mut runtime, "turn-image-1");
+    runtime.finish_turn_with_text("turn-image-1", &first, "red");
+
+    // Do
+    let second = image_turn(&mut runtime, "turn-image-2");
+
+    // Assert
+    assert_eq!(second["model_input"]["messages"]["type"], "append");
+    assert!(model_blocks(&second).contains(&&json!({"type": "text", "text": "[Image]"})));
+}
+
+///
+/// *Prepare*: History holds two images; the agent model has no image limit,
+/// and the compaction model takes at most 1 image per request.
+/// *Do*: Request manual compaction.
+/// *Assert*: The compaction request carries the newest image and a note for
+/// the older one.
+///
+#[test]
+fn a_compaction_request_sends_only_the_newest_images_within_the_compaction_model_limit() {
+    // Prepare
+    let mut config = config();
+    config.settings.context.compaction_model_max_images = NonZeroU32::new(1);
+    let mut history = user_image_history();
+    history.extend(user_image_history());
+    let mut runtime = SynchronousRuntime::new_with_history(config, history);
+
+    // Do
+    let compaction = runtime
+        .apply(
+            json!({"type": "compact", "extra_instructions": ""}),
+            compacting("manual").dispatch(compaction_call("manual", 0, 1)),
+        )
+        .only_action();
+
+    // Assert
+    assert_eq!(image_count(&compaction), 1);
+    assert!(model_blocks(&compaction).contains(&&image_omitted_note(1)));
+}
+
+/// One exchange whose user message, assistant reply and tool result each hold
+/// one image, in that order.
+fn user_assistant_and_tool_image_history(call_id: &str) -> Vec<Message> {
+    [
+        json!({"role": "user", "content": [inline_image(), {"type": "text", "text": "draw one"}]}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "here"}, inline_image()]}),
+        json!({"role": "user", "content": [{"type": "text", "text": "now read shot.png"}]}),
+        model_assistant_tool_calls(&[tool_call(call_id, "read_file", json!({}))]),
+        json!({
+            "role": "tool", "tool_call_id": call_id, "name": "read_file",
+            "outcome": "success", "content": [{"type": "text", "text": "shot.png"}, inline_image()],
+        }),
+    ]
+    .into_iter()
+    .map(|message| serde_json::from_value(message).expect("history message decodes"))
+    .chain([assistant_text("read")])
+    .collect()
+}
+
+///
+/// *Prepare*: History holds two exchanges whose user message, assistant reply
+/// and tool result each hold one image: 6 images.
+/// *Do*: Request manual compaction with a limit of 6, 5 and 3 images.
+/// *Assert*: At 6 no image leaves. At 5, 2 leave (a batch of 5 / 2, rounded
+/// down). At 3, the first exchange's 3 images leave, its assistant and tool
+/// images included, each as a note before every image that stays.
+///
+#[test]
+fn the_image_limit_counts_user_assistant_and_tool_images() {
+    for (max_images, images, notes) in [(6, 6, 0), (5, 4, 2), (3, 3, 3)] {
+        // Prepare
+        let mut config = config();
+        config.settings.context.model_facts.max_images = NonZeroU32::new(max_images);
+        let mut history = user_assistant_and_tool_image_history("call-shot-1");
+        history.extend(user_assistant_and_tool_image_history("call-shot-2"));
+        let mut runtime = SynchronousRuntime::new_with_history(config, history);
+
+        // Do
+        let compaction = runtime
+            .apply(
+                json!({"type": "compact", "extra_instructions": ""}),
+                compacting("manual").dispatch(compaction_call("manual", 0, 1)),
+            )
+            .only_action();
+
+        // Assert
+        let blocks = model_blocks(&compaction);
+        let note = image_omitted_note(max_images);
+        assert_eq!(image_count(&compaction), images, "limit {max_images}");
+        assert_eq!(
+            blocks.iter().filter(|block| **block == &note).count(),
+            notes,
+            "limit {max_images}"
+        );
+        let last_note = blocks.iter().rposition(|block| *block == &note);
+        let first_image = blocks.iter().position(|block| block["type"] == "image");
+        assert!(
+            last_note < first_image,
+            "limit {max_images}: the oldest images leave"
+        );
+    }
 }

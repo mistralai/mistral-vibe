@@ -134,14 +134,19 @@ pub fn wheel(app: &mut App, down: bool) {
     app.release_notes.scroll_by(if down { step } else { -step });
 }
 
-/// A press on the search field focuses it, one on the full-changelog link or a link in the notes opens it.
+/// A press on the search field focuses it; a click on the full-changelog link or a link in the notes opens it on release.
 pub fn mouse(app: &mut App, event: MouseEvent) {
-    if event.kind != MouseEventKind::Down(MouseButton::Left) {
-        return;
-    }
     let at = (event.column, event.row);
-    let state = &mut app.release_notes;
-    state.search.focused = state.search.area.contains(at.into());
+    match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            let search = &mut app.release_notes.search;
+            search.focused = search.area.contains(at.into());
+            return;
+        }
+        MouseEventKind::Up(MouseButton::Left) if crate::mouse::clicked(app, at) => {}
+        _ => return,
+    }
+    let state = &app.release_notes;
     if state.link_area.contains(at.into()) {
         crate::external_url::open(FULL_CHANGELOG_URL);
     } else if let Some(url) = state.link_at(at) {

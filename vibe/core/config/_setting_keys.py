@@ -18,7 +18,6 @@ from dataclasses import dataclass
 import difflib
 from enum import StrEnum
 from functools import cache
-import os
 import types
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
@@ -28,6 +27,7 @@ from pydantic_core import to_jsonable_python
 
 from vibe.core.config.models import _LEGACY_STATIC_AUTH_KEYS, normalize_mcp_server_name
 from vibe.core.tools.builtins.web_fetch import LEGACY_CHROME_USER_AGENT
+from vibe.utils.session_environment import environ_snapshot
 
 # Layer name -> how a notice names it. A layer read from several files is
 # checked one file at a time, as ``<layer name>:<file name>``, and its notice
@@ -137,6 +137,7 @@ _FORMER_TOOL_DEFAULTS: Mapping[str, Mapping[str, Any]] = {
 # asks for anything Vibe still does, so none is reported. Each maps to the JSON
 # type it had, for the editor schema.
 _RETIRED_WITHOUT_NOTICE: Mapping[str, str] = {
+    "enable_auto_update": "boolean",
     "installed_agents": "array",
     "show_greeting": "boolean",
 }
@@ -224,7 +225,7 @@ class InvalidStrictConfigError(UnusedConfigKeysError):
 
 def check_strict_config_env(environ: Mapping[str, str] | None = None) -> None:
     """Refuse a ``VIBE_STRICT_CONFIG`` value the environment layer would drop."""
-    environ = os.environ if environ is None else environ
+    environ = environ_snapshot() if environ is None else environ
     for name, value in environ.items():
         # The environment layer reads VIBE_* names case-insensitively and skips empty values.
         if name.upper() != STRICT_CONFIG_ENV or not value:

@@ -156,6 +156,8 @@ fn oidc_preserves_inference_config_through_retry_and_manual_entry() {
             &mut state.browser_sign_in,
             SignInEvent::Failed {
                 message: "Sign-in failed.".into(),
+                error_type: None,
+                error_reason: None,
             },
         );
         assert!(matches!(
@@ -494,6 +496,8 @@ fn oidc_device_flow_wire_and_state_folding() {
         &mut state,
         SignInEvent::Failed {
             message: "OIDC issuer does not support the device authorization flow".into(),
+            error_type: None,
+            error_reason: None,
         },
     );
     assert!(state.device_flow);
@@ -544,6 +548,8 @@ fn oidc_device_flow_wire_and_state_folding() {
         &mut state,
         SignInEvent::Failed {
             message: "OIDC device code expired; retry sign-in".into(),
+            error_type: None,
+            error_reason: None,
         },
     );
     assert_eq!(state.variant, SignInVariant::Error);
@@ -649,6 +655,8 @@ fn esc_and_manual_keys_are_ignored_during_finishing_setup_until_failure() {
         &mut state.browser_sign_in,
         SignInEvent::Failed {
             message: "Token exchange failed.".into(),
+            error_type: None,
+            error_reason: None,
         },
     );
     assert!(!state.browser_sign_in.is_finishing());
@@ -736,6 +744,8 @@ fn late_oidc_completed_after_failure_transitions_to_success_and_locks_retry() {
         &mut state.browser_sign_in,
         SignInEvent::Failed {
             message: "Browser sign-in expired.".into(),
+            error_type: None,
+            error_reason: None,
         },
     );
     assert_eq!(state.browser_sign_in.variant, SignInVariant::Error);

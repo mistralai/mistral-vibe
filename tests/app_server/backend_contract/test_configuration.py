@@ -16,6 +16,7 @@ import tomli_w
 
 from tests.app_server.backend_contract.conftest import (
     add_alternate_model,
+    add_models,
     connect_backend_contract_host,
 )
 from vibe.app_server._process_services import ProcessServices
@@ -571,6 +572,117 @@ async def test_a_model_picked_mid_turn_lands_when_the_turn_terminated_event_arri
     assert models[0] != "alternate-model"
     assert models[1:] == ["alternate-model"]
     assert len(config_writes) == 1
+
+
+_GATEWAY_BASE_URL = "https://gateway.test"
+
+_GATEWAY_PROVIDER = {
+    "name": "gateway",
+    "api_base": f"{_GATEWAY_BASE_URL}/v1",
+    "api_key_env_var": "GATEWAY_KEY",
+    "backend": "generic",
+    "api_style": "openai",
+}
+
+_GATEWAY_MODEL = {"name": "gateway-model", "provider": "gateway", "alias": "gateway"}
+
+
+def _read_note_call() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "call_read_note",
+            "index": 0,
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "note.txt"}'},
+        }
+    ]
+
+
+async def _run_turn(session: AppServerSession, text: str) -> None:
+    _ = [event async for event in session.act(text)]
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_model_of_another_provider_picked_mid_turn_keeps_the_running_turn_on_its_key(
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A session whose turn reads a file before it answers, on the
+    default model, and a second provider, ``gateway``, that serves
+    ``gateway-model`` under its own key.
+    *Do*: While the turn waits on its first answer, pick ``gateway``; the pick
+    waits for the turn to end, which then asks the model again. Do the same
+    the other way round, picking the default model during a turn that runs on
+    ``gateway``.
+    *Assert*: Each request carries the key of the provider it is sent to. The
+    running turn keeps its route until it ends, so it must keep that route's
+    key too, not the key of the model picked to run next.
+    """
+    monkeypatch.setenv("GATEWAY_KEY", "gateway-key")
+    add_models(config_dir, [_GATEWAY_MODEL], providers=[_GATEWAY_PROVIDER])
+    (Path.cwd() / "note.txt").write_text("a note", encoding="utf-8")
+    sent: list[tuple[str, str, str]] = []
+    gates = [asyncio.Event(), asyncio.Event()]
+    releases = [asyncio.Event(), asyncio.Event()]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        index = len(sent)
+        sent.append((
+            request.url.host,
+            json.loads(request.content)["model"],
+            request.headers.get("authorization", ""),
+        ))
+        if index in {0, 2}:
+            return backend_contract_gated_mistral_response(
+                "",
+                tool_calls=_read_note_call(),
+                started=gates[index // 2],
+                release=releases[index // 2],
+            )
+        return backend_contract_mistral_response(f"answer-{index}")
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    respx_mock.post(f"{_GATEWAY_BASE_URL}/v1/chat/completions").mock(
+        side_effect=respond
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    session = await connection.host.open_session()
+    config = session.resources.config
+    default_alias = config.current.active_model.alias
+    try:
+        for picked, gate, release in (
+            ("gateway", gates[0], releases[0]),
+            (default_alias, gates[1], releases[1]),
+        ):
+            turn = asyncio.create_task(_run_turn(session, "read the note"))
+            await asyncio.wait_for(gate.wait(), timeout=5)
+            assert await config.write_model(model_alias=picked) == (
+                RuntimeMutationStatus.PENDING
+            )
+            release.set()
+            await asyncio.wait_for(turn, timeout=5)
+    finally:
+        for release in releases:
+            release.set()
+        await session.close()
+
+    mistral_model = "mistral-vibe-cli-latest"
+    assert sent == [
+        ("api.mistral.ai", mistral_model, "Bearer mock"),
+        ("api.mistral.ai", mistral_model, "Bearer mock"),
+        ("gateway.test", "gateway-model", "Bearer gateway-key"),
+        ("gateway.test", "gateway-model", "Bearer gateway-key"),
+    ]
 
 
 @pytest.mark.both_paths

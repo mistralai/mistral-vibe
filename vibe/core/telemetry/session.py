@@ -4,6 +4,9 @@ from typing import TYPE_CHECKING, Literal
 
 from vibe.core.session.artifacts import PullRequestLifecycleState
 from vibe.core.telemetry.send import (
+    ManualShellEnvironment,
+    ManualShellErrorType,
+    ManualShellStatus,
     ShellCallQuality,
     SubagentOperation,
     SubagentOutcome,
@@ -247,14 +250,23 @@ class SessionTelemetry:
         repo_id_resolved: bool,
         has_title: bool,
         message_id: str | None = None,
-        source: Literal["detected", "checked_out", "attached"] = "detected",
+        source: Literal[
+            "detected",
+            "checked_out",
+            "opened_in_worktree",
+            "attached",
+            "agent_attached",
+        ] = "detected",
     ) -> None:
         """An artifact was recorded (not a duplicate).
 
         ``source`` tells a PR/MR the session created or reopened
-        (``detected``) from one it checked out (``checked_out``) and a pull
-        request the agent attached by number or URL (``attached``) — one
-        event, per the conventions' reuse-first rule.
+        (``detected``) from one it checked out (``checked_out``), the one of
+        the linked worktree the session opened in or moved to
+        (``opened_in_worktree``), a pull request a PR automation tool attached
+        by number or URL (``attached``) and one the agent added with
+        ``attach_pull_request`` (``agent_attached``) — one event, per the
+        conventions' reuse-first rule.
         """
         self._client.send_telemetry_event(
             "vibe.artifact_created",
@@ -384,4 +396,22 @@ class SessionTelemetry:
         self._client.send_telemetry_event(
             "vibe.artifact_sync_failed",
             {"provider": provider, "trigger": trigger, "error_type": error_type},
+        )
+
+    def record_manual_shell_done(
+        self,
+        *,
+        status: ManualShellStatus,
+        is_exit_nonzero: bool | None,
+        command_environment: ManualShellEnvironment,
+        duration_ms: int,
+        error_type: ManualShellErrorType | None = None,
+    ) -> None:
+        """Record one human-initiated `!` shell command at terminal settlement."""
+        self._client.send_manual_shell_done(
+            status=status,
+            is_exit_nonzero=is_exit_nonzero,
+            command_environment=command_environment,
+            duration_ms=duration_ms,
+            error_type=error_type,
         )

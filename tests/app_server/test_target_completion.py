@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
 from typing import Any
 
 import pytest
@@ -110,15 +111,17 @@ _RESPONSES = ProviderConfig(
     ],
 )
 def test_a_supported_provider_gets_its_type_and_the_settings_it_takes(
-    provider: ProviderConfig, expected: dict[str, Any]
+    provider: ProviderConfig, expected: dict[str, Any], caplog: pytest.LogCaptureFixture
 ) -> None:
     # Do
-    completion = _target_session_store._completion(
-        provider, replace(_ROUTE, model=expected["model"])
-    )
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        completion = _target_session_store._completion(
+            provider, replace(_ROUTE, model=expected["model"])
+        )
 
     # Assert
     assert completion == expected
+    assert not caplog.records
     _target_completion.parse_completion_config(completion)
 
 

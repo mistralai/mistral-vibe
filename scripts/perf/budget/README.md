@@ -47,7 +47,7 @@ depend on machine speed.
 | phase | what Desktop does |
 |---|---|
 | `start` | launch, catalogue `initialize`, `projects/list`, owed-replies `session/list`, a sidebar `session/list`, which lets the server take the left-turns claim at once (settles once it has) |
-| `turns` | 4 sessions × 2 turns: `read_file`, `bash` (git), `write_file`/`edit`, a subagent through `run_typescript` |
+| `turns` | 4 sessions × 2 turns: `read_file`, `bash` (git), `write_file`/`edit`, a subagent through `run_typescript`; then, on the target runtime only, 2.5 s for it to settle each saved Session's record (`cold_history.SETTLE_NS`, 2 s). Desktop lists Sessions right after a turn, inside that window, and reads every subagent's `session.summary.json` again on each listing; no phase counts those reads |
 | `listings` | 5 × sidebar `session/list` and `projects/list` |
 | `views` | each session viewed twice (`session/read`, `session/list` by id, `config/read`, `artifacts/list`, `markAsSeen`) |
 | `idle` | 6 × `session/turnsInFlight/read` and `session/leftTurns/read` over 5 s |

@@ -3,8 +3,8 @@ go in one turn, and the order that makes delivery at-least-once (the turn
 starts first, the source records delivery next).
 
 Whether a source may wake the session is its own policy: the entry only
-counts the wake turns since the user last wrote. PR auto-fix is the only
-source for now.
+counts the wake turns since the user last wrote, and whether they stopped a
+turn since. The sources are PR auto-fix and the end of a background process.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from vibe.app_server._session_follower import EndedTurn, SessionFollowerConsumer
 from vibe.app_server._untyped_prompts import (
     NOT_TYPED_BY_USER,
     SUBSCRIPTION_EVENT_DISPLAY_BLOCK,
@@ -31,6 +32,7 @@ _SCAN_CAP = 3200
 # What one wake turn reads at most; the events past it wait for the next turn.
 _MAX_TURN_EVENTS = 20
 _MAX_TURN_CHARS = 40_000
+_REMEMBERED_STOPS = 256
 
 
 class WakeSource[EventT](Protocol):
@@ -51,7 +53,7 @@ class WakeSource[EventT](Protocol):
     async def delivered(self, key: str, batch: Sequence[EventT]) -> None: ...
 
 
-class WakeEntry:
+class WakeEntry(SessionFollowerConsumer):
     def __init__(
         self,
         *,
@@ -68,6 +70,7 @@ class WakeEntry:
         self._recent_user_messages = recent_user_messages
         # Where the last scan ended, so the next reads only what came since.
         self._scan: _WakeScan | None = None
+        self._stopped: dict[str, None] = {}
 
     async def notify[EventT](
         self, source: WakeSource[EventT], key: str, mode: DeliveryMode
@@ -81,6 +84,19 @@ class WakeEntry:
             return False
         await self._deliver(source, key, _turn_batch(events, source.message))
         return True
+
+    def turn_ended(self, ended: EndedTurn) -> None:
+        if not ended.stopped_by_user:
+            return
+        self._stopped[ended.turn_id] = None
+        while len(self._stopped) > _REMEMBERED_STOPS:
+            del self._stopped[next(iter(self._stopped))]
+
+    async def stopped_since_user(self) -> bool:
+        if not self._stopped:
+            return False
+        scan = await self._scan_since_user()
+        return any(turn_id in self._stopped for turn_id in scan.turn_ids)
 
     async def _deliver[EventT](
         self, source: WakeSource[EventT], key: str, batch: Sequence[EventT]
@@ -107,44 +123,64 @@ class WakeEntry:
         """The wake turns since the user last wrote; ``None`` when no message
         of the user's is in reach.
         """
+        return (await self._scan_since_user()).turns
+
+    async def _scan_since_user(self) -> _WakeScan:
         window = _SCAN_FIRST_WINDOW
         while True:
             entries, has_older = await self._recent_user_messages(window)
             scan = _continued_scan(entries, self._scan)
             if scan is None:
-                turns, found_user = wake_turns_since_user(entries)
-                if not found_user and has_older and window < _SCAN_CAP:
+                since = _since_user(entries)
+                if not since.found_user and has_older and window < _SCAN_CAP:
                     window *= 2
                     continue
                 scan = _WakeScan(
-                    _newest_id(entries), None if not found_user and has_older else turns
+                    _newest_id(entries),
+                    None if not since.found_user and has_older else len(since.woken),
+                    since.turn_ids,
                 )
             self._scan = scan
-            return scan.turns
+            return scan
 
 
 def wake_turns_since_user(entries: Sequence[Mapping[str, object]]) -> tuple[int, bool]:
-    """How many turns auto-fix started after the user last wrote to the
-    session, and whether that message is among ``entries``.
+    """How many wake turns started after the user last wrote to the session,
+    and whether that message is among ``entries``.
 
     A prompt a scheduled loop fired, or a message another session sent, is not
     the user writing.
     """
+    since = _since_user(entries)
+    return len(since.woken), since.found_user
+
+
+@dataclass(frozen=True, slots=True)
+class _SinceUser:
+    woken: frozenset[str]
+    turn_ids: frozenset[str]
+    found_user: bool
+
+
+def _since_user(entries: Sequence[Mapping[str, object]]) -> _SinceUser:
     woken: set[str] = set()
+    turn_ids: set[str] = set()
     for entry in reversed(entries):
         is_user_message = entry.get("type") == "message" and entry.get("role") == "user"
         if not is_user_message:
             continue
+        turn_id = entry.get("turnId")
+        if isinstance(turn_id, str):
+            turn_ids.add(turn_id)
         if entry.get("source") in {"turn_start", "turn_steer"}:
             if not _display_markers(entry) & NOT_TYPED_BY_USER:
-                return len(woken), True
+                return _SinceUser(frozenset(woken), frozenset(turn_ids), True)
             continue
-        turn_id = entry.get("turnId")
         if isinstance(turn_id, str) and SUBSCRIPTION_EVENT_DISPLAY_BLOCK in (
             _display_markers(entry)
         ):
             woken.add(turn_id)
-    return len(woken), False
+    return _SinceUser(frozenset(woken), frozenset(turn_ids), False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +188,7 @@ class _WakeScan:
     newest_id: object
     # None: no message of the user's was in reach.
     turns: int | None
+    turn_ids: frozenset[str]
 
 
 def _newest_id(entries: Sequence[Mapping[str, object]]) -> object:
@@ -171,12 +208,13 @@ def _continued_scan(
     if previous.newest_id not in ids:
         return None
     newer = entries[ids.index(previous.newest_id) + 1 :]
-    turns, found_user = wake_turns_since_user(newer)
-    if found_user:
-        return _WakeScan(_newest_id(entries), turns)
+    since = _since_user(newer)
+    if since.found_user:
+        return _WakeScan(_newest_id(entries), len(since.woken), since.turn_ids)
+    turn_ids = previous.turn_ids | since.turn_ids
     if previous.turns is None:
-        return _WakeScan(_newest_id(entries), None)
-    return _WakeScan(_newest_id(entries), previous.turns + turns)
+        return _WakeScan(_newest_id(entries), None, turn_ids)
+    return _WakeScan(_newest_id(entries), previous.turns + len(since.woken), turn_ids)
 
 
 def _display_markers(entry: Mapping[str, object]) -> set[object]:

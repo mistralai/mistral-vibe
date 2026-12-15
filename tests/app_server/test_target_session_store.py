@@ -44,7 +44,7 @@ _MISTRAL = {
 def _credentials(
     completion: dict[str, Any],
     root: dict[str, Any],
-    compaction: dict[str, Any],
+    compaction: dict[str, Any] | None = None,
     providers: list[ProviderConfig] = _PROVIDERS,
 ) -> object:
     asked: list[str] = []
@@ -62,7 +62,7 @@ def _credentials(
     roots = SimpleNamespace(provider="root")
     found = _store.TargetSessionStore._subagent_credentials(
         {**completion, "model": "child-model"},
-        {**compaction, "model": "compaction-model"},
+        {} if compaction is None else {**compaction, "model": "compaction-model"},
         {**root, "model": "root-model"},
         cast(Any, context),
         cast(Any, roots),
@@ -88,17 +88,17 @@ _OTHER_MISTRAL = {
         pytest.param(_GATEWAY, _MISTRAL, "root", id="a provider reading its env key"),
         pytest.param(_MISTRAL, _MISTRAL, "root", id="its root's provider"),
         pytest.param(
-            _MISTRAL, _OTHER_MISTRAL, None, id="compactions on another Mistral endpoint"
+            _MISTRAL, _OTHER_MISTRAL, "mistral", id="another Mistral endpoint"
         ),
     ],
 )
 def test_a_subagent_on_a_mistral_provider_other_than_its_roots_gets_that_credential(
-    child: dict[str, Any], root: dict[str, Any], expected: str | None
+    child: dict[str, Any], root: dict[str, Any], expected: str
 ) -> None:
-    """A subagent compacts on its root's model, so a key never goes to the
-    other one of two Mistral endpoints.
+    """A subagent compacts on its own provider, so the one credential it calls
+    its models with is the one of the Mistral provider it runs on.
     """
-    assert _credentials(child, root, compaction=root) == expected
+    assert _credentials(child, root) == expected
 
 
 def test_a_subagent_compacting_where_its_root_ran_before_a_move_keeps_that_key() -> (
@@ -117,12 +117,7 @@ def test_a_subagent_gets_the_credential_of_the_mistral_provider_it_calls() -> No
     """
     bare = ProviderConfig(name="bare", api_base="", backend=Backend.MISTRAL)
 
-    assert (
-        _credentials(
-            _MISTRAL, _GATEWAY, compaction=_GATEWAY, providers=[bare, *_PROVIDERS]
-        )
-        == "mistral"
-    )
+    assert _credentials(_MISTRAL, _GATEWAY, providers=[bare, *_PROVIDERS]) == "mistral"
 
 
 def test_a_subagent_on_the_configurations_active_provider_calls_that_provider() -> None:
@@ -163,7 +158,7 @@ def test_a_subagent_on_the_configurations_active_provider_calls_that_provider() 
         cast(Any, profile),
         cast(Any, SimpleNamespace(config_orchestrator=SimpleNamespace(config=config))),
         cast(Any, derived),
-        _store._Root(compaction_endpoint=_GATEWAY, skills=None),
+        _store._Root(skills=None),
     )
 
     assert subagent.completion is not None
@@ -229,33 +224,87 @@ def test_a_dropped_agent_types_model_keeps_its_price() -> None:
     assert before == after == [route]
 
 
-@pytest.mark.parametrize(
-    ("root_endpoint", "offered"),
-    [
-        pytest.param(_MISTRAL, True, id="the endpoint it calls"),
-        pytest.param(_OTHER_MISTRAL, False, id="another Mistral endpoint"),
-        pytest.param(_GATEWAY, True, id="a provider reading its env key"),
-    ],
+_OTHER_MISTRAL_PROVIDER = ProviderConfig(
+    name="other-mistral",
+    api_base="https://mistral.example.test/v1",
+    api_key_env_var="OTHER_MISTRAL_API_KEY",
+    backend=Backend.MISTRAL,
 )
-def test_an_agent_type_is_measured_against_the_endpoint_its_root_compacts_on(
-    root_endpoint: dict[str, Any], offered: bool
-) -> None:
-    """Whatever the providers are named now: a reload can change a provider's
-    endpoint under the same name, and a move can drop the root's provider,
-    while the root keeps compacting where it started.
+
+
+def _agent_type(provider: str) -> object:
+    """A ``reviewer`` agent type on ``child-model`` of ``provider``."""
+    from mistralai_vibe_local_harness.vibe import LocalModelRoute
+
+    return SimpleNamespace(
+        agent_type="reviewer",
+        description="Reviews code",
+        instructions=None,
+        completion=SimpleNamespace(
+            provider=SimpleNamespace(provider=provider),
+            model=LocalModelRoute(model="child-model", max_output_tokens=3000),
+            model_facts=SimpleNamespace(
+                context_window=64_000, compaction_threshold=48_000
+            ),
+        ),
+        tool_ceiling={},
+        enabled_skills=[],
+        disabled_skills=[],
+    )
+
+
+def _session_config(provider: str) -> object:
+    """A root's configuration on ``provider``'s ``root-model``, compacting on
+    a separate ``root-compaction-model``.
     """
+    from mistralai_vibe_local_harness.vibe import (
+        LocalModelRoute,
+        LocalRuntimeAdapterConfig,
+    )
+
+    return SimpleNamespace(
+        core=SimpleNamespace(
+            system_instructions="You help.", settings=SimpleNamespace(tools=None)
+        ),
+        local=LocalRuntimeAdapterConfig(
+            provider=provider,
+            active_model=LocalModelRoute(model="root-model"),
+            compaction_model=LocalModelRoute(model="root-compaction-model"),
+            agent_max_tokens=2000,
+            compaction_max_tokens=2500,
+        ),
+    )
+
+
+def _context(agent_type: object) -> Any:
+    """A Session's context whose agents folders declare ``agent_type``."""
+    return SimpleNamespace(
+        config_orchestrator=SimpleNamespace(
+            config=SimpleNamespace(providers=[*_PROVIDERS, _OTHER_MISTRAL_PROVIDER])
+        ),
+        plugins=object(),
+        plugin_provider=SimpleNamespace(
+            agent_types=lambda _plugins: SimpleNamespace(agent_profiles=[agent_type])
+        ),
+    )
+
+
+def test_an_agent_type_on_another_mistral_endpoint_than_its_roots_is_offered() -> None:
+    """It runs on its own endpoint with its own key variable, whatever endpoint
+    the root and its compaction model run on.
+    """
+    derived = cast(Any, _session_config("other-mistral"))
+
     # Do
-    try:
-        _store._refuse_compaction_credential_conflict(
-            "reviewer", _PROVIDERS[1], root_endpoint
-        )
-    except ValueError:
-        refused = True
-    else:
-        refused = False
+    subagents = _store._subagent_configs(
+        _context(_agent_type("mistral")), derived, _store._Root(skills=None)
+    )
 
     # Assert
-    assert refused is not offered
+    completion = subagents["reviewer"].completion
+    assert completion is not None
+    expected = {**_MISTRAL, "model": "child-model"}
+    assert {key: completion.get(key) for key in expected} == expected
 
 
 @pytest.mark.parametrize(
@@ -286,6 +335,7 @@ async def test_target_session_binding_selects_host_command_environment(
     from mistralai.vibe.harness.core import protocol as core_protocol
     from mistralai.vibe.harness.runtime.tools.sandbox import SandboxToolRequest
 
+    from vibe.app_server import _target_bash_runner
     from vibe.utils import platform as platform_utils
 
     monkeypatch.setattr(platform_utils, "is_windows", lambda: windows)
@@ -300,6 +350,10 @@ async def test_target_session_binding_selects_host_command_environment(
             "output": {"stdout": "", "stderr": "", "returncode": 0},
         }
 
+    async def fake_run_target_bash(payload: dict[str, Any]) -> dict[str, Any]:
+        return fake_execute("bash", payload)
+
+    monkeypatch.setattr(_target_bash_runner, "run_target_bash", fake_run_target_bash)
     monkeypatch.setattr(_store.sandbox_helpers, "execute", fake_execute)
 
     # Do

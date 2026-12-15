@@ -31,6 +31,10 @@ from mistralai_vibe_local_harness.vibe._connector_runtime import (
     ConnectorRuntime,
     ConnectorRuntimeFailure,
 )
+from mistralai_vibe_local_harness.vibe._mcp_before_call import (
+    BeforeCallStep,
+    before_call_note,
+)
 from vibe.app_server._target_connectors import (
     CONNECTOR_SOURCE_REF_PREFIX,
     TargetSessionConnectors,
@@ -213,36 +217,69 @@ async def test_connector_authorization_required_publishes_signal() -> None:
     await connectors.aclose()
 
 
-async def test_configuration_includes_unauthenticated_connectors() -> None:
-    connectors = _target_connectors(
-        ConnectorSourceState(
-            raw_id="raw-linear",
-            alias="linear",
-            display_name="Linear",
-            status="needs_auth",
-            tools=(),
-        ),
-        ConnectorSourceState(
-            raw_id="raw-disabled",
-            alias="disabled",
-            display_name="Disabled",
-            status="disabled",
-            tools=(),
-        ),
-        ConnectorSourceState(
-            raw_id="raw-empty",
-            alias="empty",
-            display_name="Empty",
-            status="connected",
-            tools=(),
-        ),
+def _source(
+    alias: str, status: str, *, tools: bool = False, enabled: bool = True
+) -> ConnectorSourceState:
+    tool = ConnectorToolDescriptor(
+        raw_connector_id=f"raw-{alias}",
+        alias=alias,
+        remote_name="search",
+        group_name=f"connector_{alias}",
+        programmatic_name="search",
+        display_name="Search",
+        description="Search",
+        input_schema={"type": "object", "properties": {}},
+        enabled=enabled,
     )
-    agent_cfg = connectors.agent_configuration()
-    api_cfg = connectors.api_configuration()
-    assert agent_cfg is not None
-    assert api_cfg is not None
-    assert agent_cfg.selection.model_dump(by_alias=False)["connector_ids"] == ["linear"]
-    assert api_cfg.selection.model_dump(by_alias=False)["connector_ids"] == ["linear"]
+    return ConnectorSourceState(
+        raw_id=f"raw-{alias}",
+        alias=alias,
+        display_name=alias.title(),
+        status=cast(Any, status),
+        tools=(tool,) if tools else (),
+    )
+
+
+def _allowlist(connectors: TargetSessionConnectors) -> list[str] | None:
+    agent = connectors.agent_configuration()
+    api = connectors.api_configuration()
+    if agent is None or api is None:
+        assert agent is None
+        assert api is None
+        return None
+    agent_ids = agent.selection.model_dump(by_alias=False)["connector_ids"]
+    assert api.selection.model_dump(by_alias=False)["connector_ids"] == agent_ids
+    return agent_ids
+
+
+async def test_configuration_lists_only_connectors_with_tools_to_mount() -> None:
+    connectors = _target_connectors(
+        _source("linear", "needs_auth"),
+        _source("down", "unavailable"),
+        _source("disabled", "disabled"),
+        _source("empty", "connected"),
+        _source("muted", "connected", tools=True, enabled=False),
+        _source("setup", "needs_setup", tools=True),
+        _source("connect", "needs_connect", tools=True),
+    )
+
+    assert _allowlist(connectors) is None
+
+
+async def test_configuration_follows_a_connector_that_signs_in() -> None:
+    signed_out = _target_connectors(
+        _source("github", "connected", tools=True),
+        _source("linear", "needs_auth", tools=True),
+        _source("down", "unavailable"),
+    )
+    signed_in = _target_connectors(
+        _source("github", "connected", tools=True),
+        _source("linear", "connected", tools=True),
+        _source("down", "unavailable"),
+    )
+
+    assert _allowlist(signed_out) == ["github"]
+    assert _allowlist(signed_in) == ["github", "linear"]
 
 
 async def test_reconfigure_push_to_core_recovers_connector_from_needs_auth() -> None:
@@ -297,6 +334,8 @@ async def test_reconfigure_push_to_core_recovers_connector_from_needs_auth() -> 
     with pytest.raises(McpSourceUnavailableError, match="token expired"):
         await connectors.call_tool(_call_request("linear"))
     assert [s.status for s in (await connectors.read()).sources] == ["needs_auth"]
+    assert await connectors.list_connectors(MistralConnectorConfiguration()) == []
+    assert connectors.agent_configuration() is None
 
     fresh_catalog = ResolvedConnectorCatalog(
         revision="rev-2", connectors=catalog.connectors
@@ -306,3 +345,45 @@ async def test_reconfigure_push_to_core_recovers_connector_from_needs_auth() -> 
     )
     assert [s.status for s in recovered.sources] == ["connected"]
     await connectors.aclose()
+
+
+async def test_listing_offers_only_connectors_with_tools_to_mount() -> None:
+    connectors = _target_connectors(
+        _source("github", "connected", tools=True),
+        _source("linear", "needs_auth", tools=True),
+        _source("down", "unavailable"),
+        _source("setup", "needs_setup", tools=True),
+        _source("connect", "needs_connect", tools=True),
+        _source("muted", "connected", tools=True, enabled=False),
+        _source("disabled", "disabled"),
+    )
+
+    listed = await connectors.list_connectors(MistralConnectorConfiguration())
+
+    assert isinstance(listed, list)
+    assert [descriptor.id for descriptor in listed] == ["github"]
+
+
+@pytest.mark.parametrize(
+    ("code", "step", "msg", "no_retry"),
+    [
+        pytest.param("connector_gateway_failed", "tools/list", "err.", False, id="pre"),
+        pytest.param("connector_not_found", "initialize", "", True, id="not-found"),
+        pytest.param("connector_gateway_failed", None, "err", False, id="in-call"),
+        pytest.param("connector_authorization_required", None, "err", False, id="auth"),
+    ],
+)
+async def test_call_tool_surfaces_before_call_note(
+    code: str, step: BeforeCallStep | None, msg: str, no_retry: bool
+) -> None:
+    conn = _target_connectors(_source("github", "connected", tools=True))
+    conn._runtime.execute = AsyncMock(
+        side_effect=ConnectorRuntimeFailure(code, msg, before_call_step=step)
+    )
+    conn._runtime.publish_pending_authorization = (publish := AsyncMock())
+    with pytest.raises(McpSourceUnavailableError) as exc:
+        await conn.call_tool(_call_request("github", tool="search"))
+    note = before_call_note(step, retry_cannot_help=no_retry) if step else None
+    base = msg.rstrip(". ")
+    assert str(exc.value) == ((f"{base}. {note}" if base else note) if note else msg)
+    assert publish.await_count == int(code == "connector_authorization_required")

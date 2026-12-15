@@ -55,7 +55,7 @@ pub use images::*;
 pub use multiplex::{ChannelCloser, ChannelGuard, MuxClient};
 pub use process::{
     ActiveSession, CliAuthMechanism, Client, Launch, Notification, Pending, RequestFailure,
-    DEFAULT_APP_SERVER_ARGS, UV_PYTHON_REQUEST,
+    DEFAULT_APP_SERVER_ARGS, NO_TARGET_PRELOAD_ARG, UV_PYTHON_REQUEST,
 };
 pub use proto_agent_result::*;
 pub use proto_agents::*;

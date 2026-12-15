@@ -150,8 +150,18 @@ pub async fn run_wizard(
                             state.redraw_pending = true;
                         }
                     } else {
-                        if let Some(target) = crate::mouse::route_at(app, mouse, row) {
-                            mouse::handle_mouse(app, wizard, mouse, target);
+                        if let Some(action) = crate::mouse::route_at(app, mouse, row)
+                            .and_then(|target| mouse::handle_mouse(app, wizard, mouse, target))
+                        {
+                            if let Some(client) = client.as_ref() {
+                                if let Some(close) =
+                                    handle_onboarding_action(wizard, &mut sign_in_rx, client, action)
+                                        .await
+                                {
+                                    mouse::cleanup_overlay(app);
+                                    return Ok(close);
+                                }
+                            }
                         }
                         if let Some(position) = crate::mouse::drag_scroll(
                             app,
@@ -270,6 +280,7 @@ fn draw(
     terminal.draw(|f| {
         app.chat_input.normalize_positions();
         app.view.mouse_regions.clear();
+        app.view.selection_spans.clear();
         crate::mouse::register_region(app, f.area(), crate::mouse::MouseTarget::Onboarding);
         app.view.link_hitmap.clear();
         app.view.wizard_clicks.clear();

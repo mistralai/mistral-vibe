@@ -16,7 +16,7 @@ fn a_long_cwd_keeps_its_end_and_the_context_gauge() {
     let row = bottom_bar_row(&mut app, WIDTH);
 
     let lead = "← sessions · ";
-    let tail = " ⧉ ctx   0%";
+    let tail = " ctx   0%";
     let kept = WIDTH as usize - lead.chars().count() - 1 - tail.chars().count();
     assert_eq!(row, format!("{lead}…{}{tail}", "x".repeat(kept)));
 }

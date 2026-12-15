@@ -10,6 +10,7 @@ mod input;
 mod options;
 mod panel;
 mod selection;
+mod tenant_selection;
 mod theme_selection;
 mod welcome;
 
@@ -113,6 +114,7 @@ pub fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Re
         }
         Screen::CustomDomain => custom_domain::draw(app, wizard, f, area, &chat_frame),
         Screen::BrowserSignIn => browser_sign_in::draw(app, wizard, f, area, &chat_frame),
+        Screen::TenantSelection => tenant_selection::draw(app, wizard, f, area, &chat_frame),
         Screen::ApiKey => api_key::draw(app, wizard, f, area, &chat_frame),
     }
     selection::finish(app, f, area, preview_box);

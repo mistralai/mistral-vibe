@@ -13,6 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+from vibe.app_server._delivery_receipts import strip_delivery_envelope
+
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.session_protocol import (
         BackgroundProcessOutputRead,
@@ -41,6 +43,7 @@ class StartedTurn:
     id: str
     session_id: str
     started_at: int
+    input_entry_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,10 +147,11 @@ class DirectCommands(SessionCommands):
     async def start_turn(
         self, params: TurnStartParams, *, content_meta: JsonObject | None = None
     ) -> CommandResult[StartedTurn]:
+        runtime_params = strip_delivery_envelope(params)
         if content_meta is None:
-            return turn_started(await self._session.start_turn(params))
+            return turn_started(await self._session.start_turn(runtime_params))
         return turn_started(
-            await self._session.start_turn(params, content_meta=content_meta)
+            await self._session.start_turn(runtime_params, content_meta=content_meta)
         )
 
     async def start_scheduled_turn(
@@ -155,17 +159,18 @@ class DirectCommands(SessionCommands):
     ) -> CommandResult[StartedTurn]:
         return turn_started(
             await self._session.start_scheduled_turn(
-                params, loop_id, content_meta=content_meta
+                strip_delivery_envelope(params), loop_id, content_meta=content_meta
             )
         )
 
     async def steer_turn(
         self, params: TurnSteerParams, *, content_meta: JsonObject | None = None
     ) -> CommandResult[Accepted]:
+        runtime_params = strip_delivery_envelope(params)
         if content_meta is None:
-            return accepted(await self._session.steer_turn(params))
+            return accepted(await self._session.steer_turn(runtime_params))
         return accepted(
-            await self._session.steer_turn(params, content_meta=content_meta)
+            await self._session.steer_turn(runtime_params, content_meta=content_meta)
         )
 
     async def interrupt_turn(

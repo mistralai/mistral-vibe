@@ -415,6 +415,13 @@ async def test_an_ask_answered_in_its_pane_is_no_longer_open(
         },
     )
     await desktop.wait_for_method("1", "turn/completed")
+    await _until(
+        lambda: any(
+            frame["params"].get("settledChanged") is True
+            for frame in desktop.received.get("1", [])
+            if isinstance(frame, dict) and frame.get("method") == _CHANGED
+        )
+    )
 
     # Do
     answer = await _answer(
@@ -789,6 +796,53 @@ async def test_an_ask_of_another_process_is_listed_and_answered_from_this_one(
     ]
     assert answered == {"answered": True}
     assert again == {"answered": False, "reason": "not_open"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_ask_answered_from_another_process_says_the_history_changed(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Alice's session waiting on her approval in one app-server
+    process, a second process of the same Vibe home, and a listening channel
+    on each.
+    *Do*: She answers from the second process.
+    *Assert*: Both listening channels hear that the settled history changed.
+    """
+    await _connect(desktop, "3")
+    await _connect(desktop, "1", listens=False)
+    session_id, call = await _blocked(desktop, "1", "run it")
+    async with _serve(monkeypatch) as other:
+        await _connect(other, "1")
+        await _read_until_listed(other, "1")
+
+        assert (
+            await _answer(
+                other, "1", session_id, _callback_id(call), "approval", _APPROVE
+            )
+        ) == {"answered": True}
+
+        def settled_notices(server: _Multiplex, channel: str) -> list[dict[str, Any]]:
+            return [
+                frame["params"]
+                for frame in server.received.get(channel, [])
+                if isinstance(frame, dict)
+                and frame.get("method") == _CHANGED
+                and frame["params"].get("settledChanged") is True
+            ]
+
+        await _until(
+            lambda: (
+                len(settled_notices(desktop, "3")) == 1
+                and len(settled_notices(other, "1")) == 1
+            )
+        )
+        assert settled_notices(desktop, "3") == [
+            {"sessionId": session_id, "settledChanged": True}
+        ]
+        assert settled_notices(other, "1") == [
+            {"sessionId": session_id, "settledChanged": True}
+        ]
 
 
 @pytest.mark.asyncio
@@ -1370,3 +1424,434 @@ async def test_pending_callback_answer_rejects_unknown_question_result_fields(
     )
 
     assert reply["error"]["code"] == ProtocolErrorCode.INVALID_PARAMS
+
+
+async def _read_settled(
+    desktop: _Multiplex,
+    channel: str,
+    *,
+    cursor: str | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"status": "settled"}
+    if cursor is not None:
+        params["cursor"] = cursor
+    if limit is not None:
+        params["limit"] = limit
+    return await desktop.request(channel, "session/pendingCallbacks/read", params)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_settled_asks_capture_inbox_pane_cancel_and_interrupt_with_pagination(
+    desktop: _Multiplex,
+) -> None:
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    await _connect(desktop, "3")
+    await _connect(desktop, "4")
+    await _connect(desktop, "5")
+
+    # 1. Approval answered from the Inbox.
+    s1, c1 = await _blocked(desktop, "1", "run it")
+    cb1 = _callback_id(c1)
+    assert (await _answer(desktop, "5", s1, cb1, "approval", _APPROVE))[
+        "answered"
+    ] is True
+    await desktop.wait_for_method("1", "turn/completed")
+
+    # 2. Approval denied inside the session pane.
+    s2, c2 = await _blocked(desktop, "2", "run it")
+    cb2 = _callback_id(c2)
+    await desktop.request(
+        "2",
+        "callback/result",
+        {
+            "sessionId": s2,
+            "result": {
+                "callbackId": cb2,
+                "output": {"type": "approval", "decision": {"type": "deny"}},
+            },
+        },
+    )
+    await desktop.wait_for_method("2", "turn/completed")
+
+    # 3. Question canceled inside the session pane.
+    s3, c3 = await _blocked(desktop, "3", "ask me", tools=("ask_user_question",))
+    cb3 = _callback_id(c3)
+    await desktop.request(
+        "3",
+        "callback/result",
+        {
+            "sessionId": s3,
+            "result": {
+                "callbackId": cb3,
+                "output": {
+                    "type": "user_input",
+                    "result": {"answers": [], "cancelled": True},
+                },
+            },
+        },
+    )
+    await desktop.wait_for_method("3", "turn/completed")
+
+    # 4. Approval cancelled when the turn is interrupted.
+    s4, c4 = await _blocked(desktop, "4", "run it")
+    cb4 = _callback_id(c4)
+    await desktop.request(
+        "4",
+        "turn/interrupt",
+        {"sessionId": s4, "expectedTurnId": c4["params"]["callback"]["turnId"]},
+    )
+    await desktop.wait_for_method("4", "turn/completed")
+
+    # Poll briefly until all 4 settled callbacks finish recording.
+    async def _all_four() -> list[dict[str, Any]]:
+        read = await _read_settled(desktop, "5", limit=10)
+        return read["entries"]
+
+    async with asyncio.timeout(5):
+        while len(await _all_four()) < 4:
+            await asyncio.sleep(0.02)
+
+    # Paginate 2 at a time, newest closedAt first.
+    page1 = await _read_settled(desktop, "5", limit=2)
+    assert len(page1["entries"]) == 2
+    assert page1["nextCursor"] is not None
+    page2 = await _read_settled(desktop, "5", cursor=page1["nextCursor"], limit=2)
+    assert len(page2["entries"]) == 2
+    assert page2.get("nextCursor") is None
+
+    combined = [*page1["entries"], *page2["entries"]]
+    by_id = {entry["callback"]["callbackId"]: entry for entry in combined}
+    assert set(by_id) == {cb1, cb2, cb3, cb4}
+    assert all(isinstance(entry["closedAt"], int) for entry in combined)
+    assert by_id[cb1]["callback"]["state"]["status"] == "answered"
+    assert by_id[cb1]["callback"]["state"]["output"]["decision"]["type"] == "approve"
+    assert by_id[cb2]["callback"]["state"]["status"] == "answered"
+    assert by_id[cb2]["callback"]["state"]["output"]["decision"]["type"] == "deny"
+    assert by_id[cb3]["callback"]["state"]["status"] == "answered"
+    assert by_id[cb3]["callback"]["state"]["output"]["result"]["cancelled"] is True
+    assert by_id[cb4]["callback"]["state"]["status"] == "cancelled"
+
+    # Passing a cursor with status="open" is rejected.
+    bad = await desktop.call(
+        "5",
+        "session/pendingCallbacks/read",
+        {"status": "open", "cursor": page1["nextCursor"]},
+    )
+    assert bad["error"]["code"] == "invalid_params"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model", "_persistent_sessions")
+async def test_settled_asks_persist_across_restart_and_processes_with_owner_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    async with _serve(monkeypatch) as first:
+        await _connect(first, "1", user=_ALICE)
+        await _connect(first, "2", user=_ALICE)
+        session_id, call = await _blocked(
+            first, "1", "ask me", tools=("ask_user_question",)
+        )
+        cb_id = _callback_id(call)
+        assert (await _answer(first, "2", session_id, cb_id, "user_input", _YES))[
+            "answered"
+        ] is True
+        await first.wait_for_method("1", "turn/completed")
+
+    # A fresh app-server process sees Alice's settled ask, and Bob does not.
+    async with _serve(monkeypatch) as second:
+        await _connect(second, "1", user=_ALICE)
+        await _connect(second, "2", user="u-2")
+
+        alice_settled = await _read_settled(second, "1")
+        bob_settled = await _read_settled(second, "2")
+        assert len(alice_settled["entries"]) == 1
+        assert alice_settled["entries"][0]["callback"]["callbackId"] == cb_id
+        assert (
+            alice_settled["entries"][0]["callback"]["state"]["output"]["result"][
+                "answers"
+            ][0]["answer"]
+            == "Yes"
+        )
+        assert bob_settled["entries"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_settled_asks_are_shared_across_live_peers_and_skip_hosted_sessions(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _connect(desktop, "1", user=_ALICE)
+    await _connect(desktop, "2", user=_ALICE)
+    await _connect(desktop, "3", user=_ALICE)
+    async with _serve(monkeypatch) as peer_b:
+        await _connect(peer_b, "1", user=_ALICE)
+
+        # Peer A holds a hosted session (must never be recorded in settled asks).
+        hosted_sid, hosted_call = await _blocked(
+            desktop, "3", "run it", started_by=_BOT_THREAD
+        )
+        await desktop.request(
+            "3",
+            "callback/result",
+            {
+                "sessionId": hosted_sid,
+                "result": {"callbackId": _callback_id(hosted_call), "output": _APPROVE},
+            },
+        )
+        await desktop.wait_for_method("3", "turn/completed")
+
+        # Peer A settles one ask inside its pane.
+        s1, c1 = await _blocked(desktop, "1", "run it")
+        cb1 = _callback_id(c1)
+        await desktop.request(
+            "1",
+            "callback/result",
+            {"sessionId": s1, "result": {"callbackId": cb1, "output": _APPROVE}},
+        )
+        await desktop.wait_for_method("1", "turn/completed")
+
+        # Peer B answers a second ask held by Peer A through the peer link.
+        s2, c2 = await _blocked(desktop, "2", "ask me", tools=("ask_user_question",))
+        cb2 = _callback_id(c2)
+        assert (await _answer(peer_b, "1", s2, cb2, "user_input", _YES))[
+            "answered"
+        ] is True
+        await desktop.wait_for_method("2", "turn/completed")
+
+        async with asyncio.timeout(5):
+            while True:
+                settled = await _read_settled(peer_b, "1", limit=10)
+                ids = {entry["callback"]["callbackId"] for entry in settled["entries"]}
+                if {cb1, cb2}.issubset(ids):
+                    break
+                await asyncio.sleep(0.02)
+
+        assert ids == {cb1, cb2}
+        assert settled["unanswered"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_settled_asks_hide_archived_sessions_and_forget_deleted_sessions(
+    desktop: _Multiplex,
+) -> None:
+    await _connect(desktop, "1", user=_ALICE)
+    await _connect(desktop, "2", user=_ALICE)
+
+    s1, c1 = await _blocked(desktop, "1", "run one")
+    cb1 = _callback_id(c1)
+    assert (await _answer(desktop, "2", s1, cb1, "approval", _APPROVE))[
+        "answered"
+    ] is True
+    await desktop.wait_for_method("1", "turn/completed")
+
+    s2, c2 = await _blocked(desktop, "2", "run second")
+    cb2 = _callback_id(c2)
+    assert (await _answer(desktop, "1", s2, cb2, "approval", _APPROVE))[
+        "answered"
+    ] is True
+    await desktop.wait_for_method("2", "turn/completed")
+
+    settled = await _read_settled(desktop, "1", limit=10)
+    assert {entry["callback"]["callbackId"] for entry in settled["entries"]} == {
+        cb1,
+        cb2,
+    }
+
+    await desktop.request("2", "session/states/subscribe", {"enabled": True})
+
+    async def _wait_states_changed_for(session_id: str) -> None:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while asyncio.get_running_loop().time() < deadline:
+            remaining = max(0.05, deadline - asyncio.get_running_loop().time())
+            note = await asyncio.wait_for(
+                desktop.wait_for_method("2", "session/states/changed"),
+                timeout=remaining,
+            )
+            params = note.get("params") or {}
+            if params.get("sessionId") == session_id:
+                return
+        raise AssertionError(
+            f"Expected session/states/changed notification naming {session_id}"
+        )
+
+    # Archiving s1 hides its settled ask and notifies subscribers; unarchiving brings it back.
+    await desktop.request("1", "session/archive", {"sessionId": s1, "archived": True})
+    await _wait_states_changed_for(s1)
+    after_archive = await _read_settled(desktop, "1", limit=10)
+    assert [entry["callback"]["callbackId"] for entry in after_archive["entries"]] == [
+        cb2
+    ]
+
+    await desktop.request("1", "session/archive", {"sessionId": s1, "archived": False})
+    await _wait_states_changed_for(s1)
+    after_unarchive = await _read_settled(desktop, "1", limit=10)
+    assert {
+        entry["callback"]["callbackId"] for entry in after_unarchive["entries"]
+    } == {cb1, cb2}
+
+    # Deleting s1 scrubs its settled ask from the store on disk and notifies subscribers.
+    await desktop.request("1", "session/delete", {"sessionId": s1})
+    await _wait_states_changed_for(s1)
+    after_delete = await _read_settled(desktop, "1", limit=10)
+    assert [entry["callback"]["callbackId"] for entry in after_delete["entries"]] == [
+        cb2
+    ]
+
+    # Verify the on-disk pending-callbacks file(s) actually scrubbed s1.
+    from vibe.app_server._settled_callbacks import SETTLED_CALLBACKS_DIR
+    from vibe.core.paths import VIBE_HOME
+
+    store_dir = VIBE_HOME.path / SETTLED_CALLBACKS_DIR
+    store_files = list(store_dir.glob("*.json"))
+    assert store_files
+    for store_file in store_files:
+        doc = json.loads(store_file.read_text(encoding="utf-8"))
+        assert all(item.get("sessionId") != s1 for item in doc["entries"])
+        assert any(item.get("sessionId") == s2 for item in doc["entries"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_change_that_moves_the_settled_history_says_so(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: Alice's listening channel, and a session of hers whose turn
+    waits on her approval.
+    *Do*: She approves it from the list, then archives, unarchives and deletes
+    the session.
+    *Assert*: Each notice that follows says the settled history changed; the
+    ones for the ask opening and for the turn ending do not.
+    """
+    await _connect(desktop, "3")
+    await _connect(desktop, "1", listens=False)
+
+    def settled_notices() -> list[dict[str, Any]]:
+        return [
+            frame["params"]
+            for frame in desktop.received.get("3", [])
+            if isinstance(frame, dict)
+            and frame.get("method") == _CHANGED
+            and frame["params"].get("settledChanged") is True
+        ]
+
+    session_id, call = await _blocked(desktop, "1", "run one")
+    await _until_listed(desktop, "3")
+    await asyncio.sleep(0.2)
+    assert settled_notices() == []
+
+    assert (
+        await _answer(
+            desktop, "3", session_id, _callback_id(call), "approval", _APPROVE
+        )
+    )["answered"] is True
+    await desktop.wait_for_method("1", "turn/completed")
+    await _until(lambda: len(settled_notices()) == 1)
+    await asyncio.sleep(0.2)
+    assert settled_notices() == [{"sessionId": session_id, "settledChanged": True}]
+
+    for params in (
+        {"sessionId": session_id, "archived": True},
+        {"sessionId": session_id, "archived": False},
+    ):
+        await desktop.request("1", "session/archive", params)
+        await _until(lambda: len(settled_notices()) >= 2)
+        assert settled_notices()[-1] == {
+            "sessionId": session_id,
+            "settledChanged": True,
+        }
+
+    await desktop.request("1", "session/delete", {"sessionId": session_id})
+    await _until(lambda: len(settled_notices()) >= 3)
+    assert settled_notices()[-1] == {"sessionId": session_id, "settledChanged": True}
+
+
+def test_open_pending_callbacks_response_omits_next_cursor_for_peer_compatibility() -> (
+    None
+):
+    from vibe.app_server.protocol import PendingCallbacksReadResponse
+
+    dumped = PendingCallbacksReadResponse().model_dump(mode="json", by_alias=True)
+    assert "nextCursor" not in dumped
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_settled_asks_reflect_renamed_session_title_and_cross_entrypoint_delete(
+    desktop: _Multiplex,
+) -> None:
+    from vibe.app_server._settled_callbacks import SETTLED_CALLBACKS_DIR
+    from vibe.core.paths import VIBE_HOME
+
+    await _connect(desktop, "1", user=_ALICE)
+    await _connect(desktop, "2", user=_ALICE)
+
+    s1, c1 = await _blocked(desktop, "1", "run one")
+    cb1 = _callback_id(c1)
+    assert (await _answer(desktop, "2", s1, cb1, "approval", _APPROVE))[
+        "answered"
+    ] is True
+    await desktop.wait_for_method("1", "turn/completed")
+
+    # Rename the session after the ask settled; settled reads return the live title.
+    await desktop.request(
+        "1", "session/rename", {"sessionId": s1, "title": "Renamed after approval"}
+    )
+    renamed = await _read_settled(desktop, "1", limit=10)
+    assert [e["title"] for e in renamed["entries"] if e["sessionId"] == s1] == [
+        "Renamed after approval"
+    ]
+
+    # Close s1 on Desktop, then delete it from another connection/owner (e.g. CLI
+    # without Desktop's owner scope); Desktop's on-disk pending-callbacks file is
+    # scrubbed and Desktop's listening channel receives session/states/changed.
+    await desktop.close_channel("1")
+    await desktop.wait_for("1", "close", lambda frame: frame is None)
+    await desktop.request("2", "session/states/subscribe", {"enabled": True})
+    before_delete = _changes(desktop, "2")
+    await desktop.initialize("3", ("approval", "user_input"), account=None)
+    await desktop.request("3", "session/delete", {"sessionId": s1})
+    await desktop.wait_for(
+        "2",
+        "session/states/changed",
+        lambda frame: (frame or {}).get("params", {}).get("sessionId") == s1,
+    )
+    assert _changes(desktop, "2") > before_delete
+
+    store_dir = VIBE_HOME.path / SETTLED_CALLBACKS_DIR
+    for store_file in store_dir.glob("*.json"):
+        doc = json.loads(store_file.read_text(encoding="utf-8"))
+        assert all(item.get("sessionId") != s1 for item in doc["entries"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_timed_out_approval_is_recorded_as_expired_in_settled_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VIBE_APPROVAL_TIMEOUT_SECONDS", "1")
+    async with _serve(monkeypatch) as desktop:
+        await _connect(desktop, "1", user=_ALICE)
+        await _connect(desktop, "2", user=_ALICE)
+
+        session_id, call = await _blocked(desktop, "1", "run one")
+        callback_id = _callback_id(call)
+
+        await desktop.wait_for_method("1", "turn/completed")
+        await _until(lambda: _changes(desktop, "2") > 0)
+
+        assert await _read(desktop, "2") == []
+        settled = await _read_settled(desktop, "2", limit=10)
+        entries = [
+            e
+            for e in settled["entries"]
+            if e["sessionId"] == session_id
+            and e["callback"]["callbackId"] == callback_id
+        ]
+        assert len(entries) == 1
+        assert entries[0]["callback"]["state"]["status"] == "expired"
+        assert entries[0]["callback"]["state"]["reason"]

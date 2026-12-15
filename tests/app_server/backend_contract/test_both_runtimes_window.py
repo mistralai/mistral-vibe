@@ -20,7 +20,11 @@ from tests.app_server.backend_contract.conftest import (
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_api_path import WINDOW_MAX_BYTES, SessionApiPath
 from vibe.app_server.client import AppServerClient
-from vibe.app_server.models import PublicEffectEntry, TextContentBlock
+from vibe.app_server.models import (
+    PublicEffectEntry,
+    PublicMessageEntry,
+    TextContentBlock,
+)
 from vibe.app_server.protocol import (
     AgentConfig,
     ClientCapabilities,
@@ -385,6 +389,60 @@ async def test_a_read_of_a_saved_session_says_older_entries_exist_after_tool_cal
     assert (read.state.history_before_cursor is not None) == (window == 10)
     assert len([*before, *shown]) == 14
     assert _texts([*before, *shown]) == _expected(["read them", "read them all"])
+
+
+@pytest.mark.asyncio
+@_RUNTIMES
+async def test_a_window_cut_inside_a_turn_keeps_the_input_its_entries_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    target: bool,
+) -> None:
+    """*Prepare*: A Session whose one Turn read eight large files in parallel
+    and answered, so the byte-capped window starts inside the Turn, after the
+    user message that started it.
+    *Do*: Resume it, and page back what the window left out.
+    *Assert*: Every output of the Turn names that user message as its input,
+    in the window and on the older pages, as on a read of the whole history.
+    """
+    # Prepare
+    files = []
+    for index in range(8):
+        path = tmp_path / f"big{index}.txt"
+        path.write_text(f"line {index} of a large file\n" * 4000)
+        files.append(path)
+    responses = iter([
+        backend_contract_mistral_response(
+            "", tool_calls=[_read_call(i, path) for i, path in enumerate(files)]
+        ),
+        backend_contract_mistral_response("read them all"),
+    ])
+    target_model.mock(side_effect=lambda _request: next(responses))
+    session_id = await _saved(
+        monkeypatch, process_services, tmp_path, ["read them"], target=target
+    )
+
+    # Do
+    client = await _client(process_services)
+    try:
+        resumed = await _resume(client, session_id)
+        before = await _older(client, session_id, resumed.state.history_before_cursor)
+    finally:
+        await client.close()
+
+    # Assert
+    window = resumed.state.history or []
+    entries = [*before, *window]
+    (user,) = [
+        e for e in entries if isinstance(e, PublicMessageEntry) and e.role == "user"
+    ]
+    assert window[0] is not user
+    outputs = [e for e in entries if e is not user]
+    assert len(outputs) > 8
+    assert {e.input_entry_id for e in outputs} == {user.id}
 
 
 @pytest.mark.asyncio

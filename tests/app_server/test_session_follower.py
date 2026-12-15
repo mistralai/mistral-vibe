@@ -991,3 +991,225 @@ async def test_a_callback_that_names_no_session_is_the_root_sessions_own() -> No
     assert recorder.states[-1] == FollowedSessionState(
         status="blocked", open_callback_ids=frozenset({"absent-cb", "null-cb"})
     )
+
+
+def test_report_callback_resolved_delivers_terminal_entries_and_isolates_consumer_errors() -> (
+    None
+):
+    from vibe.app_server._effect_models import ShellEffectDetail, ShellEffectInput
+    from vibe.app_server.models import (
+        AnsweredCallbackState,
+        ApprovalCallbackDetail,
+        ApprovalCallbackOutput,
+        ApprovalDecision,
+        ApprovalDecisionType,
+        EffectCallDisplay,
+        OpenCallbackState,
+        PublicEntryGenerationStatus,
+    )
+
+    follower = SessionFollower(_SESSION)
+    settled_seen: list[PublicCallbackEntry] = []
+
+    class _ExplodingConsumer(SessionFollowerConsumer):
+        def callback_settled(self, callback: PublicCallbackEntry) -> None:
+            raise RuntimeError("boom")
+
+    class _RecordingConsumer(SessionFollowerConsumer):
+        def callback_settled(self, callback: PublicCallbackEntry) -> None:
+            settled_seen.append(callback)
+
+    follower.add_consumer(_ExplodingConsumer())
+    follower.add_consumer(_RecordingConsumer())
+
+    def _raw_callback(
+        state: OpenCallbackState | AnsweredCallbackState,
+    ) -> dict[str, Any]:
+        return PublicCallbackEntry(
+            id="cb-1",
+            session_id=_SESSION,
+            created_at=1_000,
+            updated_at=2_000,
+            generation_status=PublicEntryGenerationStatus.COMPLETED,
+            callback_id="cb-1",
+            title="Approve",
+            detail=ApprovalCallbackDetail(
+                effect=ShellEffectDetail(
+                    tool_name="bash",
+                    input=ShellEffectInput(command="ls"),
+                    display=EffectCallDisplay(summary="Run ls", status_text="Running"),
+                ),
+                required_permissions=[],
+                choices=[ApprovalDecisionType.APPROVE, ApprovalDecisionType.DENY],
+            ),
+            state=state,
+        ).model_dump(mode="json", by_alias=True)
+
+    # Open callbacks and malformed payloads are ignored.
+    follower.report_callback_resolved(_raw_callback(OpenCallbackState()))
+    follower.report_callback_resolved({"not": "a callback"})
+    assert settled_seen == []
+
+    # Terminal callbacks reach sibling consumers even when an earlier consumer raises.
+    follower.report_callback_resolved(
+        _raw_callback(
+            AnsweredCallbackState(
+                output=ApprovalCallbackOutput(
+                    decision=ApprovalDecision(type=ApprovalDecisionType.APPROVE)
+                )
+            )
+        )
+    )
+    assert [entry.callback_id for entry in settled_seen] == ["cb-1"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_session_feed_rewrites_timed_out_approval_before_projecting() -> (
+    None
+):
+    from vibe.app_server._effect_models import ShellEffectDetail, ShellEffectInput
+    from vibe.app_server._unified_harness_backend_adapter import _matches_timeout_denial
+    from vibe.app_server.models import (
+        ApprovalCallbackDetail,
+        ApprovalDecisionType,
+        EffectCallDisplay,
+        ExpiredCallbackState,
+        OpenCallbackState,
+        PublicEntryGenerationStatus,
+    )
+
+    session = _FakeRuntimeSession(_state([], None))
+    reason = "Approval timed out after 5 minutes"
+
+    def _rewrite(raw: object) -> object:
+        if isinstance(raw, dict) and _matches_timeout_denial(raw, reason):
+            return {**raw, "state": {"status": "expired", "reason": reason}}
+        return raw
+
+    feed = RuntimeSessionFeed(
+        session,
+        display_roots=lambda: (),
+        public_turn=_public_turn,
+        rewrite_resolved_callback=_rewrite,
+    )
+    follower = SessionFollower(_SESSION)
+    settled_seen: list[PublicCallbackEntry] = []
+
+    class _Recorder(SessionFollowerConsumer):
+        def callback_settled(self, callback: PublicCallbackEntry) -> None:
+            settled_seen.append(callback)
+
+    follower.add_consumer(_Recorder())
+    await feed.start(follower)
+
+    raw_timed_out = PublicCallbackEntry(
+        id="cb-timeout",
+        session_id=_SESSION,
+        created_at=1_000,
+        updated_at=2_000,
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        callback_id="cb-timeout",
+        title="Approve",
+        detail=ApprovalCallbackDetail(
+            effect=ShellEffectDetail(
+                tool_name="bash",
+                input=ShellEffectInput(command="rm -rf tmp"),
+                display=EffectCallDisplay(summary="Run rm", status_text="Running"),
+            ),
+            required_permissions=[],
+            choices=[ApprovalDecisionType.APPROVE, ApprovalDecisionType.DENY],
+        ),
+        state=OpenCallbackState(),
+    ).model_dump(mode="json", by_alias=True)
+    # _expire_open_approval answers with {"decision": "deny", "reason": ...} (no "type").
+    raw_timed_out["state"] = {
+        "status": "answered",
+        "output": {"decision": "deny", "reason": reason},
+    }
+
+    assert session.observer is not None
+    session.observer({"type": "callback_resolved", "callback": raw_timed_out})
+
+    assert len(settled_seen) == 1
+    assert settled_seen[0].callback_id == "cb-timeout"
+    assert settled_seen[0].state == ExpiredCallbackState(reason=reason)
+    await feed.close()
+
+
+def test_unsubscribed_timeout_observer_preserves_rewrite_for_session_follower() -> None:
+    from typing import cast
+
+    from vibe.app_server._effect_models import ShellEffectDetail, ShellEffectInput
+    from vibe.app_server._unified_harness_backend_adapter import (
+        ApprovalTimeoutScheduler,
+        ApprovalTimeoutState,
+        UnifiedHarnessBackendAdapter,
+    )
+    from vibe.app_server.models import (
+        ApprovalCallbackDetail,
+        ApprovalDecisionType,
+        EffectCallDisplay,
+        ExpiredCallbackState,
+        OpenCallbackState,
+        PublicEntryGenerationStatus,
+    )
+
+    async def _noop_expire(
+        _sid: str, _cid: str, _reason: str, _fast_failed: bool
+    ) -> bool:
+        return False
+
+    adapter = object.__new__(UnifiedHarnessBackendAdapter)
+    adapter._session = cast(Any, _FakeRuntimeSession(_state([], None)))
+    adapter._events_subscribed = False
+    adapter._open_callbacks = {}
+    adapter._notified_callbacks = set()
+    adapter._shown_callbacks = set()
+    adapter._hidden_fast_fail_callbacks = set()
+    adapter._reported_approval_answers = set()
+    adapter._timed_out_callbacks = {(_SESSION, "cb-bg-timeout"): "Timed out in bg"}
+    adapter._recent_timed_out_callbacks = {}
+    adapter._approval_timeouts = ApprovalTimeoutScheduler(
+        ApprovalTimeoutState(lambda: 60.0), _noop_expire
+    )
+
+    raw_timed_out = PublicCallbackEntry(
+        id="cb-bg-timeout",
+        session_id=_SESSION,
+        created_at=1_000,
+        updated_at=2_000,
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        callback_id="cb-bg-timeout",
+        title="Approve",
+        detail=ApprovalCallbackDetail(
+            effect=ShellEffectDetail(
+                tool_name="bash",
+                input=ShellEffectInput(command="echo hi"),
+                display=EffectCallDisplay(summary="Run echo", status_text="Running"),
+            ),
+            required_permissions=[],
+            choices=[ApprovalDecisionType.APPROVE, ApprovalDecisionType.DENY],
+        ),
+        state=OpenCallbackState(),
+    ).model_dump(mode="json", by_alias=True)
+    raw_timed_out["state"] = {
+        "status": "answered",
+        "output": {"decision": "deny", "reason": "Timed out in bg"},
+    }
+
+    adapter._observe_raw_approval_resolved(raw_timed_out, default_session_id=_SESSION)
+    rewritten = adapter._rewrite_timed_out_callback(raw_timed_out)
+
+    follower = SessionFollower(_SESSION)
+    settled_seen: list[PublicCallbackEntry] = []
+
+    class _Recorder(SessionFollowerConsumer):
+        def callback_settled(self, callback: PublicCallbackEntry) -> None:
+            settled_seen.append(callback)
+
+    follower.add_consumer(_Recorder())
+    follower.report_callback_resolved(rewritten)
+
+    assert len(settled_seen) == 1
+    assert settled_seen[0].callback_id == "cb-bg-timeout"
+    assert settled_seen[0].state == ExpiredCallbackState(reason="Timed out in bg")

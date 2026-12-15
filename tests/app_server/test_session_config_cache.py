@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator, MutableMapping
+import os
 from pathlib import Path
 import tomllib
-from typing import Any, cast
+from typing import Any
 
 import pytest
 import tomli_w
@@ -16,7 +18,6 @@ from vibe.app_server._session_config_cache import (
     BuiltSessionConfig,
     SessionConfigCache,
     SessionConfigKey,
-    api_key_principal_for_credentials,
 )
 from vibe.app_server.protocol import SessionOptions
 from vibe.core.config import build_default_orchestrator
@@ -24,6 +25,7 @@ from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
 from vibe.core.trusted_folders import trusted_folders_manager
 from vibe.utils.api_keys import session_credentials
+from vibe.utils.session_environment import SessionEnvironment, session_environ
 
 
 class _CountedBuilds:
@@ -197,6 +199,57 @@ async def test_an_environment_change_rebuilds(
     context = await process.build_unified_read_context(options)
 
     assert context.config.theme == "from-the-environment"
+
+
+class _RacingEnviron(MutableMapping[str, str]):
+    """``os.environ`` while GitPython runs git on another thread on Windows: it
+    deleted ``NoDefaultCurrentDirectoryInExePath`` after a reader listed it.
+    """
+
+    _DELETED = "NODEFAULTCURRENTDIRECTORYINEXEPATH"
+
+    def __init__(self, data: MutableMapping[str, str]) -> None:
+        self._data = dict(data)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter([*self._data, self._DELETED])
+
+    def __len__(self) -> int:
+        return len(self._data) + 1
+
+    def __getitem__(self, name: str) -> str:
+        return self._data[name]
+
+    def __setitem__(self, name: str, value: str) -> None:
+        self._data[name] = value
+
+    def __delitem__(self, name: str) -> None:
+        del self._data[name]
+
+    def copy(self) -> dict[str, str]:
+        return dict(self)
+
+
+@pytest.mark.asyncio
+async def test_a_variable_deleted_on_another_thread_does_not_fail_the_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process: runtime_module.HarnessProcess,
+) -> None:
+    # A nested variable, as Desktop sets, parses on every build.
+    monkeypatch.setenv("VIBE_SESSION_LOGGING__GENERATE_TITLES", "false")
+    monkeypatch.setenv("VIBE_THEME", "from-the-environment")
+    monkeypatch.setattr(os, "environ", _RacingEnviron(os.environ))
+
+    context = await process.build_unified_read_context(
+        SessionOptions(cwd=str(tmp_path))
+    )
+
+    assert context.config.theme == "from-the-environment"
+    assert context.config.session_logging.generate_titles is False
+    # What a command or a client's session starts from reads it too.
+    assert session_environ()["VIBE_THEME"] == "from-the-environment"
+    assert SessionEnvironment.from_client({}).settings_variables() == {}
 
 
 @pytest.mark.asyncio
@@ -537,7 +590,6 @@ async def test_multiplexed_channels_and_host_handler_share_one_session_config_ca
 async def test_multi_account_channels_in_same_cwd_are_isolated_without_thrashing(
     tmp_path: Path, process_services: ProcessServices, builds: _CountedBuilds
 ) -> None:
-    from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
 
     channel_a = runtime_module.HarnessProcess(services=process_services)
     channel_b = runtime_module.HarnessProcess(services=process_services)
@@ -627,7 +679,6 @@ async def test_sources_and_user_config_are_isolated_in_shared_cache(
 async def test_invalidate_principal_evicts_cached_and_in_flight_without_affecting_others(
     tmp_path: Path,
 ) -> None:
-    from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
     from vibe.core.platform_auth._api_key import api_key_principal
 
     cache = SessionConfigCache()
@@ -887,7 +938,6 @@ async def test_other_account_layer_refresh_or_invalidation_does_not_rebuild_sess
         ModelCatalogKey,
         ModelCatalogService,
     )
-    from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
     from vibe.core.platform_auth._api_key import api_key_principal
 
     class _MemoryStore:
@@ -982,7 +1032,6 @@ async def test_cold_disk_model_catalog_hydration_still_caches_first_build(
         ModelCatalogKey,
         ModelCatalogService,
     )
-    from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
     from vibe.core.platform_auth._api_key import api_key_principal
     from vibe.core.utils.remote_cache import Cached
 
@@ -1257,7 +1306,6 @@ async def test_cold_disk_held_eval_hydration_bumps_experiments_version_and_rebui
     )
     from vibe.core.experiments.models import EvalResponse
     from vibe.core.identity_cache import IdentityCache
-    from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
     from vibe.core.telemetry.types import LaunchContext
     from vibe.core.utils.remote_cache import Cached
     from vibe.setup.auth.whoami import HttpAccountGateway, SharedAccountGateway
@@ -1758,50 +1806,74 @@ async def test_clients_with_their_own_environments_keep_their_own_entries(
     assert themes == ["theme-a", "theme-b", "theme-a", "theme-b"]
 
 
-class _PrincipalCredential:
-    """An OIDC session as a ``CachedPrincipal`` that is not an API key, which
-    records whether its principal was read.
-    """
-
-    def __init__(self) -> None:
-        self.reads = 0
-
-    def has_credential(self) -> bool:
-        return True
-
-    def cached_principal(self) -> str | None:
-        self.reads += 1
-        return "user-1"
-
-
-def test_the_api_key_warm_up_never_reads_an_oidc_session() -> None:
-    """*Prepare*: A connection whose Mistral credential is an OIDC session.
-    *Do*: Run the warm-up a session config build awaits.
-    *Assert*: It reads nothing: an OIDC read stays on the loop, so reading it
-        here would block the loop once more before the config key reads it.
-    """
-    # Prepare
-    oidc = _PrincipalCredential()
-
-    # Do
-    principal = api_key_principal_for_credentials(lambda _env_var: cast(Any, oidc))
-
-    # Assert
-    assert principal is None
-    assert oidc.reads == 0
-
-
-def test_the_api_key_warm_up_reads_an_api_key_s_principal(
+@pytest.mark.asyncio
+async def test_a_build_after_a_cold_start_is_keyed_by_the_signed_in_account(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    process: runtime_module.HarnessProcess,
 ) -> None:
-    # Prepare
-    monkeypatch.setattr(
-        ApiKeyPlatformCredentialProvider, "cached_principal", lambda _self: "key-1"
+    """*Prepare*: A CLI signed in with OIDC, its session in a keyring that takes
+        0.5 s and that nothing has read yet.
+    *Do*: Build a session config on the loop the reads are kept off.
+    *Assert*: The build waits for the keyring off the loop and is keyed by the
+        signed-in account, not built as if nobody were signed in.
+    """
+    import os
+    import threading
+    import time
+
+    from pydantic import SecretStr
+
+    from tests.stubs.slow_oidc_keyring import SlowOidcKeyring
+    from vibe.setup.auth._cli_oidc_platform_credentials import principal_for_tokens
+    from vibe.setup.auth._oidc_config import OidcConfig
+    from vibe.setup.auth._oidc_credentials import (
+        OidcTenant as StoredOidcTenant,
+        OidcTokens,
     )
-    api_key = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY")
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+    from vibe.utils.api_keys import process_keyring_reads
+
+    # Prepare
+    for name in list(os.environ):
+        if name.startswith("VIBE_CLI_OIDC_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    oidc = OidcConfig.from_env(require_flag=False)
+    tokens = OidcTokens(
+        issuer=oidc.issuer,
+        client_id=oidc.client_id,
+        audience=oidc.audience,
+        subject="subject-1",
+        access_token=SecretStr("access-secret"),
+        refresh_token=SecretStr("refresh-secret"),
+        id_token=SecretStr("id-secret"),
+        expires_at=time.time() + 3600,
+        id_token_expires_at=time.time() + 3600,
+        tenant=StoredOidcTenant(
+            selection="", organization_id="org-1", workspace_id="ws-1"
+        ),
+    )
+    keyring = SlowOidcKeyring(tokens).install(monkeypatch)
+    keys: list[SessionConfigKey] = []
+    key_of = SessionConfigKey.of
+
+    def recorded_key(*args: Any, **kwargs: Any) -> SessionConfigKey:
+        keys.append(key_of(*args, **kwargs))
+        return keys[-1]
+
+    monkeypatch.setattr(SessionConfigKey, "of", staticmethod(recorded_key))
 
     # Do
-    principal = api_key_principal_for_credentials(lambda _env_var: api_key)
+    with process_keyring_reads().off_loop(on_read=lambda: None):
+        await process.build_unified_read_context(SessionOptions(cwd=str(tmp_path)))
 
     # Assert
-    assert principal == "key-1"
+    signed_in = principal_for_tokens(
+        tokens, OidcTenantResolver(), audience=oidc.audience
+    )
+    assert signed_in is not None
+    assert [key.principal for key in keys] == [signed_in]
+    assert keyring.read_threads
+    assert threading.current_thread() not in keyring.read_threads

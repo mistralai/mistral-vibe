@@ -47,12 +47,14 @@ class SessionApiFeed:
             [Callable[[ApiSessionState], None]], Awaitable[ApiSessionState | None]
         ],
         reset_path_state: Callable[[], Awaitable[bool]],
+        rewrite_resolved_callback: Callable[[object], object] | None = None,
     ) -> None:
         self._session_id = session_id
         self._display_roots = display_roots
         self._public_turn = public_turn
         self._start_path_stream = start_path_stream
         self._reset_path_state = reset_path_state
+        self._rewrite_resolved_callback = rewrite_resolved_callback
         self._follower: SessionFollower | None = None
         self._state: ApiSessionState | None = None
         self._ledger = EntryLedger()
@@ -230,7 +232,10 @@ class SessionApiFeed:
         for callback in applied.opened_callbacks:
             follower.report_callback_opened(callback, roots)
         for callback in applied.resolved_callbacks:
-            follower.report_callback_resolved(callback)
+            raw_callback: object = callback
+            if self._rewrite_resolved_callback is not None:
+                raw_callback = self._rewrite_resolved_callback(raw_callback)
+            follower.report_callback_resolved(raw_callback, roots)
         for turn in applied.terminated_turns:
             follower.report_turn_end(self._ended(state, turn))
         follower.report_state(state.followed_state())

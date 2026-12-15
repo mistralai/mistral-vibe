@@ -74,7 +74,7 @@ from vibe.core.config._telemetry_off_only import (
     without_telemetry_opt_ins,
 )
 from vibe.core.config.harness_files import get_harness_files_manager
-from vibe.core.config.layers.admin import AdminConfigLayer
+from vibe.core.config.layers.admin import ENFORCED_LAYERS
 from vibe.core.config.models import (
     ACTIVE_MODEL_SELECTOR,
     THINKING_LEVELS,
@@ -220,10 +220,17 @@ def load_dotenv_values(
     # passing a private mapping (tests) did not change where this process's
     # credentials come from.
     record_injection = environ is os.environ
+    # EnvironmentLayer parses VIBE_* case-insensitively, so a non-empty
+    # process/shell VIBE_* variable wins over a differently-cased .env entry.
+    existing_vibe_upper = {
+        k.upper() for k, v in environ.items() if v and k.upper().startswith("VIBE_")
+    }
     for key, value in env_vars.items():
         if not value:
             continue
-        if environ.get(key):
+        if environ.get(key) or (
+            key.upper().startswith("VIBE_") and key.upper() in existing_vibe_upper
+        ):
             # An explicit non-empty process/shell value wins over the .env file.
             continue
         environ[key] = value
@@ -621,13 +628,14 @@ _VIBE_BOT_LOCAL_TOOL_LAYERS: frozenset[str] = frozenset({
     "user-supplied",
 })
 # Only the user's own config sets how much a Vibebot-started session may do on
-# this machine: never a repository, a session's overrides, or a remote layer.
+# this machine, and an enforced layer may only tighten it: never a repository or
+# a session's overrides.
 _VIBE_BOT_CEILING_LAYERS: frozenset[str] = frozenset({
     "default",
     "user-fragments-toml",
     "user-toml",
     "user-supplied",
-    "admin",
+    *ENFORCED_LAYERS,
 })
 
 
@@ -653,7 +661,7 @@ def _without_vibe_bot_ceiling(
             prepared.append((name, data))
             continue
         allowed = name in _VIBE_BOT_CEILING_LAYERS and (
-            name != "admin"
+            name not in ENFORCED_LAYERS
             or _POLICY_STRICTNESS.get(str(value), -1) < _POLICY_STRICTNESS.get(below, 0)
         )
         if allowed:
@@ -947,7 +955,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         # validators run before origins are assigned.
         config._warn_unmatched_allowed_models()
         if (
-            config.origin_of("allowed_models") == AdminConfigLayer.NAME
+            config.origin_of("allowed_models") in ENFORCED_LAYERS
             and config.allowed_models
             and not config.available_models()
         ):
@@ -966,7 +974,13 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         return config
 
     # Models
-    active_model: Annotated[str, WithReplaceMerge()] = UNPINNED_ACTIVE_MODEL
+    active_model: Annotated[str, WithReplaceMerge()] = Field(
+        default=UNPINNED_ACTIVE_MODEL,
+        description=(
+            "The model new sessions use, by its alias in `models`. Empty uses the"
+            " default model."
+        ),
+    )
     # Other names for catalog models (model ID -> names), populated at runtime
     # by the model catalog layer: a pin on one of them selects that model.
     catalog_model_aliases: Annotated[dict[str, list[str]], WithReplaceMerge()] = Field(
@@ -979,7 +993,14 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     # runtime by the catalog filter: the default above the recommendation.
     catalog_default_model: Annotated[str, WithReplaceMerge()] = ""
     providers: Annotated[list[ProviderConfig], WithUnionMerge(merge_key="name")] = (
-        Field(default_factory=lambda: list(DEFAULT_PROVIDERS))
+        Field(
+            default_factory=lambda: list(DEFAULT_PROVIDERS),
+            description=(
+                "The API endpoints models are served from (base URL, API key"
+                " variable). Each model in `models` names one by `provider`; an"
+                " entry replaces the built-in provider of the same name."
+            ),
+        )
     )
     models: Annotated[
         dict[str, ModelConfig],
@@ -989,7 +1010,13 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         WithDeepMerge(),
         BeforeValidator(normalize_model_configs),
         AfterValidator(_non_empty),
-    ] = Field(default_factory=lambda: normalize_model_configs(DEFAULT_MODELS))
+    ] = Field(
+        default_factory=lambda: normalize_model_configs(DEFAULT_MODELS),
+        description=(
+            "The models you can pick, each with its provider, alias and request"
+            " settings. Entries add to or adjust the built-in models."
+        ),
+    )
     allowed_models: Annotated[list[str], WithReplaceMerge()] = Field(
         default_factory=list,
         description=(
@@ -1308,11 +1335,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         ),
     )
     experimental_enable_bash_descriptions: Annotated[bool, WithReplaceMerge()] = Field(
-        default=False,
+        default=True,
         description=(
-            "Experimental: let the agent add a short description to each bash"
-            " command, which clients may show in place of the command. Set by"
-            " the vibe_cli_bash_descriptions experiment. Read when a session"
+            "Let the agent add a short description to each bash command, which"
+            " clients may show in place of the command. Read when a session"
             " opens."
         ),
     )
@@ -1342,7 +1368,9 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "Detect pull requests and merge requests a session or its"
             " subagents create or check out (gh pr create, gh pr checkout,"
             " glab mr create, glab mr checkout, or a GitHub/GitLab MCP or connector"
-            " tool that creates one), persist them as session artifacts,"
+            " tool that creates one), and the one of the branch a session continues"
+            " in a linked git worktree, including one it starts in or moves to;"
+            " persist them as session artifacts,"
             " keep their status in sync with the provider, and expose them via"
             " the artifacts/ RPC namespace. Requires gh/glab (system-installed or"
             " bundled)."
@@ -1364,6 +1392,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "Turn PR auto-fix on for each new GitHub pull request a Vibe Desktop"
             " local session creates, or whose branch it continues, in its own"
             " linked git worktree, unless another session already auto-fixes it."
+            " Not for the PR of a worktree the session only started in or moved to."
             " Applied once per pull request; its own switch decides afterwards."
             " Needs experimental_enable_pr_auto_fix."
         ),
@@ -1385,6 +1414,15 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             " allow auto-merge keeps it off. Needs experimental_enable_pr_auto_fix."
         ),
     )
+    wake_on_process_end: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Wake an idle Vibe Desktop local session when a background process"
+            " its agent started completes or fails, so the agent can end its"
+            " turn instead of waiting for the process. Needs"
+            " enable_background_processes."
+        ),
+    )
     experimental_local_runtime_session_api: Annotated[bool, WithReplaceMerge()] = Field(
         default=True,
         description=(
@@ -1399,8 +1437,9 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         description=(
             "Experimental, not active yet: the interactive CLIs of one install"
             " share one app server instead of starting one each. Only your"
-            " config.toml or your organization's config sets it, and the CLI picks"
-            " up a change one launch late. For one launch,"
+            " config.toml or your organization's config sets it, or, when neither"
+            " does, the vibe_cli_shared_app_server rollout; the CLI picks up a"
+            " change one launch late. For one launch,"
             " VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over your"
             " config.toml, never over your organization's."
         ),
@@ -1448,7 +1487,13 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     console_base_url: Annotated[str, WithReplaceMerge()] = DEFAULT_CONSOLE_BASE_URL
 
     # Top-level scalars
-    theme: Annotated[str, WithReplaceMerge()] = DEFAULT_THEME
+    theme: Annotated[str, WithReplaceMerge()] = Field(
+        default=DEFAULT_THEME,
+        description=(
+            "Color theme. 'auto' picks the light or dark theme to match the"
+            " terminal background."
+        ),
+    )
     applied_migrations: Annotated[list[str], WithConcatMerge()] = Field(
         default_factory=list
     )
@@ -1471,7 +1516,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "directory."
         ),
     )
-    autocopy_to_clipboard: Annotated[bool, WithReplaceMerge()] = True
+    autocopy_to_clipboard: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True,
+        description="Copy selected text to the clipboard as soon as you select it.",
+    )
     enable_mouse_capture: Annotated[bool, WithReplaceMerge()] = Field(
         default=True,
         description=(
@@ -1490,7 +1538,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         default=True,
         description=(
             "Show occasional tips about Vibe CLI shortcuts and commands while a "
-            "turn runs or after a reply."
+            "turn runs."
         ),
     )
     collapse_turn_details: Annotated[bool, WithReplaceMerge()] = Field(
@@ -1509,7 +1557,9 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         ),
     )
     file_watcher_for_autocomplete: Annotated[bool, WithReplaceMerge()] = True
-    ask_confirmation_on_exit: Annotated[bool, WithReplaceMerge()] = True
+    ask_confirmation_on_exit: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True, description="Ask for a second Ctrl+D before quitting."
+    )
     displayed_workdir: Annotated[str, WithReplaceMerge()] = Field(
         default="",
         deprecated="Ignored by Unified execution; remove this setting from your config.",
@@ -1520,7 +1570,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         deprecated="Ignored by Unified execution; remove this setting from your config.",
         description="Deprecated: accepted for older configs, with no effect on Unified execution.",
     )
-    voice_mode_enabled: Annotated[bool, WithReplaceMerge()] = False
+    voice_mode_enabled: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description="Dictate prompts by voice: Vibe transcribes your speech into the input.",
+    )
     narrator_enabled: Annotated[bool, WithReplaceMerge()] = False
     show_thinking_nodes: Annotated[bool, WithReplaceMerge()] = True
     show_subagent_status_list: Annotated[bool, WithReplaceMerge()] = Field(
@@ -1557,13 +1610,25 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             " in the repository's .git/config. Falls back to a normal checkout."
         ),
     )
-    bypass_tool_permissions: Annotated[bool, WithReplaceMerge()] = False
+    bypass_tool_permissions: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Run every tool call without asking for approval, like --auto-approve."
+            " Has no effect when enable_auto_approve is off."
+        ),
+    )
     raise_on_compaction_failure: Annotated[bool, WithReplaceMerge()] = Field(
         default=False,
         deprecated="Ignored by Unified execution; remove this setting from your config.",
         description="Deprecated: accepted for older configs, with no effect on Unified execution.",
     )
-    enable_telemetry: Annotated[bool, WithReplaceMerge()] = True
+    enable_telemetry: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True,
+        description=(
+            "Send usage telemetry to Mistral. A project config or an agent profile"
+            " can only turn it off."
+        ),
+    )
     system_prompt_id: Annotated[str, WithReplaceMerge()] = SystemPrompt.CLI
     # The system prompt's behavior, supplied at runtime by the GrowthBook layer.
     # When set, the Unified runtime uses it in place of the ``system_prompt_id``
@@ -1638,7 +1703,6 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         ),
     )
     enable_update_checks: Annotated[bool, WithReplaceMerge()] = True
-    enable_auto_update: Annotated[bool, WithReplaceMerge()] = True
     enable_notifications: Annotated[bool, WithReplaceMerge()] = True
     keep_awake: Annotated[bool, WithReplaceMerge()] = Field(
         default=False,
@@ -1812,7 +1876,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             for alias, model in self.models.items()
             if self._matches_allowed(model)
         }
-        if self.origin_of("allowed_models") == "admin":
+        if self.origin_of("allowed_models") in ENFORCED_LAYERS:
             # An administrator's policy must fail closed: an invalid policy must
             # not allow a user-configured model to run.
             return allowed
@@ -2243,7 +2307,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     def _warn_unmatched_allowed_models(self) -> None:
         # An admin allowlist may name models a user has not defined: only a
         # user's own unmatched entry is likely a typo worth a notice.
-        from_admin = self.origin_of("allowed_models") == AdminConfigLayer.NAME
+        from_admin = self.origin_of("allowed_models") in ENFORCED_LAYERS
         for pattern in self.allowed_models:
             if not (pattern or "").strip():
                 continue

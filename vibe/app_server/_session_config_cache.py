@@ -32,20 +32,20 @@ from vibe.core.config.layers.project import (
     project_config_candidates,
 )
 from vibe.core.config.orchestrator import ConfigOrchestrator
-from vibe.core.paths import EXPERIMENT_EVAL_CACHE_FILE, MODEL_CATALOG_CACHE_FILE
-from vibe.core.platform_auth import (
-    ApiKeyPlatformCredentialProvider,
-    CachedPrincipal,
-    PlatformCredentialFactory,
+from vibe.core.paths import (
+    EXPERIMENT_EVAL_CACHE_FILE,
+    LOCAL_MANAGED_CONFIG_FILE,
+    MODEL_CATALOG_CACHE_FILE,
 )
+from vibe.core.platform_auth import CachedPrincipal, PlatformCredentialFactory
 from vibe.core.platform_auth._mistral import default_platform_credentials
 from vibe.core.telemetry.send import mistral_credential_cache_key
 from vibe.utils.io import file_signature
 from vibe.utils.session_environment import (
     current_session_environment,
+    environ_snapshot,
     fallback_cwd,
     session_environ,
-    session_variables,
 )
 
 # A backstop for what the inputs cannot see change: the cached variants and
@@ -630,26 +630,6 @@ def _sign_in_audience(credentials: PlatformCredentialFactory | None) -> str | No
     return endpoints.audience if endpoints is not None else None
 
 
-def api_key_principal_for_credentials(
-    credentials: PlatformCredentialFactory | None,
-) -> str | None:
-    """``principal_for_credentials`` for an API-key credential; ``None``
-    without reading anything for any other (an OIDC session).
-
-    For a warm-up that awaits the keyring reads the loop leaves to a thread
-    (``after_keyring_reads``): only an API key's read is left to one. An OIDC
-    session's read stays on the loop, and one that fails is not cached, so
-    reading it here too would block the loop a second time.
-    """
-    try:
-        selected = (credentials or default_platform_credentials)("MISTRAL_API_KEY")
-        if isinstance(selected, ApiKeyPlatformCredentialProvider):
-            return selected.cached_principal()
-    except Exception:
-        return None
-    return None
-
-
 def _trust_fingerprint(
     resolved_cwd: Path, harness_files: HarnessFilesManager | None
 ) -> str:
@@ -690,7 +670,11 @@ def session_config_inputs(harness_files: HarnessFilesManager) -> Hashable:
     signatures, the project config's trust, and the environment. Keep it in
     step with them.
     """
-    files = [EXPERIMENT_EVAL_CACHE_FILE.path, MODEL_CATALOG_CACHE_FILE.path]
+    files = [
+        EXPERIMENT_EVAL_CACHE_FILE.path,
+        MODEL_CATALOG_CACHE_FILE.path,
+        LOCAL_MANAGED_CONFIG_FILE.path,
+    ]
     if "user" in harness_files.sources and harness_files.user_config is None:
         files.append(harness_files.user_config_file)
         files.extend(_config_fragment_files(harness_files.user_config_fragments_dir))
@@ -725,7 +709,7 @@ def _config_fragment_files(directory: Path) -> list[Path]:
 def _settings_variables() -> Mapping[str, str]:
     environment = current_session_environment()
     if environment is None:
-        return session_variables()
+        return environ_snapshot()
     return environment.settings_variables()
 
 

@@ -122,15 +122,14 @@ GROWTHBOOK_CONFIG_MAPPINGS: Final[
         ("experimental_enable_mistral_mcp_connector", _map_on),
     ),
     ExperimentName.STORAGE_USAGE: (("experimental_enable_storage_usage", _map_on),),
-    ExperimentName.BASH_DESCRIPTIONS: (
-        ("experimental_enable_bash_descriptions", _map_on),
-    ),
     ExperimentName.PR_AUTO_FIX: (("experimental_enable_pr_auto_fix", _map_on),),
     ExperimentName.PR_AUTO_FIX_NEW_PRS: (("pr_auto_fix_new_prs", _map_on),),
     ExperimentName.TARGET_RUNTIME: (("experimental_target_runtime", _map_on),),
     ExperimentName.FINAL_MESSAGE_GUIDANCE: (
         ("experimental_enable_final_message_guidance", _map_on),
     ),
+    ExperimentName.WAKE_ON_PROCESS_END: (("wake_on_process_end", _map_on),),
+    ExperimentName.SHARED_APP_SERVER: (("experimental_shared_app_server", _map_on),),
 }
 
 

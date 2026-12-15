@@ -21,7 +21,7 @@ use crate::update_notifier::progress::UpdateProgress;
 use crate::update_notifier::update;
 
 pub use ansi::color_span;
-pub use manual::{manual_update_command, manual_update_lines};
+pub use manual::{manual_update_command, manual_update_lines, reinstall_lines, UV_PYTHON};
 pub use view::draw;
 pub use view::option_span;
 
@@ -156,6 +156,8 @@ pub async fn show_update_prompt(
     state: &UpdatePromptState,
     dismiss_on_continue: bool,
 ) -> Option<i32> {
+    // Read before the upgrade: a deleted binary no longer reports its install path.
+    let executable = std::env::current_exe().ok();
     let result = ask_update_prompt(state).await;
     match result {
         UpdatePromptResult::Continue => {
@@ -163,7 +165,8 @@ pub async fn show_update_prompt(
                 crate::update_notifier::update::mark_update_as_dismissed(
                     &crate::update_notifier::cache::FileSystemUpdateCacheRepository,
                     &state.latest_version,
-                );
+                )
+                .await;
             }
             None
         }
@@ -180,7 +183,8 @@ pub async fn show_update_prompt(
             update::record_revision_upgrade(
                 &crate::update_notifier::cache::FileSystemUpdateCacheRepository,
                 &state.latest_version,
-            );
+            )
+            .await;
             println!(
                 "{}\n  Run {} to start using the new version.",
                 color_span(
@@ -212,6 +216,12 @@ pub async fn show_update_prompt(
                     )
                 )
             );
+            let reinstall = executable
+                .filter(|_| !no_op)
+                .and_then(|path| reinstall_lines(state.source, &path));
+            if let Some(lines) = reinstall {
+                println!("{}", lines.join("\n"));
+            }
             // A startup no-op — the offer's own manager exited 0 without
             // upgrading, e.g. the re-resolved version is not newer after all
             // — must not cost the user their session or re-offer the same
@@ -221,7 +231,8 @@ pub async fn show_update_prompt(
                 crate::update_notifier::update::mark_update_as_dismissed(
                     &crate::update_notifier::cache::FileSystemUpdateCacheRepository,
                     &state.latest_version,
-                );
+                )
+                .await;
                 return None;
             }
             Some(1)

@@ -57,7 +57,8 @@ impl CompiledConfig {
                 .settings
                 .context
                 .effective_image_delivery()
-                .compaction,
+                .compaction
+                .mode,
             config.settings.context.model_facts.image_cost,
         )? >= token_threshold
         {

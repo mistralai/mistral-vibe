@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from scripts.perf import sessions
+from scripts.perf import sessions, sessions_model
 from scripts.perf.client import JsonObject, NotificationHandler
 from scripts.perf.launch import Launcher, Variant
 from scripts.perf.sessions_model import SessionsFakeModel, StreamRound, marker
@@ -604,6 +604,20 @@ def test_the_report_has_a_table_per_scenario_and_the_processes_left_after_close(
                 "steps": [{"open_sessions": 30, "busy": 30, **step}],
                 "after_close": after,
             },
+            "paced": {
+                "history_turns": 200,
+                "history_build_s": 0.0,
+                "pause_s": [2.0, 10.0],
+                "steps": [
+                    {
+                        "open_sessions": 30,
+                        "busy": 10,
+                        "working_at_once": {"n": 20, "p50": 2.0, "p95": 3.6, "max": 4},
+                        **step,
+                    }
+                ],
+                "after_close": after,
+            },
             "isolation": {
                 "peer_history_turns": 200,
                 "history_build_s": 3.0,
@@ -646,6 +660,9 @@ def test_the_report_has_a_table_per_scenario_and_the_processes_left_after_close(
     md = sessions.render_markdown(report)
 
     assert "| 30 | 30 | 20 | 40 / 220 |" in md
+    assert "every round starting together: a stress test" in md
+    assert "own pace (history 200 turns, pauses 2-10 s between turns" in md
+    assert "| 30 | 10 | 2 / 4 | 20 | 40 / 220 |" in md
     assert "| 700 / max 900 | 90 / 120 |" in md
     assert "app_server 1, mcp 4" in md
     assert "⚠ model" in md
@@ -656,11 +673,160 @@ def test_the_report_has_a_table_per_scenario_and_the_processes_left_after_close(
     assert "| busy | app_server 1 | 250.0 | 0 |" in md
 
 
+def test_paced_spreads_the_starts_and_keeps_every_pause_in_bounds() -> None:
+    plan = sessions.paced_plan(10, 4, (2.0, 10.0), "seed")
+
+    assert plan == sessions.paced_plan(10, 4, (2.0, 10.0), "seed")
+    assert all(len(waits) == 4 for waits in plan)
+    starts = [waits[0] for waits in plan]
+    assert all(0 <= start <= 10.0 for start in starts)
+    assert max(starts) - min(starts) > 2.0
+    assert all(2.0 <= pause <= 10.0 for waits in plan for pause in waits[1:])
+
+
+def test_working_at_once_counts_the_turns_running_when_each_was_sent() -> None:
+    records = [
+        sessions.TurnRecord("s000", 1, t_send=0.0, t_done=3.0),
+        sessions.TurnRecord("s001", 1, t_send=1.0, t_done=2.0),
+        sessions.TurnRecord("s002", 1, t_send=2.0, t_done=4.0),
+        sessions.TurnRecord("s003", 1, t_send=5.0, t_done=6.0),
+    ]
+
+    assert sessions.working_at_once(records) == [1, 2, 2, 1]
+
+
+def test_a_pause_longer_at_its_shortest_than_at_its_longest_is_refused() -> None:
+    with pytest.raises(ValueError, match="--pause"):
+        sessions.SessionsSpec(pause_s=(5.0, 1.0))
+
+
+@pytest.mark.asyncio
+async def test_paced_sessions_wait_their_own_pauses_then_take_agent_turns_with_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = sessions.SessionsRun(
+        Launcher(Variant("HEAD"), VIBE_DIR, "0" * 40),
+        sessions.SessionsSpec(sessions=3, busy_counts=(2,), rounds=2, pause_s=(0, 0)),
+        VIBE_DIR,
+        "paced",
+    )
+    sent: list[tuple[str, float, str, bool]] = []
+    started = time.perf_counter()
+    plan = [[0.0, 0.05], [0.02, 0.0]]
+
+    async def turn(
+        session: sessions.Session, stream: str, *, tools: bool
+    ) -> sessions.TurnRecord:
+        now = time.perf_counter()
+        sent.append((session.label, now - started, stream, tools))
+        return sessions.TurnRecord(session.label, 1, t_send=now, t_done=now)
+
+    async def measured(work: Any, **_kwargs: Any) -> tuple[Any, dict[str, Any]]:
+        return await work, {}
+
+    monkeypatch.setattr(sessions, "N_MIN", 4)
+    monkeypatch.setattr(sessions, "paced_plan", lambda *_args: plan)
+    monkeypatch.setattr(run, "open_sessions", _fake_open_sessions(run))
+    monkeypatch.setattr(run, "turn", turn)
+    monkeypatch.setattr(run, "measured", measured)
+
+    result = await sessions.scenario_paced(run)
+
+    assert sorted(label for label, *_ in sent) == ["s000", "s000", "s001", "s001"]
+    assert {(stream, tools) for *_, stream, tools in sent} == {("agent", True)}
+    s000 = [at for label, at, *_ in sent if label == "s000"]
+    s001 = [at for label, at, *_ in sent if label == "s001"]
+    assert s001[0] >= 0.02 and s000[1] - s000[0] >= 0.05
+    [step] = result["steps"]
+    assert step["busy"] == 2 and step["turns_per_session"] == 2
+    assert step["working_at_once"]["max"] == 1
+
+
+class _StartingConnection(_FakeConnection):
+    """A connection whose server answers ``session/start`` with a session id."""
+
+    async def request(
+        self,
+        channel: str,
+        method: str,
+        params: JsonObject,
+        *,
+        kind: str | None = None,
+        timeout: float = 0,
+    ) -> JsonObject:
+        return {"state": {"session": {"id": "sid"}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "tools", "warm_up_tools"),
+    [("paced", False, True), ("busy", False, False), ("busy", True, True)],
+)
+async def test_warm_up_turns_use_tools_whenever_the_measured_turns_do(
+    monkeypatch: pytest.MonkeyPatch, scenario: str, tools: bool, warm_up_tools: bool
+) -> None:
+    run = sessions.SessionsRun(
+        Launcher(Variant("HEAD"), VIBE_DIR, "0" * 40),
+        sessions.SessionsSpec(sessions=2, busy_counts=(1,), tools=tools),
+        VIBE_DIR,
+        scenario,
+    )
+    run.conns = [_StartingConnection(alive=True)]
+    warm_ups: list[bool] = []
+
+    async def turn(
+        session: sessions.Session, _stream: str, *, tools: bool
+    ) -> sessions.TurnRecord:
+        warm_ups.append(tools)
+        record = sessions.TurnRecord(session.label, 1, t_send=0.0)
+        record.status = "completed"
+        return record
+
+    monkeypatch.setattr(run, "turn", turn)
+
+    await run.open_sessions(2)
+
+    assert warm_ups == [warm_up_tools, warm_up_tools]
+
+
+@pytest.mark.asyncio
+async def test_the_agent_stream_thinks_before_every_answer_and_times_the_request_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        sessions_model.PROFILES,
+        "agent",
+        sessions_model.Profile(chunks=2, chars=38, interval_s=0.001, think_s=0.2),
+    )
+    model = SessionsFakeModel()
+    port = model.start()
+    tools = [{"type": "function", "function": {"name": "bash"}}]
+    user = {"role": "user", "content": f"{marker('s001', 1, 'agent', tools=True)} go"}
+    tool_turn = {"role": "assistant", "tool_calls": [{"id": "c"}]}
+    try:
+        started = time.perf_counter()
+        shell = await _post(port, {"stream": True, "tools": tools, "messages": [user]})
+        after_shell = time.perf_counter()
+        text = await _post(
+            port, {"stream": True, "tools": tools, "messages": [user, tool_turn]}
+        )
+        after_text = time.perf_counter()
+    finally:
+        model.stop()
+
+    assert "sleep 0.5" in shell and "BENCHTS{" in text
+    assert after_shell - started >= 0.2 and after_text - after_shell >= 0.2
+    first, second = model.requests
+    [tool_round] = model.tool_rounds
+    assert tool_round.t_done - first.t >= 0.2
+    assert second.t < after_text - 0.2
+
+
 @pytest.mark.skipif(
     os.environ.get("VIBE_PERF_SMOKE") != "1",
-    reason="starts a real app server for about a minute; set VIBE_PERF_SMOKE=1",
+    reason="starts a real app server for about three minutes; set VIBE_PERF_SMOKE=1",
 )
-@pytest.mark.timeout(300)
+@pytest.mark.timeout(480)
 def test_a_small_sessions_run_completes_every_turn(tmp_path: Path) -> None:
     out = tmp_path / "sessions.json"
     try:
@@ -686,6 +852,8 @@ def test_a_small_sessions_run_completes_every_turn(tmp_path: Path) -> None:
                 "3",
                 "--churn",
                 "2",
+                "--pause",
+                "0,0.2",
                 "--tools",
                 "--mcp-servers",
                 "1",
@@ -699,7 +867,7 @@ def test_a_small_sessions_run_completes_every_turn(tmp_path: Path) -> None:
             cwd=VIBE_DIR,
             capture_output=True,
             text=True,
-            timeout=280,  # under the test's own timeout, so a hang fails with the bench's stderr
+            timeout=450,  # under the test's own timeout, so a hang fails with the bench's stderr
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
@@ -714,6 +882,7 @@ def test_a_small_sessions_run_completes_every_turn(tmp_path: Path) -> None:
     steps = [
         *(s["probe"] for s in scenarios["idle"]["steps"]),
         *scenarios["busy"]["steps"],
+        *scenarios["paced"]["steps"],
         *scenarios["isolation"]["steps"],
     ]
     assert all(s["failed_turns"] == 0 for s in steps)
@@ -722,6 +891,7 @@ def test_a_small_sessions_run_completes_every_turn(tmp_path: Path) -> None:
     assert all(not s["model_errors"] for s in steps)
     assert all(s["valid"] for s in scenarios["isolation"]["steps"])
     assert all(s["turns"] >= sessions.N_MIN for s in scenarios["busy"]["steps"])
+    assert all(s["turns"] >= sessions.N_MIN for s in scenarios["paced"]["steps"])
     busy_kinds = scenarios["busy"]["steps"][-1]["processes_peak_by_kind"]
     assert busy_kinds.get("mcp", 0) >= 1 and busy_kinds.get("shell", 0) >= 1
     assert len(scenarios["churn"]["rounds"]) == 3

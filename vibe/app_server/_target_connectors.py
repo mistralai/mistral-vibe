@@ -42,6 +42,9 @@ from mistralai_vibe_local_harness.vibe._connector_runtime import (
     ConnectorRuntime,
     ConnectorRuntimeFailure,
 )
+from mistralai_vibe_local_harness.vibe._provided_tool_actions import (
+    format_before_call_failure,
+)
 from vibe.app_server._target_mcp import to_mcp_tool_call_result
 from vibe.app_server.connector_catalog import connector_tool_config_name
 
@@ -75,6 +78,7 @@ class TargetSessionConnectors(MistralConnectorHost):
             client_certificate=context.mcp_client_certificate,
             headers_resolver=_connector_headers_resolver(context),
             user_agent=context.mcp_user_agent,
+            client_info=context.mcp_client_info,
             http_transport_pool=context.http_transport_pool,
         )
         self.on_auth_required: (
@@ -121,10 +125,7 @@ class TargetSessionConnectors(MistralConnectorHost):
         self, cfg_cls: Callable[..., T], sel_cls: Callable[..., Any]
     ) -> T | None:
         aliases = sorted(
-            s.alias
-            for s in self._runtime.snapshot.sources
-            if s.status != "disabled"
-            and (s.status != "connected" or any(t.enabled for t in s.tools))
+            s.alias for s in self._runtime.snapshot.sources if _mountable(s)
         )
         if not aliases:
             return None
@@ -242,7 +243,7 @@ class TargetSessionConnectors(MistralConnectorHost):
                 await self._runtime.publish_pending_authorization(
                     group_name=tool.group_name, tool_name=tool.programmatic_name
                 )
-            raise McpSourceUnavailableError(str(exc)) from exc
+            raise McpSourceUnavailableError(format_before_call_failure(exc)) from exc
         return to_mcp_tool_call_result(result)
 
     async def aclose(self) -> None:
@@ -285,26 +286,16 @@ def _connector_alias(source: McpSourceConfiguration) -> str:
     return source.source_ref.removeprefix(CONNECTOR_SOURCE_REF_PREFIX)
 
 
+def _mountable(source: ConnectorSourceState) -> bool:
+    return source.status == "connected" and any(t.enabled for t in source.tools)
+
+
 def _descriptor(
     source: ConnectorSourceState, *, include_catalog: bool
 ) -> MistralConnectorDescriptor | None:
-    if source.status == "disabled":
+    if not _mountable(source):
         return None
-    if source.status == "needs_auth":
-        return MistralConnectorDescriptor(
-            id=source.alias, name=source.display_name, status="unauthenticated"
-        )
-    if source.status != "connected":
-        return MistralConnectorDescriptor(
-            id=source.alias,
-            name=source.display_name,
-            status="unavailable",
-            unavailable_reason=source.error
-            or f"Connector {source.display_name} is unavailable",
-        )
     enabled = [t for t in source.tools if t.enabled]
-    if not enabled:
-        return None
     ref = f"{CONNECTOR_SOURCE_REF_PREFIX}{source.alias}"
     return MistralConnectorDescriptor(
         id=source.alias,

@@ -47,23 +47,6 @@ pub(crate) fn direct_tool_key(
         .map(|(_, target)| target.hook_tool_key())
 }
 
-/// `direct_tool_key` for each of `names`, in order, building the routes once.
-pub(crate) fn direct_tool_keys(
-    config: &HarnessConfig,
-    names: &[String],
-) -> Vec<Option<crate::core::hooks::HookToolKey>> {
-    let routes = assembly::direct_routes(config);
-    names
-        .iter()
-        .map(|name| {
-            routes
-                .iter()
-                .find(|(route_name, _)| route_name == name)
-                .map(|(_, target)| target.hook_tool_key())
-        })
-        .collect()
-}
-
 /// The call that a pre-tool-call hook's arguments make.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +112,25 @@ impl ResolvedTools {
     #[cfg(test)]
     pub(crate) fn program_target(&self, runtime_name: &str) -> Option<ToolTarget> {
         self.program.target(runtime_name)
+    }
+
+    /// The key of the tool each of `names` reaches as a top-level model call, by
+    /// the routes `resolve_direct_call` uses, in order, or `None` for a name no
+    /// top-level tool has.
+    #[cfg(any(test, feature = "python-binding"))]
+    pub(crate) fn direct_tool_keys(
+        &self,
+        names: &[String],
+    ) -> Vec<Option<crate::core::hooks::HookToolKey>> {
+        names
+            .iter()
+            .map(|name| {
+                self.direct_routes
+                    .iter()
+                    .find(|(route_name, _)| route_name == name)
+                    .map(|(_, target)| target.hook_tool_key())
+            })
+            .collect()
     }
 
     pub(crate) fn resolve_direct_call(&self, call: &ToolCall) -> Result<ExternalTool, CoreError> {
@@ -243,7 +245,7 @@ fn validate_tool_groups(config: &HarnessConfig) -> Result<(), CoreError> {
                 ),
             ));
         }
-        if assembly::RESERVED_TOOL_NAMESPACES.contains(&group.name.as_str()) {
+        if assembly::is_reserved_namespace(&config.settings.tools, &group.name) {
             return Err(CoreError::invalid_configuration(
                 "tool_groups",
                 format!("tool group name {:?} is reserved", group.name),
@@ -525,17 +527,19 @@ mod tests {
 
     ///
     /// *Prepare*: A configuration and model-facing names, one that no top-level tool has.
-    /// *Do*: Read their keys at once, and one by one.
+    /// *Do*: Read their keys from the compiled tools at once, and from the configuration one by one.
     /// *Assert*: Both give the same key for each name, in order, and none for the unknown one.
     ///
     #[test]
-    fn direct_tool_keys_match_direct_tool_key_for_each_name() {
+    fn compiled_direct_tool_keys_match_direct_tool_key_for_each_name() {
         // Prepare
         let config = config();
         let names = ["read_file", "no_such_tool", "write_file"].map(String::from);
 
         // Do
-        let keys = direct_tool_keys(&config, &names);
+        let keys = ResolvedTools::compile(&config)
+            .unwrap()
+            .direct_tool_keys(&names);
         let one_by_one = names
             .iter()
             .map(|name| direct_tool_key(&config, name))

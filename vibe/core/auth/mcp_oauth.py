@@ -19,7 +19,12 @@ from vibe.core.config import MCPHttp, MCPOAuth, MCPStreamableHttp
 from vibe.core.paths import MCP_OAUTH_TOKENS_FILE
 from vibe.core.utils.exceptions import first_of_type
 from vibe.observability.logging import logger
-from vibe.utils.http import MCP_CLIENT_NAME, VibeAsyncHTTPClient, build_ssl_context
+from vibe.utils.http import (
+    MCP_CLIENT_NAME,
+    VibeAsyncHTTPClient,
+    build_ssl_context,
+    mcp_user_agent,
+)
 from vibe.utils.keyring import (
     KeyringSecretTooLargeError,
     delete_api_key_from_keyring,
@@ -46,6 +51,7 @@ if TYPE_CHECKING:
         OAuthToken,
     )
 
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo
     from vibe.core.auth._mcp_oauth_provider import RefreshAwareOAuthClientProvider
 
 _USERNAME_PREFIX: Final = "mcp-oauth"
@@ -1018,6 +1024,7 @@ async def perform_oauth_login(
     *,
     on_url: Callable[[str], Awaitable[None]],
     headers: Mapping[str, str] | None = None,
+    desktop_client_info: MCPClientInfo | None = None,
 ) -> None:
     auth = server.auth
     if not isinstance(auth, MCPOAuth):
@@ -1030,16 +1037,22 @@ async def perform_oauth_login(
     declared = dict(headers or {})
     try:
         try:
-            await _attempt_oauth_login(server, auth, on_url, declared)
+            await _attempt_oauth_login(
+                server, auth, on_url, declared, desktop_client_info
+            )
         except MCPOAuthInvalidGrant:
             # invalid_grant already cleared the stored tokens; retry reauthorizes.
-            await _attempt_oauth_login(server, auth, on_url, declared)
+            await _attempt_oauth_login(
+                server, auth, on_url, declared, desktop_client_info
+            )
         except MCPOAuthTransientRefreshError:
             # A non-invalid_grant refresh failure (e.g. pruned DCR client -> 5xx)
             # keeps the creds, so a plain retry just re-refreshes and fails the
             # same way. Drop them and retry once as a fresh authorization.
             await delete_oauth_credentials(server.name)
-            await _attempt_oauth_login(server, auth, on_url, declared)
+            await _attempt_oauth_login(
+                server, auth, on_url, declared, desktop_client_info
+            )
     except MCPOAuthTransientRefreshError as exc:
         raise MCPOAuthLoginFailed(
             server_alias=server.name, reason=f"Transient error: {exc.reason}"
@@ -1070,6 +1083,7 @@ async def _attempt_oauth_login(
     auth: MCPOAuth,
     on_url: Callable[[str], Awaitable[None]],
     declared_headers: Mapping[str, str],
+    desktop_client_info: MCPClientInfo | None,
 ) -> None:
     # Fresh provider per attempt so a retry reads the current keyring state, not
     # the previous attempt's in-memory tokens.
@@ -1077,10 +1091,10 @@ async def _attempt_oauth_login(
     provider = build_oauth_provider(
         server, redirect_handler=on_url, callback_handler=handler.serve_once
     )
-    await _request_oauth_login(server, provider, declared_headers)
+    await _request_oauth_login(server, provider, declared_headers, desktop_client_info)
 
 
-def _initialize_message() -> dict[str, object]:
+def _initialize_message(client_info: MCPClientInfo | None) -> dict[str, object]:
     from mcp.types import LATEST_PROTOCOL_VERSION
 
     return {
@@ -1090,7 +1104,10 @@ def _initialize_message() -> dict[str, object]:
         "params": {
             "protocolVersion": LATEST_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": MCP_CLIENT_NAME, "version": __version__},
+            "clientInfo": {
+                "name": client_info.name if client_info else MCP_CLIENT_NAME,
+                "version": client_info.version if client_info else __version__,
+            },
         },
     }
 
@@ -1103,6 +1120,7 @@ async def _request_oauth_login(
     server: MCPHttp | MCPStreamableHttp,
     provider: OAuthClientProvider,
     declared_headers: Mapping[str, str],
+    desktop_client_info: MCPClientInfo | None,
 ) -> None:
     async with VibeAsyncHTTPClient(
         auth=provider, timeout=_LOGIN_TIMEOUT_SECONDS, verify=build_ssl_context()
@@ -1119,8 +1137,17 @@ async def _request_oauth_login(
         # ours -- the transport depends on it.
         stored = await KeyringTokenStorage(alias=server.name).get_tokens()
         headers = {**declared_headers, "Accept": _MCP_ACCEPT}
+        if desktop_client_info is not None and not any(
+            name.lower() == "user-agent" for name in headers
+        ):
+            headers["User-Agent"] = mcp_user_agent(
+                "desktop", desktop_version=desktop_client_info.version
+            )
         async with client.stream(
-            "POST", server.url, json=_initialize_message(), headers=headers
+            "POST",
+            server.url,
+            json=_initialize_message(desktop_client_info),
+            headers=headers,
         ) as response:
             session_id = response.headers.get(_MCP_SESSION_ID_HEADER)
         tokens = provider.context.current_tokens

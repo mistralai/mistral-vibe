@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use crate::core::error::CoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +15,7 @@ use crate::core::features::large_output;
 pub(crate) use crate::core::features::notifications::Settings as NotificationSettings;
 pub(crate) use crate::core::features::output_limit_recovery::Settings as OutputLimitRecovery;
 use crate::core::features::programmatic_tool_calling;
+use crate::core::features::sessions;
 use crate::core::features::skills;
 use crate::core::features::subagents;
 use crate::core::prompt::PromptSettings;
@@ -119,6 +122,10 @@ pub(crate) struct ContextSettings {
     /// model's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_model_window: Option<CompactionModelWindow>,
+    /// The most images one request of a separate compaction model may hold.
+    /// Absent means the agent model's `model_facts.max_images`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_model_max_images: Option<NonZeroU32>,
     /// The bound on the live instructions, which every compaction carries.
     /// Absent means the defaults.
     #[serde(default, skip_serializing_if = "instructions::Settings::is_default")]
@@ -131,15 +138,23 @@ pub(crate) struct ContextSettings {
 
 impl ContextSettings {
     /// How each completion purpose receives images, from the input modalities
-    /// of the model that serves it.
+    /// and image limit of the model that serves it.
     pub(crate) fn effective_image_delivery(&self) -> ImageDeliverySettings {
         let compaction_modalities = self
             .compaction_model_input_modalities
             .as_deref()
             .unwrap_or(&self.model_facts.input_modalities);
         ImageDeliverySettings {
-            agent: ImageDeliveryMode::for_modalities(&self.model_facts.input_modalities),
-            compaction: ImageDeliveryMode::for_modalities(compaction_modalities),
+            agent: ImageDelivery {
+                mode: ImageDeliveryMode::for_modalities(&self.model_facts.input_modalities),
+                max_images: self.model_facts.max_images,
+            },
+            compaction: ImageDelivery {
+                mode: ImageDeliveryMode::for_modalities(compaction_modalities),
+                max_images: self
+                    .compaction_model_max_images
+                    .or(self.model_facts.max_images),
+            },
         }
     }
 
@@ -183,6 +198,10 @@ pub(crate) struct ModelFacts {
     /// The kinds of input the model reads. Text is always one of them.
     pub input_modalities: Vec<InputModality>,
     pub image_cost: ImageCostRule,
+    /// The most images one request may hold, or `None` when the model has no
+    /// known limit. The newest images reach the model; older ones a note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<NonZeroU32>,
 }
 
 /// The window of a separate compaction model: what a summary request may hold.
@@ -312,11 +331,19 @@ impl ImageDeliveryMode {
     }
 }
 
+/// How the requests of one completion purpose receive images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageDelivery {
+    pub mode: ImageDeliveryMode,
+    /// The most images one request holds; `None` is no limit.
+    pub max_images: Option<NonZeroU32>,
+}
+
 /// The image delivery of each completion purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ImageDeliverySettings {
-    pub agent: ImageDeliveryMode,
-    pub compaction: ImageDeliveryMode,
+    pub agent: ImageDelivery,
+    pub compaction: ImageDelivery,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -344,6 +371,9 @@ pub(crate) struct ToolSettings {
     pub bash: file_system::BashSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionPolicy>,
+    /// Experimental `tools.sessions`; omitted means disabled.
+    #[serde(default, skip_serializing_if = "sessions::Mode::is_disabled")]
+    pub sessions: sessions::Mode,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -455,7 +485,7 @@ fn validate_file_system(tools: &ToolSettings) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Background processes and subagents are only callable from `run_typescript`.
+/// Background processes, subagents and session tools are only callable from `run_typescript`.
 fn validate_programmatic_dependents(tools: &ToolSettings) -> Result<(), CoreError> {
     if tools.programmatic.is_enabled() {
         return Ok(());
@@ -470,6 +500,12 @@ fn validate_programmatic_dependents(tools: &ToolSettings) -> Result<(), CoreErro
         return Err(CoreError::invalid_configuration(
             "settings.tools.programmatic.mode",
             "background processes require programmatic tool calling",
+        ));
+    }
+    if tools.sessions.is_enabled() {
+        return Err(CoreError::invalid_configuration(
+            "settings.tools.programmatic.mode",
+            "session tools require programmatic tool calling",
         ));
     }
     Ok(())
@@ -629,6 +665,26 @@ mod tests {
         assert_eq!(
             error.detail(),
             "background processes require an enabled command environment"
+        );
+    }
+
+    #[test]
+    fn session_tools_require_programmatic_tool_calling() {
+        // Prepare
+        let mut config = config();
+        config.settings.tools.subagents = subagents::Mode::Disabled;
+        let mut programmatic = serde_json::to_value(&config.settings.tools.programmatic).unwrap();
+        programmatic["mode"] = json!("disabled");
+        config.settings.tools.programmatic = serde_json::from_value(programmatic).unwrap();
+        config.settings.tools.sessions = sessions::Mode::Enabled;
+
+        // Do
+        let error = initial_state(config).unwrap_err();
+
+        // Assert
+        assert_eq!(
+            error.detail(),
+            "session tools require programmatic tool calling"
         );
     }
 
@@ -983,5 +1039,36 @@ mod tests {
         });
 
         assert!(serde_json::from_value::<HarnessConfig>(value).is_err());
+    }
+
+    #[test]
+    fn session_tools_mode_is_omitted_when_disabled_and_round_trips_when_enabled() {
+        // Prepare
+        let disabled = config();
+        let mut enabled = config();
+        enabled.settings.tools.sessions = sessions::Mode::Enabled;
+
+        // Do
+        let disabled_json = serde_json::to_value(&disabled).expect("disabled config serializes");
+        let enabled_json = serde_json::to_value(&enabled).expect("enabled config serializes");
+        let disabled_restored: HarnessConfig =
+            serde_json::from_value(disabled_json.clone()).expect("disabled config deserializes");
+        let enabled_restored: HarnessConfig =
+            serde_json::from_value(enabled_json.clone()).expect("enabled config deserializes");
+
+        // Assert
+        assert!(disabled_json["settings"]["tools"].get("sessions").is_none());
+        assert_eq!(
+            disabled_restored.settings.tools.sessions,
+            sessions::Mode::Disabled
+        );
+        assert_eq!(
+            enabled_json["settings"]["tools"]["sessions"],
+            json!({"mode": "enabled"})
+        );
+        assert_eq!(
+            enabled_restored.settings.tools.sessions,
+            sessions::Mode::Enabled
+        );
     }
 }

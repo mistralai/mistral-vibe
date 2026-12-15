@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+import os
 from pathlib import Path
-from typing import Any, Literal
+import stat
+from typing import TYPE_CHECKING, Any, Literal
 
 from vibe.core.config.harness_files._paths import (
     GLOBAL_AGENTS_DIR,
@@ -16,19 +18,90 @@ from vibe.core.config.harness_files._paths import (
 )
 from vibe.core.paths import (
     AGENTS_MD_FILENAME,
+    AGENTS_MD_MAX_BYTES,
+    LOCAL_MANAGED_HOOKS_DIR,
+    LOCAL_MANAGED_HOOKS_FILE,
     VIBE_HOME,
     LocalConfigDirs,
     dedup_paths,
     find_local_config_dirs,
 )
+from vibe.core.paths._managed_trust import is_link_or_junction, managed_path_refusal
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
-from vibe.utils.io import read_safe
+from vibe.observability.logging import logger
+from vibe.utils.agents_md import AgentsMdDoc, agents_md_text
+from vibe.utils.io import decode_file_start, read_safe
 from vibe.utils.session_environment import fallback_cwd
+
+if TYPE_CHECKING:
+    from mistralai.vibe.harness._project_instructions import FoundFile
 
 FileSource = Literal["user", "project"]
 
 
-@dataclass(frozen=True)
+def _discover_local_managed_hook_files() -> list[Path]:
+    """Read-only MDM-deployed ``hooks.toml`` and sorted ``hooks.d/*.toml`` drop-ins.
+
+    Symlinks, Windows directory junctions, and user-replaceable Windows managed
+    paths are ignored so a local user cannot plant or redirect an MDM hook.
+    """
+    # A probe error (e.g. an unreadable managed dir) must never break sessions.
+    try:
+        return _scan_local_managed_hook_files()
+    except Exception as exc:
+        logger.warning("Could not scan local managed hooks: %s", exc)
+        return []
+
+
+def _scan_local_managed_hook_files() -> list[Path]:
+    files: list[Path] = []
+    base = LOCAL_MANAGED_HOOKS_FILE.path
+    if base.exists() or is_link_or_junction(base) or is_link_or_junction(base.parent):
+        if reason := managed_path_refusal(base, managed_dir=base.parent):
+            logger.warning(
+                "Ignoring local managed hooks at %s because %s", base, reason
+            )
+        elif base.is_file():
+            files.append(base)
+
+    drop_in_dir = LOCAL_MANAGED_HOOKS_DIR.path
+    if (
+        drop_in_dir.exists()
+        or is_link_or_junction(drop_in_dir)
+        or is_link_or_junction(drop_in_dir.parent)
+    ):
+        if reason := managed_path_refusal(drop_in_dir, managed_dir=drop_in_dir.parent):
+            logger.warning(
+                "Ignoring local managed hooks dir at %s because %s", drop_in_dir, reason
+            )
+            return files
+        if not drop_in_dir.is_dir():
+            return files
+        try:
+            entries = sorted(drop_in_dir.iterdir(), key=lambda entry: entry.name)
+        except OSError as exc:
+            logger.warning(
+                "Could not read local managed hooks dir at %s: %s", drop_in_dir, exc
+            )
+        else:
+            for entry in entries:
+                if entry.suffix != ".toml":
+                    continue
+                if reason := managed_path_refusal(
+                    entry, managed_dir=drop_in_dir.parent
+                ):
+                    logger.warning(
+                        "Ignoring local managed hook drop-in at %s because %s",
+                        entry,
+                        reason,
+                    )
+                    continue
+                if entry.is_file():
+                    files.append(entry)
+    return files
+
+
+@dataclass(frozen=True)  # noqa: PLR0904 - path discovery facade across user, project, and managed layers
 class HarnessFilesManager:
     sources: tuple[FileSource, ...] = ("user",)
     cwd: Path | None = field(default=None)
@@ -192,9 +265,29 @@ class HarnessFilesManager:
         return VIBE_HOME.path / "hooks.toml" if "user" in self.sources else None
 
     @property
+    def managed_hook_files(self) -> list[Path]:
+        """Read-only MDM-deployed ``hooks.toml`` and sorted ``hooks.d/*.toml`` drop-ins.
+
+        Always active regardless of folder trust so enterprise hooks run on every
+        session and cannot be shadowed by project or user hooks.
+        """
+        if self.cwd is None:
+            return _discover_local_managed_hook_files()
+        return list(self._managed_hook_files)
+
+    # Like ``_resolved_cwd``: only a session's manager caches the scan.
+    @cached_property
+    def _managed_hook_files(self) -> tuple[Path, ...]:
+        return tuple(_discover_local_managed_hook_files())
+
+    @property
     def hook_files(self) -> list[Path]:
         user = self.user_hook_file
-        return [*self.project_hook_files, *([user] if user is not None else [])]
+        return [
+            *self.managed_hook_files,
+            *self.project_hook_files,
+            *([user] if user is not None else []),
+        ]
 
     @property
     def persist_allowed(self) -> bool:
@@ -319,13 +412,19 @@ class HarnessFilesManager:
         docs.reverse()  # outermost first
         return docs
 
-    def find_subdirectory_agents_md(self, file_path: Path) -> list[tuple[Path, str]]:
+    def find_subdirectory_agents_md(
+        self, file_path: Path, *, skip: Collection[Path] = ()
+    ) -> list[AgentsMdDoc]:
         """Find AGENTS.md files between file_path's parent and its containing
         open dir (exclusive of the open dir itself).
 
         For lazy injection when reading files below any open project root.
         Does not overlap with load_project_docs() which covers the open dir
-        and above.
+        and above. The directories in ``skip``, whose doc the reader already
+        has, are not read.
+
+        The docs share ``AGENTS_MD_MAX_BYTES``, outermost first: a doc past it
+        is cut, and its text ends with a note naming its path for the rest.
         """
         try:
             resolved = file_path.resolve()
@@ -334,7 +433,7 @@ class HarnessFilesManager:
         for root in self.project_roots:
             if resolved.is_relative_to(root):
                 start = resolved if resolved.is_dir() else resolved.parent
-                return self._collect_agents_md(start, root, stop_inclusive=False)
+                return _nested_agents_md(start, root, skip)
         return []
 
     def load_project_docs(self) -> list[tuple[Path, str]]:
@@ -355,6 +454,82 @@ class HarnessFilesManager:
             for d, content in self._collect_agents_md(root, stop, stop_inclusive=True):
                 by_dir.setdefault(d.resolve(), (d, content))
         return list(by_dir.values())
+
+
+def _nested_agents_md(
+    start: Path, root: Path, skip: Collection[Path]
+) -> list[AgentsMdDoc]:
+    """The docs from ``start`` up to ``root``, excluded, outermost first, but
+    those in ``skip``, sharing ``AGENTS_MD_MAX_BYTES``.
+    """
+    # Imported here: the config is loaded by processes that must not import
+    # the ``mistralai`` package, such as one that only runs the web tools.
+    from mistralai.vibe.harness._project_instructions import within_budget
+
+    directories: list[Path] = []
+    current = start
+    while current != root and current.is_relative_to(root):
+        if current not in skip:
+            directories.append(current)
+        current = current.parent
+    files = within_budget(
+        (
+            file
+            for directory in reversed(directories)
+            if (file := _agents_md_file(directory)) is not None
+        ),
+        AGENTS_MD_MAX_BYTES,
+    )
+    return [
+        AgentsMdDoc(Path(file.directory), agents_md_text(file), file) for file in files
+    ]
+
+
+# Opening a pipe does not wait for a writer, nor a terminal become this
+# process's own; files are read as bytes on every platform.
+_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_NOCTTY", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+
+
+def _agents_md_file(directory: Path) -> FoundFile | None:
+    """The AGENTS.md of ``directory``, with its first ``AGENTS_MD_MAX_BYTES``.
+
+    None when there is none, it is not a regular file, or its first bytes are
+    blank space. A link is followed wherever it leads, but no more than the
+    budget is read, and nothing but a regular file: a link to a huge file, a
+    device or a pipe cannot hold the read up or fill memory. The file is
+    opened without waiting and checked once open, so one swapped for a pipe
+    after a check of its path cannot hold the read up either. As many bytes
+    as the budget are read even when the docs before used it, to tell a blank
+    file from one with text past them, as a sandbox's lookup does.
+    """
+    path = directory / AGENTS_MD_FILENAME
+    try:
+        descriptor = os.open(path, _OPEN_FLAGS)
+        with open(descriptor, "rb") as handle:
+            status = os.fstat(descriptor)
+            if not stat.S_ISREG(status.st_mode):
+                return None
+            content = handle.read(AGENTS_MD_MAX_BYTES)
+        size = max(status.st_size, len(content))
+        real_path = path.resolve().as_posix()
+    except OSError:
+        return None
+    if not decode_file_start(content, whole=len(content) == size).strip():
+        return None
+    from mistralai.vibe.harness._project_instructions import FoundFile
+
+    return FoundFile(
+        directory=directory.as_posix(),
+        name=AGENTS_MD_FILENAME,
+        size=size,
+        content=content,
+        real_path=real_path,
+    )
 
 
 _manager: HarnessFilesManager | None = None

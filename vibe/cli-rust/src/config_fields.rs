@@ -98,7 +98,9 @@ fn field(wire: WireField) -> ConfigField {
         .map(|item| (item.layer, item.value))
         .collect();
     ConfigField {
-        writable: layers.first().is_none_or(|(layer, _)| layer != "admin"),
+        writable: layers
+            .first()
+            .is_none_or(|(layer, _)| !matches!(layer.as_str(), "admin" | "managed-toml")),
         overridden: layers.iter().any(|(layer, _)| layer != "default"),
         name: wire.name,
         popular: wire.popular,

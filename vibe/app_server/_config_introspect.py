@@ -20,12 +20,13 @@ from vibe.app_server.protocol import (
     TelemetrySettingView,
 )
 from vibe.core.config._catalog_filter import CATALOG_FILTER_KEY, with_remote_models
+from vibe.core.config._external_monitoring import ExternalMonitoringPolicyLayer
 from vibe.core.config._shared_app_server import (
     without_shared_app_server_outside_user_config,
 )
 from vibe.core.config._telemetry_off_only import without_telemetry_opt_ins
 from vibe.core.config.layer import ConfigLayer, ConfigLayerError, RawConfig
-from vibe.core.config.layers.admin import AdminConfigLayer
+from vibe.core.config.layers.admin import ENFORCED_LAYERS
 from vibe.core.config.layers.environment import EnvironmentLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.patch import (
@@ -75,7 +76,6 @@ POPULAR_SETTINGS: frozenset[str] = frozenset({
     "autocopy_to_clipboard",
     "ask_confirmation_on_exit",
     "enable_notifications",
-    "enable_auto_update",
     "voice_mode_enabled",
     "enable_telemetry",
 })
@@ -100,7 +100,11 @@ def locking_layers(
     return frozenset(name for name in above if name in _UNWRITABLE_LAYERS)
 
 
-_UNWRITABLE_LAYERS = frozenset({EnvironmentLayer.NAME, AdminConfigLayer.NAME})
+_UNWRITABLE_LAYERS = frozenset({
+    EnvironmentLayer.NAME,
+    *ENFORCED_LAYERS,
+    ExternalMonitoringPolicyLayer.NAME,
+})
 
 
 def field_origin(config: VibeConfigSchema, name: str) -> str:

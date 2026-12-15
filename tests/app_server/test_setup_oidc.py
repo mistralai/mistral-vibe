@@ -1349,3 +1349,144 @@ async def test_unsupported_regional_host_with_preserve_api_base_disables_oidc_in
     finally:
         await client_transport.close()
         await server_transport.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_oidc_list_and_select_tenants_wire_contract(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    import time
+
+    from pydantic import SecretStr
+
+    from vibe.setup.auth import _oidc_tenant
+    from vibe.setup.auth._oidc_credentials import (
+        OidcCredentialStore,
+        OidcTenant as StoredOidcTenant,
+        OidcTokens,
+        oidc_session_generation,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantOption
+
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.setenv("VIBE_TOKEN_STORE", "memory")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+
+    store = OidcCredentialStore()
+    tokens = OidcTokens(
+        issuer="https://auth.mistral.ai",
+        client_id="client-id",
+        audience="https://api.mistral.ai",
+        subject="sub-1",
+        access_token=SecretStr("access"),
+        refresh_token=SecretStr("refresh"),
+        id_token=SecretStr("id-token"),
+        expires_at=time.time() + 3600,
+        id_token_expires_at=time.time() + 3600,
+        tenant=StoredOidcTenant(
+            selection="", organization_id="org-1", workspace_id="ws-1"
+        ),
+    )
+    await store.save(tokens)
+
+    service = SimpleNamespace(
+        store=store,
+        client=SimpleNamespace(
+            config=SimpleNamespace(
+                issuer=tokens.issuer,
+                client_id=tokens.client_id,
+                audience=tokens.audience,
+            )
+        ),
+        access_tokens=AsyncMock(return_value=tokens),
+    )
+    monkeypatch.setattr(OidcService, "from_env", lambda **_: service)
+    monkeypatch.setattr(
+        _oidc_tenant,
+        "list_oidc_tenants",
+        AsyncMock(
+            return_value=[
+                OidcTenantOption("org-1", "Acme", "ws-1", "Default"),
+                OidcTenantOption("org-2", "Beta", "ws-2", "Prod"),
+            ]
+        ),
+    )
+
+    changed = []
+    handler = SetupOidcHandler(on_credentials_changed=lambda: changed.append(True))
+
+    listed = (await handler.dispatch("setup/oidc-list-tenants", {})).model_dump()
+    assert listed == {
+        "tenants": [
+            {
+                "organizationId": "org-1",
+                "organizationName": "Acme",
+                "workspaceId": "ws-1",
+                "workspaceName": "Default",
+            },
+            {
+                "organizationId": "org-2",
+                "organizationName": "Beta",
+                "workspaceId": "ws-2",
+                "workspaceName": "Prod",
+            },
+        ],
+        "current": {"organizationId": "org-1", "workspaceId": "ws-1"},
+    }
+    assert "suggested" not in listed
+    assert "envOverride" not in listed
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "env-org")
+    listed_env = (await handler.dispatch("setup/oidc-list-tenants", {})).model_dump()
+    assert listed_env["envOverride"] == {"organizationId": "env-org"}
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
+
+    gen_before = oidc_session_generation()
+    selected = (
+        await handler.dispatch(
+            "setup/oidc-select-tenant",
+            {"organizationId": "org-2", "workspaceId": "ws-2"},
+        )
+    ).model_dump()
+    assert selected == {"organizationId": "org-2", "workspaceId": "ws-2"}
+    assert oidc_session_generation() == gen_before + 1
+    assert changed == [True]
+    reloaded = await store.reload()
+    assert reloaded is not None
+    assert reloaded.tenant == StoredOidcTenant(
+        selection="", organization_id="org-2", workspace_id="ws-2"
+    )
+
+    # Partial org/workspace mismatch is unconditionally rejected, even with attemptId.
+    for bad_params in (
+        {"organizationId": "org-2", "workspaceId": ""},
+        {"organizationId": "", "workspaceId": "ws-2"},
+        {"organizationId": "org-2", "workspaceId": "", "attemptId": "attempt-1"},
+        {"organizationId": "", "workspaceId": "ws-2", "attemptId": "attempt-1"},
+    ):
+        with pytest.raises(RequestFailure, match="both be set or both empty"):
+            await handler.dispatch("setup/oidc-select-tenant", bad_params)
+
+    # If session vanished/changed before save_tenant commits, return a clean error.
+    monkeypatch.setattr(store, "save_tenant", lambda *args, **kwargs: False)
+    with pytest.raises(RequestFailure, match="session changed"):
+        await handler.dispatch(
+            "setup/oidc-select-tenant",
+            {"organizationId": "org-1", "workspaceId": "ws-1"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_oidc_clear_reports_an_incomplete_sign_out_as_is(monkeypatch):
+    from vibe.setup.auth._oidc_credentials import OidcSignOutIncompleteError
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    service = SimpleNamespace(
+        clear=AsyncMock(side_effect=OidcSignOutIncompleteError([]))
+    )
+    monkeypatch.setattr(OidcService, "from_env", lambda: service)
+
+    with pytest.raises(RequestFailure, match="sign out again"):
+        await SetupOidcHandler().dispatch("setup/oidc-clear", {})

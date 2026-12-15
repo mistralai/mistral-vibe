@@ -128,6 +128,23 @@ async def test_the_removed_installed_agents_setting_loads_without_a_notice(
     assert schema["type"] == "array"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [True, False])
+async def test_the_removed_auto_update_setting_loads_without_a_notice(
+    value: bool,
+) -> None:
+    # Vibe asks before it updates, so no settings screen offers this switch.
+    assert "enable_auto_update" not in VibeConfigSchema.model_fields
+    config = await _supplied({"strict_config": True, "enable_auto_update": value})
+
+    assert not config.validation_warnings
+    for layer in ("user-toml", "project-toml", "agent-profile"):
+        assert _issues({"enable_auto_update": value}, layer=layer) == {}
+    schema = config_json_schema(VibeConfigSchema)["properties"]["enable_auto_update"]
+    assert schema["deprecated"] is True
+    assert schema["type"] == "boolean"
+
+
 def test_tool_paths_left_in_a_config_is_flagged_as_no_longer_used() -> None:
     # The startup migration drops it from the files Vibe writes, but not from
     # an agent profile.

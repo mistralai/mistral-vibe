@@ -22,10 +22,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import to_json
 
 from vibe.app_server._session_hosts import HostedSendParams, SessionHosts
-from vibe.app_server._session_spawn import MAX_SESSION_HOPS, MAX_TURN_STARTED_SESSIONS
+from vibe.app_server._session_spawn import (
+    HOP_PACE_SECONDS,
+    MAX_SESSION_HOPS,
+    MAX_TURN_STARTED_SESSIONS,
+)
 from vibe.app_server.protocol import (
     PEER_SEND_NOT_DELIVERED_IN_TIME,
-    SESSION_LIMIT_HOPS,
+    PEER_SESSION_NOT_FOUND,
     SESSION_LIMIT_REPLY_PENDING,
     SESSION_LIMIT_STARTED_SESSIONS,
     ClientCapabilities,
@@ -115,7 +119,9 @@ answer; 'queue' leaves the message for its next turn without starting one, \
 for an update it does not need to act on. The other session knows the message \
 comes from this one, so write only the message itself, self-contained, without \
 saying who sends it. It returns once the message is delivered, not when it is \
-answered: tell the user it was sent. Leave `session_id` out to message the \
+answered: tell the user it was sent. With `stored: true` the session could \
+not be opened now (`open_error` says why: tell the user if it will not clear): \
+the message is kept and queued when it opens next, and started no turn. Leave `session_id` out to message the \
 session that started this one, once the turn it started has ended. When a \
 turn this session started there ends, its final reply comes back here on its \
 own, so do not read it over and over to wait for it. Likewise, a turn another \
@@ -127,10 +133,16 @@ your answer, so answer it with this tool, as a new message. A message whose \
 block says `report="true"` comes from a session this one started: your final \
 message does not go back to it, so answer it with this tool if it needs one. \
 Find the sessions you started with `list_sessions` and `started_by_me`. \
+An answer with `target_opening: true` means the message was taken and its \
+session is still being opened: it is delivered once that ends, its turn starts \
+then if you asked for one, and nothing more is needed from you. Do not send it \
+again or start a new session because of that answer. \
 Never send a message to this session itself. \
 After {MAX_SESSION_HOPS} messages and starts between sessions in a row \
-without the user writing, sending is refused until the user writes: tell the \
-user instead. One turn sends at most {MAX_TURN_STARTED_SESSIONS} 'start_turn' \
+without the user writing, a send blocks until {HOP_PACE_SECONDS:g} seconds \
+after the message that started this turn arrived (time spent working counts), \
+then goes through: just wait for it, do not cancel or repeat it. One turn \
+sends at most {MAX_TURN_STARTED_SESSIONS} 'start_turn' \
 messages and new sessions together. {SESSION_REFERENCE}"""
 
 REQUEST_ANSWER_TOOL_DESCRIPTION = """\
@@ -202,6 +214,13 @@ PEER_REQUEST_TIMEOUT_SECONDS: Final = 30.0
 # A request to given sessions waits for them to open, which takes a minute or
 # more for a large one.
 PEER_TARGET_TIMEOUT_SECONDS: Final = 180.0
+# How long a send waits for its message, counted from the send, while the
+# target no process holds is being opened: a target that is already open
+# answers in a few seconds, and an open takes a minute or more in a busy
+# process, so the sender is told the message was taken and goes on while the
+# delivery waits it out.
+OPENING_SEND_WAIT_SECONDS: Final = 10.0
+_OPENING_RECHECK_S: Final = 0.1
 SENDER_READ_SECONDS: Final = 5.0
 SHORT_ID_CHARS: Final = 8
 # Bounds a lookup in a project with very many sessions.
@@ -229,6 +248,7 @@ class _UnconfirmedSend:
     key: str
     delivery: asyncio.Future[SessionPeerSendResponse]
     expires: float
+    retry_promised: bool = False
 
 
 # By sender, target, delivery and text: the model's resend after a timeout is a
@@ -443,8 +463,12 @@ class SessionPeerError(Exception):
         timeout: PeerRequestTimeout | None = None,
         process_id: int | None = None,
         outcome_unknown: bool = False,
+        open_failed: bool = False,
     ) -> None:
         super().__init__(message)
+        # The session could not be opened to take the message, for a reason
+        # that is not the message's: it may still be kept for its next open.
+        self.open_failed = open_failed
         self.reason = reason
         # Taken by the session's holder, which then never answered: it may
         # have acted on it.
@@ -506,8 +530,12 @@ class SessionPeers(Protocol):
     ) -> SessionPeerReadResponse: ...
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
-    ) -> SessionPeerSendResponse: ...
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
+    ) -> SessionPeerSendResponse:
+        """``opening`` is set once the target is found closed and about to be
+        opened for the message.
+        """
+        ...
 
     async def report_bot_approval(self, params: SessionBotApprovalParams) -> None:
         """An approval of a session a Vibebot thread started opened or
@@ -541,6 +569,8 @@ class SessionPeers(Protocol):
 
 
 type HopsOf = Callable[[str], int]
+# By session: waits out the hop pacing of its running turn's chain.
+type PaceHops = Callable[[str], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,6 +610,7 @@ class PeerContext:
     owes_reply_to: OwesReplyTo | None = None
     request_answer: RequestAnswer | None = None
     archive_when_turn_ends: ArchiveWhenTurnEnds | None = None
+    pace_hops: PaceHops | None = None
 
 
 async def run_list_sessions(
@@ -730,17 +761,12 @@ async def run_send_to_session(
 ) -> SessionPeerSendResponse:
     """The idempotency key only absorbs a repeated delivery of this one call,
     as for ``start_session``. Each message carries one hop more than the turn
-    sending it, so two sessions cannot keep each other going on their own past
-    ``MAX_SESSION_HOPS``.
+    sending it, up to ``MAX_SESSION_HOPS``. A new dispatch from a turn at the
+    cap waits out ``HOP_PACE_SECONDS`` since the turn's message arrived, so two
+    sessions keep each other going only at that pace; it waits once it holds
+    its turn slot, after the target, the owed reply and any pending delivery of
+    the same message are settled, so none of them waits.
     """
-    hops = peer.hops_of(session_id)
-    if hops >= MAX_SESSION_HOPS:
-        raise SessionPeerError(
-            f"Sessions have messaged or started each other {MAX_SESSION_HOPS} "
-            "times in a row without the user writing, so this one cannot send "
-            "messages until the user does. Tell the user instead.",
-            reason=SESSION_LIMIT_HOPS,
-        )
     starter = None if peer.starter_of is None else peer.starter_of(session_id)
     hosted = peer.hosts.of(starter) is not None
     target = (
@@ -791,10 +817,15 @@ async def run_send_to_session(
             peer.turn_starts.count(session_id, -1)
 
     try:
+        hops = peer.hops_of(session_id)
+        if hops >= MAX_SESSION_HOPS and peer.pace_hops is not None:
+            await peer.pace_hops(session_id)
+            hops = peer.hops_of(session_id)
         sender = await _sender(session_id, sender_of, target_for_log=target)
     except BaseException:
         uncount()
         raise
+    opening = asyncio.Event()
     started = time.monotonic()
     try:
         send = SessionPeerSendParams(
@@ -802,7 +833,7 @@ async def run_send_to_session(
             text=args.message,
             sender=sender,
             delivery=args.delivery,
-            hops=hops + 1,
+            hops=min(hops + 1, MAX_SESSION_HOPS),
             idempotency_key=unconfirmed.key
             if unconfirmed is not None
             else str(
@@ -814,7 +845,9 @@ async def run_send_to_session(
             send = HostedSendParams.of(
                 send, to=args.session_id if args.session_id != starter else None
             )
-        delivery = asyncio.ensure_future(peers.send_to_peer_session(send))
+        delivery = asyncio.ensure_future(
+            peers.send_to_peer_session(send, opening=opening)
+        )
     except BaseException:
         uncount()
         raise
@@ -824,20 +857,16 @@ async def run_send_to_session(
         expires=time.monotonic() + UNCONFIRMED_SEND_SECONDS,
     )
     try:
-        return await _confirmed(sending, unconfirmed, target, started)
+        return await _confirmed(
+            sending, unconfirmed, target, started, opening=opening, uncount=uncount
+        )
     except SessionPeerError as exc:
         if exc.timeout is None:
             uncount()
         else:
             # The message may still go out: its slot stays taken until the
             # delivery fails, if it does.
-            delivery.add_done_callback(
-                lambda done: (
-                    uncount()
-                    if done.cancelled() or done.exception() is not None
-                    else None
-                )
-            )
+            delivery.add_done_callback(lambda done: _turn_start_released(done, uncount))
         raise
     except BaseException:
         uncount()
@@ -845,15 +874,32 @@ async def run_send_to_session(
 
 
 async def _confirmed(
-    sending: _Sending, unconfirmed: _UnconfirmedSend, target: str, started: float
+    sending: _Sending,
+    unconfirmed: _UnconfirmedSend,
+    target: str,
+    started: float,
+    *,
+    opening: asyncio.Event | None = None,
+    uncount: Callable[[], None] | None = None,
 ) -> SessionPeerSendResponse:
     """The delivery's answer. Past ``PEER_TARGET_TIMEOUT_SECONDS`` it goes on,
     and a resend of the same message waits for it rather than sending again.
+    A target still opening once ``OPENING_SEND_WAIT_SECONDS`` is spent answers
+    that the message was taken, and the delivery goes on.
     """
     try:
         async with asyncio.timeout(PEER_TARGET_TIMEOUT_SECONDS):
-            answer = await asyncio.shield(unconfirmed.delivery)
+            answer = await _delivered(unconfirmed.delivery, opening, started)
+    except _TargetStillOpening:
+        _remember_unconfirmed(sending, unconfirmed)
+        unconfirmed.delivery.add_done_callback(
+            lambda done: _taken_delivery_ended(done, sending, uncount, unconfirmed)
+        )
+        return SessionPeerSendResponse(
+            session_id=target, queued=True, target_opening=True
+        )
     except TimeoutError as exc:
+        unconfirmed.retry_promised = True
         _remember_unconfirmed(sending, unconfirmed)
         raise SessionPeerError(
             "The message was not confirmed in time. It is still being "
@@ -872,6 +918,7 @@ async def _confirmed(
         if not exc.outcome_unknown:
             raise
         # It may have landed: a resend reuses its key, which the target drops.
+        unconfirmed.retry_promised = True
         _remember_unconfirmed(sending, unconfirmed)
         raise SessionPeerError(
             "The app holding that session took the message but did not confirm "
@@ -889,6 +936,88 @@ async def _confirmed(
     if retried is not None and retried.delivery.done():
         del _unconfirmed_sends[sending]
     return answer
+
+
+class _TargetStillOpening(Exception):
+    pass
+
+
+async def _delivered(
+    delivery: asyncio.Future[SessionPeerSendResponse],
+    opening: asyncio.Event | None,
+    started: float,
+) -> SessionPeerSendResponse:
+    if opening is None:
+        return await asyncio.shield(delivery)
+    opening_wait = asyncio.ensure_future(opening.wait())
+    delivery_wait = asyncio.ensure_future(asyncio.shield(delivery))
+    try:
+        await asyncio.wait(
+            {opening_wait, delivery_wait}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if delivery_wait.done():
+            return delivery_wait.result()
+        if not opening.is_set():
+            return await asyncio.shield(delivery)
+        remaining = OPENING_SEND_WAIT_SECONDS - (time.monotonic() - started)
+        # The open may end here while the send waits, once another process
+        # holds the target: the send then waits for its answer in full.
+        while opening.is_set():
+            if remaining <= 0:
+                raise _TargetStillOpening
+            await asyncio.wait(
+                {delivery_wait}, timeout=min(remaining, _OPENING_RECHECK_S)
+            )
+            if delivery_wait.done():
+                return delivery_wait.result()
+            remaining = OPENING_SEND_WAIT_SECONDS - (time.monotonic() - started)
+        return await asyncio.shield(delivery)
+    finally:
+        opening_wait.cancel()
+        delivery_wait.cancel()
+
+
+def _turn_start_released(
+    delivery: asyncio.Future[SessionPeerSendResponse], uncount: Callable[[], None]
+) -> None:
+    if delivery.cancelled() or delivery.exception() is not None:
+        uncount()
+
+
+def _taken_delivery_ended(
+    delivery: asyncio.Future[SessionPeerSendResponse],
+    sending: _Sending,
+    uncount: Callable[[], None] | None,
+    unconfirmed: _UnconfirmedSend,
+) -> None:
+    landed = not delivery.cancelled() and delivery.exception() is None
+    if landed and not delivery.result().stored:
+        # The message is in: the same text again is a new message, unless a
+        # sender was told that its resend would wait for this delivery.
+        if (
+            not unconfirmed.retry_promised
+            and _unconfirmed_sends.get(sending) is unconfirmed
+        ):
+            del _unconfirmed_sends[sending]
+        return
+    if not landed and uncount is not None:
+        uncount()
+    logger.warning(
+        "A message from session %s, which its sender was told was taken, may "
+        "not have been delivered to session %s: %s",
+        sending[0],
+        sending[1],
+        _not_delivered(delivery),
+    )
+
+
+def _not_delivered(delivery: asyncio.Future[SessionPeerSendResponse]) -> str:
+    if delivery.cancelled():
+        return "its delivery was cancelled"
+    error = delivery.exception()
+    if error is not None:
+        return str(error)
+    return f"kept for its next open, {delivery.result().open_error}"
 
 
 async def _sender(
@@ -1199,9 +1328,11 @@ async def resolve_sessions(
     peers: SessionPeers,
     *,
     listed: _Listed | None = None,
+    missing: set[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """The id of each reference that names one session, and why each
-    other one does not. The model names a session by its id, a unique prefix
+    other one does not; ``missing`` collects the references that name none,
+    rather than several. The model names a session by its id, a unique prefix
     of at least ``SHORT_ID_CHARS`` of it, its title, case ignored, or its link,
     so a character it gets wrong in a long id is answered with the closest
     sessions to pick from, not taken for a session that does not exist.
@@ -1236,25 +1367,34 @@ async def resolve_sessions(
                 f"No session of this project has the id `{name}` that link "
                 "names: it may belong to another project or another computer."
             )
+            if missing is not None:
+                missing.add(reference)
         else:
             unresolved[reference] = _unknown(reference, sessions)
+            if missing is not None:
+                missing.add(reference)
     return list(dict.fromkeys(resolved)), unresolved
 
 
 async def _resolve_one(reference: str, session_id: str, peers: SessionPeers) -> str:
-    resolved, unresolved = await resolve_sessions([reference], session_id, peers)
+    missing: set[str] = set()
+    resolved, unresolved = await resolve_sessions(
+        [reference], session_id, peers, missing=missing
+    )
     if resolved:
         return resolved[0]
     error = unresolved[reference]
     if error == _THIS_SESSION:
         raise SessionPeerError(f"{error} Do the work here instead.")
+    reason = PEER_SESSION_NOT_FOUND if reference in missing else None
     name = _session_name(reference)
     if name != reference.strip():
         # A link names one session: there are no others to pick from.
-        raise SessionPeerError(error)
+        raise SessionPeerError(error, reason=reason)
     raise SessionPeerError(
         f"{error} Call again with one of those ids, the first "
-        f"{SHORT_ID_CHARS} characters of one, or its title."
+        f"{SHORT_ID_CHARS} characters of one, or its title.",
+        reason=reason,
     )
 
 

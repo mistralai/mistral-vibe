@@ -42,6 +42,7 @@ from vibe.app_server._session_backend_port import (
     own_turn_status,
     strongest_turn_status,
 )
+from vibe.app_server._session_states import SessionStatesWatch
 from vibe.app_server._turns_in_flight_peers import SessionStatesChangeHeard
 from vibe.app_server.protocol import (
     LeftTurnsStatus,
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from vibe.app_server._left_turns import LeftTurns, LeftTurnState, Owner
     from vibe.app_server._open_sessions import OpenSessions, OwnedChannel, ParkedSession
     from vibe.app_server._session_hosts import SessionHosts
+    from vibe.app_server._settled_callbacks import SettledCallbacksStore
     from vibe.app_server._turns_in_flight_peers import AnswerHere, Method
     from vibe.app_server.models import PublicSessionState
 
@@ -428,11 +430,33 @@ def process_view(
     )
 
 
+def peer_answerer(
+    sessions: OpenSessions,
+    left_turns: LeftTurns,
+    hosts: SessionHosts,
+    watch: SessionStatesWatch,
+    settled: SettledCallbacksStore | None,
+) -> AnswerHere:
+    """How a multiplexed process answers its peers for one owner: a change
+    heard is told here only, one made here is told here and relayed.
+    """
+    return answer_for_process(
+        sessions,
+        left_turns,
+        hosts,
+        watch.tell_here,
+        settled,
+        lambda owner, session_id: watch.tell(owner, session_id, settled_changed=True),
+    )
+
+
 def answer_for_process(
     sessions: OpenSessions,
     left_turns: LeftTurns,
     hosts: SessionHosts,
-    states_changed: Callable[[Owner, str | None], None],
+    states_changed: Callable[[Owner, str | None, bool], None],
+    settled_callbacks: SettledCallbacksStore | None = None,
+    settled_filed: Callable[[Owner, str], None] | None = None,
 ) -> AnswerHere:
     """How a multiplexed process answers its peers for one owner. The
     process asked names what no channel here holds, from the same store.
@@ -446,6 +470,7 @@ def answer_for_process(
         method: Method,
         callback_answer: PendingCallbackAnswerParams | None,
         session_id: str | None = None,
+        settled_changed: bool = False,
     ) -> (
         TurnsInFlightReadResponse
         | TurnsInFlightInterruptResponse
@@ -471,11 +496,18 @@ def answer_for_process(
                     return PendingCallbackAnswerResponse(
                         answered=False, reason="session_not_here"
                     )
-                return await answer_pending_callback(
-                    held_roots(owner, writable), hosts, callback_answer
+                answer = await answer_pending_callback(
+                    held_roots(owner, writable),
+                    hosts,
+                    callback_answer,
+                    settled=settled_callbacks,
+                    owner=owner,
                 )
+                if answer.answered and settled_filed is not None:
+                    settled_filed(owner, callback_answer.session_id)
+                return answer
             case "states_changed":
-                states_changed(owner, session_id)
+                states_changed(owner, session_id, settled_changed)
                 return SessionStatesChangeHeard()
             case _:
                 assert_never(method)
@@ -573,6 +605,7 @@ __all__ = [
     "merged_read",
     "merged_stop",
     "open_roots",
+    "peer_answerer",
     "process_view",
     "read_process",
     "read_turns_in_flight",

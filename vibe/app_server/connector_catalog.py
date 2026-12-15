@@ -26,9 +26,14 @@ from vibe.app_server._connector_observability import (
     add_connector_cache_read,
     record_connector_catalog_operation,
 )
-from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
+from vibe.app_server._dispatch import (
+    DispatchResult,
+    RequestFailure,
+    method_not_found,
+    validate_params,
+)
 from vibe.app_server._mcp_apps import connector_tool_ui
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._session_backend_port import (
     ConnectorAuthAction,
     ConnectorAuthRequest,
@@ -101,7 +106,11 @@ from vibe.core.utils.remote_cache import (
     RemoteFetchFailedError,
 )
 from vibe.observability.logging import logger
-from vibe.setup.auth.whoami import SharedAccountGateway
+from vibe.setup.auth.whoami import (
+    SharedAccountGateway,
+    resolve_tenant_ids,
+    trusts_identity_tenant,
+)
 from vibe.utils.file_lock import exclusive_file_lock
 from vibe.utils.http import (
     VibeAsyncHTTPClient,
@@ -887,39 +896,39 @@ class ConnectorCatalogService:
         notify: Notify,
     ) -> DispatchResult:
         if method == "connectors/read":
-            params = validate_wire(ConnectorsReadParams, raw_params)
+            params = validate_params(ConnectorsReadParams, raw_params)
             response: ProtocolModel = await self._compat_read(params, root)
             return DispatchResult(response=response)
         if method == "connectors/refresh":
-            params = validate_wire(ConnectorRefreshParams, raw_params)
+            params = validate_params(ConnectorRefreshParams, raw_params)
             response = await self._compat_refresh(params, root)
             return DispatchResult(response=response, runtime_updated=True)
         if method == "connectors/auth/read":
-            params = validate_wire(ConnectorAuthReadParams, raw_params)
+            params = validate_params(ConnectorAuthReadParams, raw_params)
             response = await self._compat_auth_read(params, root)
             return DispatchResult(response=response)
         canonical = _ALIASES.get(method, method)
         match canonical:
             case "connector_catalog/read":
-                params = validate_wire(ConnectorCatalogReadParams, raw_params)
+                params = validate_params(ConnectorCatalogReadParams, raw_params)
                 response: ProtocolModel = await self._read(params, root)
                 runtime_updated = False
                 after_response = None
             case "connector_catalog/refresh":
-                params = validate_wire(ConnectorCatalogRefreshParams, raw_params)
+                params = validate_params(ConnectorCatalogRefreshParams, raw_params)
                 response, runtime_updated = await self._refresh_request(params, root)
                 after_response = None
             case "connector_catalog/toggle":
-                params = validate_wire(ConnectorCatalogToggleParams, raw_params)
+                params = validate_params(ConnectorCatalogToggleParams, raw_params)
                 response, runtime_updated = await self._toggle(params, root)
                 after_response = None
             case "connector_catalog/auth/request":
-                params = validate_wire(ConnectorCatalogAuthRequestParams, raw_params)
+                params = validate_params(ConnectorCatalogAuthRequestParams, raw_params)
                 response, broker = await self._request_auth(params, root, notify)
                 runtime_updated = False
                 after_response = broker
             case "connector_catalog/connect":
-                params = validate_wire(ConnectorCatalogConnectParams, raw_params)
+                params = validate_params(ConnectorCatalogConnectParams, raw_params)
                 response, runtime_updated = await self._connect(params, root)
                 after_response = None
             case _:
@@ -995,7 +1004,10 @@ class ConnectorCatalogService:
         )
         manage_url, private_connectors_hidden = await asyncio.gather(
             _manage_connectors_url(
-                context.orchestrator.config, self._shared.identity, self._credentials
+                context.orchestrator.config,
+                self._shared.identity,
+                self._credentials,
+                account_reads=self._shared.account_reads,
             ),
             _private_connectors_hidden(
                 context.orchestrator.config,
@@ -2074,13 +2086,16 @@ async def _manage_connectors_url(
     config: VibeConfigSchema,
     identity_cache: IdentityCache,
     credentials: PlatformCredentialFactory | None = None,
+    *,
+    account_reads: SharedAccountGateway,
 ) -> str | None:
     """Build the console "manage connectors" link for the caller's tenant.
 
-    Resolves the org/workspace from the Mistral provider identity, independent of
-    the active model, and combines it with ``console_base_url``. Returns ``None``
-    when connectors are disabled, no Mistral provider/key is configured, or
-    identity cannot be resolved, so the UI can hide the link.
+    Prefers the authoritative org/workspace IDs from ``account-context`` when
+    available (OIDC sessions), falling back to ``/v1/users/me`` identity only
+    for API-key credentials, and combines them with ``console_base_url``.
+    Returns ``None`` when connectors are disabled, no Mistral provider/key is
+    configured, or tenant IDs cannot be resolved, so the UI can hide the link.
     """
     provider = _resolve_provider(config, credentials)
     if provider is None:
@@ -2088,18 +2103,36 @@ async def _manage_connectors_url(
     mistral_provider = config.get_mistral_provider()
     if mistral_provider is None:
         return None
-    # Identity lives under the versioned API base (/v1/users/me), not the bare
-    # server root that provider.base_url uses for the connectors bootstrap path.
-    identity = await identity_cache.resolve(
-        base_url=mistral_provider.api_base, credentials=provider.credentials
+    whoami = await account_reads.resolve_cached(
+        base_url=config.console_base_url,
+        credentials=provider.credentials,
+        timeout=_WHOAMI_TIMEOUT_SECONDS,
+        retry_after_s=_WHOAMI_RETRY_SECONDS,
     )
-    if identity is None or identity.organization is None or identity.workspace is None:
+    organization_id, workspace_id = resolve_tenant_ids(whoami)
+    if (not organization_id or not workspace_id) and await trusts_identity_tenant(
+        provider.credentials,
+        base_url=config.console_base_url,
+        principal=provider.principal,
+    ):
+        # Identity lives under the versioned API base (/v1/users/me), not the bare
+        # server root that provider.base_url uses for the connectors bootstrap path.
+        identity = await identity_cache.resolve(
+            base_url=mistral_provider.api_base, credentials=provider.credentials
+        )
+        organization_id, workspace_id = resolve_tenant_ids(
+            whoami,
+            fallback_organization_id=(
+                identity.organization.id if identity and identity.organization else None
+            ),
+            fallback_workspace_id=(
+                identity.workspace.id if identity and identity.workspace else None
+            ),
+        )
+    if not organization_id or not workspace_id:
         return None
     share_context = json.dumps(
-        {
-            "organizationId": identity.organization.id,
-            "workspaceId": identity.workspace.id,
-        },
+        {"organizationId": organization_id, "workspaceId": workspace_id},
         separators=(",", ":"),
     )
     console_base_url = config.console_base_url.rstrip("/")

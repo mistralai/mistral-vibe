@@ -4,6 +4,7 @@ use crossterm::event::KeyCode;
 use serde_json::{json, Value};
 use vibe_rs::app::App;
 use vibe_rs::feedback::Message;
+use vibe_rs::goal::edit::Focus;
 use vibe_rs::goal::{self, EditForm, Panel};
 use vibe_rs::server::PublicGoal;
 use vibe_rs::vim::{Mode, Vim};
@@ -37,7 +38,11 @@ fn panels() -> Vec<Panel> {
     vec![
         Panel::Detail,
         Panel::Edit {
-            form: Box::new(EditForm::new(&long_goal())),
+            form: Box::new(EditForm::new(&long_goal(), true)),
+            nested: false,
+        },
+        Panel::Edit {
+            form: Box::new(EditForm::new(&long_goal(), false)),
             nested: false,
         },
         confirm(&mut app),
@@ -131,8 +136,13 @@ async fn shift_tab_in_the_edit_form_switches_the_field_not_the_policy() {
     let runtime = json!({"runtime": {
         "activeApprovalPolicy": {"name": "ask"},
         "approvalPolicies": policies,
+        "config": {
+            "activeModel": {"alias": "m"},
+            "models": [{"alias": "m", "costBudgetAvailable": true}],
+        },
     }});
     vibe_rs::agents::apply_runtime(&mut app, &runtime);
+    vibe_rs::model_picker::apply_runtime(&mut app, &runtime);
     goal::command(&mut app, &client, "edit");
     let shift_tab = key(KeyCode::BackTab);
     if vibe_rs::input::handle_priority_key(&mut app, &client, shift_tab).is_none() {
@@ -142,5 +152,9 @@ async fn shift_tab_in_the_edit_form_switches_the_field_not_the_policy() {
     let Some(Panel::Edit { form, .. }) = &app.goal.panel else {
         panic!("the edit form stays open");
     };
-    assert!(form.budget_focused);
+    assert_eq!(
+        form.focus,
+        Focus::Cost,
+        "Shift+Tab wraps back to the last field"
+    );
 }

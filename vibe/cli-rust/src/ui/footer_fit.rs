@@ -7,8 +7,6 @@ use super::footer_gauge::{context_forms, usage_forms, Usage};
 
 /// Between the gauges.
 pub const GAUGE_SEP: &str = " · ";
-/// Follows a shortened cwd; a click copies the whole path.
-pub const COPY_ICON: &str = "⧉";
 /// The cwd shrinks to `…/` and its last component, at most this many cells, once the gauges are levels.
 const CWD_FLOOR: usize = 16;
 
@@ -16,8 +14,6 @@ const CWD_FLOOR: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Muted,
-    /// Plain text color: the copy icon.
-    Text,
     /// A gauge's fill on its track, then the same nearing and at the end of the allowance.
     Gauge,
     GaugeWarn,
@@ -54,8 +50,6 @@ pub struct Inputs<'a> {
     pub cwd: &'a str,
     /// Width of a leading hint before the cwd (e.g. `← sessions · `); dropped first when narrow.
     pub lead: usize,
-    /// Whether the copy icon may follow the cwd once it is shortened.
-    pub copy_icon: bool,
     /// The quit hint's width; it replaces the cwd and never shrinks.
     pub quit: Option<usize>,
     pub tokens: (u64, u64),
@@ -70,8 +64,6 @@ pub struct Fitted {
     /// Paint the leading hint before the cwd.
     pub lead: bool,
     pub cwd: String,
-    /// Paint the copy icon after the shortened cwd.
-    pub copy_icon: bool,
     pub context: Form,
     pub usage: Form,
 }
@@ -107,31 +99,22 @@ pub fn fit(inputs: Inputs) -> Fitted {
     } else {
         cwd_full.min(cwd_floor(inputs.cwd))
     };
-    // The icon and its leading space show only while the cwd is shortened.
-    let icon = if inputs.copy_icon && !quit {
-        1 + COPY_ICON.width()
-    } else {
-        0
-    };
-    let shortened = |cells: usize| cells > 0 && cells < cwd_full;
-    let cwd = |cells: usize| cells + if shortened(cells) { icon } else { 0 };
     let mut ladder = LADDER.iter();
     for slot in ladder.by_ref().take(BEFORE_CWD) {
-        if total(&segments, cwd(cwd_full)) <= inputs.width {
+        if total(&segments, cwd_full) <= inputs.width {
             break;
         }
         segments[slot.index()].at += 1;
     }
-    while total(&segments, cwd(floor)) > inputs.width {
+    while total(&segments, floor) > inputs.width {
         let Some(slot) = ladder.next() else { break };
         segments[slot.index()].at += 1;
     }
     // The leading hint never shrinks a gauge, drops when there is no cwd, and never pushes the cwd past its floor.
-    let min_cwd = cwd(floor).min(cwd(cwd_full));
     let lead = if !quit
         && cwd_full > 0
         && inputs.lead > 0
-        && total(&segments, inputs.lead + min_cwd) <= inputs.width
+        && total(&segments, inputs.lead + floor) <= inputs.width
     {
         inputs.lead
     } else {
@@ -139,7 +122,7 @@ pub fn fit(inputs: Inputs) -> Fitted {
     };
     let cwd_width = (1..=cwd_full)
         .rev()
-        .find(|&cells| total(&segments, lead + cwd(cells)) <= inputs.width)
+        .find(|&cells| total(&segments, lead + cells) <= inputs.width)
         .unwrap_or(0);
     let [usage, context] = segments.map(|segment| segment.current());
     Fitted {
@@ -149,7 +132,6 @@ pub fn fit(inputs: Inputs) -> Fitted {
         } else {
             elide_path(inputs.cwd, cwd_width)
         },
-        copy_icon: icon > 0 && shortened(cwd_width),
         context,
         usage,
     }

@@ -35,6 +35,23 @@ pub enum RegionId {
     SessionsTitle,
     /// The Sessions page preview's title, state and facts.
     PreviewHeader,
+    /// The whole painted frame, for a press no other region claims (chrome, labels, buttons).
+    Screen,
+}
+
+impl RegionId {
+    pub const ALL: [RegionId; 10] = [
+        RegionId::Main,
+        RegionId::Loading,
+        RegionId::Goal,
+        RegionId::BottomApp,
+        RegionId::RailWindow,
+        RegionId::CodePreview,
+        RegionId::Preview,
+        RegionId::SessionsTitle,
+        RegionId::PreviewHeader,
+        RegionId::Screen,
+    ];
 }
 
 /// The screen region a drag can select, published by whichever surface painted it.
@@ -54,6 +71,8 @@ pub struct Region {
     /// Which document edge-drags scroll, when they begin inside `scroll_area`.
     pub scroll_target: ScrollTarget,
     pub scroll_area: Rect,
+    /// Text scrolls under the area: points count from `top`, so a selection follows the text.
+    pub scroll_origin: bool,
 }
 
 impl Region {
@@ -71,6 +90,13 @@ impl Region {
 
     /// Screen cell `at` in coordinates stable for the gesture's owner.
     pub fn point(&self, at: (u16, u16), scroll_target: ScrollTarget) -> (u16, i32) {
+        let area = self.area;
+        // Text past a scrolling area's edges is hidden, so a drag beyond them ends at the visible edge.
+        let at = match self.scroll_origin && !area.is_empty() {
+            true if at.1 < area.y => (area.x, area.y),
+            true if at.1 >= area.bottom() => (area.right() - 1, area.bottom() - 1),
+            _ => at,
+        };
         (at.0, at.1 as i32 - self.origin(scroll_target))
     }
 
@@ -93,6 +119,7 @@ impl Region {
 
     pub(super) fn origin(&self, scroll_target: ScrollTarget) -> i32 {
         match scroll_target {
+            ScrollTarget::None if self.scroll_origin => self.top,
             ScrollTarget::None => i32::from(self.area.y),
             ScrollTarget::Transcript | ScrollTarget::Trust | ScrollTarget::Output => self.top,
         }
@@ -110,6 +137,7 @@ pub fn get(app: &App, id: RegionId) -> Region {
         RegionId::Preview => app.sessions_page.preview.view.selection,
         RegionId::SessionsTitle => app.sessions_page.title_selection,
         RegionId::PreviewHeader => app.sessions_page.header_selection,
+        RegionId::Screen => super::screen::region(app),
     }
 }
 
@@ -160,12 +188,22 @@ pub fn spans(app: &App, buf: &Buffer, chat: Rect) -> Vec<RowSpan> {
     if selection.owner == RegionId::Preview {
         return super::preview::highlight(app, spans);
     }
+    if selection.owner == RegionId::Loading && !app.code_preview.area.is_empty() {
+        let popup = app.code_preview.area;
+        return spans
+            .into_iter()
+            .filter(|&(y, x0, x1)| {
+                !(popup.y..popup.bottom()).contains(&y) || x1 < popup.x || x0 >= popup.right()
+            })
+            .collect();
+    }
     if !chrome {
         // A bottom-app box cuts its chrome cells (option prefixes, scrollbars) out of its row spans.
         let gaps = match selection.owner {
             RegionId::BottomApp => &app.view.bottom_app_selection_chrome,
             RegionId::CodePreview => &app.code_preview.gutters,
             RegionId::SessionsTitle => &app.sessions_page.title_chrome,
+            RegionId::Screen => &app.view.screen_selection_chrome,
             _ => return spans,
         };
         return spans
@@ -265,6 +303,14 @@ pub fn selectable(app: &App, at: (u16, u16), owner: RegionId) -> bool {
         .any(|&(y, x0, x1)| y == at.1 && at.0 >= x0 && at.0 <= x1)
 }
 
+/// Whether a region with a chrome map covers `at` and marks it as chrome.
+pub fn chrome_at(app: &App, at: (u16, u16)) -> bool {
+    RegionId::ALL
+        .into_iter()
+        .filter(|&owner| owner != RegionId::Screen)
+        .any(|owner| get(app, owner).contains(at) && !selectable(app, at, owner))
+}
+
 /// The columns of `area` a selection keeps to in a box split in `halves`: those of the half its anchor `column` is in.
 fn half((left, right): (Rect, Rect), column: u16, area: Rect) -> Rect {
     let half = if column < left.right() { left } else { right };
@@ -301,8 +347,10 @@ pub(super) fn split(gaps: &[RowSpan], span: RowSpan) -> Vec<RowSpan> {
                 if gap_x1 < x0 || gap_x0 > x1 {
                     return vec![(y, x0, x1)];
                 }
-                [(y, x0, gap_x0.saturating_sub(1)), (y, gap_x1 + 1, x1)]
-                    .into_iter()
+                // A gap at column 0 leaves nothing on its left.
+                let left = gap_x0.checked_sub(1).map(|hi| (y, x0, hi));
+                left.into_iter()
+                    .chain([(y, gap_x1 + 1, x1)])
                     .filter(|&(_, lo, hi)| lo <= hi && lo >= x0 && hi <= x1)
                     .collect::<Vec<_>>()
             })
@@ -319,14 +367,18 @@ pub fn extract(buf: &Buffer, spans: &[RowSpan]) -> String {
 /// The soft-wrap folds of a region that copies from the painted frame.
 pub fn folds(app: &App, id: RegionId) -> Folds {
     match id {
+        RegionId::Loading => app.view.loading_selection_folds.clone(),
         RegionId::BottomApp => app.view.bottom_app_selection_folds.clone(),
         RegionId::Preview => app.sessions_page.preview.view.folds.clone(),
         RegionId::PreviewHeader => app.sessions_page.header_folds.clone(),
         RegionId::Main
-        | RegionId::Loading
         | RegionId::CodePreview
         | RegionId::Goal
         | RegionId::SessionsTitle
-        | RegionId::RailWindow => Folds::default(),
+        | RegionId::RailWindow
+        | RegionId::Screen => Folds::default(),
     }
 }
+
+#[cfg(test)]
+mod tests;

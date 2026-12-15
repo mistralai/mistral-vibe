@@ -239,6 +239,8 @@ async def test_an_unhandled_failure_names_its_exception_type_to_the_client(
     [
         lambda: _harness_error("store_requires_newer_reader"),
         lambda: _harness_error("session_busy"),
+        lambda: _plugin_restore_error("plugin_snapshot_unavailable"),
+        lambda: _plugin_restore_error("plugin_package_unavailable"),
         lambda: session_open_error(RunOutcome.CONFIG_ERROR, "Context window too small"),
         lambda: session_open_error(RunOutcome.ABORTED, "The agent server aborted"),
         lambda: session_open_error(
@@ -310,6 +312,72 @@ async def test_a_vibe_home_windows_denies_is_named_and_not_reported(
     assert reports.captures == []
 
 
+@pytest.mark.parametrize("diagnostic", ["plugin_pin_mismatch", "plugin_lock_invalid"])
+@pytest.mark.asyncio
+async def test_a_refused_plugin_pin_is_logged_and_not_reported(
+    diagnostic: str,
+    process_services: ProcessServices,
+    reports: _Reports,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """*Prepare*: A resume refused with a conflict over its plugin pin.
+    *Do*: Resume.
+    *Assert*: The client gets the conflict, and the refusal leaves a warning, not a report.
+    """
+    refused = await _fail_resume(
+        "programmatic", _plugin_restore_error(diagnostic), process_services, monkeypatch
+    )
+
+    assert refused.error.code is ProtocolErrorCode.CONFLICT
+    assert reports.captures == []
+    assert "Plugin restore failed in session/resume" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "plugin_snapshot_unavailable",
+        "plugin_package_unavailable",
+        "plugin_package_corrupt",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_plugin_restore_the_user_fixes_is_neither_logged_nor_reported(
+    diagnostic: str,
+    process_services: ProcessServices,
+    reports: _Reports,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """*Prepare*: A resume refused with a conflict over a plugin snapshot or package.
+    *Do*: Resume.
+    *Assert*: The client gets the conflict; there is no report and no warning.
+    """
+    refused = await _fail_resume(
+        "programmatic", _plugin_restore_error(diagnostic), process_services, monkeypatch
+    )
+
+    assert refused.error.code is ProtocolErrorCode.CONFLICT
+    assert reports.captures == []
+    assert "Plugin restore failed" not in caplog.text
+
+
+def _plugin_restore_error(diagnostic: str) -> SessionBackendError:
+    pytest.importorskip("mistralai_vibe_local_harness")
+    from mistralai_vibe_local_harness.vibe import HarnessSessionError
+    from vibe.app_server._harness_errors import raise_session_backend_error
+
+    error = HarnessSessionError(
+        "plugin_restore_failed",
+        f"The session's pinned plugin environment could not be rebuilt ({diagnostic})",
+        details={"diagnostics": [{"code": diagnostic}]},
+    )
+    with pytest.raises(SessionBackendError) as raised:
+        raise_session_backend_error(error)
+    return raised.value
+
+
 def _harness_error(code: str) -> SessionBackendError:
     pytest.importorskip("mistralai_vibe_local_harness")
     from mistralai_vibe_local_harness.vibe import HarnessSessionError
@@ -325,16 +393,17 @@ async def _fail_resume(
     error: Exception,
     process_services: ProcessServices,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> AppServerResponseError:
     async def fail(*_: Any) -> None:
         raise error
 
     async with _connect(entrypoint, process_services) as (client, _):
         monkeypatch.setattr(AppServer, "_dispatch_request", fail)
-        with pytest.raises(AppServerResponseError):
+        with pytest.raises(AppServerResponseError) as refused:
             await client.request(
                 "session/resume", {"sessionId": "session-1", "agentConfig": {}}
             )
+    return refused.value
 
 
 @asynccontextmanager

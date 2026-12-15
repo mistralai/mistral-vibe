@@ -16,6 +16,8 @@ from vibe.app_server._goal_notice_store import (
 )
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server.models import (
+    GoalCost,
+    GoalModelCost,
     GoalNoticeDetail,
     GoalNoticeEvent,
     GoalStatus,
@@ -320,6 +322,37 @@ async def test_notices_persist_and_a_rewind_drops_the_later_ones(
 
 
 @pytest.mark.asyncio
+async def test_a_notice_s_cost_is_saved_and_read_back(tmp_path: Path) -> None:
+    """*Prepare*: A completion notice that carries the goal's cost.
+    *Do*: Save it, then read the file back.
+    *Assert*: The cost reads back as it was.
+    """
+    # Prepare
+    cost = GoalCost(
+        amount_usd=1.42,
+        is_partial=True,
+        models=[
+            GoalModelCost(model="Claude Opus", amount_usd=1.42),
+            GoalModelCost(model="GLM"),
+        ],
+    )
+    notice = _notice("done", "completed", "t1", 10)
+    assert isinstance(notice.detail, GoalNoticeDetail)
+    notice = notice.model_copy(
+        update={"detail": notice.detail.model_copy(update={"cost": cost})}
+    )
+    store = GoalNoticeStore(tmp_path / GOAL_NOTICES_FILENAME, persistent=lambda: True)
+
+    # Do
+    await store.append(notice)
+
+    # Assert
+    [saved] = read_stored_goal_notices(tmp_path)
+    assert isinstance(saved.detail, GoalNoticeDetail)
+    assert saved.detail.cost == cost
+
+
+@pytest.mark.asyncio
 async def test_a_rewind_keeps_the_stop_notice_of_a_turn_it_keeps(
     tmp_path: Path,
 ) -> None:
@@ -485,3 +518,40 @@ def test_a_notice_file_with_non_ascii_text_reads_back(tmp_path: Path) -> None:
 
     # Assert
     assert [n.message for n in notices] == ["Goal set: café ✓ 日本"]
+
+
+def test_a_page_ending_before_newer_entries_takes_a_late_notice_of_its_turn() -> None:
+    """*Prepare*: An older page whose last turn's continuation notice was made
+    after the first entry of the newer page, a user message queued meanwhile.
+    *Do*: Merge the notice into the page, saying where the newer page begins.
+    *Assert*: The notice stays on this page: the newer page does not show its
+    turn.
+    """
+    # Prepare
+    page = [_message("u1", "user", "t1", 10), _message("a2", "assistant", "t2", 30)]
+    notice = _notice("n", "continued", "t2", 35)
+
+    # Do
+    merged = with_goal_notices(page, [notice], complete=False, before_at=34)
+
+    # Assert
+    assert _ids(merged) == ["u1", "n", "a2"]
+
+
+def test_a_page_ending_before_newer_entries_leaves_a_later_notice_without_a_turn() -> (
+    None
+):
+    """*Prepare*: An older page, and a notice without a turn made after the
+    first entry of the newer page.
+    *Do*: Merge the notice into the page, saying where the newer page begins.
+    *Assert*: The page leaves it to the newer page, which places it by its time.
+    """
+    # Prepare
+    page = [_message("u1", "user", "t1", 10), _message("a1", "assistant", "t1", 20)]
+    notice = _notice("n", "set", None, 40)
+
+    # Do
+    merged = with_goal_notices(page, [notice], complete=True, before_at=34)
+
+    # Assert
+    assert _ids(merged) == ["u1", "a1"]

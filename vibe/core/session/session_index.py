@@ -33,6 +33,7 @@ class SessionInfo(TypedDict):
     end_time: str | None
     bumped_at: str | None
     pinned_at: str | None
+    archived_at: str | None
     updated_at: str
 
 
@@ -54,6 +55,15 @@ def _mtime_to_utc_iso(mtime_ns: int) -> str:
     return datetime.fromtimestamp(mtime_ns / 1_000_000_000, UTC).isoformat()
 
 
+def _optional_utc_iso(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return _convert_to_utc_iso(value)
+    except (ValueError, OSError):
+        return None
+
+
 def _build_info(
     metadata: dict[str, Any], fallback_updated_at: str
 ) -> SessionInfo | None:
@@ -67,30 +77,11 @@ def _build_info(
     if isinstance(environment, dict):
         session_cwd = environment.get("working_directory") or ""
 
-    end_time = metadata.get("end_time")
-    if end_time:
-        try:
-            end_time = _convert_to_utc_iso(end_time)
-        except (ValueError, OSError):
-            end_time = None
-    start_time = metadata.get("start_time")
-    if start_time:
-        try:
-            start_time = _convert_to_utc_iso(start_time)
-        except (ValueError, OSError):
-            start_time = None
-    bumped_at = metadata.get("bumped_at")
-    if bumped_at:
-        try:
-            bumped_at = _convert_to_utc_iso(bumped_at)
-        except (ValueError, OSError):
-            bumped_at = None
-    pinned_at = metadata.get("pinned_at")
-    if pinned_at:
-        try:
-            pinned_at = _convert_to_utc_iso(pinned_at)
-        except (ValueError, OSError):
-            pinned_at = None
+    end_time = _optional_utc_iso(metadata.get("end_time"))
+    start_time = _optional_utc_iso(metadata.get("start_time"))
+    bumped_at = _optional_utc_iso(metadata.get("bumped_at"))
+    pinned_at = _optional_utc_iso(metadata.get("pinned_at"))
+    archived_at = _optional_utc_iso(metadata.get("archived_at"))
 
     origin_directory = metadata.get("origin_directory")
 
@@ -106,6 +97,7 @@ def _build_info(
         "end_time": end_time,
         "bumped_at": bumped_at,
         "pinned_at": pinned_at,
+        "archived_at": archived_at,
         "updated_at": end_time or start_time or fallback_updated_at,
     }
 
@@ -116,7 +108,11 @@ def _entry_from_payload(payload: Any) -> _Entry | None:
         return None
     mtime_ns = payload.get("mtime_ns")
     session_id = payload.get("session_id")
-    if not isinstance(mtime_ns, int) or not isinstance(session_id, str):
+    if (
+        not isinstance(mtime_ns, int)
+        or not isinstance(session_id, str)
+        or "archived_at" not in payload
+    ):
         return None
     cwd = payload.get("cwd")
     origin_directory = payload.get("origin_directory")
@@ -135,6 +131,11 @@ def _entry_from_payload(payload: Any) -> _Entry | None:
         ),
         "pinned_at": (
             payload["pinned_at"] if isinstance(payload.get("pinned_at"), str) else None
+        ),
+        "archived_at": (
+            payload["archived_at"]
+            if isinstance(payload.get("archived_at"), str)
+            else None
         ),
         "updated_at": (
             payload["updated_at"]
@@ -178,6 +179,7 @@ class SessionIndex:
                     end_time=entry.info["end_time"],
                     bumped_at=entry.info["bumped_at"],
                     pinned_at=entry.info["pinned_at"],
+                    archived_at=entry.info["archived_at"],
                     updated_at=entry.info["updated_at"],
                 )
                 for entry in self._entries.values()

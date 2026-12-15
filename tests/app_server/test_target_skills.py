@@ -96,7 +96,7 @@ def test_entry_loaded_skill_recognizes_local_and_target_outputs(
             ],
             True,
         ),
-        ([], False),
+        ([], True),
     ],
 )
 def test_agent_config_passes_materialized_skills_and_builtin_flag(

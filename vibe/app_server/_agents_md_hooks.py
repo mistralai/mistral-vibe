@@ -22,24 +22,41 @@ session id, so one Host-global closure serves every session and subagent.
 
 A session whose tools run in a sandbox reads the docs through its Sandbox
 Adapter instead, between the read file's directory and the open root holding
-it, with the same rendering and dedup. Each of those reads is a round trip to
-the sandbox, so the session remembers which directories it has looked in and
-does not look again, with or without a doc there. A ``write_file`` or
-``edit`` on an AGENTS.md makes its directory unchecked again, and a
-``bash`` command whose text names AGENTS.md makes every directory unchecked
-again, so a doc the model writes is found on its next read below it. A doc
-that appears any other way (a script, ``git checkout``, an archive) in a
-directory already looked in is not found. A host session reads from its own
-disk, which costs little, and keeps looking every time.
+it, with the same rendering and dedup, in one command per read. That command
+is a round trip to the sandbox, so the session remembers which directories it
+has looked in and does not look again, with or without a doc there. A
+``write_file`` or ``edit`` on an AGENTS.md makes its directory unchecked
+again, and a ``bash`` command whose text names AGENTS.md makes every directory
+unchecked again, so a doc the model writes is found on its next read below
+it. A doc that appears any other way (a script, ``git checkout``, an archive,
+a link whose target is written later) in a directory already looked in is not
+found. A failed lookup, of any kind, is tried again on the next read, and
+logged once per kind of failure; after ``_MAX_FAILURES`` of them the session
+stops looking and logs that it did. A host session reads from its own disk,
+which costs little, and keeps looking every time: a failure there is logged
+once per kind, and not counted.
+
+The docs one read brings in share ``AGENTS_MD_MAX_BYTES``, outermost first: a
+doc past it is cut, with a note naming its path for the model to read the rest.
+Only a doc shown in full counts as appended: one cut short because the docs
+before it used the budget comes again with the next read below it.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from mistralai.vibe.harness._project_instructions import (
+    is_instruction_file,
+    names_an_instruction_file,
+    nested_block,
+    section,
+    shown_in_full,
+)
+from mistralai.vibe.harness._tool_result_text import structured_content_text
 
 from mistralai_vibe_local_harness.protocol import (
     RustAlwaysHookSelector,
@@ -63,8 +80,10 @@ from mistralai_vibe_local_harness.vibe import (
 )
 from vibe.app_server._worktree_session import session_harness_files
 from vibe.core.config.harness_files import HarnessFilesManager
-from vibe.core.paths.conventions import AGENTS_MD_FILENAME
+from vibe.core.paths.conventions import AGENTS_MD_FILENAME, AGENTS_MD_MAX_BYTES
+from vibe.observability.logging import logger
 from vibe.utils import VIBE_WARNING_TAG
+from vibe.utils.agents_md import AgentsMdDoc
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import SandboxAdapter
@@ -78,7 +97,11 @@ _WRITE_TOOL_PATH_ARGUMENTS = {
     "file_system.edit": "file_path",
 }
 
-_AGENTS_MD_SECTION = "Contents of {directory}/AGENTS.md (project instructions for this directory):\n\n{content}"
+_INSTRUCTION_FILES = (AGENTS_MD_FILENAME,)
+# Failed lookups, of any kind, after which a sandboxed session stops looking:
+# each costs a sandbox command, and may wait for its time limit. A lookup that
+# works in between does not reset the count.
+_MAX_FAILURES = 3
 
 # Each session workspace's access roots, by its cwd and roots: subagents share the workspace.
 _ACCESS_ROOTS: dict[tuple[Path, tuple[Path, ...]], tuple[Path, ...]] = {}
@@ -101,22 +124,17 @@ def _passthrough(tool_result: RustToolResult) -> RustPostToolCallHookResult:
 def _model_visible_content(tool_result: RustToolResult) -> list[RustContentBlock]:
     """The content blocks the model reads for ``tool_result``.
 
-    Mirrors Core's ``model_tool_result_content`` and ``structured_content_text``
-    (``agents/harness/harness/core/src/core/tools/result.rs``): a successful
-    result shows the model its ``structured_content`` only when its ``content``
-    is empty, a string as is and any other value as compact JSON. Rendering it
-    here the same way keeps that output visible once a block is appended to
-    ``content``.
+    A successful result shows the model its ``structured_content`` only when
+    its ``content`` is empty, as ``structured_content_text`` renders it:
+    rendering it here the same way keeps that output visible once a block is
+    appended to ``content``.
     """
     if tool_result.content:
         return list(tool_result.content)
     structured = tool_result.structured_content
     if structured is None:
         return []
-    if isinstance(structured, str):
-        return [RustTextContentBlock(text=structured)]
-    text = json.dumps(structured, ensure_ascii=False, separators=(",", ":"))
-    return [RustTextContentBlock(text=text)]
+    return [RustTextContentBlock(text=structured_content_text(structured))]
 
 
 def access_roots_for(workspace: SessionWorkspace) -> tuple[Path, ...]:
@@ -143,12 +161,13 @@ def _read_file_path(
     raw_path = call.arguments.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None
-    path = Path(raw_path).expanduser()
-    if not path.is_absolute():
-        path = context.config.workspace.cwd / path
     try:
+        # A home that does not exist (``~nobody``) raises RuntimeError.
+        path = Path(raw_path).expanduser()
+        if not path.is_absolute():
+            path = context.config.workspace.cwd / path
         return path.resolve()
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return None
 
 
@@ -157,7 +176,8 @@ async def _sandbox_docs(
     call: RustRuntimeBuiltinToolCall,
     context: HookContext,
     checked: set[Path],
-) -> list[tuple[Path, str]]:
+    shown: set[Path],
+) -> list[AgentsMdDoc]:
     from vibe.app_server._sandbox_workspace import find_sandbox_subdirectory_agents_md
 
     raw_path = call.arguments.get("path")
@@ -166,7 +186,7 @@ async def _sandbox_docs(
     workspace = context.config.workspace
     path = sandbox_path(raw_path, cwd=workspace.cwd)
     return await find_sandbox_subdirectory_agents_md(
-        sandbox, path, workspace.roots, checked=checked
+        sandbox, path, workspace.roots, checked=checked, skip=shown
     )
 
 
@@ -185,47 +205,93 @@ def _forget_changed_lookups(
         if not isinstance(raw_path, str) or not raw_path.strip():
             return
         path = sandbox_path(raw_path.strip(), cwd=context.config.workspace.cwd)
-        if path.name.casefold() == AGENTS_MD_FILENAME.casefold():
+        if is_instruction_file(path.as_posix(), _INSTRUCTION_FILES):
             checked.discard(path.parent)
         return
     if call.name != _BASH_TOOL_NAME:
         return
     command = call.arguments.get("command")
-    if isinstance(command, str) and AGENTS_MD_FILENAME.casefold() in command.casefold():
+    if isinstance(command, str) and names_an_instruction_file(
+        command, _INSTRUCTION_FILES
+    ):
         checked.clear()
 
 
-async def _keyed_docs(
+async def _new_docs(
     harness_files: HarnessFilesManager,
     call: RustRuntimeBuiltinToolCall,
     context: HookContext,
     checked: set[Path],
-) -> list[tuple[str, Path, str]]:
-    """The docs a read file brings in, each with the key it dedups under."""
+    injected: set[str],
+) -> list[AgentsMdDoc]:
+    """The docs a read file brings in that the session does not have yet.
+
+    The directories whose doc the session already has are not read again, so
+    the docs read share their budget only with the ones the model gets.
+    """
+    shown = {Path(key) for key in injected}
     sandbox = context.config.sandbox
     if sandbox is not None:
-        docs = await _sandbox_docs(sandbox, call, context, checked)
-        return [(str(directory), directory, content) for directory, content in docs]
+        return await _sandbox_docs(sandbox, call, context, checked, shown)
     path = _read_file_path(call, context)
     if path is None:
         return []
-    docs = _session_files(harness_files, context).find_subdirectory_agents_md(path)
-    return [
-        (str(directory.resolve()), directory, content) for directory, content in docs
-    ]
+    return _session_files(harness_files, context).find_subdirectory_agents_md(
+        path, skip=shown
+    )
+
+
+def _first_of_its_kind(
+    warned: dict[str, set[type[Exception]]], session_key: str, error: Exception
+) -> bool:
+    """Whether ``error`` is the first failure of its kind in the session."""
+    kinds = warned.setdefault(session_key, set())
+    if type(error) in kinds:
+        return False
+    kinds.add(type(error))
+    return True
+
+
+def _count_failure(
+    failures: dict[str, int],
+    warned: dict[str, set[type[Exception]]],
+    session_key: str,
+    error: Exception,
+) -> None:
+    """Count a failed sandbox lookup of a session, log it once per kind of
+    failure, and log the session's last one when it stops looking.
+    """
+    session = session_key or "?"
+    count = failures[session_key] = failures.get(session_key, 0) + 1
+    if _first_of_its_kind(warned, session_key, error):
+        logger.warning(
+            "Session %s, failure %d of %d: %s", session, count, _MAX_FAILURES, error
+        )
+    if count == _MAX_FAILURES:
+        logger.error(
+            "Session %s stops looking for AGENTS.md files after %d failures; "
+            "the last: %s",
+            session,
+            count,
+            error,
+        )
 
 
 def agents_md_hook(harness_files: HarnessFilesManager) -> PostToolCallHookHandler:
     """The post-tool hook body. ``injected`` dedups per session.
 
     ``checked`` holds, per sandboxed session, the directories already looked
-    in for a doc (see the module docstring).
+    in for a doc (see the module docstring), and ``failures`` how many of a
+    sandboxed session's lookups failed: at ``_MAX_FAILURES`` it stops looking.
+    A host session's failures are not counted.
 
     Handlers run on the event loop, so mutation of the per-session sets is
     single-threaded per process.
     """
     injected: dict[str, set[str]] = {}
     checked: dict[str, set[Path]] = {}
+    failures: dict[str, int] = {}
+    warned: dict[str, set[type[Exception]]] = {}
 
     async def handler(
         hook_input: RustPostToolCallHookInput, context: HookContext
@@ -240,26 +306,40 @@ def agents_md_hook(harness_files: HarnessFilesManager) -> PostToolCallHookHandle
             _forget_changed_lookups(session_checked, call, context)
         if call.name != _READ_FILE_TOOL_NAME:
             return _passthrough(tool_result)
-        if not isinstance(tool_result, RustToolSuccessResult):
-            return _passthrough(tool_result)
-        try:
-            keyed = await _keyed_docs(harness_files, call, context, session_checked)
-        except Exception:
+        if (
+            not isinstance(tool_result, RustToolSuccessResult)
+            or failures.get(session_key, 0) >= _MAX_FAILURES
+        ):
             return _passthrough(tool_result)
         session_injected = injected.setdefault(session_key, set())
-        new_docs = [
-            (directory, content)
-            for key, directory, content in keyed
-            if key not in session_injected
-        ]
-        if not new_docs:
+        try:
+            docs = await _new_docs(
+                harness_files, call, context, session_checked, session_injected
+            )
+        except Exception as error:
+            if context.config.sandbox is not None:
+                _count_failure(failures, warned, session_key, error)
+            elif _first_of_its_kind(warned, session_key, error):
+                logger.warning(
+                    "Session %s could not read AGENTS.md files: %s",
+                    session_key or "?",
+                    error,
+                )
             return _passthrough(tool_result)
-        session_injected.update(key for key, _, _ in keyed)
-        sections = "\n\n".join(
-            _AGENTS_MD_SECTION.format(directory=directory, content=content.strip())
-            for directory, content in new_docs
+        if not docs:
+            return _passthrough(tool_result)
+        session_injected.update(
+            str(doc.directory)
+            for doc in docs
+            if shown_in_full(doc.file, AGENTS_MD_MAX_BYTES)
         )
-        text = f"<{VIBE_WARNING_TAG}>\n{sections}\n</{VIBE_WARNING_TAG}>"
+        text = nested_block(
+            [
+                section(f"{doc.directory}/{AGENTS_MD_FILENAME}", doc.text)
+                for doc in docs
+            ],
+            tag=VIBE_WARNING_TAG,
+        )
         return RustPostToolCallHookResult(
             output=RustPostToolCallOutput(
                 tool_result=tool_result.model_copy(

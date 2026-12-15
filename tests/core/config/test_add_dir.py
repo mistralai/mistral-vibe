@@ -167,7 +167,7 @@ class TestAdditionalDirsAgentsMd:
         mgr = HarnessFilesManager(sources=("user",), _additional_dirs=(extra,))
         file_in_sub = sub / "main.py"
         docs = mgr.find_subdirectory_agents_md(file_in_sub)
-        assert any("Sub instructions" in content for _, content in docs)
+        assert any("Sub instructions" in doc.text for doc in docs)
 
     def test_find_subdirectory_agents_md_resolves_additional_dir(
         self, tmp_path: Path
@@ -182,7 +182,7 @@ class TestAdditionalDirsAgentsMd:
 
         mgr = HarnessFilesManager(sources=("user",), _additional_dirs=(link,))
         docs = mgr.find_subdirectory_agents_md(sub / "main.py")
-        assert any("Sub instructions" in content for _, content in docs)
+        assert any("Sub instructions" in doc.text for doc in docs)
 
     def test_find_subdirectory_agents_md_outside_all_dirs(self, tmp_path: Path) -> None:
         extra = tmp_path / "extra"

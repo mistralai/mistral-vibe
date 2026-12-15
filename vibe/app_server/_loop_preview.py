@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import time
 
-from vibe.app_server._dispatch import RequestFailure
-from vibe.app_server._model import validate_wire
+from vibe.app_server._dispatch import RequestFailure, validate_params
 from vibe.app_server._unified_scheduled_loops import _next_cron_fire
 from vibe.app_server.protocol import (
     LoopsPreviewParams,
@@ -14,7 +13,7 @@ from vibe.core.loop import LoopError, check_interval
 
 
 def preview_loop(raw_params: dict[str, object]) -> LoopsPreviewResponse:
-    schedule = validate_wire(LoopsPreviewParams, raw_params).schedule
+    schedule = validate_params(LoopsPreviewParams, raw_params).schedule
     now = time.time()
     try:
         next_fire_at = (

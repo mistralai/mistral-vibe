@@ -170,6 +170,21 @@ def decode_safe(raw: bytes, *, raise_on_error: bool = False) -> ReadSafeResult:
     return ReadSafeResult(text, encoding, newline)
 
 
+def decode_file_start(raw: bytes, *, whole: bool) -> str:
+    r"""Decode the first bytes of a file, or all of them when ``whole``.
+
+    A whole file is decoded as :func:`decode_safe` decodes it. A start is not
+    guessed at: it could end inside a character, and a guess would then take
+    a UTF-8 file for another encoding. It is decoded in the encoding its
+    byte-order mark names, else UTF-8, with a replacement character for each
+    byte that does not decode, and ``\n`` line endings.
+    """
+    if whole:
+        return decode_safe(raw).text
+    text = raw.decode(_encodings_from_bom(raw) or "utf-8", errors="replace")
+    return normalize_newlines(text)[0]
+
+
 def decode_console_safe(raw: bytes, *, raise_on_error: bool = False) -> str:
     r"""Decode console output with the same fallback chain as :func:`decode_safe`.
 

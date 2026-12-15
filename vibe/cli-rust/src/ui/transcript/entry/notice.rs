@@ -89,11 +89,20 @@ fn push_goal(
     }
     let glyph = format!("{glyph} ");
     let indent = glyph.width();
+    let wrap = usize::from(width).saturating_sub(indent);
     let mut rows = LinkedLines::default();
-    for (row, gap) in markdown::wrap_chars_folded(&chars, usize::from(width).saturating_sub(indent))
-    {
+    for (row, gap) in markdown::wrap_chars_folded(&chars, wrap) {
         rows.push_row(Vec::new(), &row);
         rows.fold_last(Fold::hung(gap, 0));
+    }
+    // A stop's reason starts its own row under the counts.
+    if let Some(reason) = format::notice_reason(detail, message) {
+        let style = reverse(theme::muted_style());
+        let reason: Vec<Sc> = reason.chars().map(|c| (c, style, None)).collect();
+        for (row, gap) in markdown::wrap_chars_folded(&reason, wrap) {
+            rows.push_row(Vec::new(), &row);
+            rows.fold_last(Fold::hung(gap, 0));
+        }
     }
     rows.prefix(|index| match index {
         0 => Span::styled(glyph.clone(), theme::text(color)),

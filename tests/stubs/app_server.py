@@ -91,7 +91,7 @@ class FakeSessionBackendServices:
         raise SessionPeerError("This client cannot reach other sessions")
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
         raise SessionPeerError("This client cannot reach other sessions")
 

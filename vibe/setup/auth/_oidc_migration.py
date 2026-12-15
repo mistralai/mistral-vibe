@@ -19,6 +19,7 @@ from vibe.core.config._defaults import (
 )
 from vibe.core.experiments.active import ExperimentName
 from vibe.core.types import Backend
+from vibe.observability.logging import logger
 from vibe.setup.auth._auth_mechanism import (
     AuthMechanism,
     env_auth_mechanism_override,
@@ -53,6 +54,45 @@ _ELIGIBLE_API_KEY_SOURCES = frozenset({
     ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE,
     ProviderCredentialSourceKind.PROCESS_ENV,
 })
+_VIBE_API_KEY_SCOPES = frozenset({"vibe"})
+_PAYG_ELIGIBLE_API_KEY_SCOPES = frozenset({"vibe", "workspace"})
+
+
+def _is_eligible_api_key(whoami: WhoAmIResult, *, include_payg: bool) -> bool:
+    """Whether ``whoami`` identifies an API key eligible for OIDC soft migration.
+
+    Prefers the explicit ``api_key_scope`` field when the backend provides it,
+    decoupling key-scope classification from ``plan_type``:
+    - ``include_payg=False``: only ``"vibe"`` keys are eligible.
+    - ``include_payg=True``: ``"vibe"`` and ``"workspace"`` keys are eligible.
+    - ``"codestral"``, ``"admin"``, any unknown scope, or a present-but-malformed
+      non-string wire value (normalized to ``"unknown"``) always fails closed.
+
+    Falls back to ``plan_type`` only when ``api_key_scope`` is absent / ``None``
+    / blank (older backends or self-hosted skew per ADR 0014): ``CHAT`` only by
+    default, or ``CHAT`` and ``API`` when ``include_payg=True``.
+    """
+    scope = (whoami.api_key_scope or "").strip().lower()
+    if scope:
+        source = "scope"
+        eligible_scopes = (
+            _PAYG_ELIGIBLE_API_KEY_SCOPES if include_payg else _VIBE_API_KEY_SCOPES
+        )
+        eligible = scope in eligible_scopes
+    else:
+        source = "plan_type_fallback"
+        eligible = whoami.plan_type is AccountPlanKind.CHAT or (
+            include_payg and whoami.plan_type is AccountPlanKind.API
+        )
+    logger.debug(
+        "OIDC migration API key eligibility: source=%s scope=%s plan_type=%s include_payg=%s eligible=%s",
+        source,
+        scope or None,
+        whoami.plan_type.value,
+        include_payg,
+        eligible,
+    )
+    return eligible
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +101,8 @@ class OidcMigrationEligibility:
 
     eligible: bool
     expected_customer_id: str | None = None
+    expected_organization_id: str | None = None
+    expected_workspace_id: str | None = None
     is_process_env: bool = False
 
 
@@ -210,12 +252,6 @@ def _has_non_mistral_provider_reusing_mistral_api_key(
     )
 
 
-def _is_eligible_plan(whoami: WhoAmIResult, *, include_payg: bool) -> bool:
-    if whoami.plan_type is AccountPlanKind.CHAT:
-        return True
-    return include_payg and whoami.plan_type is AccountPlanKind.API
-
-
 def _passes_sync_eligibility(
     *,
     client_entrypoint: str | None,
@@ -238,7 +274,7 @@ def _passes_sync_eligibility(
         and auth_mechanism is AuthMechanism.API_KEY
         and read_persisted_auth_mechanism() is not AuthMechanism.OIDC
         and whoami is not None
-        and _is_eligible_plan(
+        and _is_eligible_api_key(
             whoami,
             include_payg=oidc_migration_include_payg_enabled(
                 orchestrator, variants=growthbook_variants, environ=environ

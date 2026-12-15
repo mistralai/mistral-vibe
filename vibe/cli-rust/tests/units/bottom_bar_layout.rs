@@ -1,4 +1,4 @@
-//! The bottom bar's segments: the cwd and its copy icon once shortened, the gauges, and the order they shrink in as the row narrows.
+//! The bottom bar's segments: the cwd, the gauges, and the order they shrink in as the row narrows.
 
 use serde_json::json;
 
@@ -61,10 +61,10 @@ fn narrowing_turns_gauges_into_levels_before_the_cwd_shortens() {
     );
     assert_eq!(
         row(38),
-        "…/dashboard/vibe/cli-rust ⧉   ctx ▁ 4%",
-        "only then the cwd shortens and gains its copy icon"
+        "…/dashboard/vibe/cli-rust     ctx ▁ 4%",
+        "only then the cwd shortens"
     );
-    assert_eq!(row(20), "…/cli-rust ⧉   ctx ▁");
+    assert_eq!(row(20), "…/cli-rust  ctx ▁ 4%");
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn the_gauge_reads_the_token_counts_and_its_short_form_never_more_than_full() {
     app.session.tokens = (700_000, 600_000);
 
     assert!(bottom_bar_row(&mut app, 120).ends_with(" ctx ██████ 700k/600k"));
-    assert!(bottom_bar_row(&mut app, 20).ends_with(" ctx █"));
+    assert!(bottom_bar_row(&mut app, 20).ends_with(" ctx █ 100%"));
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn the_cwd_shrinks_to_its_last_directories_once_the_gauge_is_a_level() {
 
     let row = bottom_bar_row(&mut app, 30);
 
-    assert_eq!(row, "…/vibe/cli-rust ⧉     ctx ▁ 4%");
+    assert_eq!(row, "…/vibe/cli-rust       ctx ▁ 4%");
 }
 
 #[test]
@@ -118,7 +118,7 @@ fn a_long_component_shrinks_word_by_word() {
 }
 
 #[test]
-fn a_pending_quit_hint_hides_the_copy_icon() {
+fn a_pending_quit_hint_hides_the_cwd_and_its_button() {
     let mut app = app();
     assert_eq!(
         vibe_rs::input::handle_priority_key(
@@ -132,7 +132,7 @@ fn a_pending_quit_hint_hides_the_copy_icon() {
     let row = bottom_bar_row(&mut app, 120);
 
     assert!(row.starts_with("Press Ctrl+C again to quit "), "{row:?}");
-    assert!(!row.contains(['⧉', '⎇']), "{row:?}");
+    assert!(!row.contains('⎇'), "{row:?}");
     assert!(app.view.bottom_bar_links.is_empty());
 }
 

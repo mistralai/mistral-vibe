@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING
 
 from vibe import __version__
 from vibe.core.telemetry.build_metadata import build_launch_context
+from vibe.utils import AgentEntrypoint
 
 if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo
     from vibe.app_server._connection_protocol import ClientInfo
     from vibe.core.telemetry.types import LaunchContext
 
@@ -25,4 +27,14 @@ def client_launch_context(client_info: ClientInfo) -> LaunchContext:
     )
 
 
-__all__ = ["client_launch_context"]
+def desktop_mcp_client_info(
+    entrypoint: AgentEntrypoint, *, name: str, version: str
+) -> MCPClientInfo | None:
+    if entrypoint != "desktop" or not name or not version:
+        return None
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo
+
+    return MCPClientInfo(name=name, version=version)
+
+
+__all__ = ["client_launch_context", "desktop_mcp_client_info"]

@@ -17,8 +17,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
-from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
-from vibe.app_server._model import validate_wire
+from vibe.app_server._dispatch import (
+    DispatchResult,
+    RequestFailure,
+    method_not_found,
+    validate_params,
+)
 from vibe.app_server._plugin_mention import mentionable_plugin_names
 from vibe.app_server._plugins import (
     SessionPlugins,
@@ -72,7 +76,7 @@ class PluginCatalogService:
     ) -> DispatchResult:
         if _ALIASES.get(method, method) != "plugin_catalog/read":
             raise method_not_found(method)
-        params = validate_wire(PluginCatalogReadParams, raw_params)
+        params = validate_params(PluginCatalogReadParams, raw_params)
         binding = _target(params.session_id, root)
         return DispatchResult(
             response=PluginCatalogReadResponse(

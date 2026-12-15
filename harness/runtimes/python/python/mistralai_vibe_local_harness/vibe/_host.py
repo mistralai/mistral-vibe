@@ -166,6 +166,7 @@ from mistralai_vibe_local_harness.vibe._mcp_actions import McpToolExecutor
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationProvider,
     MCPAuthorizationRequiredSignal,
+    MCPClientInfo,
     MCPDescriptorCachePolicy,
     MCPHTTPTransportPolicy,
     MCPRouteSnapshot,
@@ -315,6 +316,7 @@ from mistralai_vibe_local_harness.vibe._subagents._models import (
     FailedChildTurnOutcome,
     InterruptedChildTurnOutcome,
     InterruptTarget,
+    RootSessionIdentity,
     RunningChild,
     SessionIdentity,
     SpawnTarget,
@@ -442,6 +444,9 @@ class _LiveListing:
     session: PublicSession
     runtime: DurableSessionRuntime | None
     holds_left_turn: bool = False
+    unsaved_metadata: SessionMetadataV1 | None = None
+    # Not on disk until the first save stamps it.
+    unsaved_owner: JsonValue = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -818,6 +823,21 @@ def _live_listed_rows(
     rows: list[_ListedRow] = []
     held: set[str] = set()
     for session_id, live in live_sessions.items():
+        unsaved = live.unsaved_metadata
+        if unsaved is not None:
+            # Only an unsaved root lists: an unsaved fork waits for its first
+            # save, as before, since a root identity must name itself.
+            if unsaved.root_session_id == session_id and (
+                session_ids is None or session_id in session_ids
+            ):
+                rows.append((
+                    live.session,
+                    unsaved,
+                    RootSessionIdentity(
+                        session_id=session_id, root_session_id=session_id
+                    ),
+                ))
+            continue
         runtime = live.runtime
         generation = runtime.held_generation() if runtime is not None else None
         if runtime is None or generation is None:
@@ -969,6 +989,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         self._mcp_sampling_completion: MCPSamplingCompletion | None = None
         self._mcp_principal_scope: str = ""
         self._mcp_transport_factory: MCPTransportFactory | None = None
+        self._mcp_stdio_client_info: MCPClientInfo | None = None
         self._mcp_stdio_pool_policy: McpStdioPoolPolicy | None = None
         self._borrowed_mcp_stdio_pool: MCPStdioPool | None = None
         self._mcp_stdio_pool: MCPStdioPool | None = None
@@ -1156,6 +1177,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         open_from_cache: bool = False,
         discovery_flights: MCPDiscoveryFlights | None = None,
         stdio_pool: MCPStdioPool | None = None,
+        stdio_client_info: MCPClientInfo | None = None,
         stdio_pool_policy: McpStdioPoolPolicy | None = None,
         principal_scope: str | None = None,
     ) -> None:
@@ -1172,7 +1194,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
 
         With ``stdio_pool`` this Host borrows the caller-owned pool without
         closing it on Host shutdown; omitted, it falls back to a Host-owned
-        pool configured with ``stdio_pool_policy``.
+        pool configured with ``stdio_pool_policy``. ``stdio_client_info``
+        overrides the built-in handshake identity, not a custom factory's.
         """
         self._mcp_open_from_cache = open_from_cache
         self._mcp_discovery_flights = discovery_flights
@@ -1202,6 +1225,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             self._mcp_stdio_pool_policy = next_policy
             self._mcp_transport_factory = transport_factory
         self._mcp_sampling_completion = sampling_completion
+        self._mcp_stdio_client_info = stdio_client_info
         if principal_scope is not None:
             self._mcp_principal_scope = principal_scope
         with self._subagent_configuration_lock:
@@ -1391,7 +1415,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             # fork does: the replacement continues a conversation whose tools
             # were already recorded, so what is installed now is irrelevant.
             plugins = (
-                await self._restore_plugins(session_id, plugin_lock)
+                await self._restore_plugins(
+                    session_id, plugin_lock, provider=self._plugin_provider
+                )
                 if plugin_lock is not None
                 else await self._pin_plugins(session_id)
             )
@@ -1597,7 +1623,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                         session_id, "Session tree deletion is incomplete"
                     )
                 plugins = await self._restore_plugins(
-                    session_id, stored.runtime_state.plugin_lock
+                    session_id,
+                    stored.runtime_state.plugin_lock,
+                    provider=self._plugin_provider,
                 )
                 try:
                     proven = await self._to_worker(
@@ -2076,7 +2104,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             # Verbatim: re-pinning would give the child a plugin environment
             # its inherited transcript was never recorded against.
             plugins = await self._restore_plugins(
-                session_id, source_snapshot.plugin_lock
+                session_id, source_snapshot.plugin_lock, provider=self._plugin_provider
             )
             runtime_config = (
                 None
@@ -2502,7 +2530,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 metadata.hook_bindings if hook_bindings is None else list(hook_bindings)
             ),
         ).model_copy(update=metadata.pin_values())
-        plugins = await self._restore_plugins(session_id, plugin_lock)
+        plugins = await self._restore_plugins(
+            session_id, plugin_lock, provider=self._plugin_provider
+        )
         try:
             session = await self._to_worker(
                 self._create_ephemeral,
@@ -2536,13 +2566,17 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         running plugins its lock does not name. What the guard cannot cover is
         a turn that starts while the new set is being built; the apply half
         rejects that too, and the previous lock is re-bound before it raises.
+
+        Through the session's own provider, the one that releases the set and
+        that the session's adapter reads it from; the Host's is whichever
+        session configured it last.
         """
         self._guard_open()
         session = self._live_session(session_id)
         if session is None:
             raise HarnessSessionNotFoundError(session_id)
-        binder = self._plugin_binder()
-        if binder is None:
+        provider = session._bound_plugin_provider
+        if provider is None:
             if not requested:
                 return empty_plugin_binding()
             raise PluginRestoreError([
@@ -2550,10 +2584,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                     code=PluginRestoreDiagnosticCode.LOCK_INVALID,
                     plugin_name=definition.name,
                     content_digest=definition.content_digest,
-                    message="the config requests plugins but no plugin provider is configured",
+                    message="the config requests plugins but the session has no plugin provider",
                 )
                 for definition in requested
             ])
+        binder = SessionPluginBinder(provider, self._resolved_plugin_store())
         previous_lock = await session._guard_plugin_rewrite()
         hook_bindings = session._hook_bindings()
         plugins = await binder.create(requested, session_id=session_id)
@@ -2569,7 +2604,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             # The new set is already live and the old lock is still recorded;
             # releasing would leave the session plugin-less, so put back what
             # the lock names instead.
-            await self._rebind_recorded_plugins(session_id, previous_lock)
+            await self._rebind_recorded_plugins(
+                session_id, previous_lock, provider=provider
+            )
             raise
         return plugins
 
@@ -2927,6 +2964,95 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             cwd=session.cwd,
             started_by_session_id=session.started_by_session_id,
         )
+
+    async def adopt_plugin_provider(
+        self, session_id: str, provider: SessionPluginProvider
+    ) -> None:
+        """Move a session not promoted yet onto ``provider``.
+
+        For a caller that rebuilt the session's context in place, provider
+        included, such as a start that moves into another checkout before its
+        first turn. The session's subagents project their agent types and model
+        routes through its own provider, so one left on the provider it opened
+        with keeps reading the configuration that provider was built from. Its
+        first turn, reserved already or not, promotes with the set bound here.
+        A promoted session is refused: its Core configuration and subagents
+        were built from the previous provider's set. The caller passes the
+        provider rather than this reading the Host's: another session
+        configuring the Host in between would win otherwise.
+
+        The previous provider releases the set before ``provider`` binds it:
+        both stage the session's files in the same place, so a release after
+        the bind would delete what the new bind staged. When the new bind or
+        the swap fails, the previous provider binds the lock again and the
+        error propagates.
+
+        Runs inside the session's turn-start boundary, which every promotion
+        waits out: a first turn promoting between the release and the swap
+        would run on the released set. A cancelled caller waits for the swap
+        to finish: once the previous set is released, only the new bind or the
+        rollback leaves the session a bound set. The boundary does not cover a
+        plugin re-pin: the caller serializes the adoption with those, as Vibe's
+        adapter does under its plugin reload lock.
+        """
+        self._guard_open()
+        session = self._live_session(session_id)
+        if session is None:
+            raise HarnessSessionNotFoundError(session_id)
+        async with session.turn_start_boundary():
+            if self._live_session(session_id) is not session:
+                raise HarnessSessionNotFoundError(session_id)
+            previous = session._bound_plugin_provider
+            if provider is previous:
+                return
+            await _finish_through_cancel(
+                asyncio.create_task(
+                    self._swap_plugin_provider(session, previous, provider)
+                ),
+                "Plugin provider adoption failed after its caller was cancelled",
+            )
+
+    def bound_plugin_provider(self, session_id: str) -> SessionPluginProvider | None:
+        """The provider whose set the live Session owns, if it is live."""
+        session = self._live_session(session_id)
+        return None if session is None else session._bound_plugin_provider
+
+    async def _swap_plugin_provider(
+        self,
+        session: UnifiedHarnessSessionBackend,
+        previous: SessionPluginProvider | None,
+        provider: SessionPluginProvider,
+    ) -> None:
+        session_id = session.session_id
+        lock = session._unpromoted_plugin_lock()
+        store = self._resolved_plugin_store()
+        owned = SessionPluginBinder(provider, store)
+        # Every release here, the ones a failed bind runs included, runs to its
+        # end: one still running would delete the files the next bind stages in
+        # the same place. Vibe's provider only drops its in-memory state and
+        # those files, so the wait is short.
+        binder = SessionPluginBinder(provider, store, bounded_release=False)
+        if previous is not None:
+            await SessionPluginBinder(previous, store, bounded_release=False).release(
+                session_id=session_id
+            )
+        try:
+            plugins = await binder.restore(lock, session_id=session_id)
+            await session._adopt_unpromoted_plugins(
+                plugins,
+                provider,
+                partial(owned.release, session_id=session_id),
+                partial(owned.info, session_id=session_id),
+            )
+        except BaseException:
+            # A bind that fails releases itself, but a provider may only end
+            # the bind in flight there, as Vibe's does; this drops the set.
+            await binder.release(session_id=session_id)
+            if previous is not None:
+                await self._rebind_recorded_plugins(
+                    session_id, lock, provider=previous, bounded_release=False
+                )
+            raise
 
     async def _prepare_relocation_plugins(
         self, session_id: str
@@ -3428,7 +3554,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                         spawn_key=spawn_key,
                     )
                     plugins = await self._restore_plugins(
-                        identity.session_id, stored.runtime_state.plugin_lock
+                        identity.session_id,
+                        stored.runtime_state.plugin_lock,
+                        provider=self._plugin_provider,
                     )
                     core_config = core_config.model_copy(
                         update={"plugins": list(plugins.definitions)}, deep=True
@@ -3451,6 +3579,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                         plugins = await self._restore_plugins(
                             identity.session_id,
                             parent._runtime_for_host().runtime_state.plugin_lock,
+                            provider=self._plugin_provider,
                         )
                         core_config = core_config.model_copy(
                             update={"plugins": list(plugins.definitions)}, deep=True
@@ -3821,9 +3950,16 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         if base is None:
             return
         # Restored even when the lock pins no package: the provider still
-        # projects the workspace's agent types and rejections.
+        # projects the workspace's agent types and rejections. Through the
+        # session's own provider: the Host's is whichever session configured
+        # it last, whose model routes would send this session's children to
+        # the wrong provider. A Session opened without one does not fall back
+        # to the Host's either: it rebinds with no plugins, or fails when its
+        # lock pins some, rather than silently dropping them.
         plugins = await self._restore_plugins(
-            session_id, runtime.runtime_state.plugin_lock
+            session_id,
+            runtime.runtime_state.plugin_lock,
+            provider=entry.session._bound_plugin_provider,
         )
         resolved = _extend_subagent_bindings(base, adapter_config, plugins)
         if resolved is None:
@@ -5303,6 +5439,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             principal_scope=self._mcp_principal_scope,
             transport_factory=self._mcp_transport_factory,
             stdio_pool=self._stdio_pool(),
+            stdio_client_info=self._mcp_stdio_client_info,
             event_sink=event_sink,
             claimed_groups=claimed_groups,
             discovery_flights=self._mcp_discovery_flights,
@@ -5392,16 +5529,19 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         return await binder.create(self._requested_plugins, session_id=session_id)
 
     async def _restore_plugins(
-        self, session_id: str, lock: PluginLockV1
+        self,
+        session_id: str,
+        lock: PluginLockV1,
+        *,
+        provider: SessionPluginProvider | None,
     ) -> SessionPluginBinding:
         """Restore path: rebuild the recorded pin, whatever is installed now.
 
-        A lock naming packages with no provider configured is a dead session
-        rather than a silently plugin-less one, because the recorded transcript
-        was produced with tools this process cannot offer.
+        A lock naming packages with no provider is a dead session rather than a
+        silently plugin-less one, because the recorded transcript was produced
+        with tools this process cannot offer.
         """
-        binder = self._plugin_binder()
-        if binder is None:
+        if provider is None:
             if not lock.plugins:
                 return empty_plugin_binding()
             raise PluginRestoreError([
@@ -5409,10 +5549,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                     code=PluginRestoreDiagnosticCode.LOCK_INVALID,
                     plugin_name=entry.name,
                     content_digest=entry.content_digest,
-                    message="the session pinned plugins but no plugin provider is configured",
+                    message="the session pinned plugins but has no plugin provider",
                 )
                 for entry in lock.plugins
             ])
+        binder = SessionPluginBinder(provider, self._resolved_plugin_store())
         return await binder.restore(lock, session_id=session_id)
 
     def _read_plugin_info(
@@ -5441,12 +5582,19 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             await release()
 
     async def _rebind_recorded_plugins(
-        self, session_id: str, lock: PluginLockV1
+        self,
+        session_id: str,
+        lock: PluginLockV1,
+        *,
+        provider: SessionPluginProvider | None,
+        bounded_release: bool = True,
     ) -> None:
         """Undo a re-pin that bound its new set but failed to record it."""
-        binder = self._plugin_binder()
-        if binder is None:
+        if provider is None:
             return
+        binder = SessionPluginBinder(
+            provider, self._resolved_plugin_store(), bounded_release=bounded_release
+        )
         try:
             await binder.restore(lock, session_id=session_id)
         except Exception:
@@ -5793,7 +5941,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
     def _attachments_root(self, session_id: str) -> Path:
         return self._session_root(session_id) / "attachments"
 
-    def _list(  # noqa: PLR0913, PLR0914 - every filter of the public listing
+    def _list(  # noqa: PLR0913 - every filter of the public listing
         self,
         limit: int,
         cursor: str | None,
@@ -5812,10 +5960,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
     ) -> HarnessSessionListResult:
         if limit < 1:
             raise ValueError("session list limit must be positive")
-        unified_root = self._storage_root / "unified"
-        if not unified_root.exists():
-            return HarnessSessionListResult(items=(), continue_session_id=None)
         rows, held = _live_listed_rows(live_sessions, session_ids)
+        # An unsaved session lists before anything is stored.
+        if not rows and not (self._storage_root / "unified").exists():
+            return HarnessSessionListResult(items=(), continue_session_id=None)
         catalog = self._session_catalog()
         entries = (
             catalog.entries(
@@ -5842,7 +5990,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             },
             "exhausted": set(),
         }
-        stamped = self._owner_stamps()
+        stamped = self._owner_stamps({
+            session_id: live.unsaved_owner
+            for session_id, live in live_sessions.items()
+            if live.unsaved_metadata is not None
+        })
         read_only: set[str] = set()
         for entry in entries:
             session_id = entry.session_id
@@ -5952,11 +6104,15 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             and not session_is_live(self._storage_root, row[0].id)
         ]
 
-    def _owner_stamps(self) -> Callable[[str], JsonValue]:
+    def _owner_stamps(
+        self, unsaved_owners: Mapping[str, JsonValue]
+    ) -> Callable[[str], JsonValue]:
         """The owner stamped on a root, read at most once for the life of the
-        returned function: one listing.
+        returned function: one listing. ``unsaved_owners`` holds the owner of
+        every open session not saved yet that accepted a turn; only root ids
+        are ever looked up.
         """
-        owners: dict[str, JsonValue] = {}
+        owners: dict[str, JsonValue] = dict(unsaved_owners)
 
         def stamped(root_id: str) -> JsonValue:
             if root_id not in owners:
@@ -6350,13 +6506,18 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
     def _live_listings(self) -> dict[str, _LiveListing]:
         listings: dict[str, _LiveListing] = {}
         for session_id, entry in self._sessions.items():
-            if entry.state != "open" or entry.session.ephemeral:
+            if entry.state != "open":
+                continue
+            unsaved = entry.session._unsaved_listing_metadata()
+            if entry.session.ephemeral and unsaved is None:
                 continue
             session, runtime = entry.session._listing_for_host()
             listings[session_id] = _LiveListing(
                 session=session,
                 runtime=runtime,
                 holds_left_turn=entry.session._holds_left_turn,
+                unsaved_metadata=unsaved,
+                unsaved_owner=self._owners.get(session_id),
             )
         return listings
 
@@ -6841,6 +7002,27 @@ async def _maintenance_io[ResultT](
                 "Maintenance work failed after its caller was cancelled", exc_info=True
             )
         raise
+
+
+async def _finish_through_cancel[ResultT](
+    task: asyncio.Task[ResultT], failure: str
+) -> ResultT:
+    """Wait for ``task`` to finish, however often the caller is cancelled.
+
+    A cancel wins once the task is done: the task's own error is then logged
+    as ``failure`` and the cancel propagates.
+    """
+    cancel: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as error:
+            cancel = error
+    if cancel is None:
+        return task.result()
+    if not task.cancelled() and isinstance(task.exception(), Exception):
+        logger.warning(failure, exc_info=task.exception())
+    raise cancel
 
 
 def _snapshot(projection: ProjectionStateV1, history_limit: int) -> SessionSnapshot:

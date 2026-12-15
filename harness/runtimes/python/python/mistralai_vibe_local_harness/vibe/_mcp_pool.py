@@ -14,6 +14,7 @@ from typing import Final, cast
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     JsonObject,
     MCPClientConnection,
+    MCPClientInfo,
     MCPNormalizedResult,
     MCPRemoteToolDescriptor,
     MCPRuntimeFailure,
@@ -29,6 +30,8 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
 _MAX_BACKOFF_DOUBLINGS: Final[int] = 32
 _LEASE_IDS = itertools.count(1)
 logger = logging.getLogger(__name__)
+
+type _StdioKey = tuple[str, MCPClientInfo | None]
 
 
 def _operation_name(kind: str) -> str:
@@ -364,7 +367,7 @@ class _PooledConnection:
 
 
 class MCPStdioPool:
-    """One process per server identity, shared across leases and hosts.
+    """One process per server and client identity, shared across leases and hosts.
 
     Callers hold a :class:`MCPStdioPoolLease` rather than the pool itself. A process
     outlives the lease that opened it and is torn down when the last lease releases it,
@@ -384,8 +387,8 @@ class MCPStdioPool:
         self._sampling_completion = sampling_completion
         self._policy = policy or McpStdioPoolPolicy()
         self._clock = clock
-        self._connections: dict[str, _PooledConnection] = {}
-        self._holders: dict[str, set[MCPStdioPoolLease]] = {}
+        self._connections: dict[_StdioKey, _PooledConnection] = {}
+        self._holders: dict[_StdioKey, set[MCPStdioPoolLease]] = {}
         self._lock = asyncio.Lock()
         self._closed = closed
 
@@ -398,11 +401,13 @@ class MCPStdioPool:
         *,
         sampling_completion: MCPSamplingCompletion | None = None,
         principal_scope: str = "",
+        client_info: MCPClientInfo | None = None,
     ) -> MCPStdioPoolLease:
         return MCPStdioPoolLease(
             self,
             sampling_completion=sampling_completion,
             principal_scope=principal_scope,
+            client_info=client_info,
         )
 
     def _effective_sampling(
@@ -416,13 +421,16 @@ class MCPStdioPool:
 
     def _lease_key(
         self, lease: MCPStdioPoolLease, server: ResolvedMCPServerConfig
-    ) -> str:
+    ) -> _StdioKey:
         effective = self._effective_sampling(lease)
         sampling_active = server.sampling_enabled and effective is not None
-        return _stdio_key(
-            server,
-            principal_scope=lease._principal_scope,
-            lease_id=lease._lease_id if sampling_active else None,
+        return (
+            _stdio_key(
+                server,
+                principal_scope=lease._principal_scope,
+                lease_id=lease._lease_id if sampling_active else None,
+            ),
+            lease._client_info,
         )
 
     async def acquire(
@@ -438,7 +446,7 @@ class MCPStdioPool:
             connection = self._connections.get(key)
             if connection is None:
                 connection = _PooledConnection(
-                    self._resolve_factory(),
+                    self._resolve_factory(lease._client_info),
                     server,
                     sampling_completion=effective if server.sampling_enabled else None,
                     policy=self._policy,
@@ -477,7 +485,7 @@ class MCPStdioPool:
         await _close_all(connections, "Failed to close MCP stdio pool")
 
     def _release_locked(
-        self, lease: MCPStdioPoolLease, key: str
+        self, lease: MCPStdioPoolLease, key: _StdioKey
     ) -> _PooledConnection | None:
         holders = self._holders.get(key)
         if holders is None:
@@ -488,14 +496,16 @@ class MCPStdioPool:
         del self._holders[key]
         return self._connections.pop(key, None)
 
-    def _resolve_factory(self) -> MCPTransportFactory:
-        if self._factory is None:
-            from mistralai_vibe_local_harness.vibe._mcp_transport import (
-                UnifiedMCPTransportFactory,
-            )
+    def _resolve_factory(
+        self, client_info: MCPClientInfo | None
+    ) -> MCPTransportFactory:
+        if self._factory is not None:
+            return self._factory
+        from mistralai_vibe_local_harness.vibe._mcp_transport import (
+            UnifiedMCPTransportFactory,
+        )
 
-            self._factory = UnifiedMCPTransportFactory()
-        return self._factory
+        return UnifiedMCPTransportFactory(client_info=client_info)
 
 
 class MCPStdioPoolLease:
@@ -507,8 +517,10 @@ class MCPStdioPoolLease:
         *,
         sampling_completion: MCPSamplingCompletion | None = None,
         principal_scope: str = "",
+        client_info: MCPClientInfo | None = None,
     ) -> None:
         self._pool = pool
+        self._client_info = client_info
         self._sampling_completion = sampling_completion
         self._principal_scope = principal_scope
         self._lease_id = next(_LEASE_IDS)
@@ -579,7 +591,9 @@ def _stdio_key(
     lease_part = "" if lease_id is None else f"lease={lease_id}"
     raw = "\0".join((
         server.authorization.server_fingerprint,
-        server.command or "",
+        # The program the configuration found, when it looked the command up:
+        # a process started from another one is never shared with it.
+        server.program or server.command or "",
         *server.args,
         "\x01",
         *(f"{key}={value}" for key, value in sorted(server.env.items())),

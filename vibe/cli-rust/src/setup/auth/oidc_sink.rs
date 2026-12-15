@@ -3,16 +3,124 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use super::oidc::SETUP_OIDC_CANCEL;
+use super::rpc::SetupError;
 use super::sign_in_flow::{SignInEvent, StoredApiKeyRemoval};
 use crate::server::{CliAuthMechanism, Client};
 use crate::work::Work;
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcStart {
+    pub attempt_id: String,
+    #[serde(default)]
+    pub flow: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OidcStatus {
+    Waiting,
+    Exchanging,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcPoll {
+    pub status: OidcStatus,
+    pub authorization_url: Option<String>,
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub error_type: Option<String>,
+    #[serde(default)]
+    pub error_reason: Option<String>,
+    #[serde(default)]
+    pub verification_uri: Option<String>,
+    #[serde(default)]
+    pub verification_uri_complete: Option<String>,
+    #[serde(default)]
+    pub user_code: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub cli_auth_mechanism: Option<String>,
+    #[serde(default)]
+    pub stored_api_key_removal: Option<String>,
+    #[serde(default)]
+    pub shell_api_key_preserved: bool,
+}
+
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) struct OidcFailure {
+    pub message: String,
+    pub error_type: Option<String>,
+    pub error_reason: Option<String>,
+}
+
+impl OidcFailure {
+    pub(super) fn from_poll(
+        detail: Option<String>,
+        error_type: Option<String>,
+        error_reason: Option<String>,
+    ) -> Self {
+        let error_type = error_type.filter(|value| !value.is_empty());
+        let error_reason = error_reason
+            .filter(|value| !value.is_empty())
+            .or_else(|| error_type.clone());
+        Self {
+            message: detail.unwrap_or_else(|| "Sign-in failed.".into()),
+            error_type,
+            error_reason,
+        }
+    }
+
+    pub(super) fn from_setup_error(error: SetupError) -> Self {
+        match error {
+            SetupError::Unavailable => Self {
+                message: "This app-server does not support OIDC sign-in.".into(),
+                error_type: Some("client_error".into()),
+                error_reason: Some("unavailable".into()),
+            },
+            SetupError::Failed(message) => Self {
+                message,
+                error_type: Some("client_error".into()),
+                error_reason: Some("rpc_error".into()),
+            },
+        }
+    }
+
+    pub(super) fn expired(is_device_flow: bool) -> Self {
+        Self {
+            message: if is_device_flow {
+                "Device sign-in expired.".to_owned()
+            } else {
+                "Browser sign-in expired.".to_owned()
+            },
+            error_type: Some("unexpected_error".into()),
+            error_reason: Some(if is_device_flow {
+                "timeout".into()
+            } else {
+                "browser_timeout".into()
+            }),
+        }
+    }
+
+    pub(super) fn cancelled() -> Self {
+        Self {
+            message: "Sign-in cancelled.".to_owned(),
+            error_type: Some("cancelled".into()),
+            error_reason: Some("cancelled".into()),
+        }
+    }
+}
 
 pub(super) struct PollCompletion {
     pub cli_auth_mechanism: Option<CliAuthMechanism>,
@@ -151,7 +259,7 @@ pub(super) enum EventSink {
 }
 
 impl EventSink {
-    pub(super) async fn send_completed(&self, done: PollCompletion) -> Result<(), String> {
+    pub(super) async fn send_completed(&self, done: PollCompletion) -> Result<(), OidcFailure> {
         self.send(SignInEvent::OidcCompleted {
             cli_auth_mechanism: done.cli_auth_mechanism,
             stored_api_key_removal: done.stored_api_key_removal,
@@ -160,12 +268,9 @@ impl EventSink {
         .await
     }
 
-    pub(super) async fn send(&self, event: SignInEvent) -> Result<(), String> {
+    pub(super) async fn send(&self, event: SignInEvent) -> Result<(), OidcFailure> {
         match self {
-            Self::Wizard(tx) => tx
-                .send(event)
-                .await
-                .map_err(|_| "Sign-in cancelled.".to_owned()),
+            Self::Wizard(tx) => tx.send(event).await.map_err(|_| OidcFailure::cancelled()),
             Self::Migration { tx, generation } => tx
                 .send(crate::ui_event::UiEvent::OidcMigration(
                     crate::oidc_migration::Event {
@@ -174,7 +279,7 @@ impl EventSink {
                     },
                 ))
                 .await
-                .map_err(|_| "Sign-in cancelled.".to_owned()),
+                .map_err(|_| OidcFailure::cancelled()),
         }
     }
 }

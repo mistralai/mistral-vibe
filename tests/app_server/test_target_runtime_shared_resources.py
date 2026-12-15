@@ -32,6 +32,8 @@ from vibe.app_server.protocol import (
     SessionReadParams,
     SessionReadResponse,
     SessionResumeParams,
+    SessionRewindSummarizeParams,
+    SessionRewindSummarizeResponse,
     SessionStartParams,
     SessionStartResponse,
     SessionStopParams,
@@ -2652,3 +2654,93 @@ async def test_cold_target_resume_avoids_duplicate_snapshot_pins_and_session_rea
     assert snapshot_loads == 1
     assert pins_reads == 1
     assert open_read_rpcs == 0
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_summarizes_from_a_message_and_goes_on_from_the_summary(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A target Session that ran two Turns, with a model that answers "answer" to a Turn
+        and "the summary" to the summarizer.
+    *Do*: Summarize from its second question, then run a third Turn.
+    *Assert*: The summary is made and answered (not refused as a conversation that changed while
+        it ran), the Session's history keeps the first question and a summary checkpoint in
+        place of the second question, and the third Turn's request carries the first question,
+        the summary and the third question but no longer the second question.
+    """
+    _, _, workdir, server = target_env
+    server.responder = lambda request: (
+        (
+            "the summary"
+            if "summarizer" in json.dumps(request.body["messages"][0])
+            else "answer"
+        ),
+        20,
+        10,
+    )
+
+    async def history(client: AppServerClient, session_id: str) -> list[Any]:
+        read = SessionReadResponse.model_validate(
+            await client.request(
+                "session/read", SessionReadParams(session_id=session_id)
+            )
+        )
+        assert read.state.history is not None
+        return list(read.state.history)
+
+    def user_texts(entries: list[Any]) -> list[str]:
+        return [
+            getattr(block, "text", "")
+            for entry in entries
+            if entry.type == "message" and entry.role == "user"
+            for block in entry.content
+        ]
+
+    async with _open_channel(process_services) as (client, _proc):
+        start = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        session_id = start.state.session.id
+        await _run_turn(client, session_id, "first question")
+        await _run_turn(client, session_id, "second question")
+        before = await history(client, session_id)
+        second = next(
+            entry
+            for entry in before
+            if entry.type == "message"
+            and entry.role == "user"
+            and "second question" in user_texts([entry])
+        )
+
+        # Do
+        summary = SessionRewindSummarizeResponse.model_validate(
+            await client.request(
+                "session/rewind/summarize",
+                SessionRewindSummarizeParams(
+                    session_id=session_id, entry_id=second.id, scope="from_here"
+                ),
+            )
+        )
+        after = await history(client, session_id)
+        server.requests.clear()
+        await _run_turn(client, session_id, "third question")
+
+    # Assert
+    assert summary.summary == "the summary"
+    assert "second question" in user_texts(before)
+    assert "first question" in user_texts(after)
+    assert "second question" not in user_texts(after)
+    assert any(entry.type == "checkpoint" for entry in after)
+    sent = json.dumps([
+        request.body["messages"]
+        for request in server.requests
+        if request.path.endswith("/chat/completions")
+    ])
+    assert "first question" in sent
+    assert "third question" in sent
+    assert "second question" not in sent
+    assert "the summary" in sent

@@ -5,13 +5,15 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::app::{App, Severity};
-use crate::server::{method, Client, HISTORY_LIMIT};
+use crate::server::{method, Client, RequestFailure, HISTORY_LIMIT};
 use crate::transcript::HistoryCursor;
 
 /// One `session/history/list` answer for the cursor that asked for it.
 pub struct Event {
     cursor: HistoryCursor,
     page: Option<OlderPage>,
+    /// The server no longer reads the cursor: the history moved under it.
+    stale: bool,
 }
 
 /// A paged answer; an empty one ends paging.
@@ -35,6 +37,27 @@ pub fn parse_page(page: &Value) -> Option<OlderPage> {
 #[derive(Default)]
 pub struct OlderHistory {
     loading: bool,
+    /// The cursor the server refused as stale: never sent again, whatever the transcript holds,
+    /// until the session read it caused replaces it.
+    refused: Option<HistoryCursor>,
+    /// The cursor a failed recovery read already let paging retry once: not again until a resync.
+    retried: Option<HistoryCursor>,
+}
+
+impl OlderHistory {
+    /// A resync lets paging try its cursor again, whatever happened before.
+    pub fn forget_refusal(&mut self) {
+        self.refused = None;
+        self.retried = None;
+    }
+
+    /// A recovery read gave up: paging tries the refused cursor once more, and only once, so a
+    /// server that keeps refusing it and failing reads is not asked in a loop.
+    pub fn forget_refusal_once(&mut self) {
+        if self.refused.is_some() && self.refused != self.retried {
+            self.retried = self.refused.take();
+        }
+    }
 }
 
 /// Whether the shown history has an older page left that the transcript top can load.
@@ -44,7 +67,11 @@ fn can_page(app: &App) -> bool {
         && app.subagents.viewed_subagent_id.is_none()
         // A switch paints the preview's copy of a session not resumed yet.
         && !crate::sessions_page::switching(app)
-        && app.view.transcript.history_before_cursor().is_some()
+        && app
+            .view
+            .transcript
+            .history_before_cursor()
+            .is_some_and(|cursor| app.older_history.refused.as_ref() != Some(cursor))
 }
 
 /// Whether an older page is loading or can still load.
@@ -74,18 +101,47 @@ pub fn load_older_history_page(app: &mut App, client: &Arc<Client>) {
             "sessionId": cursor.session_id,
             "page": {"cursor": cursor.before, "limit": HISTORY_LIMIT, "direction": "backward"},
         });
-        let page = client
-            .request(method::SESSION_HISTORY_LIST, params)
-            .await
+        let answer = client.request(method::SESSION_HISTORY_LIST, params).await;
+        let stale = answer.as_ref().err().is_some_and(is_stale_cursor);
+        let page = answer
             .inspect_err(|err| tracing::warn!(%err, "older history page failed"))
             .ok()
             .and_then(|page| parse_page(&page));
-        crate::input::deliver(Some(tx), Event { cursor, page }).await;
+        crate::input::deliver(
+            Some(tx),
+            Event {
+                cursor,
+                page,
+                stale,
+            },
+        )
+        .await;
     });
 }
 
-/// Prepend the answered page, then let a rewind waiting on it walk back.
+/// Whether the server refused the cursor as stale (`stale_cursor`).
+pub fn is_stale_cursor(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<RequestFailure>(),
+        Some(RequestFailure::Rpc(rpc)) if rpc.code() == "stale_cursor"
+    )
+}
+
+/// Prepend the answered page, then let a rewind waiting on it walk back. A stale cursor reads
+/// the session again from its latest history, which gives the transcript a cursor that works.
 pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
+    if event.stale && app.view.transcript.history_before_cursor() == Some(&event.cursor) {
+        app.older_history.loading = false;
+        app.older_history.refused = Some(event.cursor);
+        // The rewind that waited on this page waits on one the read will bring, if at all.
+        app.rewind.older = false;
+        // A read in flight brings the transcript a new cursor; restarting it would drop the
+        // session events it holds.
+        if !crate::resync::reading(app) {
+            crate::resync::read_session_again(app, client);
+        }
+        return;
+    }
     prepend(app, event);
     crate::rewind::page_landed(app, client);
 }

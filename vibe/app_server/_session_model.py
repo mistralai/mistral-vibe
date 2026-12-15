@@ -6,7 +6,7 @@ from vibe.app_server._config_paths import ACTIVE_MODEL_PATH, model_thinking_path
 from vibe.app_server._config_write import config_write_ops_to_patches
 from vibe.app_server.protocol import ConfigWriteOpWire
 from vibe.core.config.layer import ConfigLayerError, RawConfig
-from vibe.core.config.layers.admin import AdminConfigLayer
+from vibe.core.config.layers.admin import ENFORCED_LAYERS
 from vibe.core.config.layers.agent_profile import AgentProfileLayer
 from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.growthbook import GrowthbookLayer
@@ -110,10 +110,7 @@ def _sets_thinking(
 
 # These outrank the session override, so a level they set for a model is the one
 # that model runs whatever the session says.
-_LAYERS_OUTRANKING_THE_SESSION = frozenset({
-    AgentProfileLayer.NAME,
-    AdminConfigLayer.NAME,
-})
+_LAYERS_OUTRANKING_THE_SESSION = frozenset({AgentProfileLayer.NAME, *ENFORCED_LAYERS})
 
 
 # The layers a model's default level comes from: what it runs on when nobody

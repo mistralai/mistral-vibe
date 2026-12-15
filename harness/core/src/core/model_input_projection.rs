@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use rmcp::model::ImageContent;
 
-use crate::core::config::ImageDeliveryMode;
+use crate::core::config::{ImageDelivery, ImageDeliveryMode};
 use crate::core::wire::content::{
     ContentBlock, IMAGE_SOURCE_META_KEY, ImageSource, ResourceContents,
 };
@@ -38,15 +38,95 @@ pub(crate) fn image_placeholder(uri: Option<&str>, style: ImagePlaceholderStyle)
 }
 
 /// Returns the messages one completion request sends, decided from the image
-/// input of the model that serves it. The stored history is never changed.
+/// input of the model that serves it, with the oldest images `omission` names
+/// left out. The stored history is never changed.
 pub(crate) fn project_model_input_messages(
     messages: &[StoredMessage],
     image_delivery: ImageDeliveryMode,
+    mut omission: ImageOmission,
 ) -> Vec<Message> {
     messages
         .iter()
-        .map(|stored| project_model_input_message(&stored.message, image_delivery))
+        .map(|stored| project_model_input_message(&stored.message, image_delivery, &mut omission))
         .collect()
+}
+
+/// Returns every message of one completion request: `messages` as the model
+/// that serves it reads them, with only the newest images within its limit.
+pub(crate) fn project_model_input_request(
+    messages: &[StoredMessage],
+    image_delivery: ImageDelivery,
+) -> Vec<Message> {
+    project_model_input_messages(
+        messages,
+        image_delivery.mode,
+        ImageOmission::of(messages, image_delivery),
+    )
+}
+
+/// The oldest images a request leaves out so that it holds at most
+/// `max_images`: the model's provider refuses a request over its limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageOmission {
+    count: usize,
+    max_images: u32,
+}
+
+impl ImageOmission {
+    /// Leaves no image out.
+    pub(crate) const NONE: Self = Self {
+        count: 0,
+        max_images: 0,
+    };
+
+    /// The images `messages` hold over the limit of `image_delivery`, oldest
+    /// first. A model without image input gets no image, so none is over.
+    ///
+    /// Images leave in batches of half the limit, so the start of the request,
+    /// and with it the provider's prompt cache, changes once every few image
+    /// turns instead of on each one.
+    pub(crate) fn of(messages: &[StoredMessage], image_delivery: ImageDelivery) -> Self {
+        let Some(max_images) = image_delivery.max_images else {
+            return Self::NONE;
+        };
+        if image_delivery.mode != ImageDeliveryMode::Native {
+            return Self::NONE;
+        }
+        let images: usize = messages
+            .iter()
+            .map(|stored| image_count(&stored.message))
+            .sum();
+        let over = images.saturating_sub(max_images.get() as usize);
+        let batch = (max_images.get() as usize / 2).max(1);
+        Self {
+            count: over.div_ceil(batch) * batch,
+            max_images: max_images.get(),
+        }
+    }
+
+    /// The note the model reads in place of the next image, or `None` when
+    /// that image stays. The note keeps the resource that holds the image, so
+    /// a tool can still open it.
+    fn take(&mut self, block: &ContentBlock) -> Option<ContentBlock> {
+        if self.count == 0 || !is_image_content(block) {
+            return None;
+        }
+        self.count -= 1;
+        let note = format!(
+            "[Image omitted: the model reads only the newest images, at most {} per request.]",
+            self.max_images
+        );
+        let uri = match block {
+            ContentBlock::Resource(resource) => {
+                embedded_image(&resource.resource).map(|(uri, _, _)| uri)
+            }
+            _ => ImageSource::of(block).map(|ImageSource::Uri(uri)| uri),
+        };
+        Some(ContentBlock::text(match uri {
+            Some(uri) => format!("{note} [resource: {uri}]"),
+            None => note,
+        }))
+    }
 }
 
 /// Returns the block a model receives in place of `block`. The same rule
@@ -141,25 +221,43 @@ pub(crate) fn embedded_image(resource: &ResourceContents) -> Option<(&str, &str,
     }
 }
 
-fn project_model_input_message(message: &Message, image_delivery: ImageDeliveryMode) -> Message {
+/// The images `message` holds, as `is_image_content` counts them.
+fn image_count(message: &Message) -> usize {
+    match message {
+        Message::System { content }
+        | Message::User { content, .. }
+        | Message::Tool { content, .. } => content
+            .iter()
+            .filter(|block| is_image_content(block))
+            .count(),
+        Message::Assistant { content } => content
+            .iter()
+            .filter(|part| matches!(part, AssistantPart::Content(block) if is_image_content(block)))
+            .count(),
+    }
+}
+
+pub(crate) fn project_model_input_message(
+    message: &Message,
+    image_delivery: ImageDeliveryMode,
+    omission: &mut ImageOmission,
+) -> Message {
     let mut message = message.clone();
+    let mut project = |block: &mut ContentBlock| {
+        if let Some(note) = omission.take(block) {
+            *block = note;
+        } else if let Cow::Owned(projected) = project_model_input_content(block, image_delivery) {
+            *block = projected;
+        }
+    };
     match &mut message {
         Message::System { content }
         | Message::User { content, .. }
-        | Message::Tool { content, .. } => {
-            for block in content {
-                if let Cow::Owned(projected) = project_model_input_content(block, image_delivery) {
-                    *block = projected;
-                }
-            }
-        }
+        | Message::Tool { content, .. } => content.iter_mut().for_each(&mut project),
         Message::Assistant { content } => {
             for part in content {
-                if let AssistantPart::Content(block) = part
-                    && let Cow::Owned(projected) =
-                        project_model_input_content(block, image_delivery)
-                {
-                    *block = projected;
+                if let AssistantPart::Content(block) = part {
+                    project(block);
                 }
             }
         }

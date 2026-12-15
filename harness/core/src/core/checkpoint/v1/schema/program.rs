@@ -52,6 +52,10 @@ pub(in crate::core::checkpoint::v1) enum CheckpointRuntimeBuiltinToolName {
     SubagentInterrupt,
     #[serde(rename = "subagent.stop")]
     SubagentStop,
+    #[serde(rename = "sessions.list")]
+    SessionsList,
+    #[serde(rename = "sessions.read")]
+    SessionsRead,
 }
 
 impl CheckpointRuntimeBuiltinToolName {
@@ -85,6 +89,8 @@ impl CheckpointRuntimeBuiltinToolName {
             RuntimeBuiltinToolName::SubagentInterrupt
             | RuntimeBuiltinToolName::DeprecatedSubagentInterrupt => Self::SubagentInterrupt,
             RuntimeBuiltinToolName::SubagentStop => Self::SubagentStop,
+            RuntimeBuiltinToolName::SessionsList => Self::SessionsList,
+            RuntimeBuiltinToolName::SessionsRead => Self::SessionsRead,
         }
     }
 
@@ -126,6 +132,8 @@ impl CheckpointRuntimeBuiltinToolName {
             Self::SubagentSendMessage => RuntimeBuiltinToolName::SubagentSendMessage,
             Self::SubagentInterrupt => RuntimeBuiltinToolName::SubagentInterrupt,
             Self::SubagentStop => RuntimeBuiltinToolName::SubagentStop,
+            Self::SessionsList => RuntimeBuiltinToolName::SessionsList,
+            Self::SessionsRead => RuntimeBuiltinToolName::SessionsRead,
         }
     }
 }
@@ -359,5 +367,38 @@ mod tests {
             encoded,
             cases.map(|(_, expected)| serde_json::Value::String(expected.to_string()))
         );
+    }
+
+    #[test]
+    fn session_tool_names_keep_the_exact_checkpoint_v1_encoding() {
+        // Prepare
+        let cases = [
+            (
+                crate::core::tools::external::RuntimeBuiltinToolName::SessionsList,
+                CheckpointRuntimeBuiltinToolName::SessionsList,
+                "sessions.list",
+                "sessions_list",
+            ),
+            (
+                crate::core::tools::external::RuntimeBuiltinToolName::SessionsRead,
+                CheckpointRuntimeBuiltinToolName::SessionsRead,
+                "sessions.read",
+                "sessions_read",
+            ),
+        ];
+
+        // Do / Assert
+        for (runtime_name, checkpoint_name, expected_wire, invocation_name) in cases {
+            let captured = CheckpointRuntimeBuiltinToolName::capture(&runtime_name);
+            assert_eq!(captured, checkpoint_name);
+            assert_eq!(
+                serde_json::to_value(captured).unwrap(),
+                serde_json::Value::String(expected_wire.to_string())
+            );
+            let decoded: CheckpointRuntimeBuiltinToolName =
+                serde_json::from_value(serde_json::Value::String(expected_wire.to_string()))
+                    .unwrap();
+            assert_eq!(decoded.restore(invocation_name), runtime_name);
+        }
     }
 }

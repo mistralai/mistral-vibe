@@ -57,6 +57,7 @@ _PULL_REQUEST_URL = re.compile(
     r"^https?://(?P<host>[^/\s]+)/(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)"
     r"/pull/(?P<number>\d+)(?:[/?#].*)?$"
 )
+_MERGE_REQUEST_URL = re.compile(r"^https?://[^\s]+/merge_requests/\d+(?:[/?#].*)?$")
 _PULL_REQUEST_NUMBER = re.compile(r"^#?(?P<number>\d+)$")
 
 
@@ -129,6 +130,10 @@ def parse_pull_request_reference(value: str) -> PullRequestReference:
             host=match["host"].lower(),
             owner=match["owner"],
             repo=match["repo"],
+        )
+    if _MERGE_REQUEST_URL.match(text):
+        raise PullRequestToolError(
+            f"{text} is a GitLab merge request: only GitHub pull requests are supported"
         )
     raise PullRequestToolError(
         f"{value!r} is not a pull request number or a GitHub pull request URL"

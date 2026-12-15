@@ -266,6 +266,32 @@ def test_an_untrusted_comment_is_recorded_as_skipped() -> None:
     assert verdicts == ["skip_untrusted", "deliver"]
 
 
+def _verdicts(*comments: ReviewComment) -> list[str]:
+    source = GitHubPullRequestSource()
+    subscription = _subscription()
+    snapshot = _snapshot(threads=(ReviewThread(resolved=False, comments=comments),))
+    return [
+        evaluate_guards(source.guards(event.kind), subscription, event)
+        for event in source.events(subscription, snapshot)
+    ]
+
+
+def test_a_bot_reply_to_an_untrusted_comment_is_skipped() -> None:
+    assert _verdicts(
+        _comment(1, login="mallory", association="NONE"),
+        _comment(2, login="coderabbitai", association="NONE", author_type="Bot"),
+    ) == ["skip_untrusted", "skip_untrusted"]
+
+
+def test_a_bot_reply_to_trusted_comments_is_delivered() -> None:
+    assert _verdicts(
+        _comment(1, login="coderabbitai", association="NONE", author_type="Bot"),
+        _comment(2, login="pierre", association="CONTRIBUTOR"),
+        _comment(3),
+        _comment(4, login="coderabbitai", association="NONE", author_type="Bot"),
+    ) == ["deliver", "deliver", "deliver"]
+
+
 def test_a_pull_request_off_github_com_has_no_events() -> None:
     source = GitHubPullRequestSource()
     snapshot = _snapshot(merge_status="conflicting")

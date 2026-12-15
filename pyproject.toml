@@ -1,6 +1,6 @@
 [project]
 name = "mistral-vibe"
-version = "3.2.3"
+version = "3.2.4"
 description = "Minimal CLI coding agent by Mistral"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -76,7 +76,7 @@ dependencies = [
     "miniaudio==1.73",
     "mistralai==3.5.0",
     "mistralai-otel-observability==0.5.2",
-    "mistralai-vibe-harness==0.1.40",
+    "mistralai-vibe-harness==0.1.44",
     "more-itertools==11.0.2",
     "opentelemetry-api==1.45.1",
     "opentelemetry-exporter-http-transport==0.66b1",
@@ -148,8 +148,8 @@ default = true
 name = "pypi"
 url = "https://pypi.org/simple"
 
-# CI puts the private Gemfury index first, and Gemfury has Harness builds that
-# are not on PyPI. Pinning the index keeps every lock on PyPI releases, which
+# CI puts a private index first, and that index has Harness builds that are
+# not on PyPI. Pinning the index keeps every lock on PyPI releases, which
 # the public release needs. The release sync renames this index to `pypi`.
 [tool.uv.sources]
 mistralai-vibe-harness = { index = "pypi" }
@@ -214,7 +214,14 @@ required-version = ">=0.8.0"
 module-name = "vibe"
 module-root = ""
 source-include = ["build_backend/**", "LICENSE", "rust-toolchain.toml", "scripts/ci/vibe-musl-turn-smoke.py"]
-source-exclude = ["vibe/_bin", "vibe/cli-rust/target"]
+# Rust tests and agent instructions stay out of the public sdist: they are not
+# needed to build the wheel and they name internal hosts and repositories.
+source-exclude = [
+  "vibe/_bin",
+  "vibe/cli-rust/target",
+  "vibe/cli-rust/tests",
+  "**/AGENTS.md",
+]
 
 [dependency-groups]
 dev = [

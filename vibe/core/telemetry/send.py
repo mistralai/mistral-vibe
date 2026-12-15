@@ -13,6 +13,7 @@ import httpx2
 
 from vibe import __version__
 from vibe.core.config import ProviderConfig, VibeConfigSchema
+from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.core.config.admin_config import AdminConfigOutcome
 from vibe.core.platform_auth import (
     AuthTelemetry,
@@ -36,6 +37,7 @@ from vibe.core.telemetry.types import (
     LaunchContext,
     TelemetryCallType,
 )
+from vibe.core.utils.shell import ManualShellEnvironment
 from vibe.observability.logging import logger
 from vibe.utils.api_keys import resolve_api_key
 from vibe.utils.http import (
@@ -65,6 +67,8 @@ type AgentModeTrigger = Literal["user", "org_policy", "agent_unavailable"]
 
 type DrivePathForm = Literal["backslash", "forward_slash", "git_bash"]
 type ShellRepeatKind = Literal["exact", "path_respelled"]
+type ManualShellStatus = Literal["success", "error", "cancelled"]
+type ManualShellErrorType = Literal["nonzero_exit", "timeout", "execution_error"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,6 +371,8 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         return mistral_credentials(self._config_getter(), self._credentials)
 
     def _is_enabled(self) -> bool:
+        if is_external_monitoring_disabled():
+            return False
         try:
             return self._config_getter().enable_telemetry
         except Exception:
@@ -875,3 +881,28 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
             {"rating": rating, "version": __version__, "model": model},
             correlation_id=self.last_correlation_id,
         )
+
+    def send_manual_shell_done(
+        self,
+        *,
+        status: ManualShellStatus,
+        is_exit_nonzero: bool | None,
+        command_environment: ManualShellEnvironment,
+        duration_ms: int,
+        error_type: ManualShellErrorType | None = None,
+    ) -> None:
+        """Record one human-initiated `!` shell command at terminal settlement.
+
+        Carries closed enums and timing only: never command text, stdout/stderr,
+        working directory, or error messages.
+        """
+        payload: dict[str, Any] = {
+            "command_kind": "manual_shell",
+            "status": status,
+            "is_exit_nonzero": is_exit_nonzero,
+            "command_environment": command_environment,
+            "duration_ms": duration_ms,
+        }
+        if error_type is not None:
+            payload["error_type"] = error_type
+        self.send_telemetry_event("vibe.command.done", payload)

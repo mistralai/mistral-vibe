@@ -1,6 +1,7 @@
 //! The connection's first-party credential headers, for client-owned requests.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -30,7 +31,7 @@ pub fn env_flag_enabled() -> bool {
 }
 
 /// Opt-out everywhere; `default` applies when the flag is unset or blank
-/// (off on Windows until encrypted Windows OIDC token storage ships).
+/// (off on Windows until the encrypted Windows token store is verified there).
 pub fn env_flag_enabled_or(raw: Option<&str>, default: bool) -> bool {
     match raw.map(str::trim).filter(|value| !value.is_empty()) {
         None => default,
@@ -47,16 +48,23 @@ pub fn has_stored_oidc_session() -> bool {
     if mechanism.as_deref() == Some("api_key") {
         return false;
     }
+    let home = crate::utils::paths::vibe_home();
+    let plain = || home.as_deref().is_some_and(has_oidc_tokens_file);
+    let sealed = || {
+        home.as_deref().is_some_and(|home| {
+            has_sealed_oidc_tokens_file(home) || has_overflow_oidc_tokens_file(home)
+        })
+    };
     let store = std::env::var("VIBE_TOKEN_STORE")
         .ok()
         .map(|value| value.trim().to_ascii_lowercase());
     match store.as_deref() {
         Some("memory") => false,
-        Some("file") => has_oidc_tokens_file(),
-        Some("keyring") => super::keyring::has_oidc_tokens_in_keyring(),
+        Some("file") => plain(),
+        Some("keyring") => sealed() || super::keyring::has_oidc_tokens_in_keyring(),
         None | Some("") => {
             // Optimistic overlap hint; session/start enforces the authoritative token store.
-            if has_oidc_tokens_file() || mechanism.as_deref() == Some("oidc") {
+            if plain() || sealed() || mechanism.as_deref() == Some("oidc") {
                 return true;
             }
             super::keyring::has_oidc_tokens_in_keyring()
@@ -65,32 +73,35 @@ pub fn has_stored_oidc_session() -> bool {
     }
 }
 
-fn has_oidc_tokens_file() -> bool {
-    let Some(path) = crate::utils::paths::vibe_home().map(|home| home.join("oidc_tokens.json"))
-    else {
-        return false;
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
+fn has_oidc_tokens_file(home: &Path) -> bool {
+    has_plain_bundle(home, "cli-oidc:v1:tokens")
+}
+
+/// Vibe 3.2.3 kept a bundle too large for Credential Manager here, moved into
+/// the encrypted file on first use.
+fn has_overflow_oidc_tokens_file(home: &Path) -> bool {
+    has_plain_bundle(home, "cli-oidc:v1:tokens:overflow")
+}
+
+fn has_plain_bundle(home: &Path, entry: &str) -> bool {
+    stored_oidc_entry(home, "oidc_tokens.json", entry).is_some_and(|token| {
+        serde_json::from_str::<serde_json::Value>(&token).is_ok_and(|parsed| parsed.is_object())
+    })
+}
+
+/// Windows keeps the bundle encrypted in a file, with only its key in the keyring.
+fn has_sealed_oidc_tokens_file(home: &Path) -> bool {
+    stored_oidc_entry(home, "oidc_tokens.sealed.json", "cli-oidc:v1:sealed-tokens")
+        .is_some_and(|sealed| !sealed.is_empty())
+}
+
+fn stored_oidc_entry(home: &Path, file_name: &str, name: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(home.join(file_name)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
-        return false;
+        return None;
     }
-    value
-        .get("entries")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|entries| {
-            entries
-                .get("cli-oidc:v1:tokens")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|token| {
-                    serde_json::from_str::<serde_json::Value>(token)
-                        .is_ok_and(|parsed| parsed.is_object())
-                })
-        })
+    value.get("entries")?.get(name)?.as_str().map(str::to_owned)
 }
 
 fn persisted_auth_mechanism() -> Option<String> {
@@ -140,3 +151,6 @@ fn failure_message(error: crate::server::RpcError) -> String {
     }
     "OIDC credential resolution failed; explicitly re-login".into()
 }
+
+#[cfg(test)]
+mod tests;

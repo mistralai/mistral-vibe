@@ -26,6 +26,7 @@ from mistralai.vibe.harness.app_server.session.transport import (
     SessionConfigRejectedError,
     SessionForkRejectedError,
     SessionIdempotencyConflictError,
+    SessionInstructionsRejectedError,
     SessionRewindPendingError,
     SessionRewindRejectedError,
     SessionTerminatedError,
@@ -98,7 +99,7 @@ async def target_refusals(
         raise HarnessSessionError("callback_rejected", str(exc)) from exc
     except SessionCallbackSettledError as exc:
         raise HarnessSessionError("callback_closed", str(exc)) from exc
-    except SessionConfigRejectedError as exc:
+    except (SessionConfigRejectedError, SessionInstructionsRejectedError) as exc:
         raise HarnessConfigurationRejectedError(str(exc)) from exc
     except SessionCompactionFailedError as exc:
         raise HarnessContextCompactionError(
@@ -261,8 +262,9 @@ async def target_stream_gaps() -> AsyncIterator[None]:
     """Raise a target Session's "cannot resume after this cursor" as
     ``SessionEventGapError``.
 
-    The target refuses an event cursor it did not give, or one from before the
-    Session last reopened, with ``LocalSessionEventCursorError`` or a subclass.
+    The target refuses an event cursor it did not give, or one older than the
+    events it keeps (a reopen keeps the events the Session saved), with
+    ``LocalSessionEventCursorError`` or a subclass.
     Either way the reader reads the Session again and follows the new bookmark.
     """
     try:

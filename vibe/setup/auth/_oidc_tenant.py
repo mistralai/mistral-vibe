@@ -8,7 +8,7 @@ connections share this resolver.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from hashlib import sha256
@@ -22,6 +22,7 @@ import httpx2
 from pydantic import BaseModel
 
 from vibe.core.platform_auth._mistral import OIDC_PRINCIPAL_PREFIX
+from vibe.observability.logging import logger
 from vibe.setup.auth._oidc_config import OidcError
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 
@@ -75,9 +76,29 @@ class OidcDiscoveryFailed(OidcError):
     """
 
 
+@dataclass(frozen=True, slots=True)
+class OidcTenantOption:
+    """One selectable organization + workspace pair from the user's memberships."""
+
+    organization_id: str
+    organization_name: str
+    workspace_id: str
+    workspace_name: str
+
+
+class _Organization(BaseModel):
+    id: str
+    name: str | None = None
+
+
+class _Organizations(BaseModel):
+    organizations: list[_Organization]
+
+
 class _Workspace(BaseModel):
     id: str
     organization_id: str
+    name: str | None = None
 
 
 class _Workspaces(BaseModel):
@@ -87,6 +108,117 @@ class _Workspaces(BaseModel):
 type TenantDiscovery = Callable[[str, str, str], Coroutine[Any, Any, OidcTenant]]
 
 
+async def _iter_pages[PageT: BaseModel, ItemT](
+    client: VibeAsyncHTTPClient,
+    url: str,
+    headers: dict[str, str],
+    model: type[PageT],
+    extract: Callable[[PageT], Sequence[ItemT]],
+) -> AsyncIterator[Sequence[ItemT]]:
+    for page_number in range(_MAX_PAGES):
+        response = await client.get(
+            url,
+            params={"limit": _PAGE_SIZE, "offset": page_number * _PAGE_SIZE},
+            headers=headers,
+        )
+        if response.status_code == httpx2.codes.UNAUTHORIZED:
+            raise OidcUnauthorized("OIDC sign-in was refused; sign in again")
+        response.raise_for_status()
+        items = extract(model.model_validate(response.json()))
+        yield items
+        if len(items) < _PAGE_SIZE:
+            break
+
+
+async def _fetch_all_pages[PageT: BaseModel, ItemT](
+    client: VibeAsyncHTTPClient,
+    url: str,
+    headers: dict[str, str],
+    model: type[PageT],
+    extract: Callable[[PageT], Sequence[ItemT]],
+) -> list[ItemT]:
+    items: list[ItemT] = []
+    async for page in _iter_pages(client, url, headers, model, extract):
+        items.extend(page)
+    return items
+
+
+async def _fetch_organizations_best_effort(
+    client: VibeAsyncHTTPClient, base_url: str, headers: dict[str, str]
+) -> list[_Organization]:
+    try:
+        return await _fetch_all_pages(
+            client,
+            f"{base_url}/v1/users/me/organizations",
+            headers,
+            _Organizations,
+            lambda page: page.organizations,
+        )
+    except OidcUnauthorized:
+        raise
+    except Exception as exc:
+        # ADR 0014: older / self-hosted backends may lack /v1/users/me/organizations
+        # or return an unexpected error; degrade to workspace organization IDs.
+        logger.warning(
+            "OIDC organization listing failed (%s); falling back to organization IDs",
+            type(exc).__name__,
+        )
+        return []
+
+
+async def list_oidc_tenants(audience: str, id_token: str) -> list[OidcTenantOption]:
+    """List every accessible (organization, workspace) pair for ``id_token``."""
+    base_url = audience.rstrip("/")
+    headers = {"Authorization": f"Bearer {id_token}"}
+    try:
+        async with (
+            asyncio.timeout(_DISCOVERY_TIMEOUT_S),
+            VibeAsyncHTTPClient(
+                verify=build_ssl_context(),
+                follow_redirects=False,
+                timeout=_PAGE_TIMEOUT_S,
+            ) as client,
+        ):
+            organizations, workspaces = await asyncio.gather(
+                _fetch_organizations_best_effort(client, base_url, headers),
+                _fetch_all_pages(
+                    client,
+                    f"{base_url}/v1/users/me/workspaces",
+                    headers,
+                    _Workspaces,
+                    lambda page: page.workspaces,
+                ),
+            )
+    except OidcError:
+        raise
+    except Exception as exc:
+        message = f"OIDC workspace listing failed; retry or set {ORGANIZATION_ENV}"
+        raise (
+            OidcDiscoveryFailed(message)
+            if is_transient_oidc_error(exc)
+            else OidcError(message)
+        ) from None
+
+    org_names = {org.id: (org.name or "").strip() for org in organizations}
+    seen: set[tuple[str, str]] = set()
+    options: list[OidcTenantOption] = []
+    for workspace in workspaces:
+        key = (workspace.organization_id, workspace.id)
+        if key in seen:
+            continue
+        seen.add(key)
+        options.append(
+            OidcTenantOption(
+                organization_id=workspace.organization_id,
+                organization_name=org_names.get(workspace.organization_id)
+                or workspace.organization_id,
+                workspace_id=workspace.id,
+                workspace_name=(workspace.name or "").strip() or workspace.id,
+            )
+        )
+    return options
+
+
 async def discover_tenant(
     audience: str, id_token: str, workspace_id: str
 ) -> OidcTenant:
@@ -94,25 +226,17 @@ async def discover_tenant(
     # Producer: dashboard/users/public/routes.py:list_workspaces, ordered by
     # organization then workspace name. Its route takes the ID token without
     # tenant headers (vortex remote-auth-api-no-mandatory-customer).
+    url = f"{audience.rstrip('/')}/v1/users/me/workspaces"
+    headers = {"Authorization": f"Bearer {id_token}"}
     async with VibeAsyncHTTPClient(
         verify=build_ssl_context(), follow_redirects=False, timeout=_PAGE_TIMEOUT_S
     ) as client:
-        for page_number in range(_MAX_PAGES):
-            offset = page_number * _PAGE_SIZE
-            response = await client.get(
-                f"{audience.rstrip('/')}/v1/users/me/workspaces",
-                params={"limit": _PAGE_SIZE, "offset": offset},
-                headers={"Authorization": f"Bearer {id_token}"},
-            )
-            if response.status_code == httpx2.codes.UNAUTHORIZED:
-                raise OidcUnauthorized("OIDC sign-in was refused; sign in again")
-            response.raise_for_status()
-            page = _Workspaces.model_validate(response.json())
-            for workspace in page.workspaces:
+        async for workspaces in _iter_pages(
+            client, url, headers, _Workspaces, lambda page: page.workspaces
+        ):
+            for workspace in workspaces:
                 if not workspace_id or workspace.id == workspace_id:
                     return OidcTenant(workspace.organization_id, workspace.id)
-            if len(page.workspaces) < _PAGE_SIZE:
-                break
     raise OidcError(
         "No accessible OIDC workspace found; check membership or workspace override"
     )
@@ -352,10 +476,12 @@ def tenant_principal(
 __all__ = [
     "OidcDiscoveryFailed",
     "OidcTenant",
+    "OidcTenantOption",
     "OidcTenantResolver",
     "OidcUnauthorized",
     "TenantSelection",
     "discover_tenant",
     "is_transient_oidc_error",
+    "list_oidc_tenants",
     "tenant_principal",
 ]

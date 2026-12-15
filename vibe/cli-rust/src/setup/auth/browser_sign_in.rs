@@ -87,6 +87,8 @@ pub fn spawn(
                 let _ = task_tx
                     .send(SignInEvent::Failed {
                         message: error.message,
+                        error_type: None,
+                        error_reason: None,
                     })
                     .await;
             }
@@ -96,6 +98,8 @@ pub fn spawn(
             let _ = task_tx
                 .send(SignInEvent::Failed {
                     message: error.message,
+                    error_type: None,
+                    error_reason: None,
                 })
                 .await;
             drop(busy);

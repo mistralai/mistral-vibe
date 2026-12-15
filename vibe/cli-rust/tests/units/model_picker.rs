@@ -332,22 +332,6 @@ fn the_search_row_sits_under_the_title_and_a_click_focuses_it() {
     );
 }
 
-#[test]
-fn a_model_that_requires_an_upgrade_is_not_offered() {
-    let mut runtime = runtime();
-    runtime["runtime"]["config"]["models"][1]["requires"] = json!({"kind": "higher_plan"});
-    let mut app = App::default();
-    vibe_rs::event_handler::apply_runtime_value(&mut app, &runtime);
-
-    let aliases: Vec<_> = app
-        .model_picker
-        .models
-        .iter()
-        .map(|m| m.alias.as_str())
-        .collect();
-    assert_eq!(aliases, vec!["medium", "legacy"]);
-}
-
 fn runtime_locking(locked: bool) -> Value {
     let mut runtime = runtime();
     let large = &mut runtime["runtime"]["config"]["models"][1];

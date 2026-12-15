@@ -47,6 +47,17 @@ pub(crate) use features::permissions::{PermissionPolicy, UnmatchedToolPattern};
 pub(crate) use features::usage::CommittedTokenUsage;
 #[cfg(feature = "python-binding")]
 pub(crate) use helpers::{NormalizedImage, normalize_image_bytes};
+// The result Core keeps for a tool call that no file holds. A Runtime that runs a tool call of
+// its own, outside the Turns, holds that call's result to the same limit.
+#[cfg(feature = "python-binding")]
+pub(crate) use features::large_output::hard_limited_tool_result;
+// The results Core gives a tool call a Hook skipped or whose Hook failed. A Runtime that runs a
+// tool call of its own, outside the Turns, answers it as Core answers the model's call.
+#[cfg(feature = "python-binding")]
+pub(crate) use hooks::{hook_failure_tool_result, skipped_tool_result};
+// Under test, the `testing` list below re-exports it.
+#[cfg(all(feature = "python-binding", not(test)))]
+pub(crate) use hooks::HookToolKey;
 pub(crate) use session::HarnessSession;
 pub(crate) use step_protocol::{HarnessApplyResult, HarnessInput, Inspection};
 pub(crate) use wire::content::ContentBlock;
@@ -114,20 +125,6 @@ pub(crate) fn direct_tool_key(config: &HarnessConfig, name: &str) -> Option<hook
     tools::resolved::direct_tool_key(config, name)
 }
 
-/// `direct_tool_key` for each of `names`, in order, reading `config` once.
-pub(crate) fn direct_tool_keys(
-    config: &HarnessConfig,
-    names: &[String],
-) -> Vec<Option<hooks::HookToolKey>> {
-    tools::resolved::direct_tool_keys(config, names)
-}
-
-/// The model-facing names of the tools Core runs itself under `config`: no
-/// tool call Action reaches the Runtime for their calls.
-pub(crate) fn core_tool_names(config: &HarnessConfig) -> Vec<&'static str> {
-    tools::execution::batch::core_tool_names(config.settings.tools.programmatic.is_enabled())
-}
-
 /// Checks one permission rule pattern with the same glob syntax that policy
 /// evaluation uses, so a Runtime can reject it before it creates a Session.
 /// An argument pattern must also use one separator spelling.
@@ -168,6 +165,38 @@ pub(crate) fn provided_tool_permission_decision(
     arguments: &serde_json::Value,
 ) -> features::permissions::PermissionDecision {
     policy.evaluate_provided_tool(tool_id, arguments)
+}
+
+/// The error code and the sentence for `arguments`, the ones a `pre_tool_call`
+/// hook left, when they do not fit the provided tool `tool` that declares
+/// `input_schema`, as the call reads them in a Turn, or `None` when they fit. A
+/// Runtime applies them to a call it runs outside the Turns, so that it states
+/// the failure as a Turn does and names it by the same code.
+/// `model_arguments` are the ones the call carried before its hooks: the fields
+/// they name stay allowed, so a hook that passes them on behaves as the call
+/// would without it.
+pub(crate) fn provided_tool_hook_arguments_rejection(
+    tool: &str,
+    input_schema: &serde_json::Value,
+    model_arguments: &serde_json::Value,
+    arguments: &serde_json::Value,
+) -> Option<(&'static str, String)> {
+    let closed = tools::arguments::hook_arguments_schema(input_schema, model_arguments);
+    let schema = closed.as_ref().unwrap_or(input_schema);
+    // No built-in tool, and so no agent types: only a provided tool is reached
+    // this way, and it has neither a Core-owned domain rule nor a sentence of
+    // its own for a schema error.
+    tools::arguments::validate_arguments(None, schema, arguments, &[])
+        .err()
+        .map(|rejection| {
+            (
+                hooks::INVALID_PRE_TOOL_CALL_ARGUMENTS_CODE,
+                hooks::invalid_pre_tool_call_arguments_message(
+                    tool,
+                    &rejection.detail_without_values(input_schema),
+                ),
+            )
+        })
 }
 
 pub(crate) fn initial_state(config: HarnessConfig) -> Result<HarnessState, CoreError> {
@@ -577,6 +606,7 @@ fn validate_builtin_reconfiguration(
             "settings.tools.programmatic.sleep",
             current.programmatic.sleep == next.programmatic.sleep,
         ),
+        ("settings.tools.sessions", current.sessions == next.sessions),
     ];
     for (field, unchanged) in unchanged {
         if !unchanged {
@@ -594,6 +624,9 @@ pub(crate) fn advance_in_place(
     command: HarnessCommand,
     determinism: DeterminismContext,
 ) -> Result<Transition, CoreError> {
+    // Every program evaluation of this command shares one deadline, counted
+    // from here.
+    let _clock = crate::core::features::programmatic_tool_calling::ApplyClock::start();
     let Outcome {
         actions,
         observations,

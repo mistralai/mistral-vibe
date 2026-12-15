@@ -31,12 +31,14 @@ _CLARIFICATION_TOOL_NAME = "ask_user_question"
 
 
 # How Core renders what it injects as a plain user message: runtime
-# notifications (core features/notifications), the output-limit recovery
-# (features/output_limit_recovery.rs), and the compaction preamble, summary and
+# notifications (core features/notifications), the output-limit and
+# text-tool-call recoveries (features/output_limit_recovery.rs,
+# features/text_tool_call_recovery.rs), and the compaction preamble, summary and
 # reduced view (features/compaction/context.rs, prompt/default_prompts.json).
 _INJECTED_PREFIXES = (
     "Runtime notification:\n",
     "Your previous response was discarded because it reached the output token limit",
+    "Your previous response was discarded because it contained a ",
     "You are continuing a trajectory after a context compaction.\n",
     "</previous_user_messages>\n\nHere is a summary of what has happened so far:",
     "<system>Items after the summary",

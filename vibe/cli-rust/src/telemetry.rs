@@ -348,6 +348,10 @@ pub mod event {
     pub const SLASH_COMMAND_USED: &str = "vibe.slash_command_used";
     pub const MODEL_SELECTION_OPENED: &str = "vibe.model_selection.opened";
     pub const MODEL_SELECTION_SELECTED: &str = "vibe.model_selection.selected";
+    /// `/model` listed plan-locked models with the upgrade link; Desktop sends the same names.
+    pub const UPSELL_RENDERED: &str = "vibe.upsell.rendered";
+    /// Enter opened, or `c` copied, the upgrade link of a locked model.
+    pub const UPSELL_CTA_CLICKED: &str = "vibe.upsell.cta_clicked";
     pub const API_KEY_OPENED: &str = "vibe.api_key.opened";
     pub const API_KEY_DONE: &str = "vibe.api_key.done";
     pub const AT_MENTION_INSERTED: &str = "vibe.at_mention_inserted";

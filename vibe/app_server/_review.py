@@ -3,8 +3,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import (
+    DispatchResult,
+    RequestFailure,
+    method_not_found,
+    validate_params,
+)
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server.protocol import (
     EmptyResponse,
     ProtocolErrorCode,
@@ -75,23 +80,23 @@ class ReviewRequestHandler:
     def dispatch(self, method: str, raw_params: dict[str, Any]) -> DispatchResult:
         match method:
             case "review/approve":
-                params = validate_wire(ReviewMutationParams, raw_params)
+                params = validate_params(ReviewMutationParams, raw_params)
                 self._require_session(params.session_id)
                 response: ProtocolModel = self._mutate(
                     params.target, self._review.approve_review
                 )
             case "review/state":
-                params = validate_wire(ReviewStateParams, raw_params)
+                params = validate_params(ReviewStateParams, raw_params)
                 self._require_session(params.session_id)
                 response = _project_state(self._review.review_state())
             case "review/baseline":
-                params = validate_wire(ReviewBaselineParams, raw_params)
+                params = validate_params(ReviewBaselineParams, raw_params)
                 self._require_session(params.session_id)
                 response = ReviewBaselineResponse(
                     content=self._review.baseline_text(params.path)
                 )
             case "review/turnDiff":
-                params = validate_wire(ReviewTurnDiffParams, raw_params)
+                params = validate_params(ReviewTurnDiffParams, raw_params)
                 self._require_session(params.session_id)
                 diff = self._review.scope_file_diff(
                     params.path, _core_owner(params.owner)
@@ -102,7 +107,7 @@ class ReviewRequestHandler:
                     current=diff.current,
                 )
             case "review/hunks":
-                params = validate_wire(ReviewHunksParams, raw_params)
+                params = validate_params(ReviewHunksParams, raw_params)
                 self._require_session(params.session_id)
                 owner = _core_owner(params.owner) if params.owner is not None else None
                 response = ReviewHunksResponse(
@@ -112,7 +117,7 @@ class ReviewRequestHandler:
                     ]
                 )
             case "review/revert":
-                params = validate_wire(ReviewMutationParams, raw_params)
+                params = validate_params(ReviewMutationParams, raw_params)
                 self._require_session(params.session_id)
                 response = self._mutate(params.target, self._review.revert_review)
             case _:

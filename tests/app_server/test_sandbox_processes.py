@@ -85,7 +85,9 @@ async function main() {
       const page = await tools.process.output({processId, cursor: next, waitMs: 2000});
       seen += page.output;
       next = page.nextCursor;
-      if (seen.includes(text) || page.status !== "running") {
+      // A terminal may send a line's end apart from its text: stop past it.
+      const found = seen.indexOf(text);
+      if ((found !== -1 && seen.includes("\\n", found)) || page.status !== "running") {
         return {seen, next, status: page.status, exitCode: page.exitCode};
       }
     }

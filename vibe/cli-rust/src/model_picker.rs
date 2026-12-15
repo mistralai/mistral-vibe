@@ -3,7 +3,6 @@
 //! preview. A `/` fuzzy filter narrows the rows. A pick chains straight into
 //! `/thinking`, which writes both at once.
 
-use std::cmp::Reverse;
 use std::sync::Arc;
 
 use crossterm::event::{KeyEvent, MouseEvent};
@@ -18,12 +17,16 @@ use crate::search_field::{self, Press};
 use crate::selection::RegionId;
 use crate::server::Client;
 use crate::thinking_picker::{self, ModelPick};
-use crate::utils::fuzzy;
 
 mod catalog_check;
+mod locked;
+mod rows;
 mod snapshot;
 pub use catalog_check::CHECKING_LABEL;
-pub use snapshot::apply_runtime;
+pub use locked::{copy_link as copy_upgrade_link, UPGRADE_TO_USE_LABEL};
+pub use locked::{highlighted as highlighted_locked, note, Offer, OPENING_NOTE, SWITCH_KEY_NOTE};
+pub use rows::rows;
+pub use snapshot::{apply_runtime, list_changed};
 
 /// Alias persisted for the Default (unpinned) row.
 pub const UNPINNED_ACTIVE_MODEL: &str = "";
@@ -42,17 +45,24 @@ pub enum Row {
     Default,
     /// A model of `ModelPicker::models`.
     Model(usize),
+    /// A model of `ModelPicker::locked`: Enter opens the upgrade link, never picks it.
+    Locked(usize),
     /// The filter matched nothing; cannot take the highlight.
     Note,
-    /// The blank line above `NeedsApiKey`; cannot take the highlight.
+    /// The blank line above a group heading; cannot take the highlight.
     Gap,
     /// Heads the models whose provider key is missing; cannot take the highlight.
     NeedsApiKey,
+    /// Heads the locked models; cannot take the highlight.
+    UpgradeToUse,
 }
 
 impl Row {
     pub fn selectable(&self) -> bool {
-        !matches!(self, Self::Note | Self::Gap | Self::NeedsApiKey)
+        !matches!(
+            self,
+            Self::Note | Self::Gap | Self::NeedsApiKey | Self::UpgradeToUse
+        )
     }
 }
 
@@ -77,8 +87,12 @@ pub fn apply_event(app: &mut App, event: Event) {
     }
 }
 
-/// Pick the highlighted model, asking first for its missing provider key over the open picker.
+/// Pick the highlighted model, asking first for its missing provider key over the open picker;
+/// a locked model is never picked.
 pub fn select(app: &mut App, client: &Arc<Client>, scope: Scope) {
+    if locked::select(app, scope) {
+        return;
+    }
     let Some(alias) = selected_alias(app) else {
         return;
     };
@@ -134,7 +148,10 @@ pub fn open(app: &mut App, client: &Arc<Client>) {
     app.model_picker.search = search_field::Search::default();
     app.model_picker.list = crate::option_list::OptionList::new(current_index(app));
     app.model_picker.open = true;
+    app.model_picker.opened_upgrade = None;
+    app.model_picker.rendered_upsells.clear();
     crate::model_selection::opened(app, crate::model_selection::Picker::Model);
+    locked::rendered(app);
     catalog_check::start(app, client);
 }
 
@@ -147,80 +164,17 @@ fn current_index(app: &App) -> usize {
         .unwrap_or(0)
 }
 
-/// The current choice's row: Default when unpinned, else the pinned model's.
+/// The current choice's row: Default when unpinned, else the pinned model's, locked or not.
 pub fn current_row(app: &App) -> Option<Row> {
-    match app.model_picker.is_pinned {
-        false => Some(Row::Default),
-        true => model_index(app).map(Row::Model),
+    let picker = &app.model_picker;
+    if !picker.is_pinned {
+        return Some(Row::Default);
     }
-}
-
-/// Index into `models` of the currently active alias, if any.
-fn model_index(app: &App) -> Option<usize> {
-    app.model_picker
-        .models
-        .iter()
-        .position(|m| m.alias == app.model_picker.current_model)
-}
-
-/// The visible rows: with an empty query the Default row then every model in
-/// config order; with a query the matches, best fuzzy score first, or a single
-/// note row when nothing matches. Either way the models whose provider key is
-/// missing come last, under their own heading.
-pub fn rows(app: &App) -> Vec<Row> {
-    let (mut ready, needing_key): (Vec<Row>, Vec<Row>) = ranked_rows(app)
-        .into_iter()
-        .partition(|row| !needs_api_key(app, *row));
-    if !needing_key.is_empty() {
-        if !ready.is_empty() {
-            ready.push(Row::Gap);
-        }
-        ready.push(Row::NeedsApiKey);
-        ready.extend(needing_key);
-    }
-    ready
-}
-
-fn needs_api_key(app: &App, row: Row) -> bool {
-    matches!(row, Row::Model(i) if app.model_picker.models[i].missing_api_key.is_some())
-}
-
-fn ranked_rows(app: &App) -> Vec<Row> {
-    let query = app.model_picker.search.query.trim();
-    if query.is_empty() {
-        let mut rows = vec![Row::Default];
-        rows.extend((0..app.model_picker.models.len()).map(Row::Model));
-        return rows;
-    }
-    let mut scored: Vec<(i64, Row)> = Vec::new();
-    if let Some(score) = fuzzy::score(query, DEFAULT_LABEL) {
-        scored.push((score, Row::Default));
-    }
-    scored.extend(
-        app.model_picker
-            .models
-            .iter()
-            .enumerate()
-            .filter_map(|(index, model)| {
-                model_score(query, model).map(|score| (score, Row::Model(index)))
-            }),
-    );
-    if scored.is_empty() {
-        return vec![Row::Note];
-    }
-    scored.sort_by_key(|(score, _)| Reverse(*score));
-    scored.into_iter().map(|(_, row)| row).collect()
-}
-
-/// Best fuzzy score of a model's display name and alias.
-fn model_score(query: &str, model: &ModelOption) -> Option<i64> {
-    [
-        fuzzy::score(query, &model.display_name),
-        fuzzy::score(query, &model.alias),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
+    let index =
+        |models: &[ModelOption]| models.iter().position(|m| m.alias == picker.current_model);
+    index(&picker.models)
+        .map(Row::Model)
+        .or_else(|| index(&picker.locked).map(Row::Locked))
 }
 
 /// Move the highlight up/down by one over the visible rows, wrapping at the ends.
@@ -235,8 +189,9 @@ pub fn navigate(app: &mut App, down: bool) {
 pub fn selected_alias(app: &App) -> Option<String> {
     match rows(app).get(app.model_picker.list.selected())? {
         Row::Model(i) => Some(app.model_picker.models[*i].alias.clone()),
+        Row::Locked(i) => Some(app.model_picker.locked[*i].alias.clone()),
         Row::Default => Some(UNPINNED_ACTIVE_MODEL.to_owned()),
-        Row::Note | Row::Gap | Row::NeedsApiKey => None,
+        Row::Note | Row::Gap | Row::NeedsApiKey | Row::UpgradeToUse => None,
     }
 }
 

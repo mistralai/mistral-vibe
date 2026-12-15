@@ -356,8 +356,8 @@ class SessionResource:
         page = await self._fetch_history_page(
             cursor=entry_id, limit=limit, sort_direction="backward"
         )
-        self._state.state.history_before_cursor = page.next_cursor
         self._state.projection.prepend_history_page(page.items)
+        self._state.state.history_before_cursor = page.next_cursor
         return page
 
     async def list_history(

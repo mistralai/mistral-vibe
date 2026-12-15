@@ -1,5 +1,6 @@
 //! The Win32 queries of the shared app server's client: the user's SID, elevation, the machine
-//! id, the owner-only run directory, and parent processes. The server side is P9a's
+//! id, the owner-only run directory, parent processes, and ending a stuck server
+//! (`vibe stop --force`). The server side is P9a's
 //! `_win_security.py`; these follow it.
 
 use std::ffi::OsStr;
@@ -8,7 +9,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    LocalFree, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -27,7 +30,8 @@ use windows_sys::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, TerminateProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
 /// Enough for TOKEN_USER: a SID is at most 68 bytes.
@@ -129,8 +133,50 @@ pub fn current_logon_session() -> io::Result<String> {
 pub fn process_user_sid(pid: u32) -> io::Result<String> {
     // SAFETY: plain call; the result is checked and owned.
     let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+    handle_user_sid(&process)
+}
+
+/// The user SID of the token of the process `process` is a handle to.
+pub fn handle_user_sid(process: &OwnedHandle) -> io::Result<String> {
     let token = process_token(process.as_raw_handle())?;
     token_user_sid(&token)
+}
+
+/// Process `pid`, opened to end it (query and terminate rights). While this handle is open,
+/// `pid` names this process and no other, even once it has exited.
+pub fn open_to_terminate(pid: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: plain call; the result is checked and owned.
+    owned(unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    })
+}
+
+/// When the process `process` is a handle to started, in milliseconds since the Unix epoch.
+pub fn creation_time_ms(process: &OwnedHandle) -> io::Result<i64> {
+    let mut times = [FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }; 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the four FILETIMEs outlive the call, which writes each once.
+    if unsafe { GetProcessTimes(process.as_raw_handle(), created, exited, kernel, user) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Ok(super::terminate::filetime_to_unix_ms(ticks))
+}
+
+/// End the process `process` is a handle to, with exit code `code`. It ends asynchronously.
+pub fn terminate_process(process: &OwnedHandle, code: u32) -> io::Result<()> {
+    // SAFETY: the handle is open and has PROCESS_TERMINATE.
+    if unsafe { TerminateProcess(process.as_raw_handle(), code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Whether this process runs with an elevated (administrator) token.

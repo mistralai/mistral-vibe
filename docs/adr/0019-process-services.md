@@ -29,6 +29,13 @@ never in a module global and never on `HarnessProcess`.
   one `.env` of its Vibe home. It is one object behind one lock, held in a
   plain module slot rather than a ContextVar so plain threads read it too.
   The autouse `_process_api_keys` fixture gives each test a fresh one.
+- Process-startup CLI flag exception: `vibe/core/config/_external_monitoring.py`
+  holds `_disabled`, set once in `stdio.main()` from
+  `--disable-external-monitoring` or `VIBE_DISABLE_EXTERNAL_MONITORING` for the
+  lifetime of the OS process and read by `vibe/core` config/telemetry/experiment
+  helpers that have no `ProcessServices`. The autouse
+  `_reset_external_monitoring_disabled` fixture in `tests/conftest.py` resets
+  it before and after each test.
 
 A read that must never be served old (the account, the caller's identity, the
 registry skills listing) is not a remote value: no copy on disk, no background

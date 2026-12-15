@@ -3,9 +3,13 @@
 use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
 use ratatui::layout::Rect;
 use std::collections::BTreeSet;
+use vibe_rs::mouse::MouseTarget;
 use vibe_rs::question_app::{is_submit_selected, other_option_idx, submit_option_idx};
 
-use crate::support::{mouse, press_question as press, question, question_mouse, with_questions};
+use crate::support::{
+    click, down, mouse, press_question as press, question, question_mouse, send_mouse, up,
+    with_questions,
+};
 
 #[test]
 fn arrows_and_j_k_wrap_over_the_options_and_the_free_text_row() {
@@ -115,22 +119,19 @@ fn tab_and_shift_tab_wrap_across_questions_even_from_the_free_text_row() {
 }
 
 #[test]
-fn a_press_on_a_tab_opens_its_question() {
+fn a_click_on_a_tab_opens_its_question_on_release() {
     let mut app = with_questions(vec![
         question("Pick", &["Alpha"], false),
         question("Pick", &["Beta"], false),
     ]);
     app.question_app.tab_areas = vec![(0, Rect::new(2, 5, 4, 1)), (1, Rect::new(8, 5, 4, 1))];
+    vibe_rs::mouse::register_region(&mut app, Rect::new(0, 5, 20, 1), MouseTarget::Question);
 
-    question_mouse(
-        &mut app,
-        mouse(MouseEventKind::Down(MouseButton::Left), 9, 5),
-    );
+    send_mouse(&mut app, down(9, 5));
+    assert_eq!(app.question_app.current_question_idx, 0);
+    send_mouse(&mut app, up(9, 5));
     assert_eq!(app.question_app.current_question_idx, 1);
-    question_mouse(
-        &mut app,
-        mouse(MouseEventKind::Down(MouseButton::Left), 3, 5),
-    );
+    click(&mut app, 3, 5);
     assert_eq!(app.question_app.current_question_idx, 0);
     assert!(app.question_app.answers.is_empty());
 }

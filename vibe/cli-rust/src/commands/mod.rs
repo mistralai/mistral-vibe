@@ -20,6 +20,7 @@ pub mod simple;
 pub mod stress;
 pub mod submission;
 mod thinking;
+pub mod whoami;
 
 pub use commands::{
     argument_hint, builtin, drops_queue, entries, is_side_channel, parse, removed, runs,

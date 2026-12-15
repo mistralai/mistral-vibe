@@ -44,7 +44,10 @@ pub fn route(app: &mut App, client: &Arc<Client>, text: String) {
         Focus::Hooks => crate::hooks::paste(app, &text),
         Focus::Skills => crate::skills_browser::paste(app, client, &text),
         Focus::OidcMigration => {
-            if !text.is_empty() && crate::oidc_migration::dismiss_for_paste(app) {
+            if !text.is_empty()
+                && !crate::oidc_migration::paste(app, &text)
+                && crate::oidc_migration::dismiss_for_paste(app)
+            {
                 route(app, client, text);
             }
         }

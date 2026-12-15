@@ -18,11 +18,17 @@ from vibe.app_server._config_introspect import (
     PR_AUTO_FIX_DEFAULT_FIELD,
     PR_AUTO_MERGE_DEFAULT_FIELD,
     TELEMETRY_FIELD,
+    locking_layers,
     pr_automation_defaults_view,
     telemetry_setting_view,
 )
 from vibe.app_server._connection_protocol import ClientInfo
-from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
+from vibe.app_server._dispatch import (
+    DispatchResult,
+    RequestFailure,
+    method_not_found,
+    validate_params,
+)
 from vibe.app_server._experiments_service import ExperimentsService
 from vibe.app_server._history_projection import project_message_history
 from vibe.app_server._hooks_editor import HOOKS_METHODS, HooksEditor
@@ -40,7 +46,7 @@ from vibe.app_server._local_skills_controller import (
     LocalSkillsController,
 )
 from vibe.app_server._missing_layers import MissingLayerFetches
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._model_catalog_service import ModelCatalogKey, ModelCatalogService
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._org_config_service import OrgConfigService
@@ -64,6 +70,7 @@ from vibe.app_server._trusted_folders import (
     TRUST_FOLDER_METHODS,
     dispatch_trust_folders,
 )
+from vibe.app_server._unified_permissions import normalize_client_origin
 from vibe.app_server._workspace import (
     WorkspaceTrustError,
     decide_workspace_trust,
@@ -75,6 +82,8 @@ from vibe.app_server._worktree_housekeeping import WorktreeHousekeeping
 from vibe.app_server.protocol import (
     AgentsListParams,
     AgentsListResponse,
+    BrowserDomainAllowParams,
+    BrowserDomainAllowResponse,
     ConfigReadParams,
     ConfigReadResponse,
     ConfigSchemaReadParams,
@@ -124,6 +133,7 @@ from vibe.app_server.protocol import (
 )
 from vibe.core.agents.manager import AgentManager
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config._external_monitoring import ExternalMonitoringPolicyLayer
 from vibe.core.config._self_hosted import (
     crash_reports_allowed,
     log_self_hosted_services,
@@ -133,7 +143,8 @@ from vibe.core.config.builder import InvalidConfigError
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.config.layers.admin import AdminConfigLayer, enforced_keys
 from vibe.core.config.layers.environment import EnvironmentLayer
-from vibe.core.config.orchestrator import ConfigOrchestrator
+from vibe.core.config.layers.managed import LocalManagedConfigLayer
+from vibe.core.config.orchestrator import ConfigOrchestrator, ConfigPatchValidationError
 from vibe.core.config.patch import AddOperationPatch
 from vibe.core.config.vibe_schema import DEFAULT_PROVIDERS, VIBE_BOT_KEYS
 from vibe.core.git.errors import (
@@ -169,6 +180,7 @@ from vibe.setup.auth._auth_mechanism import AuthMechanism
 from vibe.utils.session_environment import fallback_cwd
 
 _SETTING_METHODS = frozenset({
+    "config/browser_domains/allow",
     "config/pr_automations/read",
     "config/pr_automations/update",
     "config/telemetry/read",
@@ -352,27 +364,25 @@ class HostRequestHandler:
     ) -> ProtocolModel:
         match method:
             case "config/schema":
-                validate_wire(ConfigSchemaReadParams, raw_params)
+                validate_params(ConfigSchemaReadParams, raw_params)
                 response: ProtocolModel = config_schema_response()
             case _ if method in _SETTING_METHODS:
                 response = await self._dispatch_setting(method, raw_params)
             case "config/read":
                 response = await self._read_config(
-                    validate_wire(ConfigReadParams, raw_params),
+                    validate_params(ConfigReadParams, raw_params),
                     client_info=client_info,
                     attached_session_id=session_id,
                 )
             case "agents/list":
                 response = await self._list_agents(
-                    validate_wire(AgentsListParams, raw_params),
+                    validate_params(AgentsListParams, raw_params),
                     client_info=client_info,
                     attached_session_id=session_id,
                 )
             case "skills/list":
                 response = await self._list_skills(
-                    validate_wire(SkillsListParams, raw_params),
-                    client_info=client_info,
-                    attached_session_id=session_id,
+                    validate_params(SkillsListParams, raw_params)
                 )
             case _ if method in LOCAL_SKILL_METHODS:
                 response = await self._local_skills.dispatch(method, raw_params)
@@ -415,23 +425,23 @@ class HostRequestHandler:
     ) -> ProtocolModel:
         match method:
             case "session/read":
-                params = validate_wire(SessionReadParams, raw_params)
+                params = validate_params(SessionReadParams, raw_params)
                 config = await self._load_config(None)
                 response: ProtocolModel = await asyncio.to_thread(
                     self._read_session, params, config
                 )
             case "session/relocate":
                 response = await self._relocate_session(
-                    validate_wire(SessionRelocateParams, raw_params),
+                    validate_params(SessionRelocateParams, raw_params),
                     await self._load_config(None),
                 )
             case "session/delete":
-                params = validate_wire(SessionDeleteParams, raw_params)
+                params = validate_params(SessionDeleteParams, raw_params)
                 config = await self._load_config(None)
                 await delete_saved_session(params.session_id, config.session_logging)
                 response = EmptyResponse()
             case "session/rename":
-                params = validate_wire(SessionTitleUpdateParams, raw_params)
+                params = validate_params(SessionTitleUpdateParams, raw_params)
                 config = await self._load_config(None)
                 try:
                     metadata = await update_saved_session_title(
@@ -452,11 +462,11 @@ class HostRequestHandler:
                     updated_at=updated_at if isinstance(updated_at, str) else None,
                 )
             case "session/history/list":
-                params = validate_wire(SessionHistoryListParams, raw_params)
+                params = validate_params(SessionHistoryListParams, raw_params)
                 config = await self._load_config(None)
                 response = await asyncio.to_thread(self._history_list, params, config)
             case "session/history/get":
-                params = validate_wire(SessionHistoryGetParams, raw_params)
+                params = validate_params(SessionHistoryGetParams, raw_params)
                 config = await self._load_config(None)
                 response = await asyncio.to_thread(
                     self._get_session_history, params, config
@@ -503,13 +513,7 @@ class HostRequestHandler:
             )
         return AgentsListResponse(**project_selection(agents)._asdict())
 
-    async def _list_skills(
-        self,
-        params: SkillsListParams,
-        *,
-        client_info: ClientInfo | None,
-        attached_session_id: str | None,
-    ) -> SkillsListResponse:
+    async def _list_skills(self, params: SkillsListParams) -> SkillsListResponse:
         """``trust_workspace`` trusts ``cwd`` for this read only, never persisted."""
         if params.session_id is not None:
             raise RequestFailure(
@@ -519,12 +523,9 @@ class HostRequestHandler:
         session_files = self._session_files(params.cwd)
         if params.trust_workspace:
             session_files = session_files.trusting(cwd)
-        orchestrator = await self._load_picker_orchestrator(
-            params.cwd,
-            client_info=client_info,
-            attached_session_id=attached_session_id,
-            session_files=session_files,
-        )
+        # Cached layers only: the slash menu waits on this list, and fetching
+        # the remote config the picker lacks would hold it for seconds.
+        orchestrator = await self._load_orchestrator(session_files)
         from vibe.app_server._plugins import resolve_plugin_skills
         from vibe.app_server._skills import discover_session_skills
 
@@ -612,14 +613,14 @@ class HostRequestHandler:
     ) -> ProtocolModel:
         match method:
             case "workspace/trust/status":
-                params = validate_wire(WorkspaceTrustStatusParams, raw_params)
+                params = validate_params(WorkspaceTrustStatusParams, raw_params)
                 response: ProtocolModel = await asyncio.to_thread(
                     read_workspace_trust,
                     self._cwd(params.cwd),
                     self._harness_files.trust_store,
                 )
             case "workspace/trust/decision":
-                params = validate_wire(WorkspaceTrustDecisionParams, raw_params)
+                params = validate_params(WorkspaceTrustDecisionParams, raw_params)
                 if params.session_id is not None:
                     raise RequestFailure(
                         ProtocolErrorCode.NOT_FOUND,
@@ -632,7 +633,7 @@ class HostRequestHandler:
                     self._harness_files.trust_store,
                 )
             case "workspace/trust/untrustedConfig":
-                params = validate_wire(WorkspaceUntrustedConfigParams, raw_params)
+                params = validate_params(WorkspaceUntrustedConfigParams, raw_params)
                 response = await asyncio.to_thread(
                     read_untrusted_config_dirs,
                     self._cwd(params.cwd),
@@ -643,14 +644,14 @@ class HostRequestHandler:
                     method, raw_params, cwd=self._cwd
                 )
             case "workspace/git/worktrees/list":
-                params = validate_wire(WorkspaceWorktreeListParams, raw_params)
+                params = validate_params(WorkspaceWorktreeListParams, raw_params)
                 response = await asyncio.to_thread(
                     worktree_list_response,
                     self._cwd(params.cwd),
                     params.include_details,
                 )
             case "workspace/git/worktrees/limit/update":
-                params = validate_wire(WorkspaceWorktreeLimitUpdateParams, raw_params)
+                params = validate_params(WorkspaceWorktreeLimitUpdateParams, raw_params)
                 orchestrator = await self._load_orchestrator(self._session_files(None))
                 failures = await orchestrator.set_field(
                     "/worktree_limit",
@@ -662,7 +663,7 @@ class HostRequestHandler:
                     failures=[str(failure) for failure in failures],
                 )
             case "workspace/git/worktrees/auto/update":
-                params = validate_wire(WorkspaceWorktreeAutoUpdateParams, raw_params)
+                params = validate_params(WorkspaceWorktreeAutoUpdateParams, raw_params)
                 orchestrator = await self._load_orchestrator(self._session_files(None))
                 failures = await orchestrator.set_field(
                     "/auto_worktree",
@@ -674,7 +675,7 @@ class HostRequestHandler:
                     failures=[str(failure) for failure in failures],
                 )
             case "workspace/git/worktrees/prune":
-                validate_wire(WorkspaceWorktreePruneParams, raw_params)
+                validate_params(WorkspaceWorktreePruneParams, raw_params)
                 trust_store = self._harness_files.trust_store
                 self._worktrees.sweep(trust_store=trust_store)
                 removed = await self._worktrees.prune(
@@ -682,14 +683,16 @@ class HostRequestHandler:
                 )
                 response = WorkspaceWorktreePruneResponse(removed=removed)
             case "workspace/git/checkouts":
-                checkouts = validate_wire(WorkspaceGitCheckoutsParams, raw_params)
+                checkouts = validate_params(WorkspaceGitCheckoutsParams, raw_params)
                 response = await asyncio.to_thread(
                     git_checkouts_response,
                     checkouts.repo_local_paths,
                     Path(checkouts.session_cwd) if checkouts.session_cwd else None,
                 )
             case "workspace/git/worktrees/remove":
-                params = validate_wire(WorkspaceWorktreeRemoveConfirmParams, raw_params)
+                params = validate_params(
+                    WorkspaceWorktreeRemoveConfirmParams, raw_params
+                )
                 response = await asyncio.to_thread(
                     worktree_remove_response,
                     self._cwd(params.cwd),
@@ -886,8 +889,12 @@ class HostRequestHandler:
         self, method: str, raw_params: dict[str, Any]
     ) -> ProtocolModel:
         match method:
+            case "config/browser_domains/allow":
+                return await self._allow_browser_domain(
+                    validate_params(BrowserDomainAllowParams, raw_params)
+                )
             case "config/telemetry/read":
-                validate_wire(TelemetrySettingReadParams, raw_params)
+                validate_params(TelemetrySettingReadParams, raw_params)
                 return TelemetrySettingReadResponse(
                     setting=telemetry_setting_view(
                         await self._load_orchestrator(self._user_config_files())
@@ -895,10 +902,10 @@ class HostRequestHandler:
                 )
             case "config/telemetry/update":
                 return await self._update_telemetry(
-                    validate_wire(TelemetrySettingUpdateParams, raw_params)
+                    validate_params(TelemetrySettingUpdateParams, raw_params)
                 )
             case "config/pr_automations/read":
-                validate_wire(PrAutomationDefaultsReadParams, raw_params)
+                validate_params(PrAutomationDefaultsReadParams, raw_params)
                 return PrAutomationDefaultsReadResponse(
                     settings=pr_automation_defaults_view(
                         await self._load_orchestrator(self._user_config_files())
@@ -906,8 +913,100 @@ class HostRequestHandler:
                 )
             case _:
                 return await self._update_pr_automation_defaults(
-                    validate_wire(PrAutomationDefaultsUpdateParams, raw_params)
+                    validate_params(PrAutomationDefaultsUpdateParams, raw_params)
                 )
+
+    @staticmethod
+    async def _browser_allowlist_lock_reason(
+        orchestrator: ConfigOrchestrator[VibeConfigSchema],
+    ) -> str | None:
+        locking = locking_layers(orchestrator)
+        for layer in orchestrator.layers:
+            if layer.name not in locking:
+                continue
+            raw_tools = (await layer.load()).model_dump(exclude_unset=True).get("tools")
+            browser_cfg = (
+                raw_tools.get("browser") if isinstance(raw_tools, dict) else None
+            )
+            if not isinstance(browser_cfg, dict):
+                continue
+            if browser_cfg.get("permission") == "never":
+                return "Browser tools are disabled by a higher configuration layer."
+            if "allowlist" in browser_cfg:
+                return (
+                    "Browser domain allowlist is enforced by a higher "
+                    "configuration layer."
+                )
+        effective_browser = orchestrator.config.tools.get("browser")
+        if (
+            isinstance(effective_browser, dict)
+            and effective_browser.get("permission") == "never"
+        ):
+            return "Browser tools are disabled in your configuration."
+        return None
+
+    async def _allow_browser_domain(
+        self, params: BrowserDomainAllowParams
+    ) -> BrowserDomainAllowResponse:
+        """Persist a canonical HTTP(S) origin to ``[tools.browser] allowlist_extra``.
+
+        Lets Vibe Desktop sync domains the user permanently trusted in Work into
+        Code's browser allowlist and immediately reload open sessions.
+        """
+        canonical = normalize_client_origin(params.origin)
+        if canonical is None:
+            return BrowserDomainAllowResponse(
+                rejected=True, reason="Expected a valid HTTP(S) origin."
+            )
+        orchestrator = await self._load_orchestrator(self._user_config_files())
+        if lock_reason := await self._browser_allowlist_lock_reason(orchestrator):
+            return BrowserDomainAllowResponse(
+                origin=canonical, rejected=True, reason=lock_reason
+            )
+        added = False
+        malformed = False
+
+        def _append_origin(persisted: Any) -> Any:
+            nonlocal added, malformed
+            added = False
+            malformed = False
+            if not isinstance(persisted, list) or not all(
+                isinstance(entry, str) for entry in persisted
+            ):
+                malformed = True
+                return persisted
+            if any(normalize_client_origin(entry) == canonical for entry in persisted):
+                return persisted
+            added = True
+            return sorted({*persisted, canonical})
+
+        mutation = await orchestrator.mutate_field(
+            "/tools/browser/allowlist_extra",
+            _append_origin,
+            default=[],
+            reason="browser domain allowlist",
+        )
+        for failure in mutation.failures:
+            if isinstance(failure, ConfigPatchValidationError):
+                return BrowserDomainAllowResponse(
+                    origin=canonical, rejected=True, reason=str(failure)
+                )
+        if malformed:
+            return BrowserDomainAllowResponse(
+                origin=canonical,
+                rejected=True,
+                reason="Invalid tools.browser.allowlist_extra entry in user config.",
+            )
+        if not mutation.failures and added:
+            if self._open_sessions is not None:
+                await self._open_sessions.reload_config_files()
+            if self._config_changes is not None:
+                self._config_changes.publish()
+        return BrowserDomainAllowResponse(
+            origin=canonical,
+            added=added and not mutation.failures,
+            failures=[str(failure) for failure in mutation.failures],
+        )
 
     async def _update_pr_automation_defaults(
         self, params: PrAutomationDefaultsUpdateParams
@@ -1060,6 +1159,10 @@ class HostRequestHandler:
 
 _LOCKED_REASONS = {
     AdminConfigLayer.NAME: "Usage telemetry is enforced by your organization.",
+    LocalManagedConfigLayer.NAME: "Usage telemetry is enforced by your organization.",
+    ExternalMonitoringPolicyLayer.NAME: (
+        "Usage telemetry is enforced by your organization."
+    ),
     EnvironmentLayer.NAME: (
         "Usage telemetry is set by the VIBE_ENABLE_TELEMETRY environment variable."
     ),
@@ -1067,6 +1170,7 @@ _LOCKED_REASONS = {
 _LOCKED_REASON_FALLBACK = "Usage telemetry is set where this setting cannot change it."
 _PR_DEFAULT_LOCKED_REASONS = {
     AdminConfigLayer.NAME: "This default is enforced by your organization.",
+    LocalManagedConfigLayer.NAME: "This default is enforced by your organization.",
     EnvironmentLayer.NAME: "This default is set by an environment variable.",
 }
 _PR_DEFAULT_LOCKED_REASON_FALLBACK = (

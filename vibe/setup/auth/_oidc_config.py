@@ -12,8 +12,9 @@ _OIDC_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 
 def oidc_enabled() -> bool:
     raw = os.environ.get("VIBE_CLI_OIDC_ENABLED", "").strip().lower()
-    # Temporary Windows default until encrypted Windows OIDC token storage ships
-    # (INC-2058 / mistral-vibe#1838): unset or blank means off on Windows only.
+    # Off by default on Windows until the encrypted Windows token store is
+    # verified on Windows (INC-2058 / mistral-vibe#1838): unset or blank means
+    # off on Windows only.
     if not raw and sys.platform == "win32":
         return False
     return raw not in _OIDC_DISABLED_VALUES
@@ -28,6 +29,8 @@ _ASCII_DEL = 0x7F
 def has_control_chars(value: str) -> bool:
     return any(ord(ch) < _ASCII_PRINTABLE_MIN or ord(ch) == _ASCII_DEL for ch in value)
 
+
+type OidcErrorType = Literal["oidc_error", "storage_error", "unexpected_error"]
 
 type OidcErrorReason = Literal[
     "access_denied",

@@ -21,6 +21,7 @@ CONFIG = """active_model = "fake-model"
 include_project_context = false
 enable_telemetry = TELEMETRY
 enable_connectors = false
+experimental_target_runtime = TARGET
 [experiments]
 enable = false
 [[providers]]
@@ -87,17 +88,21 @@ async def fixture_request(
 
 
 async def sample(  # noqa: PLR0914, PLR0915 - one sequential startup/first-use workload
-    source: Path, port: int, telemetry: bool, *, credentials: bool = True
+    source: Path,
+    port: int,
+    telemetry: bool,
+    *,
+    credentials: bool = True,
+    runtime: str = "local",
 ) -> dict[str, float]:
     with tempfile.TemporaryDirectory(prefix="vibe-startup-") as directory:
         home = Path(directory)
         vibe_home = home / "vibe"
         vibe_home.mkdir(mode=0o700)
-        (vibe_home / "config.toml").write_text(
-            CONFIG.replace("PORT", str(port)).replace(
-                "TELEMETRY", str(telemetry).lower()
-            )
-        )
+        config = CONFIG.replace("PORT", str(port))
+        config = config.replace("TELEMETRY", str(telemetry).lower())
+        config = config.replace("TARGET", str(runtime == "target").lower())
+        (vibe_home / "config.toml").write_text(config)
         env = {
             **{
                 key: value
@@ -221,6 +226,16 @@ async def sample(  # noqa: PLR0914, PLR0915 - one sequential startup/first-use w
                 == "completed"
             )
             result["first_turn_ms"] = (time.perf_counter() - phase) * 1000
+            # meta.json omits ``runtime`` for a local Session.
+            saved = [
+                meta.get("runtime") or "local"
+                for path in (vibe_home / "logs" / "session").rglob("meta.json")
+                if (meta := json.loads(path.read_text()))["session_id"] == session_id
+            ]
+            if saved != [runtime]:
+                raise RuntimeError(
+                    f"expected a {runtime} Session, meta.json has {saved}"
+                )
             return result
         finally:
             child.stdin.close()
@@ -250,6 +265,7 @@ async def main() -> None:
     parser.add_argument("--baseline-root", type=Path)
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--telemetry", action="store_true")
+    parser.add_argument("--runtime", choices=("local", "target"), default="local")
     args = parser.parse_args()
     source = Path(__file__).resolve().parents[1]
     events: list[dict[str, Any]] = []
@@ -263,11 +279,13 @@ async def main() -> None:
     rows: dict[str, list[dict[str, float]]] = {label: [] for label in roots}
     async with server:
         for root in roots.values():
-            await sample(root, port, args.telemetry)
+            await sample(root, port, args.telemetry, runtime=args.runtime)
         for index in range(args.runs):
             labels = list(roots) if index % 2 == 0 else list(reversed(roots))
             for label in labels:
-                row = await sample(roots[label], port, args.telemetry)
+                row = await sample(
+                    roots[label], port, args.telemetry, runtime=args.runtime
+                )
                 rows[label].append(row)
                 print(
                     json.dumps({"sample": index, "variant": label, **row}), flush=True
@@ -275,6 +293,7 @@ async def main() -> None:
     print(
         json.dumps({
             "python": sys.version,
+            "runtime": args.runtime,
             "summary": {label: summarize(values) for label, values in rows.items()},
             "events": events if args.telemetry else [],
             "samples": rows,

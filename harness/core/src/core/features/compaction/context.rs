@@ -10,7 +10,7 @@ use crate::core::model_input_projection::is_image_content;
 use crate::core::step_protocol::ToolDefinition;
 use crate::core::wire::completion::{CompletionCandidate, CompletionFinishReason};
 use crate::core::wire::content::{ContentBlock, ResourceContents, content_blocks_to_text};
-use crate::core::wire::message::{Message, StoredMessage};
+use crate::core::wire::message::{Message, StoredMessage, StoredMessageSource};
 
 /// The tokens the carried user messages take at most, newest first.
 const USER_CARRY_TOKENS: usize = 20_000;
@@ -25,6 +25,9 @@ const EXTRA_INSTRUCTIONS_OPEN: &str = "<extra_compaction_instructions>";
 const EXTRA_INSTRUCTIONS_CLOSE: &str = "</extra_compaction_instructions>";
 const SUMMARY_OPEN: &str = "<summary>";
 const SUMMARY_CLOSE: &str = "</summary>";
+/// Opens the carried user messages. `compaction_summary_index` finds the summary
+/// after it: changing it makes the summaries already saved in sessions count as
+/// conversation in what hooks read of the context.
 const PREVIOUS_USER_MESSAGES_PREAMBLE: &str = r#"You are continuing a trajectory after a context compaction.
 
 Here are some of the most recent previous user messages, preserved verbatim where possible. Treat them as prior context, not as new requests.
@@ -32,6 +35,11 @@ Here are some of the most recent previous user messages, preserved verbatim wher
 <previous_user_messages>"#;
 const PREVIOUS_USER_MESSAGES_CLOSE: &str = "</previous_user_messages>";
 const COMPACTION_SUMMARY_OPEN: &str = "<compaction_summary>";
+/// What joins the carried user messages to the summary, in the message holding it.
+/// `is_compaction_summary` recognizes that message by it and by the summary's tags:
+/// changing any of them makes the summaries already saved in sessions count as
+/// conversation in what hooks read of the context.
+const SUMMARY_INTRO: &str = "\n\nHere is a summary of what has happened so far:\n\n";
 const COMPACTION_SUMMARY_CLOSE: &str = "</compaction_summary>";
 const PROMPT: &str = r#"CRITICAL: Respond with text only. Do NOT call any tools. Any tool call will be rejected.
 
@@ -912,9 +920,61 @@ fn rebuilt_history_head(
     )));
     messages.extend(carried.iter().cloned());
     messages.push(StoredMessage::injected(Message::user_text(format!(
-            "{PREVIOUS_USER_MESSAGES_CLOSE}\n\nHere is a summary of what has happened so far:\n\n{COMPACTION_SUMMARY_OPEN}\n{summary}\n{COMPACTION_SUMMARY_CLOSE}"
-        ))));
+        "{PREVIOUS_USER_MESSAGES_CLOSE}{SUMMARY_INTRO}{COMPACTION_SUMMARY_OPEN}\n{summary}\n{COMPACTION_SUMMARY_CLOSE}"
+    ))));
     messages
+}
+
+/// The place in `messages` of the summary a compaction left in place of the
+/// history, as `rebuilt_history_head` lays it out: the preamble right after the
+/// system prompt and the live instructions, then the user messages carried after
+/// it, then the summary. A carried message may since read as injected context:
+/// the note that replaces a Turn's input the provider rejected. The summary is the
+/// first other message. Context a Runtime or a hook injected later never stands
+/// there, whatever its text.
+// TODO: mark the summary explicitly once per-message metadata (`MessageMeta`)
+// lands, instead of matching its text.
+pub(crate) fn compaction_summary_index(messages: &[StoredMessage]) -> Option<usize> {
+    let preamble = messages.iter().position(|stored| {
+        !matches!(stored.message, Message::System { .. }) && stored.instructions.is_none()
+    })?;
+    if !is_injected_text(&messages[preamble], |text| {
+        text == PREVIOUS_USER_MESSAGES_PREAMBLE
+    }) {
+        return None;
+    }
+    let summary = preamble
+        + 1
+        + messages[preamble + 1..].iter().position(|stored| {
+            !stored.is_sent_user_message()
+                && !(stored.is_injected()
+                    && matches!(stored.message, Message::User { context: true, .. }))
+        })?;
+    is_compaction_summary(&messages[summary]).then_some(summary)
+}
+
+/// Whether `stored` reads as the message `rebuilt_history_head` writes to hold the
+/// summary.
+fn is_compaction_summary(stored: &StoredMessage) -> bool {
+    is_injected_text(stored, |text| {
+        text.strip_prefix(PREVIOUS_USER_MESSAGES_CLOSE)
+            .and_then(|rest| rest.strip_prefix(SUMMARY_INTRO))
+            .is_some_and(|rest| {
+                rest.starts_with(COMPACTION_SUMMARY_OPEN)
+                    && rest.ends_with(COMPACTION_SUMMARY_CLOSE)
+            })
+    })
+}
+
+/// Whether `stored` is an injected user message, not context, of one text that
+/// `matches`: how `rebuilt_history_head` writes its messages.
+fn is_injected_text(stored: &StoredMessage, matches: impl Fn(&str) -> bool) -> bool {
+    stored.source == StoredMessageSource::Injection
+        && matches!(
+            &stored.message,
+            Message::User { content, context: false }
+                if matches!(content.as_slice(), [ContentBlock::Text(text)] if matches(&text.text))
+        )
 }
 
 fn view_message(text: &str) -> StoredMessage {

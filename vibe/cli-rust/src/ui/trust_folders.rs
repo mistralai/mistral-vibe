@@ -88,6 +88,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         document: false,
         scroll_target: scroll_area.map_or(ScrollTarget::None, |_| ScrollTarget::Trust),
         scroll_area: scroll_area.unwrap_or_default(),
+        scroll_origin: false,
     };
     super::selection::overlay(app, f);
 }

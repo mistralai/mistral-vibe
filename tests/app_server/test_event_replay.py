@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import gc
 import json
 from pathlib import Path
+import tracemalloc
 from typing import Any
 
 from pydantic import ValidationError
@@ -46,6 +48,7 @@ from vibe.app_server.protocol import (
     Notification,
     ProtocolErrorCode,
     PublicSessionArtifact,
+    ReplayEvent,
     SessionUpdatedParams,
     SubscriptionsUpdatedParams,
 )
@@ -195,6 +198,84 @@ def test_replay_buffer_filtering_ordering_and_pagination() -> None:
     with pytest.raises(RequestFailure) as unattached_err:
         buf.read(EventsReadParams(after_event_id=0), attached_root_id=None)
     assert unattached_err.value.code is ProtocolErrorCode.INVALID_PARAMS
+
+
+def test_retained_events_stay_close_to_their_wire_size_in_memory() -> None:
+    buf = EventReplayBuffer(max_events_per_session=512)
+    buf.register_session("root-1", baseline_event_id=0)
+    gc.collect()
+    tracemalloc.start()
+    try:
+        baseline = tracemalloc.get_traced_memory()[0]
+        for event_id in range(1, 301):
+            buf.record(
+                "session/updated",
+                _update_event("root-1", event_id, path="/title/" + "é" * 40),
+            )
+        gc.collect()
+        retained = tracemalloc.get_traced_memory()[0] - baseline
+    finally:
+        tracemalloc.stop()
+
+    assert buf.total_bytes > 0
+    assert retained <= 2 * buf.total_bytes
+
+
+def test_replayed_events_equal_the_notifications_that_were_recorded() -> None:
+    buf = EventReplayBuffer()
+    buf.register_session("root-1", baseline_event_id=0)
+    recorded = [
+        _update_event("root-1", 1, path="/title/é\u2028😀"),
+        _artifact_event("root-1", 2),
+    ]
+    buf.record("session/updated", recorded[0])
+    buf.record("artifacts/created", recorded[1])
+
+    batch = buf.read(EventsReadParams(after_event_id=0), attached_root_id="root-1")
+
+    assert [(e.event_id, e.session_id, e.method) for e in batch.events] == [
+        (1, "root-1", "session/updated"),
+        (2, "root-1", "artifacts/created"),
+    ]
+    assert [e.params for e in batch.events] == [
+        event.model_dump(mode="json", by_alias=True) for event in recorded
+    ]
+
+
+def test_the_retained_size_of_an_event_is_its_wire_size() -> None:
+    buf = EventReplayBuffer()
+    notification = _update_event("root-1", 1, path="/title/é")
+
+    buf.record("session/updated", notification)
+
+    wire = ReplayEvent(
+        event_id=1,
+        session_id="root-1",
+        method="session/updated",
+        params=notification.model_dump(mode="json", by_alias=True),
+    ).model_dump(mode="json", by_alias=True)
+    assert buf.total_bytes == len(json.dumps(wire, separators=(",", ":")).encode())
+
+
+def test_an_event_nested_as_deep_as_it_was_recorded_is_still_replayed() -> None:
+    buf = EventReplayBuffer()
+    buf.register_session("root-1", baseline_event_id=0)
+    nested: Any = "leaf"
+    for _ in range(200):
+        nested = [nested]
+    deep = SessionUpdatedParams(
+        event_id=2,
+        session_id="root-1",
+        emitted_at=1,
+        patch=[JsonPatchOperation(op="replace", path="/title", value=nested)],
+    )
+    buf.record("session/updated", _update_event("root-1", 1))
+    buf.record("session/updated", deep)
+    buf.record("session/updated", _update_event("root-1", 3))
+
+    batch = buf.read(EventsReadParams(after_event_id=0), attached_root_id="root-1")
+
+    assert [e.event_id for e in batch.events] == [1, 2, 3]
 
 
 def test_replay_buffer_bounded_eviction_and_gap_signaling() -> None:

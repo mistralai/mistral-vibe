@@ -40,8 +40,23 @@ def file_image_content_block(
     )
 
 
+def is_image_media_type(media_type: str | None) -> bool:
+    """Whether ``media_type`` names an image, read regardless of case as Core reads it.
+
+    The rule of ``embedded_image`` in Core's ``model_input_projection.rs``, which turns an
+    embedded resource that holds an image into ``[Image]`` for a model without image input. A
+    notice about that replacement must match it.
+    """
+    return (media_type or "").lower().startswith("image/")
+
+
 def is_file_image(block: object) -> bool:
-    """Whether `block` is an embedded image resource whose URI names a file."""
+    """Whether `block` is an embedded image resource whose URI names a file.
+
+    Its media type is read case-sensitively on purpose: this decides how history shows the image
+    and what a Session import saves, not the images-replaced notice, so `is_image_media_type`
+    does not apply.
+    """
     if not isinstance(block, RustEmbeddedResourceContentBlock):
         return False
     resource = block.resource
@@ -68,4 +83,9 @@ def save_imported_image(data: str, *, mime_type: str, attachments_root: Path) ->
     return destination.resolve().as_uri()
 
 
-__all__ = ["file_image_content_block", "is_file_image", "save_imported_image"]
+__all__ = [
+    "file_image_content_block",
+    "is_file_image",
+    "is_image_media_type",
+    "save_imported_image",
+]

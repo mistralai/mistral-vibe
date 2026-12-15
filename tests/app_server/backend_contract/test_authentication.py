@@ -293,7 +293,7 @@ def _set_mistral_api_base(config_dir: Path, api_base: str) -> None:
             lambda: FakeAccountGateway(unauthorized=True),
             None,
             None,
-            _PLANS_PAGE,
+            None,
             "https://chat.mistral.ai/code/extensions?focus=key",
             id="rejected-key",
         ),
@@ -303,7 +303,7 @@ def _set_mistral_api_base(config_dir: Path, api_base: str) -> None:
             ),
             "https://vibe.tenant.example/",
             None,
-            "https://vibe.tenant.example/code/extensions?focus=key",
+            None,
             "https://vibe.tenant.example/code/extensions?focus=key",
             id="tenant",
         ),
@@ -313,29 +313,30 @@ def _set_mistral_api_base(config_dir: Path, api_base: str) -> None:
             ),
             None,
             "https://api.tenant.example/v1",
-            "https://chat.tenant.example/code/extensions?focus=key",
+            None,
             "https://chat.tenant.example/code/extensions?focus=key",
             id="tenant-from-api-base",
         ),
     ],
 )
 @pytest.mark.asyncio
-async def test_the_upgrade_offer_opens_the_plans_page_on_mistral_vibe_only(
+async def test_only_mistral_vibe_offers_the_upgrade_to_the_plans_page(
     backend_contract_mistral_api: respx.Route,
     monkeypatch: pytest.MonkeyPatch,
     build_gateway: Callable[[], FakeAccountGateway],
     vibe_base_url: str | None,
     api_base: str | None,
-    plan_offer_url: str,
+    plan_offer_url: str | None,
     key_page: str,
     process_services: ProcessServices,
     config_dir: Path,
 ) -> None:
     """*Prepare*: A session whose account offers an upgrade, on Mistral's Vibe
-    or on a tenant's, named directly or through the tenant's API host.
+    or on a tenant's, named directly or through the tenant's API host, or whose
+    API key is rejected.
     *Do*: Read the account.
-    *Assert*: The plan offer opens the plans page on Mistral's Vibe only; the
-    rate-limit action keeps the key page.
+    *Assert*: Only Mistral's Vibe with an accepted key offers the upgrade,
+    which opens the plans page; the rate-limit action keeps the key page.
     """
     # Prepare
     if vibe_base_url is not None:
@@ -353,9 +354,12 @@ async def test_the_upgrade_offer_opens_the_plans_page_on_mistral_vibe_only(
             await session.close()
 
     # Assert
-    assert account.plan_offer is not None
-    assert account.plan_offer.kind is AccountActionKind.UPGRADE_TO_PRO
-    assert account.plan_offer.url == plan_offer_url
+    if plan_offer_url is None:
+        assert account.plan_offer is None
+    else:
+        assert account.plan_offer is not None
+        assert account.plan_offer.kind is AccountActionKind.UPGRADE_TO_PRO
+        assert account.plan_offer.url == plan_offer_url
     assert account.rate_limit_action is not None
     assert account.rate_limit_action.url == key_page
 

@@ -18,10 +18,8 @@ from collections.abc import Iterator, Mapping
 import dataclasses
 from dataclasses import dataclass
 import json
-import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 from typing import Literal
@@ -29,7 +27,7 @@ from urllib.parse import quote
 
 from vibe import VIBE_ROOT
 from vibe.core.utils.bash_parser import bash_parser, walk
-from vibe.utils.session_environment import current_session_environment, session_environ
+from vibe.utils.session_environment import session_environ, session_which
 
 __all__ = [
     "CheckedOutPullRequest",
@@ -72,15 +70,6 @@ class DetectedPullRequest:
 # --- CLI binary resolution (Approach A + C) ---
 
 
-def _search_path() -> str | None:
-    """Where a session's ``gh``/``glab`` is looked up: its client's ``PATH``,
-    or the OS default when it sent none; ``None``, the process's, without one.
-    """
-    if current_session_environment() is None:
-        return None
-    return session_environ().get("PATH", os.defpath)
-
-
 def find_cli_binary(name: str) -> str | None:
     """Resolve a CLI binary (``gh``, ``glab``) — approach A + C.
 
@@ -98,7 +87,7 @@ def find_cli_binary(name: str) -> str | None:
     and without ``gh``/``glab`` installed).
     """
     # A — system
-    system_path = shutil.which(name, path=_search_path())
+    system_path = session_which(name)
     if system_path is not None:
         return system_path
 
@@ -113,7 +102,7 @@ def find_cli_binary(name: str) -> str | None:
 
 def cli_binary_source(name: str) -> Literal["system", "bundled", "none"]:
     """Classify how a CLI binary would be resolved (for telemetry)."""
-    if shutil.which(name, path=_search_path()) is not None:
+    if session_which(name) is not None:
         return "system"
     exe_name = f"{name}.exe" if sys.platform == "win32" else name
     if (VIBE_ROOT / "bin" / exe_name).is_file():
@@ -594,26 +583,67 @@ async def resolve_checked_out_pr(
         return detected
     if cwd is None:
         return None
+    viewed = await _view_pr(checkout, cwd, timeout=timeout)
+    return None if viewed is None else viewed[0]
+
+
+async def resolve_own_branch_pr(
+    provider: Literal["github", "gitlab"], branch: str, cwd: str
+) -> DetectedPullRequest | None:
+    viewed = await _view_pr(CheckedOutPullRequest(provider=provider, ref=branch), cwd)
+    if viewed is None:
+        return None
+    detected, own_head_branch = viewed
+    return detected if own_head_branch == branch else None
+
+
+async def _view_pr(
+    checkout: CheckedOutPullRequest, cwd: str, *, timeout: float = 10.0
+) -> tuple[DetectedPullRequest, str | None] | None:
     if checkout.provider == "github":
-        cli, args, url_key = "gh", ["pr", "view", "--json", "url"], "url"
+        cli = "gh"
+        args = ["pr", "view", "--json", "url,headRefName,isCrossRepository"]
     else:
-        cli, args, url_key = "glab", ["mr", "view", "--output", "json"], "web_url"
+        cli, args = "glab", ["mr", "view", "--output", "json"]
     binary = find_cli_binary(cli)
     if binary is None:
         return None
     stdout = await _run_cli(
-        [binary, *args[:2], checkout.ref, *checkout.repo_args, *args[2:]],
+        [binary, *args, *checkout.repo_args, "--", checkout.ref],
         cwd=cwd,
         env=dict(session_environ()),
         timeout=timeout,
     )
-    if stdout is None:
-        return None
+    return None if stdout is None else _read_pr_view(stdout, checkout.provider)
+
+
+def _read_pr_view(
+    stdout: bytes, provider: Literal["github", "gitlab"]
+) -> tuple[DetectedPullRequest, str | None] | None:
     try:
-        url = json.loads(stdout.decode("utf-8")).get(url_key)
-    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+        view = json.loads(stdout.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
-    return _pr_url(url, checkout.provider) if isinstance(url, str) else None
+    if not isinstance(view, dict):
+        return None
+    if provider == "github":
+        url = view.get("url")
+        head_branch = view.get("headRefName")
+        same_repository = view.get("isCrossRepository") is False
+    else:
+        url = view.get("web_url")
+        head_branch = view.get("source_branch")
+        source_project = view.get("source_project_id")
+        same_repository = isinstance(source_project, int) and source_project == (
+            view.get("target_project_id")
+        )
+    detected = _pr_url(url, provider) if isinstance(url, str) else None
+    if detected is None:
+        return None
+    own_head_branch = (
+        head_branch if same_repository and isinstance(head_branch, str) else None
+    )
+    return detected, own_head_branch
 
 
 def _pr_url(

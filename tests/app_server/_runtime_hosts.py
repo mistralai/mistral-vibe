@@ -123,5 +123,8 @@ class LocalTestRuntime:
     def turn_limit(self, session_id: str) -> Never:
         raise NotImplementedError
 
+    def set_turn_limit(self, session_id: str, turn_limit: int | None) -> Never:
+        raise NotImplementedError
+
 
 LOCAL_RUNTIME = LocalTestRuntime()

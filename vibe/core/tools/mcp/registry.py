@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 import hashlib
 import inspect
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from vibe.core.config import MCPHttp, MCPOAuth, MCPServer, MCPStdio, MCPStreamableHttp
 from vibe.core.tools.base import BaseTool
@@ -37,6 +37,9 @@ from vibe.core.utils import run_sync
 from vibe.core.utils.exceptions import leaf_exceptions
 from vibe.observability.logging import logger
 
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo
+
 
 @dataclass(frozen=True, slots=True)
 class _MemoryDescriptorRecord:
@@ -56,8 +59,10 @@ class MCPRegistry:
         descriptor_cache_root: Path | None = None,
         descriptor_cache_ttl_s: float = 86_400.0,
         user_agent: str | None = None,
+        client_info: MCPClientInfo | None = None,
     ) -> None:
         self._user_agent = user_agent
+        self._client_info = client_info
         self._cache: dict[str, dict[str, type[BaseTool]]] = {}
         self._memory_records: dict[str, _MemoryDescriptorRecord] = {}
         self._cache_keys_by_alias: dict[str, set[str]] = {}
@@ -171,6 +176,7 @@ class MCPRegistry:
             descriptor_cache_root=self._descriptor_cache_root,
             descriptor_cache_ttl_s=self._descriptor_cache_ttl_s,
             user_agent=self._user_agent,
+            client_info=self._client_info,
         )
         if self._authorization_provider is not None:
             clone.configure_authorization(
@@ -344,6 +350,7 @@ class MCPRegistry:
                     headers=dict(authorization.headers),
                     startup_timeout_sec=server.startup_timeout_sec,
                     user_agent=self._user_agent,
+                    client_info=self._client_info,
                 )
             )
         except Exception as exc:
@@ -390,6 +397,7 @@ class MCPRegistry:
                             headers=dict(replacement.headers),
                             startup_timeout_sec=server.startup_timeout_sec,
                             user_agent=self._user_agent,
+                            client_info=self._client_info,
                         )
                     ),
                     replacement,
@@ -420,6 +428,7 @@ class MCPRegistry:
                     env=server.env or None,
                     cwd=server.cwd,
                     startup_timeout_sec=server.startup_timeout_sec,
+                    client_info=self._client_info,
                 )
             )
         except Exception as exc:

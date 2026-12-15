@@ -4,6 +4,7 @@ that session's host.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from types import SimpleNamespace
 from typing import Any, cast
@@ -115,7 +116,7 @@ class _Peers:
         raise AssertionError("a host's peers are not this project's sessions")
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
         self.sends.append(params)
         if self._refuse:

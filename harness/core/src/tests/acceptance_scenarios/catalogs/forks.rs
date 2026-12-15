@@ -147,3 +147,99 @@ fn a_forked_child_receives_only_its_own_catalogs() {
         ],
     );
 }
+
+/// *Prepare*: A parent that set instructions under a key before a finished
+/// Turn, exported with every Turn into a new Session.
+/// *Do*: Replace the key's text in the new Session and start a Turn, then
+/// remove the key and start another.
+/// *Assert*: The new Session holds the key, so the change reads as an
+/// overwrite of the copied text, and the removal says it no longer applies.
+#[test]
+fn a_seeded_session_holds_the_copied_instructions_under_their_keys() {
+    // Prepare
+    let mut parent = SynchronousRuntime::new(config());
+    parent.apply(upsert("product.style", "terse"), idle());
+    run_turn(&mut parent, "parent", "hello", "hi");
+    let seed = parent.export_conversation(json!({"mode": "forked", "turns": "all"}));
+    let mut child_config = config();
+    child_config.task_id = "child".into();
+    let mut child = SynchronousRuntime::new_with_conversation(child_config, seed);
+
+    // Do
+    child.apply(upsert("product.style", "verbose"), idle());
+    let overwritten = start(&mut child, "first", "report");
+
+    // Assert
+    child.assert_last_model_message_update(
+        &overwritten,
+        "replace",
+        &[
+            model_system(),
+            note("product.style", "terse"),
+            model_user_text("hello"),
+            model_assistant_text("hi"),
+            overwrite_note("product.style", "verbose"),
+            model_user_text("report"),
+        ],
+    );
+
+    // Do
+    child.finish_turn_with_text("first", &overwritten, "done");
+    child.apply(
+        json!({"type": "instructions_delete", "key": "product.style"}),
+        idle(),
+    );
+    let deleted = start(&mut child, "second", "again");
+
+    // Assert
+    child.assert_last_model_message_update(
+        &deleted,
+        "append",
+        &[
+            model_assistant_text("done"),
+            model_context_text("Instructions `product.style` no longer apply."),
+            model_user_text("again"),
+        ],
+    );
+}
+
+/// *Prepare*: A parent that set instructions under a key after its finished
+/// Turn, exported with every Turn into a new Session, the note without its
+/// Turn group, as a Runtime appends the notes set after a fork's cut.
+/// *Do*: Start and finish the new Session's first Turn, then export its latest
+/// Turn.
+/// *Assert*: The note waited for that Turn, as on the parent: the Turn's
+/// group starts with it.
+#[test]
+fn a_seeded_note_without_a_turn_group_waits_for_the_next_turn() {
+    // Prepare
+    let mut parent = SynchronousRuntime::new(config());
+    run_turn(&mut parent, "parent", "hello", "hi");
+    parent.apply(upsert("product.style", "terse"), idle());
+    let mut seed = parent.export_conversation(json!({"mode": "forked", "turns": "all"}));
+    let last = seed["messages"]
+        .as_array_mut()
+        .and_then(|messages| messages.last_mut())
+        .and_then(Value::as_object_mut)
+        .expect("the seed ends with the note");
+    assert_eq!(last["instructions"]["key"], "product.style");
+    last.remove("turn_index");
+    last.remove("turn_id");
+    let mut child_config = config();
+    child_config.task_id = "child".into();
+    let mut child = SynchronousRuntime::new_with_conversation(child_config, seed);
+
+    // Do
+    let action = start(&mut child, "first", "report");
+    child.finish_turn_with_text("first", &action, "done");
+    let latest = child.export_conversation(json!({"mode": "forked", "turns": 1}));
+
+    // Assert
+    let keys = latest["messages"]
+        .as_array()
+        .expect("the export lists messages")
+        .iter()
+        .map(|message| message["instructions"]["key"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(keys, [Some("product.style"), None, None]);
+}

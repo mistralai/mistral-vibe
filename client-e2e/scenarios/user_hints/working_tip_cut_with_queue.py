@@ -1,4 +1,4 @@
-"""A working tip too wide for a narrow terminal stays on one row, cut with an ellipsis, one blank row under the queued prompt."""
+"""A working tip wraps below the queued prompt without losing its ending."""
 
 from __future__ import annotations
 
@@ -19,9 +19,10 @@ handshake = {"session/start": {"state": {"session": {"harness": "unified"}}}}
 screen_contains = (
     "Working on it.",
     "second",
-    "? Tip: Run /branch to fork this conversation into a new…",
+    "? Tip: Run /branch to fork this conversation into a new",
+    "session without changing this one.",
 )
-screen_excludes = ("without changing",)
+screen_excludes = ("a new…",)
 
 timeline: Timeline = [
     "first\r",

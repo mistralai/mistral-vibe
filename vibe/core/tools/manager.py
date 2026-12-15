@@ -490,6 +490,11 @@ class ToolManager:
             self._widened_roots = roots
             self._instances.clear()
 
+    @property
+    def saved_outputs_dir(self) -> Path | None:
+        """Where the session's tool outputs are saved, once it says."""
+        return self._saved_outputs_dir
+
     def read_saved_outputs(self, directory: Path) -> None:
         """Let read-only tools reach the session's saved tool outputs in
         ``directory`` as if it were in the workdir.

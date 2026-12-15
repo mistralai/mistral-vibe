@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 if TYPE_CHECKING:
     from vibe.core.platform_auth import PlatformCredentialFactory
 
+from vibe.app_server._goal_cost import ModelRates
 from vibe.app_server._skill_toggles import SkillToggles
 from vibe.app_server.config import (
     AudioProviderView,
@@ -41,10 +42,11 @@ from vibe.core.config import (
 )
 from vibe.core.config._self_hosted import crash_reports_allowed
 from vibe.core.config._shared_app_server import SHARED_APP_SERVER_KEY
-from vibe.core.config.layers.admin import AdminConfigLayer
+from vibe.core.config.layers.admin import ENFORCED_LAYERS, AdminConfigLayer
 from vibe.core.config.layers.agent_profile import AgentProfileLayer
 from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.environment import EnvironmentLayer
+from vibe.core.config.layers.managed import LocalManagedConfigLayer
 from vibe.core.config.layers.model_catalog import ModelCatalogLayer
 from vibe.core.config.layers.overrides import OverridesLayer
 from vibe.core.config.layers.project import ProjectConfigLayer
@@ -75,6 +77,7 @@ class _RouteFacts(NamedTuple):
 # layer's values win is the merge's call.
 _MODEL_SOURCES: tuple[tuple[str, ModelSource], ...] = (
     (AdminConfigLayer.NAME, "admin"),
+    (LocalManagedConfigLayer.NAME, "admin"),
     (ModelCatalogLayer.NAME, "catalog"),
     (ProjectConfigLayer.NAME, "project"),
     (AgentProfileLayer.NAME, "project"),
@@ -158,7 +161,7 @@ def project_config_view(
         experimental_enable_storage_usage=config.experimental_enable_storage_usage,
         experimental_shared_app_server=config.experimental_shared_app_server,
         experimental_shared_app_server_enforced=(
-            config.origin_of(SHARED_APP_SERVER_KEY) == AdminConfigLayer.NAME
+            config.origin_of(SHARED_APP_SERVER_KEY) in ENFORCED_LAYERS
         ),
         models=[
             _project_model_config(
@@ -296,6 +299,7 @@ def _project_model_config(
             else ModelRequirementView(kind=model.requires.kind)
         ),
         missing_api_key=missing_api_key,
+        cost_budget_available=ModelRates.of(model).priced,
     )
 
 

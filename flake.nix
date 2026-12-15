@@ -81,15 +81,15 @@
               buildInputs = (old.buildInputs or [ ]) ++ final.resolveBuildSystem { setuptools = [ ]; };
             });
 
-            # cryptography 50.0.0 has no macOS x86_64 wheel. Source builds need
+            # cryptography 51.0.0 has no macOS x86_64 wheel. Source builds need
             # the Python backend and vendored Rust crates inside the Nix sandbox.
             cryptography = prev.cryptography.overrideAttrs (
               old:
               lib.optionalAttrs (old.passthru.format == "pyproject") {
                 cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
                   inherit (old) pname version src;
-                  # Matches cryptography 50.0.0 in nixpkgs (a7e1a760ab81).
-                  hash = "sha256-heJGLh0MgDPpksWyPLaIkZ5gVEWx8UnaJKv4GvclpmI=";
+                  # Crates of cryptography 51.0.0: update with every cryptography bump.
+                  hash = "sha256-Awd2oli0g5SurDMdIZpNeUcP6td9Ojlrm2mExeqDk4s=";
                 };
                 buildInputs =
                   (old.buildInputs or [ ])
@@ -187,7 +187,13 @@
                       # toolchain; fail with a clear error instead.
                       MATURIN_NO_INSTALL_RUST = "1";
                       RUSTY_V8_ARCHIVE = "${rustyV8Archive}";
+                      # Panic locations embed each vendored crate's source path,
+                      # which would keep the whole vendor tree in the runtime
+                      # closure; disallowedReferences below fails the build if
+                      # any path survives.
+                      CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=${harnessVendor}=/vendor";
                     };
+                    disallowedReferences = (old.disallowedReferences or [ ]) ++ [ harnessVendor ];
                     # The Rust CLI is built by crane above and lands in the wheel
                     # through its vibe/_bin include; VIBE_SKIP_RUST_TUI keeps the
                     # backend from trying to rebuild it inside this derivation.

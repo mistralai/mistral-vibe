@@ -1,0 +1,13 @@
+[
+ {
+  "method": "goal/set",
+  "params": {
+   "costBudgetUsd": 5.0,
+   "expectedGoalId": "goal-1",
+   "expectedRevision": 3,
+   "objective": "Make the parity suite pass",
+   "sessionId": "00000000-0000-4000-8000-000000000001",
+   "tokenBudget": 50000
+  }
+ }
+]

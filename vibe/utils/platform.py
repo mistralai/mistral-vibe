@@ -13,7 +13,7 @@ import sys
 import threading
 from typing import Final, Literal
 
-from vibe.utils.session_environment import fallback_cwd
+from vibe.utils.session_environment import fallback_cwd, session_search_path, which_on
 
 _GIT_EXECUTABLE_ENV: Final = "GIT_PYTHON_GIT_EXECUTABLE"
 _GIT_IMPORT_LOCK: Final = threading.Lock()
@@ -101,9 +101,14 @@ def _executable_names(name: str) -> tuple[str, ...]:
     return tuple(f"{name}{extension.lower()}" for extension in extensions if extension)
 
 
-def _search_trusted_path(name: str, *, cwd: Path) -> str | None:
-    """Resolve an executable without Windows' implicit current-directory search."""
-    for raw_entry in os.get_exec_path():
+def _search_trusted_path(
+    name: str, *, cwd: Path, search_path: str | None = None
+) -> str | None:
+    """Resolve an executable without Windows' implicit current-directory search.
+
+    ``search_path``, a ``PATH`` value, is searched instead of the process's.
+    """
+    for raw_entry in _path_entries(search_path):
         entry = Path(raw_entry.strip('"')).expanduser()
         if not entry.is_absolute():
             continue
@@ -114,6 +119,13 @@ def _search_trusted_path(name: str, *, cwd: Path) -> str | None:
             ):
                 return str(candidate)
     return None
+
+
+def _path_entries(search_path: str | None) -> list[str]:
+    """The folders of ``search_path``; ``None``, the process's ``PATH``."""
+    if search_path is None:
+        return os.get_exec_path()
+    return search_path.split(os.pathsep)
 
 
 def _resolve_configured_git(configured: str) -> str | None:
@@ -146,19 +158,24 @@ def _find_standard_windows_git() -> str | None:
     return None
 
 
-def resolve_git_executable(*, cwd: Path | None = None) -> str | None:
+def resolve_git_executable(
+    *, cwd: Path | None = None, search_path: str | None = None
+) -> str | None:
     """Return an absolute Git executable safe for application-owned calls.
 
     A process-level ``GIT_PYTHON_GIT_EXECUTABLE`` override is an explicit trust
     decision and may point at a portable installation. Automatic discovery never
     searches relative PATH entries or selects an executable from the project.
+    ``search_path`` is searched instead of the process's ``PATH``.
     """
     project_dir = (cwd or fallback_cwd()).resolve()
     configured = os.environ.get(_GIT_EXECUTABLE_ENV)
     if configured:
         return _resolve_configured_git(configured)
 
-    if resolved := _search_trusted_path("git", cwd=project_dir):
+    if resolved := _search_trusted_path(
+        "git", cwd=project_dir, search_path=search_path
+    ):
         return resolved
 
     return _find_standard_windows_git() if is_windows() else None
@@ -175,9 +192,17 @@ def resolve_ssh_executable(*, cwd: Path | None = None) -> str | None:
 
 
 def configure_git_python_executable(*, cwd: Path | None = None) -> str | None:
-    """Return the trusted executable GitPython stays pinned to for the process."""
+    """Return the trusted executable GitPython stays pinned to for the process.
+
+    The pin is resolved again once its file is gone: package managers such as
+    Homebrew and Nix delete the versioned directory it points into on upgrade.
+    """
     global _pinned_git_executable
-    if os.environ.get(_GIT_EXECUTABLE_ENV) or _pinned_git_executable is None:
+    if (
+        os.environ.get(_GIT_EXECUTABLE_ENV)
+        or _pinned_git_executable is None
+        or not os.path.isfile(_pinned_git_executable)
+    ):
         _pinned_git_executable = resolve_git_executable(cwd=cwd)
     return _pinned_git_executable
 
@@ -282,21 +307,33 @@ def _is_wsl_launcher(path: str) -> bool:
 def get_windows_bash_path() -> str | None:
     """Best-effort path to a usable ``bash.exe`` on Windows, or ``None``.
 
-    Search order: ``PATH`` (scanning every entry, not just the first match),
-    then a bash shipped alongside ``git.exe`` (Git for Windows), then common
-    install locations. The WSL launcher at ``System32\\bash.exe`` is
-    intentionally ignored — ``shutil.which`` reports only the first hit, so a
-    real Git Bash / MSYS2 bash listed after the WSL stub must still win.
+    Search order: the ``PATH`` of the session running here (its client's, on a
+    shared server; the process's otherwise), scanning every entry, not just
+    the first match; then a bash shipped alongside the ``git.exe`` that ``PATH``
+    finds (Git for Windows); then common install locations. The WSL launcher
+    at ``System32\\bash.exe`` is intentionally ignored — ``shutil.which``
+    reports only the first hit, so a real Git Bash / MSYS2 bash listed after
+    the WSL stub must still win.
     """
+    return _windows_bash_path(session_search_path())
+
+
+def _windows_bash_path(search_path: str | None, cwd: Path | None = None) -> str | None:
     if not is_windows():
         return None
 
-    for path_entry in os.get_exec_path():
-        candidate = shutil.which("bash", path=path_entry)
+    for path_entry in _path_entries(search_path):
+        # A session's folder alone, never this process's working folder,
+        # which ``shutil.which`` searches first on Windows.
+        candidate = (
+            shutil.which("bash", path=path_entry)
+            if search_path is None
+            else which_on("bash", path_entry)
+        )
         if candidate and not _is_wsl_launcher(candidate):
             return candidate
 
-    git = resolve_git_executable()
+    git = resolve_git_executable(cwd=cwd, search_path=search_path)
     if git:
         # Git for Windows layout: <git>\cmd\git.exe with bash under <git>\bin.
         git_root = Path(git).resolve().parent.parent
@@ -350,15 +387,26 @@ def _get_windows_cmd_path() -> str:
     return "cmd.exe"
 
 
-@lru_cache(maxsize=1)
 def resolve_windows_shell() -> WindowsShell:
-    """Resolve the shell the bash tool will drive on Windows.
+    """Resolve the shell the bash tool will drive on Windows, for the session
+    running here.
 
     An auto-detected bash is preferred, otherwise an explicit cmd.exe path. This
     is the single source of truth consumed by both the command executor and the
-    system prompt so the two never disagree.
+    system prompt so the two never disagree. Cached per ``PATH`` searched and
+    working folder: each client of a shared server gets the shell its own
+    ``PATH`` finds, and the Git Bash fallback never takes a git from the
+    project it works in.
     """
-    bash = get_windows_bash_path()
+    return resolve_windows_shell_on(session_search_path(), fallback_cwd().resolve())
+
+
+@lru_cache(maxsize=32)
+def resolve_windows_shell_on(search_path: str | None, cwd: Path) -> WindowsShell:
+    """``resolve_windows_shell`` for ``search_path`` (``None``, the process's
+    ``PATH``) and the working folder ``cwd``.
+    """
+    bash = _windows_bash_path(search_path, cwd)
     if bash:
         return WindowsShell(WindowsShellKind.BASH, bash)
 

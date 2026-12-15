@@ -8,8 +8,8 @@ use super::endpoint::ask_registered;
 use super::hello::{HelloAnswer, HelloFailure, HelloRequest, Intent, SharedSession};
 use super::registry::{lock_state, shared_servers, LockState, SharedServerEntry};
 use super::report::{
-    endpoint_closed, force_hint, not_answering, not_taking_connections, refusal, resume_line,
-    server_name, session_line, unreadable_line,
+    endpoint_closed, not_answering, not_taking_connections, refusal, resume_line, server_name,
+    session_line, too_busy, unreadable_line, FORCE_HINT,
 };
 use super::status::Scope;
 use super::terminate::{terminate, wait_until_free};
@@ -28,7 +28,8 @@ pub struct StopTimings {
     pub exit: Duration,
     /// How long `--force` waits after SIGTERM before SIGKILL.
     pub term: Duration,
-    /// How long `--force` waits after SIGKILL.
+    /// How long `--force` waits after SIGKILL. On Windows it waits `term + kill` after
+    /// `TerminateProcess`.
     pub kill: Duration,
 }
 
@@ -107,6 +108,15 @@ async fn stop_one(
         request.force = true;
     };
     let name = server_name(entry);
+    if too_busy(&answer) {
+        // Not a refusal of this CLI: it may get through a moment later.
+        writeln!(
+            out,
+            "{name} is too busy to check this CLI right now (too many connections waiting to be \
+             checked), so it did not stop. Run `vibe stop` again in a moment."
+        )?;
+        return Ok(false);
+    }
     if !answer.ok {
         writeln!(out, "{name} refused to stop ({}).", refusal(&answer))?;
         return Ok(false);
@@ -123,7 +133,7 @@ async fn stop_one(
         writeln!(out, "{name} accepted the stop but has not exited.")?;
         terminate(entry, timings, out).await?
     } else {
-        writeln!(out, "{name} is still stopping. {}", force_hint(entry.pid))?;
+        writeln!(out, "{name} is still stopping. {FORCE_HINT}")?;
         false
     };
     // It answered that it stops them: they are resumable once it is done.
@@ -150,7 +160,7 @@ async fn ask_or_end(
         Err(failure) => failure,
     };
     if endpoint_closed(&failure) {
-        writeln!(out, "{}", not_taking_connections(entry))?;
+        writeln!(out, "{}", not_taking_connections(entry, &failure))?;
         if wait_until_free(&entry.lock, timings.exit).await {
             writeln!(out, "{} has exited.", server_name(entry))?;
             return Ok(Asked::Ended(true));
@@ -180,7 +190,7 @@ async fn ask_or_end(
         return Ok(Asked::Ended(false));
     }
     if !options.force {
-        writeln!(out, "{}", force_hint(entry.pid))?;
+        writeln!(out, "{FORCE_HINT}")?;
         return Ok(Asked::Ended(false));
     }
     Ok(Asked::Ended(terminate(entry, timings, out).await?))

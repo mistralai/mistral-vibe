@@ -25,12 +25,17 @@ from pathlib import Path
 import secrets
 from typing import TYPE_CHECKING, Literal
 
-from giturlparse import parse as parse_git_url
-
 from vibe.app_server._context_turn import ContextTurnStartParams
+from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._pr_archive_on_merge import (
     SetPrArchiveOnMergeArgs,
     SetPrArchiveOnMergeResult,
+)
+from vibe.app_server._pr_attach import (
+    AttachPullRequestArgs,
+    AttachPullRequestResult,
+    DetachPullRequestArgs,
+    DetachPullRequestResult,
 )
 from vibe.app_server._pr_auto_fix import (
     PullRequestToolError,
@@ -82,6 +87,7 @@ from vibe.app_server.protocol import (
 )
 from vibe.core.git.errors import GitError
 from vibe.core.git.forge_sync import GitHubPullRequestRef, PullRequestSnapshot
+from vibe.core.git.remote import names_github_repository
 from vibe.core.git.repo import GitRepo
 from vibe.core.session.artifacts import GitHubPullRequestDetails
 from vibe.core.subscriptions import (
@@ -207,29 +213,10 @@ def _checkout_matches(
             return (
                 repo.branch() == snapshot.source_branch
                 and not repo.has_uncommitted_changes()
-                and _pushes_to(repo, snapshot.source_branch, snapshot.source_repository)
+                and repo.pushes_to(snapshot.source_branch, snapshot.source_repository)
             )
     except GitError:
         return False
-
-
-def _pushes_to(repo: GitRepo, branch: str, repository: str) -> bool:
-    url = repo.push_remote_url(branch)
-    return url is not None and _names_repository(url, repository)
-
-
-def _names_repository(url: str, repository: str) -> bool:
-    # The path names the repository: an SSH host alias (`git@github-work:o/r`)
-    # or `ssh.github.com:443` is GitHub under another host name. giturlparse
-    # files every unknown host, aliases included, under GitLab, so only a host
-    # that names another forge, or a subgroup GitHub never has, rules it out.
-    parsed = parse_git_url(url)
-    if not parsed.valid or not parsed.owner or not parsed.repo or parsed.groups:
-        return False
-    host = parsed.host.lower()
-    if "gitlab" in host or "bitbucket" in host:
-        return False
-    return f"{parsed.owner}/{parsed.repo}".lower() == repository.lower()
 
 
 def _move_advice(
@@ -254,7 +241,7 @@ def _move_advice(
                 None,
             )
             reachable = (
-                _pushes_to(repo, branch, repository)
+                repo.pushes_to(branch, repository)
                 if repo.branch_exists(branch)
                 else _origin_is(repo, repository)
             )
@@ -292,7 +279,7 @@ def _origin_is(repo: GitRepo, repository: str) -> bool:
         url = repo.run("remote", "get-url", "origin")
     except GitError:
         return False
-    return url is not None and _names_repository(url.strip(), repository)
+    return url is not None and names_github_repository(url.strip(), repository)
 
 
 def _fork_advice(branch: str, repository: str) -> str:
@@ -331,7 +318,7 @@ def _pushes_branch(
         return False
     try:
         with GitRepo.open(Path(cwd), trust_store=trust_store) as repo:
-            return _pushes_to(repo, snapshot.source_branch, snapshot.source_repository)
+            return repo.pushes_to(snapshot.source_branch, snapshot.source_repository)
     except GitError:
         return None
 
@@ -359,7 +346,7 @@ def _pushed_from_checkout(
                 key
                 for key, snapshot in read.items()
                 if snapshot.source_repository is not None
-                and _pushes_to(repo, snapshot.source_branch, snapshot.source_repository)
+                and repo.pushes_to(snapshot.source_branch, snapshot.source_repository)
             }
     except GitError:
         return set()
@@ -430,6 +417,12 @@ class SubscriptionsAdapter:
         async def _emit_artifact_created(self, artifact: SessionArtifact) -> None: ...
 
         def watch_pull_requests(self) -> None: ...
+
+        def _check_pull_request_list(self) -> None: ...
+
+        async def dismiss_artifact(
+            self, artifact: SessionArtifact, *, github_auto_merge: bool = True
+        ) -> None: ...
 
     @property
     def has_subscription_work(self) -> bool:
@@ -1010,15 +1003,102 @@ class SubscriptionsAdapter:
         reference = parse_pull_request_reference(pull_request)
         return await asyncio.to_thread(github_reference, reference, self.cwd)
 
+    async def attach_pull_request(
+        self, args: AttachPullRequestArgs
+    ) -> AttachPullRequestResult:
+        self._check_pull_request_list()
+        reference = parse_pull_request_reference(args.pull_request)
+        ref = await asyncio.to_thread(github_reference, reference, self.cwd)
+        artifact, attached = await self._attached_pull_request(
+            ref, attach_missing=True, source="agent_attached"
+        )
+        url = artifact.external_url
+        return AttachPullRequestResult(
+            pull_request=artifact.external_key,
+            url=url,
+            attached=attached,
+            message=(
+                f"{url} is now in this session's pull requests."
+                if attached
+                else f"This session already shows {url}."
+            ),
+        )
+
+    async def detach_pull_request(
+        self, args: DetachPullRequestArgs
+    ) -> DetachPullRequestResult:
+        self._check_pull_request_list()
+        artifact = self._listed_pull_request(args.pull_request)
+        url = artifact.external_url
+        authored = await asyncio.to_thread(gh_account_authorship, url, self.cwd)
+        try:
+            await self.dismiss_artifact(
+                artifact, github_auto_merge=authored is not False
+            )
+        except RequestFailure as exc:
+            raise PullRequestToolError(
+                f"GitHub did not turn auto-merge off for {url}, so it stays in "
+                f"this session's pull requests: {exc}"
+            ) from exc
+        except SessionBackendError as exc:
+            raise PullRequestToolError(str(exc)) from exc
+        message = f"{url} is no longer in this session's pull requests"
+        return DetachPullRequestResult(
+            pull_request=artifact.external_key,
+            url=url,
+            message=(
+                f"{message}, and its automations are off."
+                if authored is not False
+                else f"{message}, and this session's automations for it are off. "
+                "Auto-merge on GitHub, if on, stays as it is: you did not open it."
+            ),
+        )
+
+    def _listed_pull_request(self, pull_request: str) -> SessionArtifact:
+        reference = parse_pull_request_reference(pull_request)
+        if reference.host not in {None, "github.com"}:
+            raise PullRequestToolError(
+                f"Only github.com pull requests are supported, not {reference.host}"
+            )
+        matches = self._artifact_service.find_github_pull_requests(
+            reference.number, owner=reference.owner, repo=reference.repo
+        )
+        merge_requests = (
+            self._artifact_service.find_gitlab_merge_requests(reference.number)
+            if reference.owner is None
+            else []
+        )
+        if not matches and merge_requests:
+            raise PullRequestToolError(
+                f"{merge_requests[0].external_url} is a GitLab merge request: "
+                "only GitHub pull requests are supported"
+            )
+        if not matches:
+            raise PullRequestToolError(
+                f"This session does not show {pull_request.strip()}"
+            )
+        if len(matches) + len(merge_requests) > 1:
+            listed = ", ".join(
+                artifact.external_url for artifact in [*matches, *merge_requests]
+            )
+            raise PullRequestToolError(
+                f"This session shows {listed}: pass the URL of the one to remove"
+            )
+        return matches[0]
+
     async def _attached_pull_request(
-        self, ref: GitHubPullRequestRef, *, attach_missing: bool
+        self,
+        ref: GitHubPullRequestRef,
+        *,
+        attach_missing: bool,
+        source: Literal["attached", "agent_attached"] = "attached",
     ) -> tuple[SessionArtifact, bool]:
         try:
             (
                 artifact,
                 attached,
             ) = await self._artifact_service.attach_github_pull_request(
-                ref, attach_missing=attach_missing
+                ref, attach_missing=attach_missing, source=source
             )
         except PullRequestAttachError as exc:
             raise PullRequestToolError(str(exc)) from exc

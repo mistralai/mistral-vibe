@@ -248,6 +248,22 @@ class CachedPrincipal(Protocol):
         ...
 
 
+@runtime_checkable
+class KeyringCredential(Protocol):
+    """A ``CachedPrincipal`` whose credential is read from the OS keyring,
+    which may not tell whether one is stored.
+    """
+
+    def credential_presence(self) -> bool | None:
+        """``has_credential``, but ``None`` when it cannot be told: the
+        keyring's read has not answered yet (an app server's loop leaves it
+        to a thread) or failed, or the settings that say which credential to
+        read are invalid. ``False`` only when none is stored for the current
+        settings, for a caller that acts on a sign-out.
+        """
+        ...
+
+
 type PlatformCredentialFactory = Callable[[str], PlatformCredentialProvider]
 """The provider for a Mistral provider's ``api_key_env_var``."""
 
@@ -293,6 +309,7 @@ __all__ = [
     "AuthTelemetryProvider",
     "CachedPrincipal",
     "ConflictingAuthMechanismError",
+    "KeyringCredential",
     "PlatformCredentialFactory",
     "PlatformCredentialIdentity",
     "PlatformCredentialKind",

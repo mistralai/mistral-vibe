@@ -9,14 +9,17 @@ use crate::app::App;
 use crate::server::request_error::{describe, resume_failure_message};
 use crate::server::{method, AgentConfig, Client, PublicSessionState, HISTORY_LIMIT};
 
-fn spawn<F>(app: &App, client: &Arc<Client>, call: impl FnOnce(Arc<Client>) -> F)
+/// Send `call`; false when the app has no event loop to answer, so nothing was sent.
+fn spawn<F>(app: &App, client: &Arc<Client>, call: impl FnOnce(Arc<Client>) -> F) -> bool
 where
     F: std::future::Future<Output = Event> + Send + 'static,
 {
-    if app.events.is_some() {
-        let call = call(client.clone());
-        crate::ui_event::spawn(app, async move { super::Event::Action(call.await) });
+    if app.events.is_none() {
+        return false;
     }
+    let call = call(client.clone());
+    crate::ui_event::spawn(app, async move { super::Event::Action(call.await) });
+    true
 }
 
 fn state(value: &Value) -> Option<Box<PublicSessionState>> {
@@ -86,6 +89,21 @@ pub(super) fn archive(app: &App, client: &Arc<Client>, id: String, archived: boo
             .map_err(|error| describe(&error));
         Event::Archived { id, answer }
     });
+}
+
+/// Mark the session unread (`unseen`) or read; true when the request went out.
+pub(super) fn mark(app: &App, client: &Arc<Client>, id: String, unseen: bool) -> bool {
+    spawn(app, client, |client| async move {
+        let (method, word) = match unseen {
+            true => (method::SESSION_MARK_AS_UNSEEN, "unread"),
+            false => (method::SESSION_MARK_AS_SEEN, "read"),
+        };
+        let result = client.request(method, json!({ "sessionId": id })).await;
+        let answer = result
+            .map(drop)
+            .map_err(|error| format!("Failed to mark the session {word}: {}", describe(&error)));
+        Event::Marked { id, unseen, answer }
+    })
 }
 
 fn malformed() -> String {

@@ -23,7 +23,7 @@ use crate::{
 pub(crate) mod ctrl_c;
 pub(crate) mod esc;
 
-fn is_ctrl_c(key: &KeyEvent) -> bool {
+pub(crate) fn is_ctrl_c(key: &KeyEvent) -> bool {
     // Ctrl+Shift+C is copy (handled below), so quit is Ctrl+C without shift.
     key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::SHIFT)
@@ -619,7 +619,8 @@ pub fn handle_mcp_oauth_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) 
 
 /// The `/model` picker owns keys: `/` focuses the fuzzy search (typing filters),
 /// arrows/jk navigate, Enter saves to config, `s` keeps the pick for this
-/// session only, Esc leaves search, clears the filter, then cancels.
+/// session only, `c` copies a locked model's upgrade link, Esc leaves search,
+/// clears the filter, then cancels.
 /// Unlike the theme picker, navigation does not live-preview.
 pub fn handle_model_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
     if model_picker::handle_search_key(app, &key) {
@@ -631,6 +632,7 @@ pub fn handle_model_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         KeyCode::Down | KeyCode::Char('j') => model_picker::navigate(app, true),
         KeyCode::Enter => model_picker::select(app, client, Scope::Saved),
         KeyCode::Char('s') => model_picker::select(app, client, Scope::Session),
+        KeyCode::Char('c') => model_picker::copy_upgrade_link(app),
         _ => {}
     }
 }

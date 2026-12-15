@@ -134,14 +134,16 @@ fn narrowing_turns_bars_into_levels_then_drops_their_numbers() {
     let wide = "/tmp/project usage ██▍    40% · ctx ▎      23k/600k";
     let width = wide.chars().count() as u16;
     assert_eq!(row(width), wide);
-    // The gauges give way first, context then usage; the cwd keeps its path.
+    // The gauges give way first, context then usage; the cells a level frees bring back the
+    // sessions hint, which may shorten the cwd down to its floor.
     assert_eq!(
         row(width - 1),
-        "/tmp/project           usage ██▍    40% · ctx ▁ 4%"
+        "← sessions · …/project usage ██▍    40% · ctx ▁ 4%"
     );
     assert_eq!(row(38), "/tmp/project    usage ▃ 40% · ctx ▁ 4%");
-    assert_eq!(row(34), "…/project ⧉ usage ▃ 40% · ctx ▁ 4%");
-    assert_eq!(row(32), "/tmp/project usage ▃ 40% · ctx ▁");
+    assert_eq!(row(34), "…/project   usage ▃ 40% · ctx ▁ 4%");
+    // The gauges keep their numbers while the cwd's floor fits.
+    assert_eq!(row(32), "…/project usage ▃ 40% · ctx ▁ 4%");
 }
 
 #[test]

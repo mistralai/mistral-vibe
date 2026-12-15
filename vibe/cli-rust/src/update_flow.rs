@@ -91,7 +91,10 @@ pub async fn run_check_upgrade() -> std::process::ExitCode {
             "  Update by running: {}",
             color_span(
                 ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::BOLD),
-                &utils::tls::uv_command_hint("uv tool install --python 3.14 mistral-vibe")
+                &utils::tls::uv_command_hint(&format!(
+                    "uv tool install --python {} mistral-vibe",
+                    update_prompt::UV_PYTHON
+                ))
             )
         );
         return std::process::ExitCode::SUCCESS;

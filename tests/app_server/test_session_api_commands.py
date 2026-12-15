@@ -879,6 +879,7 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "region",
     "request_sent_sink",
     "retry_max_elapsed_time_s",
+    "retry_max_time_with_sleep_s",
     "credential_wait_s",
     "sandbox",
     "session_api",
@@ -919,6 +920,9 @@ _KNOWN_CORE_FIELDS = {
         "catalogs",
         "compaction",
         "compaction_model_input_modalities",
+        # The app server never writes it, so a model switch keeps it unset and
+        # the compaction model takes the image limit in `model_facts`.
+        "compaction_model_max_images",
         "compaction_model_window",
         # The bound on live instructions, relative to the compaction threshold,
         # so a model switch keeps it; any other change of it is no model switch.

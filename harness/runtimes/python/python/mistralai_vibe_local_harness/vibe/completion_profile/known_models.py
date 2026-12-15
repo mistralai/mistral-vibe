@@ -130,7 +130,11 @@ _MISTRAL_LARGE_4 = KnownModel(
     input_modalities=TEXT_AND_IMAGE,
     reasoning=ReasoningSupport(("low", "medium", "high"), can_turn_off=False),
     image_cost=_MISTRAL_IMAGE_COST,
+    # The Mistral API takes up to 100 images in one request for Mistral Large 4.
+    max_images=100,
 )
+# The Mistral API takes up to 85 images in one request for Ministral 8B 2512.
+_MINISTRAL_8B_2512 = KnownModel(max_images=85)
 
 # The Mistral API lists this window and no image input for GLM 5.3 and GLM 5.4, and
 # lists only the efforts low, high and max.
@@ -147,11 +151,12 @@ _GLM_5_3_FLASH = replace(_GLM_5, input_modalities=TEXT_AND_IMAGE)
 # vLLM max-model-len). It takes images and the same efforts.
 _GLM_5_3_FLASH_VIBE_FREE = replace(_GLM_5_3_FLASH, context_window=262_144)
 # The Mistral API lists this window and image input for DeepSeek V4.1 Flash, and
-# takes the efforts none, low, high, xhigh and max.
+# takes the efforts none, low, high, xhigh and max, and up to 20 images in one request.
 _DEEPSEEK_V4_1_FLASH = KnownModel(
     context_window=1_048_576,
     input_modalities=TEXT_AND_IMAGE,
     reasoning=ReasoningSupport(("low", "high", "xhigh", "max"), can_turn_off=True),
+    max_images=20,
 )
 
 KNOWN_MODELS: Sequence[KnownModelRow] = (
@@ -169,6 +174,7 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
     ),
     (("mistral-large-4", "mistral-large-4-0"), _MISTRAL_LARGE_4),
     (("mistral-large-2512",), _MISTRAL_LARGE_2512),
+    (("ministral-8b-2512",), _MINISTRAL_8B_2512),
     (
         (
             "zai-glm-5-3",

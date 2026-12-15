@@ -55,6 +55,7 @@ from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._left_turns import Owner
 from vibe.app_server._left_turns_claim import is_locked, take_lock
 from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._shared_parent_dir import ACTIVE_DIR, make_user_owned_dir
 from vibe.app_server.protocol import (
     PendingCallbackAnswerParams,
     PendingCallbackAnswerResponse,
@@ -77,13 +78,16 @@ type Method = Literal[
     "pending_callback_answer",
     "states_changed",
 ]
+
+
 # What this process runs of an owner's turns; ``account`` says whether the
 # owner signed in, so its left turns count. ``answer`` comes with
 # ``pending_callback_answer`` only.
 type AnswerHere = Callable[
-    [Owner, bool, Method, PendingCallbackAnswerParams | None, str | None],
+    [Owner, bool, Method, PendingCallbackAnswerParams | None, str | None, bool],
     Awaitable[ProtocolModel],
 ]
+
 
 # What each request asks a peer, as a warning names it.
 _ASKED: dict[Method, str] = {
@@ -107,7 +111,7 @@ class AnswerHeld(Protocol):
 
 
 # Under the Vibe home.
-APP_SERVERS = Path("active") / "app-servers"
+APP_SERVERS = ACTIVE_DIR / "app-servers"
 # As documented for ``session/turnsInFlight/*``.
 READ_TIMEOUT_S = 3.0
 INTERRUPT_TIMEOUT_S = 8.0
@@ -234,6 +238,7 @@ class _Request(BaseModel):
     account: bool = False
     answer: PendingCallbackAnswerParams | None = None
     session_id: str | None = None
+    settled_changed: bool = False
 
 
 class _HeldRequest(BaseModel):
@@ -364,7 +369,9 @@ class TurnsInFlightPeers:
             params=answer,
         )
 
-    def tell_states_changed(self, owner: Owner, session_id: str) -> None:
+    def tell_states_changed(
+        self, owner: Owner, session_id: str, settled_changed: bool = False
+    ) -> None:
         """Tell the listening peers, once this process answers them, that the
         state of one of ``owner``'s sessions here changed; nothing waits for them.
         """
@@ -378,6 +385,7 @@ class TurnsInFlightPeers:
                 READ_TIMEOUT_S,
                 session_id=session_id,
                 states_only=True,
+                settled_changed=settled_changed,
             )
         )
         self._telling.add(task)
@@ -461,6 +469,7 @@ class TurnsInFlightPeers:
         params: PendingCallbackAnswerParams | None = None,
         session_id: str | None = None,
         states_only: bool = False,
+        settled_changed: bool = False,
     ) -> tuple[list[T], list[UnansweredProcess]]:
         peers = await asyncio.to_thread(
             _live_peers, self._directory, self._id, states_only=states_only
@@ -470,7 +479,15 @@ class TurnsInFlightPeers:
         asked = await asyncio.gather(
             *(
                 _ask_one(
-                    peer, owner, account, method, answer, timeout, params, session_id
+                    peer,
+                    owner,
+                    account,
+                    method,
+                    answer,
+                    timeout,
+                    params,
+                    session_id,
+                    settled_changed,
                 )
                 for peer in peers
             )
@@ -528,6 +545,7 @@ class TurnsInFlightPeers:
             request.method,
             request.answer,
             request.session_id,
+            request.settled_changed,
         )
 
     async def _held_reply(self, request: _HeldRequest) -> _HeldReply:
@@ -595,6 +613,7 @@ async def _ask_one[T: ProtocolModel](
     timeout: float,
     params: PendingCallbackAnswerParams | None = None,
     session_id: str | None = None,
+    settled_changed: bool = False,
 ) -> T | UnansweredProcess:
     request = _Request(
         token=peer.token,
@@ -603,6 +622,7 @@ async def _ask_one[T: ProtocolModel](
         account=account,
         answer=params,
         session_id=session_id,
+        settled_changed=settled_changed,
     )
     reason: Literal["timed_out", "unreachable", "failed"]
     try:
@@ -643,6 +663,14 @@ def _register(
     listening: bool = False,
     shared: SharedRegistration | None = None,
 ) -> IO[bytes]:
+    # `active`, as every Vibe process makes it: a shared server on Windows
+    # refuses one an elevated process gave to Administrators. Failing that,
+    # the lock below makes it plainly: this process stays registered, and a
+    # shared server still checks the owner.
+    try:
+        make_user_owned_dir(directory.parent)
+    except OSError as e:
+        logger.warning("Could not make %s the user's: %s", directory.parent, e)
     # The lock comes first: a registration a peer can read is always held.
     lock = take_lock(directory / f"{name}.lock")
     if lock is None:

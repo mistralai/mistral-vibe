@@ -1498,9 +1498,13 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
                     foreign_hook_handlers,
                 )
             self._widened_roots = ()
-            await self._adopt_relocated_plugin_provider(
+            await self._adopt_plugin_provider(
                 plugin_provider, release_plugins, read_plugin_info
             )
+            if runtime is not None:
+                # After the adoption: the rebind goes through the Session's
+                # provider, which must be the destination's by now.
+                await self.reconfigure_subagents(config.local)
             return self._snapshot(history_limit)
 
     def _relocate_ephemeral_locked(
@@ -1622,26 +1626,50 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         self._client_tools.withhold(config.core)
         self._session_metadata = metadata
         self._active_model = model
-        await self.reconfigure_subagents(config.local)
 
-    async def _adopt_relocated_plugin_provider(
+    async def _adopt_plugin_provider(
         self,
         provider: SessionPluginProvider | None,
         release_plugins: Callable[[], Awaitable[None]] | None,
         read_plugin_info: Callable[[], Awaitable[PluginInfo]] | None,
     ) -> None:
+        """Make ``provider``, which already bound this Session's set, its owner."""
         previous_provider = self._plugin_provider
         self._plugin_provider = provider
         self._release_plugins = release_plugins
         self._read_plugin_info = read_plugin_info
         if previous_provider is provider:
             return
-        # Do not call the previous release callable here: the new provider's
-        # bind already overwrote the session's entry in the provider's bound
-        # set, so release would pop the NEW binding and delete the .runtime
-        # directory the new binding just set up. The old binding's MCP
-        # connections are stale — the session has been relocated — and will
-        # be reaped when the old process context exits.
+        # The previous release callable is never called here: providers stage
+        # each session's runtime files under the same per-session folder, so
+        # after the new provider's bind it would delete the ``.runtime``
+        # directory that bind just set up. ``adopt_plugin_provider`` releases
+        # the previous provider before the new bind; a relocation leaves the
+        # previous set to be reaped when the old process context exits.
+
+    def _unpromoted_plugin_lock(self) -> PluginLockV1:
+        """The lock of the set a Session not promoted yet will promote with."""
+        if self._runtime is not None or self._promote_on_start is None:
+            self._raise_not_implemented("promoted plugin provider adoption")
+        binding = self._pending_plugin_binding or empty_plugin_binding()
+        return binding.lock
+
+    async def _adopt_unpromoted_plugins(
+        self,
+        plugins: SessionPluginBinding,
+        provider: SessionPluginProvider,
+        release_plugins: Callable[[], Awaitable[None]],
+        read_plugin_info: Callable[[], Awaitable[PluginInfo]],
+    ) -> None:
+        """Promote with ``plugins``, which ``provider`` bound, and own them there.
+
+        No turn check: a Session not promoted yet runs no Turn, and a reserved
+        one promotes with the set in place when it starts.
+        """
+        if self._runtime is not None or self._promote_on_start is None:
+            self._raise_not_implemented("promoted plugin provider adoption")
+        self._pending_plugin_binding = plugins
+        await self._adopt_plugin_provider(provider, release_plugins, read_plugin_info)
 
     @property
     def _bound_plugin_provider(self) -> SessionPluginProvider | None:
@@ -3521,6 +3549,17 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
             raise RuntimeError("Session has no attached lease for tree deletion")
         self._lease = None
         return lease
+
+    def _unsaved_listing_metadata(self) -> SessionMetadataV1 | None:
+        """The metadata an unsaved session lists under once it accepted a turn:
+        a first turn waiting on a new worktree saves it only after the setup.
+        A copy: the listing reads it in a worker thread while the setup moves
+        the session to its worktree.
+        """
+        metadata = self._session_metadata
+        if not self.ephemeral or self._reserved_turn_id is None or metadata is None:
+            return None
+        return metadata.model_copy(deep=True)
 
     def _listing_for_host(self) -> tuple[PublicSession, DurableSessionRuntime | None]:
         # Not copied: a published state is replaced, never mutated in place.

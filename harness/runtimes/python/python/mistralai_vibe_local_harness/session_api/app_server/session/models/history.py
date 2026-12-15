@@ -54,7 +54,14 @@ type AppToolCallCheckpointKind = Annotated[
 ]
 """Experimental: a minor release may change or remove it. An app's call of a plugin tool, outside
 the model's calls, writes it; its `details` hold `origin` (`"app"`), `tool`, `call_id`,
-`arguments` and `is_error`. The model does not see the call."""
+`arguments`, `is_error`, and the call's result as `content`, `structured_content` and
+`error_message`. `arguments` are the ones the tool ran with, which a `pre_tool_call` hook can
+change, not the ones the app sent; when the call ended before the tool ran, because a hook skipped
+or failed it or the Session refused what a hook left, they are the ones the app sent. An entry a
+release before the result wrote holds the first five
+keys only, so read each of the other three as absent. A result too large for one session event is
+left out: the entry then holds `is_error` and an `error_message` that gives its size. The model
+does not see the call."""
 type OutboundsChangeCheckpointKind = Annotated[
     Literal["outbounds_change"], Field(json_schema_extra=EXPERIMENTAL)
 ]

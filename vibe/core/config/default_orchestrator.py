@@ -4,6 +4,10 @@ import asyncio
 from collections.abc import Mapping
 from typing import Any
 
+from vibe.core.config._external_monitoring import (
+    ExternalMonitoringPolicyLayer,
+    is_external_monitoring_disabled,
+)
 from vibe.core.config._migration import migrate_config_layers
 from vibe.core.config.harness_files import (
     HarnessFilesManager,
@@ -16,6 +20,7 @@ from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.environment import EnvironmentLayer
 from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
 from vibe.core.config.layers.growthbook import GrowthbookLayer
+from vibe.core.config.layers.managed import LocalManagedConfigLayer
 from vibe.core.config.layers.model_catalog import ModelCatalogLayer
 from vibe.core.config.layers.overrides import OverridesLayer
 from vibe.core.config.layers.project import ProjectConfigLayer
@@ -86,8 +91,15 @@ async def build_default_orchestrator(
         override_layer,
         # Empty slot filled in place by AgentManager when a profile is selected
         AgentProfileLayer(),
-        # Highest priority: org-enforced config populated at runtime.
+        # Enforced MDM-deployed local managed config file (read-only).
+        LocalManagedConfigLayer(),
+        # Highest priority: org-enforced cloud config populated at runtime.
         AdminConfigLayer(),
+        *(
+            [ExternalMonitoringPolicyLayer()]
+            if is_external_monitoring_disabled()
+            else []
+        ),
     ]
 
     await migrate_config_layers(layers)
@@ -176,10 +188,14 @@ async def build_user_config_orchestrator() -> ConfigOrchestrator[VibeConfigSchem
     # sparse user entry may still get stamped. Harmless — a higher complete
     # entry wins the merge — and the full stack migrates with cross-file
     # visibility at startup.
+    managed_layer = LocalManagedConfigLayer()
     admin_layer = AdminConfigLayer()
     await migrate_config_layers(layers)
+    all_layers: list[ConfigLayer[RawConfig]] = [*layers, managed_layer, admin_layer]
+    if is_external_monitoring_disabled():
+        all_layers.append(ExternalMonitoringPolicyLayer())
     return await ConfigOrchestrator.create(
         schema=VibeConfigSchema,
-        layers=[*layers, admin_layer],
+        layers=all_layers,
         default_layer_resolver=lambda: user_layer,
     )

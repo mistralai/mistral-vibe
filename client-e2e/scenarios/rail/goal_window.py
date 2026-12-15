@@ -12,6 +12,6 @@ timeline: Timeline = [*SETUP, CTRL_X, "g", take_snapshot()]
 screen_contains = (
     "▶ Goal active",
     "Make the parity suite pass",
-    "4m · 12.5K / 50K tokens",
+    "12.5K / 50K tokens · 4m",
     "p pause  e edit  c clear  Ctrl+F expand  Esc close",
 )

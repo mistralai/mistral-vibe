@@ -113,7 +113,9 @@ pub fn apply(app: &mut App, client: &Arc<Client>, event: UiEvent) {
         UiEvent::Subagents(event) => subagents::apply_event(app, event),
         UiEvent::OlderHistory(event) => older_history::apply_event(app, client, event),
         UiEvent::DebugConsole(event) => debug_console::apply_event(app, client, event),
-        UiEvent::Account(read) => usage_gauge::apply(app, read),
+        UiEvent::Account(read) => {
+            crate::model_picker::list_changed(app, |app| usage_gauge::apply(app, read))
+        }
         UiEvent::CodePreview(event) => crate::code_preview::apply_event(app, event),
         UiEvent::Loops(event) => crate::loops::apply_event(app, event),
         UiEvent::Goal(event) => crate::goal::apply_event(app, event),

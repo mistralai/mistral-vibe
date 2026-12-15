@@ -40,6 +40,9 @@ from mistralai_vibe_local_harness.vibe._mcp_naming import (
     mcp_tool_config_name,
 )
 from mistralai_vibe_local_harness.vibe._mcp_runtime import MCPRuntime
+from mistralai_vibe_local_harness.vibe._provided_tool_actions import (
+    format_before_call_failure,
+)
 
 if TYPE_CHECKING:
     from mistralai.vibe.harness.app_server.session import (
@@ -90,10 +93,12 @@ class TargetSessionMCP(McpCapabilityHost):
                 enable_system_trust_store=context.mcp_enable_system_trust_store,
                 client_certificate=context.mcp_client_certificate,
                 user_agent=context.mcp_user_agent,
+                client_info=context.mcp_client_info,
                 http_transport_pool=context.http_transport_pool,
             ),
             authorization_provider=authorization,
             stdio_pool=stdio_pool() if callable(stdio_pool) else stdio_pool,
+            stdio_client_info=context.mcp_client_info,
             event_sink=self._on_runtime_event,
             principal_scope=context.mcp_principal_scope,
             discovery_flights=context.mcp_discovery_flights,
@@ -267,7 +272,7 @@ class TargetSessionMCP(McpCapabilityHost):
         except MCPRuntimeFailure as exc:
             if exc.code == "mcp_authorization_required":
                 raise McpOAuthRequiredError(str(exc)) from exc
-            raise McpSourceUnavailableError(str(exc)) from exc
+            raise McpSourceUnavailableError(format_before_call_failure(exc)) from exc
         return to_mcp_tool_call_result(result)
 
     async def aclose(self) -> None:

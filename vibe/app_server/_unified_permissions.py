@@ -36,6 +36,7 @@ import shlex
 import tempfile
 import time
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, JsonValue, ValidationError
 
@@ -58,6 +59,10 @@ from vibe.app_server._client_provided_tools import (
 from vibe.app_server._cron import CRON_TOOL_NAME
 from vibe.app_server._git_hold import git_hold
 from vibe.app_server._pr_archive_on_merge import SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
+from vibe.app_server._pr_attach import (
+    ATTACH_PULL_REQUEST_TOOL_NAME,
+    DETACH_PULL_REQUEST_TOOL_NAME,
+)
 from vibe.app_server._pr_auto_fix import (
     SET_PR_AUTO_FIX_TOOL_NAME,
     authored_by_gh_account,
@@ -85,6 +90,8 @@ from vibe.app_server._session_peers import (
 )
 from vibe.app_server.models import GrantScopeKind
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config._setting_keys import UnusedConfigKeysError
+from vibe.core.config.builder import ConfigMergeError, InvalidConfigError
 from vibe.core.config.layers._base import BaseTomlConfigLayer
 from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator
@@ -113,6 +120,7 @@ from vibe.core.tools.builtins.web_fetch import (
     WebFetchArgs,
     WebFetchConfig,
     parse_and_validate_url,
+    parse_ip_literal,
     parse_web_fetch_config,
 )
 from vibe.core.tools.builtins.windows_shell import windows_redirect_writes
@@ -145,7 +153,9 @@ _SHELL_TOOL_SOURCES = frozenset({"bash", "powershell", "git_bash"})
 # nothing. Marking seen, renaming and pinning only update session metadata. These tools
 # are allowed by default; explicit per-tool permissions still take precedence.
 _ALLOWED_BY_DEFAULT = frozenset({
+    ATTACH_PULL_REQUEST_TOOL_NAME,
     CRON_TOOL_NAME,
+    DETACH_PULL_REQUEST_TOOL_NAME,
     LIST_PROJECTS_TOOL_NAME,
     LIST_SESSIONS_TOOL_NAME,
     MARK_SESSIONS_SEEN_TOOL_NAME,
@@ -780,6 +790,64 @@ def _in_credential_store(path: str) -> bool:
 
 _CLIENT_TARGET_MAX_CHARS = 160
 _CLIENT_APPROVAL_REASONS_LIMIT = 64
+_USER_PROMPT_URLS_LIMIT = 256
+_USER_PROMPT_ROOTS_LIMIT = 64
+_USER_PROMPT_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+_USER_PROMPT_TRAILING_PUNCT = ",.;:!?'\"}"
+_USER_PROMPT_BROWSER_READ_ROUTES = frozenset({
+    "browser.read",
+    "browser.snapshot",
+    "browser.wait_for",
+})
+_LEGACY_BROWSER_PERMISSION_GROUP: dict[str, str] = {
+    "browser.read": "browser.read",
+    "browser.snapshot": "browser.read",
+    "browser.wait_for": "browser.read",
+    "browser.navigate": "browser.action",
+    "browser.click": "browser.action",
+    "browser.type": "browser.action",
+    "browser.press_key": "browser.action",
+}
+# Two-label public suffixes and shared multi-tenant hosting roots where
+# stripping a leading ``www.`` would fold onto an eTLD or platform apex.
+_NON_FOLDABLE_WWW_SUFFIXES = frozenset({
+    "ac.uk",
+    "appspot.com",
+    "azurewebsites.net",
+    "cloudfront.net",
+    "co.in",
+    "co.jp",
+    "co.kr",
+    "co.nz",
+    "co.uk",
+    "co.za",
+    "com.au",
+    "com.br",
+    "com.cn",
+    "com.hk",
+    "com.mx",
+    "com.sg",
+    "com.tw",
+    "firebaseapp.com",
+    "fly.dev",
+    "github.io",
+    "gitlab.io",
+    "gov.uk",
+    "herokuapp.com",
+    "ne.jp",
+    "net.au",
+    "netlify.app",
+    "onrender.com",
+    "or.jp",
+    "org.au",
+    "org.uk",
+    "pages.dev",
+    "railway.app",
+    "s3.amazonaws.com",
+    "vercel.app",
+    "web.app",
+    "workers.dev",
+})
 
 # Per-call cache shared across session + profile resolvers inside a single
 # SubagentPermissions.resolver_for invocation so subagent calls issue at most
@@ -794,11 +862,58 @@ type _ClientPermissionPreflight = Callable[
 ]
 
 
+def _has_malformed_host_labels(host: str) -> bool:
+    return not host or ".." in host or host.startswith(".") or host.endswith(".")
+
+
+def _canonical_domain_origin(scheme: str, host: str, port: int) -> str:
+    """Fold a leading ``www.`` label so apex and ``www.`` share one domain key.
+
+    Idempotent: refuses to fold ``www.www.*``, IP literals (``www.1.2.3.4``),
+    single-label hosts, or known two-label public/multi-tenant suffixes, and
+    re-brackets IPv6 hosts so the returned origin is always a valid URL.
+    """
+    canonical_host = host
+    if host.startswith("www."):
+        rest = host[4:]
+        if (
+            "." in rest
+            and not rest.startswith("www.")
+            and not rest.startswith(".")
+            and parse_ip_literal(rest) is None
+            and rest not in _NON_FOLDABLE_WWW_SUFFIXES
+        ):
+            canonical_host = rest
+    origin_host = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
+    default_port = 443 if scheme == "https" else 80
+    if port == default_port:
+        return f"{scheme}://{origin_host}"
+    return f"{scheme}://{origin_host}:{port}"
+
+
+def _strip_trailing_url_punct(candidate: str) -> str:
+    """Trim sentence punctuation while preserving balanced ``()`` / ``[]`` in URLs."""
+    text = candidate
+    while text:
+        if text[-1] in _USER_PROMPT_TRAILING_PUNCT:
+            text = text[:-1]
+            continue
+        if text[-1] == ")" and text.count(")") > text.count("("):
+            text = text[:-1]
+            continue
+        if text[-1] == "]" and text.count("]") > text.count("["):
+            text = text[:-1]
+            continue
+        break
+    return text
+
+
 def _normalize_client_origin(raw: str | None) -> str | None:
-    """Validate and canonicalize an HTTP(S) origin via ``parse_and_validate_url``.
+    """Validate and canonicalize an HTTP(S) domain origin via ``parse_and_validate_url``.
 
     Rejects non-HTTP(S) schemes, port 0, whitespace, control/bidi characters,
-    userinfo, overlong URLs, and malformed hosts.
+    userinfo, overlong URLs, and malformed hosts, and folds a leading ``www.``
+    label so apex/www redirects share one permission grant.
     """
     text = raw.strip() if isinstance(raw, str) else ""
     if not text:
@@ -806,9 +921,30 @@ def _normalize_client_origin(raw: str | None) -> str | None:
     if any(ord(ch) in _BIDI_CONTROLS for ch in text):
         return None
     try:
-        return parse_and_validate_url(text).origin
+        validated = parse_and_validate_url(text)
     except ValueError:
         return None
+    if _has_malformed_host_labels(validated.host):
+        return None
+    return _canonical_domain_origin(validated.scheme, validated.host, validated.port)
+
+
+def _normalize_exact_http_url(raw: object) -> tuple[str, str] | None:
+    """Return ``(canonical_exact_url_without_fragment, canonical_domain_origin)``."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text or any(ord(ch) in _BIDI_CONTROLS for ch in text):
+        return None
+    try:
+        validated = parse_and_validate_url(text)
+    except ValueError:
+        return None
+    if _has_malformed_host_labels(validated.host):
+        return None
+    origin = _canonical_domain_origin(validated.scheme, validated.host, validated.port)
+    split = urlsplit(validated.url)
+    path = split.path or "/"
+    exact = f"{origin}{path}?{split.query}" if split.query else f"{origin}{path}"
+    return exact, origin
 
 
 _BIDI_CONTROLS = frozenset({
@@ -838,6 +974,8 @@ def _sanitize_client_target(raw: str | None) -> str | None:
 
 
 def _client_origin_scope_label(grant_key: str, origin: str) -> str:
+    if grant_key == "browser":
+        return f"using browser on {origin}"
     if grant_key.endswith(".read"):
         return f"reading {origin}"
     if grant_key.endswith(".action"):
@@ -899,6 +1037,8 @@ class UnifiedPermissionResolver:
         | None = None,
         _approval_reasons: dict[tuple[str | None, str, str, str | None], str]
         | None = None,
+        _user_prompt_origins: dict[str | None, dict[str, None]] | None = None,
+        _user_prompt_exact_urls: dict[str | None, dict[str, None]] | None = None,
     ) -> None:
         self._tools = tools
         self._store = store
@@ -925,10 +1065,61 @@ class UnifiedPermissionResolver:
         self._approval_reasons: dict[tuple[str | None, str, str, str | None], str] = (
             _approval_reasons if _approval_reasons is not None else {}
         )
+        self._user_prompt_origins: dict[str | None, dict[str, None]] = (
+            _user_prompt_origins if _user_prompt_origins is not None else {}
+        )
+        self._user_prompt_exact_urls: dict[str | None, dict[str, None]] = (
+            _user_prompt_exact_urls if _user_prompt_exact_urls is not None else {}
+        )
         self._scoped_by_web_fetch_source: dict[
             Literal["local", "connector", "off"], UnifiedPermissionResolver
         ] = {}
         self._scoped_by_session: dict[str, UnifiedPermissionResolver] = {}
+
+    def _active_root_session_id(self) -> str | None:
+        caller = self._active_caller()
+        return caller.root_session_id if caller is not None else None
+
+    @staticmethod
+    def _record_bounded(
+        buckets: dict[str | None, dict[str, None]], root_id: str | None, value: str
+    ) -> None:
+        bucket = buckets.get(root_id)
+        if bucket is None:
+            if len(buckets) >= _USER_PROMPT_ROOTS_LIMIT:
+                del buckets[next(iter(buckets))]
+            bucket = {}
+            buckets[root_id] = bucket
+        if value in bucket:
+            del bucket[value]
+        elif len(bucket) >= _USER_PROMPT_URLS_LIMIT:
+            del bucket[next(iter(bucket))]
+        bucket[value] = None
+
+    def record_user_prompt_urls(
+        self, text: str, *, root_session_id: str | None = None
+    ) -> None:
+        """Record HTTP(S) URLs written directly by the user so reading/navigating
+        those exact URLs in the browser does not re-prompt.
+
+        Scoped by ``root_session_id`` so ``/clear`` starts fresh while subagents
+        in the same conversation inherit the user's pasted URLs.
+        """
+        if not text:
+            return
+        root_id = (
+            root_session_id
+            if root_session_id is not None
+            else self._active_root_session_id()
+        )
+        for match in _USER_PROMPT_URL_RE.finditer(text):
+            candidate = _strip_trailing_url_punct(match.group(0))
+            normalized = _normalize_exact_http_url(candidate)
+            if normalized is None:
+                continue
+            exact_url, origin = normalized
+            self._record_bounded(self._user_prompt_exact_urls, root_id, exact_url)
+            self._record_bounded(self._user_prompt_origins, root_id, origin)
 
     def bind_caller(
         self,
@@ -971,6 +1162,8 @@ class UnifiedPermissionResolver:
             _caller_getter=self._caller_getter,
             _session_callers=self._session_callers,
             _approval_reasons=self._approval_reasons,
+            _user_prompt_origins=self._user_prompt_origins,
+            _user_prompt_exact_urls=self._user_prompt_exact_urls,
         )
         self._scoped_by_session[session_id] = scoped
         return scoped
@@ -1057,6 +1250,8 @@ class UnifiedPermissionResolver:
             _caller_getter=self._caller_getter,
             _session_callers=self._session_callers,
             _approval_reasons=self._approval_reasons,
+            _user_prompt_origins=self._user_prompt_origins,
+            _user_prompt_exact_urls=self._user_prompt_exact_urls,
         )
         if source is not None and self._web_fetch_source is None:
             self._scoped_by_web_fetch_source[source] = scoped
@@ -1101,6 +1296,8 @@ class UnifiedPermissionResolver:
             _caller_getter=self._caller_getter,
             _session_callers=self._session_callers,
             _approval_reasons=self._approval_reasons,
+            _user_prompt_origins=self._user_prompt_origins,
+            _user_prompt_exact_urls=self._user_prompt_exact_urls,
         )
 
     def vibe_tool_names(self, builtin: str) -> tuple[str, ...]:
@@ -1493,6 +1690,11 @@ class UnifiedPermissionResolver:
         """
         tool_name = self._provided_names.resolve(route)
         grant_key = self._provided_names.permission_group(route)
+        legacy_group = (
+            _LEGACY_BROWSER_PERMISSION_GROUP.get(route)
+            if grant_key == "browser"
+            else ("browser" if route in _LEGACY_BROWSER_PERMISSION_GROUP else None)
+        )
         tool_cfg = self._tools.get_tool_config(
             tool_name, default_permission=ToolPermission.ASK
         )
@@ -1503,9 +1705,20 @@ class UnifiedPermissionResolver:
             if grant_key != tool_name
             else tool_cfg
         )
+        legacy_group_cfg = (
+            self._tools.get_tool_config(
+                legacy_group, default_permission=ToolPermission.ASK
+            )
+            if legacy_group is not None and legacy_group not in {tool_name, grant_key}
+            else None
+        )
         if (
             tool_cfg.permission is ToolPermission.NEVER
             or group_cfg.permission is ToolPermission.NEVER
+            or (
+                legacy_group_cfg is not None
+                and legacy_group_cfg.permission is ToolPermission.NEVER
+            )
         ):
             return PermissionOutcome(
                 decision="deny", reason=f"Tool '{tool_name}' is permanently disabled"
@@ -1513,11 +1726,21 @@ class UnifiedPermissionResolver:
         if (
             tool_cfg.permission is ToolPermission.ALWAYS
             or group_cfg.permission is ToolPermission.ALWAYS
+            or (
+                legacy_group_cfg is not None
+                and legacy_group_cfg.permission is ToolPermission.ALWAYS
+            )
         ):
+            legacy_grant = (
+                self._session_tool_grant(legacy_group, gated_as=route)
+                if legacy_group is not None
+                else set()
+            )
             return _allowed(
                 None,
                 self._session_tool_grant(tool_name, gated_as=route)
-                | self._session_tool_grant(grant_key, gated_as=route),
+                | self._session_tool_grant(grant_key, gated_as=route)
+                | legacy_grant,
             )
         ctx = await self._preflight_client_permission(route, arguments)
         origin = _normalize_client_origin(ctx.origin)
@@ -1526,12 +1749,14 @@ class UnifiedPermissionResolver:
         if origin is None:
             self._remember_approval_reason(route, arguments, None, reason)
             return PermissionOutcome(decision="ask", reason=reason)
-        allowlist = (
-            {*tool_cfg.allowlist, *group_cfg.allowlist}
-            if grant_key != tool_name
-            else set(tool_cfg.allowlist)
-        )
-        if any(_normalize_client_origin(entry) == origin for entry in allowlist):
+        allowlist = {
+            *tool_cfg.allowlist,
+            *(group_cfg.allowlist if grant_key != tool_name else ()),
+            *(legacy_group_cfg.allowlist if legacy_group_cfg is not None else ()),
+        }
+        if any(
+            _normalize_client_origin(entry) == origin for entry in allowlist
+        ) or self._is_user_prompt_browser_read_allowed(route, arguments, origin):
             return PermissionOutcome(decision="allow", allow_source="rule")
         rp = RequiredPermission(
             scope=PermissionScope.URL_PATTERN,
@@ -1542,8 +1767,17 @@ class UnifiedPermissionResolver:
         )
         granted_kinds: set[GrantScopeKind] = set()
         async with self._store.lock:
-            covered = self._granted(grant_key, rp, granted_kinds) or (
-                grant_key != tool_name and self._granted(tool_name, rp, granted_kinds)
+            covered = (
+                self._granted(grant_key, rp, granted_kinds)
+                or (
+                    grant_key != tool_name
+                    and self._granted(tool_name, rp, granted_kinds)
+                )
+                or (
+                    legacy_group is not None
+                    and legacy_group not in {tool_name, grant_key}
+                    and self._granted(legacy_group, rp, granted_kinds)
+                )
             )
         if covered:
             return _allowed(None, granted_kinds)
@@ -1553,6 +1787,36 @@ class UnifiedPermissionResolver:
             required_permissions=(rp.model_dump(mode="json", by_alias=True),),
             reason=reason,
         )
+
+    def _is_user_prompt_browser_read_allowed(
+        self, route: str, arguments: Mapping[str, Any], origin: str
+    ) -> bool:
+        """Auto-allow passive browser reads on domains the user pasted in their
+        prompt, and exact-URL ``browser.navigate`` to URLs they pasted.
+
+        Interactive mutations (``click``, ``type``, ``press_key``) still prompt
+        once per domain so prompt injection on a pasted page cannot act.
+        """
+        root_id = self._active_root_session_id()
+        origins = self._user_prompt_origins.get(root_id)
+        if not origins:
+            return False
+        if route in _USER_PROMPT_BROWSER_READ_ROUTES:
+            return origin in origins
+        if route == "browser.navigate":
+            action = arguments.get("action")
+            if action == "goto":
+                exact_urls = self._user_prompt_exact_urls.get(root_id)
+                normalized = _normalize_exact_http_url(arguments.get("url"))
+                return (
+                    exact_urls is not None
+                    and normalized is not None
+                    and normalized[1] == origin
+                    and normalized[0] in exact_urls
+                )
+            if action in {"reload", "back", "forward"}:
+                return origin in origins
+        return False
 
     async def _preflight_client_permission(
         self, route: str, arguments: Mapping[str, Any]
@@ -1610,11 +1874,25 @@ class UnifiedPermissionResolver:
     def _secret_dump(
         self, builtin: str, command: str, arguments: Mapping[str, Any]
     ) -> str | None:
-        read = powershell_secret_dump if self._uses_powershell else shell_secret_dump
-        return read(
+        cwd = self._shell_cwd(builtin, arguments)
+        patterns = self._sensitive_file_patterns(builtin)
+        if self._uses_powershell:
+            return powershell_secret_dump(command, cwd=cwd, sensitive_patterns=patterns)
+        return shell_secret_dump(
             command,
-            cwd=self._shell_cwd(builtin, arguments),
-            sensitive_patterns=self._sensitive_file_patterns(builtin),
+            cwd=cwd,
+            sensitive_patterns=patterns,
+            tool_results=self._saved_outputs(),
+        )
+
+    def _saved_outputs(self) -> Path | None:
+        """Where this session's tool outputs are saved: its parent resolved,
+        as the guards compare paths, but not the folder itself, so a folder
+        replaced by a link fails their link check.
+        """
+        directory = self._tools.saved_outputs_dir
+        return (
+            None if directory is None else directory.parent.resolve() / directory.name
         )
 
     def _shell_cwd(self, builtin: str, arguments: Mapping[str, Any]) -> Path | None:
@@ -1653,6 +1931,7 @@ class UnifiedPermissionResolver:
             limit=arguments.get("limit", "default"),
             resolved=self._tool_path("file_system.read_file", path),
             sensitive_patterns=self._sensitive_file_patterns("file_system.read_file"),
+            tool_results=self._saved_outputs(),
         )
 
     def _tool_path(self, builtin: str, raw: str | None) -> Path | None:
@@ -2048,7 +2327,12 @@ class UnifiedPermissionResolver:
         """
         if not permanent:
             return self._remember(name, required_permissions)
-        saved, left = await self._persist(name, required_permissions)
+        try:
+            saved, left = await self._persist(name, required_permissions)
+        except (ConfigMergeError, InvalidConfigError, UnusedConfigKeysError) as exc:
+            # The config no longer loads: keep the grant for the session only.
+            logger.warning("Failed to persist the grant for %s: %s", name, exc)
+            return self._remember(name, required_permissions)
         if left is None:
             return saved
         return saved.merged(self._remember(name, left))
@@ -2176,6 +2460,8 @@ class UnifiedPermissionResolver:
         )
 
 
+normalize_client_origin = _normalize_client_origin
+
 __all__ = [
     "ALLOWLIST_EXEMPTED_BUILTINS",
     "PROCESS_UNGATED_BUILTINS",
@@ -2187,6 +2473,7 @@ __all__ = [
     "SavedGrant",
     "ShellWrites",
     "UnifiedPermissionResolver",
+    "normalize_client_origin",
     "shell_line_read_allowlisted",
     "shell_writes",
 ]

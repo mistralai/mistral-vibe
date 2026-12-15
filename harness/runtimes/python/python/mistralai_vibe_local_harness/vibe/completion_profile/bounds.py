@@ -27,6 +27,8 @@ DEFAULT_CONTEXT_WINDOW = 262_144
 MINIMUM_CONTEXT_WINDOW = 13_334
 # `max_tokens` for a format that requires one when the model's max output is unknown.
 REQUIRED_MAX_TOKENS_FALLBACK = 32_768
+# The largest image limit Core reads (a u32).
+MAXIMUM_IMAGE_LIMIT = 2**32 - 1
 
 
 @dataclass(frozen=True, slots=True)

@@ -44,6 +44,9 @@ SIDEBAR_LISTING = {"includeArchived": True, "includeStartedSessions": True, "lim
 IN_FLIGHT_POLLS = 6
 IDLE_SECONDS = 5.0
 SETTLE_QUIET_SECONDS = 0.3
+# The target runtime's settle window for a saved Session's record
+# (`cold_history.SETTLE_NS`, 2 s), with a margin.
+SAVED_RECORD_SETTLE_SECONDS = 2.5
 SETTLE_LIMIT_SECONDS = 10.0
 # How long a settle waits for work it expects that a runtime may never do. The
 # left-turns claim comes STARTUP_GRACE_S (3 s, vibe/app_server/_left_turns.py)
@@ -647,6 +650,14 @@ class Workload:
             sessions.append((role, session_id))
             for turn in range(1, TURNS_PER_SESSION + 1):
                 await self.turn(server, channel, session_id, f"BUDGET:{role}:{turn}")
+        # The target runtime caches a saved Session's catalog entry only once
+        # its record has settled: before that, every listing and view reads
+        # the subagents' summaries again, as many times as land in the window.
+        # What runs meanwhile is the turns' work. Desktop lists Sessions right
+        # after a turn, inside that window, so its users pay those reads; no
+        # phase counts them.
+        if self.runtime == "target":
+            await asyncio.sleep(SAVED_RECORD_SETTLE_SECONDS)
         turns = await server.settled()
         self.record("turns", start, turns)
 

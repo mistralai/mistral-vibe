@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
+import shutil
+import stat
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from vibe.core.paths import GLOBAL_ENV_FILE
-from vibe.utils import api_keys, keyring_reads
+from vibe.utils import api_keys, keyring_reads, session_environment
 from vibe.utils.api_keys import (
     ApiKeySource,
     credential_set,
@@ -18,9 +22,12 @@ from vibe.utils.session_environment import (
     base_environ_for,
     credential_variables,
     current_session_environment,
+    environ_snapshot,
     fallback_cwd,
     session_environ,
     session_getenv,
+    session_search_path,
+    session_which,
     using_session_environment,
 )
 
@@ -486,6 +493,21 @@ def test_the_client_folder_is_resolved_once_for_every_reader(tmp_path: Path) -> 
     assert folder == (tmp_path / "client").resolve()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")
+def test_a_client_folder_that_is_a_symlink_loop_is_kept_as_sent(tmp_path: Path) -> None:
+    """*Prepare*: A client folder that is a symlink to itself, which no
+      resolve can follow.
+    *Do*: Build the client's environment.
+    *Assert*: It is built, with the folder as the client sent it.
+    """
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+
+    environment = SessionEnvironment.from_client({}, str(loop))
+
+    assert environment.cwd == loop
+
+
 def test_credential_variables_prefer_the_credentials_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -502,3 +524,96 @@ def test_credential_variables_prefer_the_credentials_session(
     with using_session_environment(other_env):
         assert credential_variables(bound)["MISTRAL_PROJECT_ID"] == "client-terminal"
         assert credential_variables(None)["MISTRAL_PROJECT_ID"] == "other-terminal"
+
+
+def test_programs_are_looked_up_on_the_clients_path_else_the_os_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A process ``PATH``; clients that send a ``PATH`` or none.
+    *Do*: Ask where a session's programs are looked up.
+    *Assert*: The client's ``PATH``, the OS default when it sent none, and
+        ``None`` (the process's) without a session environment; relative
+        folders, which would name the server's working folder, are dropped and
+        quoted ones unquoted.
+    """
+    monkeypatch.setenv("PATH", "/process/bin")
+
+    assert session_search_path() is None
+    with using_session_environment(
+        SessionEnvironment.from_client({"PATH": "/client/bin"})
+    ):
+        assert session_search_path() == "/client/bin"
+    with using_session_environment(SessionEnvironment.from_client({})):
+        # Windows' starts with ``.``, which is dropped.
+        assert session_search_path() == os.pathsep.join(
+            folder for folder in os.defpath.split(os.pathsep) if os.path.isabs(folder)
+        )
+    relative = os.pathsep.join(["/client/bin", "bin", ".", "", '"/quoted"'])
+    with using_session_environment(SessionEnvironment.from_client({"PATH": relative})):
+        assert session_search_path() == os.pathsep.join(["/client/bin", "/quoted"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows simulated on POSIX")
+def test_a_session_program_is_never_found_in_the_servers_working_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Windows, where ``shutil.which`` searches the working folder
+        first; a ``tool.exe`` in the server's working folder and one on the
+        client's ``PATH``.
+    *Do*: Look ``tool`` up for the client's session.
+    *Assert*: The client's, where ``shutil.which(path=...)`` alone takes the
+        working folder's.
+    """
+
+    # Prepare
+    def program(folder: Path) -> Path:
+        folder.mkdir(parents=True)
+        path = folder / "tool.EXE"
+        path.write_text("", encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    program(tmp_path / "server-cwd")
+    client_tool = program(tmp_path / "client")
+    monkeypatch.chdir(tmp_path / "server-cwd")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "_win_path_needs_curdir", lambda *_: True)
+    monkeypatch.setenv("PATHEXT", ".EXE")
+    client = SessionEnvironment.from_client({"PATH": str(client_tool.parent)})
+
+    # Do / Assert
+    assert shutil.which("tool", path=str(client_tool.parent)) != str(client_tool)
+    with using_session_environment(client):
+        assert session_which("tool") == str(client_tool)
+
+
+def test_a_folder_without_a_drive_is_not_a_session_program_folder_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: Windows paths: a client ``PATH`` with a folder on a drive,
+        one with a root but no drive, and a relative one.
+    *Do*: Ask where the session's programs are looked up.
+    *Assert*: Only the folder on a drive: the others would be resolved on
+        the server's current drive or working folder, not the client's.
+    """
+    monkeypatch.setattr(session_environment, "Path", PureWindowsPath)
+    monkeypatch.setattr(os, "pathsep", ";")
+    client = SessionEnvironment.from_client({"PATH": r"C:\Tools;\Tools\bin;/x;bin"})
+
+    with using_session_environment(client):
+        assert session_search_path() == r"C:\Tools"
+
+
+class _VanishingEnviron(dict[str, str]):
+    """Lists a variable that another thread deletes before it is read."""
+
+    def __iter__(self):
+        yield from (*super().__iter__(), "GONE")
+
+
+def test_a_snapshot_omits_a_variable_deleted_while_it_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "environ", _VanishingEnviron(KEPT="1"))
+
+    assert environ_snapshot() == {"KEPT": "1"}

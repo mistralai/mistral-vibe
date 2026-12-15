@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator, Sequence
 import logging
 from pathlib import Path
 import tomllib
+from types import SimpleNamespace
 from typing import Any
 
 from pydantic import JsonValue
@@ -17,6 +18,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolFailedEvent,
     RustToolSucceededEvent,
 )
+from tests.app_server._hop_time import FakeHopTime
 from tests.app_server.test_unified_harness_backend_adapter import _BOT_HOSTS
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
@@ -48,7 +50,12 @@ from vibe.app_server._session_peers import (
     SessionPeerError,
     TurnStarts,
 )
-from vibe.app_server._session_spawn import MAX_SESSION_HOPS, MAX_TURN_STARTED_SESSIONS
+from vibe.app_server._session_spawn import (
+    HOP_PACE_SECONDS,
+    MAX_SESSION_HOPS,
+    MAX_TURN_STARTED_SESSIONS,
+    HopPacer,
+)
 from vibe.app_server._turns_in_flight_peers import HELD_TIMEOUT_S
 from vibe.app_server._unified_permissions import UnifiedPermissionResolver
 from vibe.app_server.protocol import (
@@ -111,12 +118,17 @@ def _asked(
     )
 
 
-@pytest.fixture(autouse=True)
-def _forget_unconfirmed_sends() -> Iterator[None]:
-    yield
+def _forget_unconfirmed_sends() -> None:
     for sent in _session_peers._unconfirmed_sends.values():  # pyright: ignore[reportPrivateUsage]
         sent.delivery.cancel()
     _session_peers._unconfirmed_sends.clear()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.fixture(autouse=True)
+def _own_unconfirmed_sends() -> Iterator[None]:
+    _forget_unconfirmed_sends()
+    yield
+    _forget_unconfirmed_sends()
 
 
 class _FakePeers:
@@ -180,7 +192,7 @@ class _FakePeers:
         )
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
         self.sends.append(params)
         if self.hang:
@@ -266,6 +278,7 @@ def _executor(
     owes_reply_to: frozenset[str] = frozenset(),
     started: list[str] | None = None,
     archive_when_turn_ends: Callable[[str], None] | None = None,
+    pacer: HopPacer | None = None,
 ):
     async def fix_ci(caller: str) -> SessionMessageSender:
         return SessionMessageSender(session_id=caller, title="Fix CI")
@@ -286,6 +299,7 @@ def _executor(
             max_todos=lambda: 10,
             session_peers=peers,
             hops_of=lambda _session_id: hops,
+            pace_hops=None if pacer is None else lambda _session_id: pacer.wait(),
             sender_of=sender_of or fix_ci,
             starter_of=lambda _session_id: started_by,
             started_sessions=started_sessions,
@@ -756,6 +770,42 @@ async def test_send_to_session_keys_the_message_by_the_tool_call(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reference", "reason"), [("c07d9946", None), ("missing", "session_not_found")]
+)
+async def test_send_to_session_names_a_reason_only_for_a_session_that_does_not_exist(
+    tmp_path: Path, reference: str, reason: str | None
+) -> None:
+    peers = _FakePeers([
+        PeerSessionSummary(
+            session_id="c07d9946-0000-4000-8000-00000000aaaa",
+            title="First",
+            status="idle",
+        ),
+        PeerSessionSummary(
+            session_id="c07d9946-0000-4000-8000-00000000beef",
+            title="Second",
+            status="idle",
+        ),
+    ])
+
+    result = await _executor(tmp_path, peers)(
+        _call(
+            "send",
+            SEND_TO_SESSION_TOOL_NAME,
+            session_id=reference,
+            message="Go",
+            delivery="queue",
+        )
+    )
+
+    assert isinstance(result, RustToolFailedEvent)
+    details = result.result.error.details
+    assert (details.get("reason") if isinstance(details, dict) else None) == reason
+    assert peers.sends == []
+
+
+@pytest.mark.asyncio
 async def test_send_to_session_takes_a_long_brief_but_not_an_unbounded_one(
     tmp_path: Path,
 ) -> None:
@@ -1114,42 +1164,225 @@ async def test_a_message_must_say_how_it_is_delivered(tmp_path: Path) -> None:
     assert peers.sends == []
 
 
+def _send_call(
+    action_id: str, delivery: str = "start_turn", message: str | None = None
+) -> RustProvidedToolCallAction:
+    return _call(
+        action_id,
+        SEND_TO_SESSION_TOOL_NAME,
+        session_id="other",
+        message=message or f"Your turn {action_id}",
+        delivery=delivery,
+    )
+
+
 @pytest.mark.asyncio
-async def test_sessions_cannot_message_each_other_past_the_hop_limit(
+async def test_a_send_at_the_hop_cap_waits_out_the_pace_and_goes_out(
     tmp_path: Path,
 ) -> None:
-    """*Prepare*: Sessions that messaged each other up to the limit with no
-    user message between.
-    *Do*: Send one more message, then send one at the hop before.
-    *Assert*: The last hop is refused with a reason the client can read and
-    nothing reaches the client; the one before goes out.
+    """*Prepare*: A turn the message that reached the hop cap started 5 s ago.
+    *Do*: Send a message that may start a turn.
+    *Assert*: It waits out the rest of the pace, goes out on its own, and
+    carries the cap, not one hop more.
     """
+    time = FakeHopTime()
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    time.now += 5
     peers = _FakePeers()
 
-    refused = await _executor(tmp_path, peers, hops=MAX_SESSION_HOPS)(
-        _call(
-            "send",
-            SEND_TO_SESSION_TOOL_NAME,
-            session_id="other",
-            message="Your turn",
-            delivery="start_turn",
-        )
-    )
-    allowed = await _executor(tmp_path, peers, hops=MAX_SESSION_HOPS - 1)(
-        _call(
-            "last",
-            SEND_TO_SESSION_TOOL_NAME,
-            session_id="other",
-            message="Your turn",
-            delivery="start_turn",
-        )
+    sent = await _executor(tmp_path, peers, hops=MAX_SESSION_HOPS, pacer=pacer)(
+        _send_call("send")
     )
 
-    assert isinstance(refused, RustToolFailedEvent)
-    assert "Tell the user instead" in refused.result.error.message
-    assert refused.result.error.details == {"reason": "session_hops"}
-    assert isinstance(allowed, RustToolSucceededEvent)
+    assert isinstance(sent, RustToolSucceededEvent)
+    assert time.sleeps == [HOP_PACE_SECONDS - 5]
     assert [send.hops for send in peers.sends] == [MAX_SESSION_HOPS]
+
+
+@pytest.mark.asyncio
+async def test_time_spent_working_counts_toward_the_hop_pace(tmp_path: Path) -> None:
+    time = FakeHopTime()
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    time.now += HOP_PACE_SECONDS + 10
+    peers = _FakePeers()
+
+    sent = await _executor(tmp_path, peers, hops=MAX_SESSION_HOPS, pacer=pacer)(
+        _send_call("send")
+    )
+
+    assert isinstance(sent, RustToolSucceededEvent)
+    assert time.sleeps == []
+    assert len(peers.sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_sessions_keep_messaging_each_other_past_the_hop_cap_at_a_pace(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: Two sessions answering each other for 40 rounds, each round
+    taking 3 s of work.
+    *Do*: Run the rounds, each message arriving at the receiver with the
+    hops it carries.
+    *Assert*: Every message goes out with no user in between, none carries
+    more than the cap, and each round at the cap took at least the pace.
+    """
+    time = FakeHopTime()
+    pacer = time.pacer()
+    peers = _FakePeers()
+    hops = 0
+    rounds_at_cap = 0
+    started = time.now
+
+    for round_ in range(40):
+        pacer.arrived(hops)
+        time.now += 3
+        rounds_at_cap += hops >= MAX_SESSION_HOPS
+        sent = await _executor(tmp_path, peers, hops=hops, pacer=pacer)(
+            _send_call(f"round-{round_}")
+        )
+        assert isinstance(sent, RustToolSucceededEvent), round_
+        hops = peers.sends[-1].hops
+
+    assert len(peers.sends) == 40
+    assert max(send.hops for send in peers.sends) == MAX_SESSION_HOPS
+    assert rounds_at_cap >= 8
+    assert time.now - started >= rounds_at_cap * HOP_PACE_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_parallel_sends_at_the_hop_cap_share_one_wait(tmp_path: Path) -> None:
+    """*Prepare*: A turn at the hop cap sending to five siblings at once.
+    *Assert*: They share one wait, not one each; all go out and each takes
+    its turn slot.
+    """
+    time = FakeHopTime()
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    started = time.now
+    starts = [0]
+    peers = _FakePeers()
+    execute = _executor(
+        tmp_path, peers, hops=MAX_SESSION_HOPS, pacer=pacer, turn_starts=starts
+    )
+
+    results = await asyncio.gather(*(execute(_send_call(f"s{n}")) for n in range(5)))
+
+    assert all(isinstance(result, RustToolSucceededEvent) for result in results)
+    assert time.now - started == HOP_PACE_SECONDS
+    assert starts == [5]
+    assert len(peers.sends) == 5
+
+
+@pytest.mark.asyncio
+async def test_sends_made_at_once_at_the_hop_cap_still_respect_the_turn_cap(
+    tmp_path: Path,
+) -> None:
+    """One turn start short of the cap, three sends wait for the pace together:
+    the turn cap is decided after the wait, so one goes out and two are refused.
+    """
+    time = FakeHopTime()
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    starts = [MAX_TURN_STARTED_SESSIONS - 1]
+    peers = _FakePeers()
+    execute = _executor(
+        tmp_path, peers, hops=MAX_SESSION_HOPS, pacer=pacer, turn_starts=starts
+    )
+
+    results = await asyncio.gather(*(execute(_send_call(f"s{n}")) for n in range(3)))
+
+    refused = [r for r in results if isinstance(r, RustToolFailedEvent)]
+    assert len(peers.sends) == 1 and len(refused) == 2
+    assert [r.result.error.details for r in refused] == [
+        {"reason": "started_sessions"}
+    ] * 2
+    assert starts == [MAX_TURN_STARTED_SESSIONS]
+
+
+@pytest.mark.asyncio
+async def test_a_send_at_the_full_turn_cap_is_refused_without_waiting(
+    tmp_path: Path,
+) -> None:
+    time = FakeHopTime()
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    peers = _FakePeers()
+
+    refused = await _executor(
+        tmp_path,
+        peers,
+        hops=MAX_SESSION_HOPS,
+        pacer=pacer,
+        turn_starts=[MAX_TURN_STARTED_SESSIONS],
+    )(_send_call("send"))
+
+    assert isinstance(refused, RustToolFailedEvent)
+    assert time.sleeps == [] and peers.sends == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hops", [MAX_SESSION_HOPS - 1, MAX_SESSION_HOPS])
+async def test_a_resend_joins_its_pending_delivery_with_the_turn_cap_full(
+    tmp_path: Path, hops: int
+) -> None:
+    """*Prepare*: A start_turn that timed out on the turn's last slot and is
+    still being delivered.
+    *Do*: The model sends the same text again.
+    *Assert*: At the hop cap, as below it, the resend gets the pending
+    delivery's answer: no wait, no second message, no extra start.
+    """
+    time = FakeHopTime()
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    peers = _FakePeers()
+    delivery: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    delivery.set_result(SessionPeerSendResponse(session_id="other", queued=False))
+    sending = ("me", "other", "start_turn", "Same text")
+    _session_peers._unconfirmed_sends[sending] = _session_peers._UnconfirmedSend(
+        key="pending", delivery=delivery, expires=_session_peers.time.monotonic() + 600
+    )
+    starts = [MAX_TURN_STARTED_SESSIONS]
+
+    try:
+        sent = await _executor(
+            tmp_path, peers, hops=hops, pacer=pacer, turn_starts=starts
+        )(_send_call("again", message="Same text"))
+    finally:
+        _session_peers._unconfirmed_sends.pop(sending, None)  # type: ignore[call-overload]
+
+    assert isinstance(sent, RustToolSucceededEvent)
+    assert time.sleeps == [] and peers.sends == []
+    assert starts == [MAX_TURN_STARTED_SESSIONS]
+
+
+@pytest.mark.asyncio
+async def test_a_send_stopped_while_waiting_for_the_pace_leaves_nothing_behind(
+    tmp_path: Path,
+) -> None:
+    release = asyncio.Event()
+
+    async def sleep(_seconds: float) -> None:
+        await release.wait()
+
+    pacer = HopPacer(clock=lambda: 1000.0, sleep=sleep)
+    pacer.arrived(MAX_SESSION_HOPS)
+    starts = [0]
+    peers = _FakePeers()
+    task = asyncio.ensure_future(
+        _executor(
+            tmp_path, peers, hops=MAX_SESSION_HOPS, pacer=pacer, turn_starts=starts
+        )(_send_call("send"))
+    )
+    await asyncio.sleep(0.01)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert starts == [0]
+    assert peers.sends == []
 
 
 @pytest.mark.asyncio
@@ -1322,7 +1555,7 @@ class _SlowToDeliver(_FakePeers):
         self.fail_first = fail_first
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
         self.sends.append(params)
         await self.delivered.wait()
@@ -1433,6 +1666,421 @@ async def test_a_message_resent_from_another_channel_waits_for_the_first(
     assert second_channel.sends == []
 
 
+class _OpeningTarget(_FakePeers):
+    """A target no process holds: its delivery opens it, and lands the message
+    once ``opened`` is set, or fails its first one then with ``fail``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.opened = asyncio.Event()
+        self.landed: list[SessionPeerSendParams] = []
+        self.fail = False
+
+    async def send_to_peer_session(
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
+    ) -> SessionPeerSendResponse:
+        self.sends.append(params)
+        if opening is not None:
+            opening.set()
+        await self.opened.wait()
+        if self.fail and len(self.sends) == 1:
+            raise SessionPeerError("That session is archived.")
+        self.landed.append(params)
+        return SessionPeerSendResponse(
+            session_id=params.target_session_id, title="Flaky test", queued=False
+        )
+
+
+def _opening_answer(sent: object) -> Any:
+    assert isinstance(sent, RustToolSucceededEvent)
+    content: Any = sent.result.structured_content
+    return content
+
+
+async def _until_done(delivery: _OpeningTarget) -> None:
+    for _ in range(100):
+        if len(delivery.landed) == len(delivery.sends):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"Only these landed: {delivery.landed}")
+
+
+class _LostOpen(_OpeningTarget):
+    """The open loses its target to another app, which answers after the
+    send's wait would have ended. ``pause`` is how long the open lasts, and
+    ``None`` makes it end without letting the send run in between.
+    """
+
+    pause: float | None = 0.02
+
+    async def send_to_peer_session(
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
+    ) -> SessionPeerSendResponse:
+        self.sends.append(params)
+        if opening is not None:
+            opening.set()
+            if self.pause is not None:
+                await asyncio.sleep(self.pause)
+            opening.clear()
+        await asyncio.sleep(0.4)
+        self.landed.append(params)
+        return SessionPeerSendResponse(
+            session_id=params.target_session_id, title="Flaky test", queued=False
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", [0.02, 0, None])
+async def test_a_send_whose_open_ended_here_waits_for_its_answer_in_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pause: float | None
+) -> None:
+    # Prepare: the wait is spent long before the other app answers.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.1)
+    peers = _LostOpen()
+    peers.pause = pause
+
+    # Do: the open ends here while the send waits.
+    async with asyncio.timeout(2):
+        sent = await _executor(tmp_path, peers)(_send("lost", "Deploy now"))
+
+    # Assert: the send waits for that app's own answer.
+    assert _opening_answer(sent) == {
+        "session_id": "other",
+        "title": "Flaky test",
+        "url": None,
+        "queued": False,
+    }
+    assert peers.landed == peers.sends
+
+
+@pytest.mark.asyncio
+async def test_a_send_to_a_target_still_opening_answers_once_its_wait_is_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare: the open outlasts the send's wait.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+    peers = _OpeningTarget()
+    starts = [0]
+    execute = _executor(tmp_path, peers, turn_starts=starts)
+
+    # Do: the send answers while the target still opens.
+    async with asyncio.timeout(2):
+        sent = await execute(_send("first", "Deploy now"))
+
+    # Assert: taken, not landed; its turn-start slot is held, then the turn
+    # starts on the target once it is open.
+    assert _opening_answer(sent) == {
+        "session_id": "other",
+        "title": None,
+        "url": None,
+        "queued": True,
+        "target_opening": True,
+    }
+    assert peers.landed == []
+    assert starts == [1]
+    peers.opened.set()
+    await _until_done(peers)
+    assert starts == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_send_to_an_open_target_waits_and_answers_as_delivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare: a holder that answers more slowly than the wait on an open.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.01)
+
+    class SlowToAnswer(_FakePeers):
+        async def send_to_peer_session(
+            self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
+        ) -> SessionPeerSendResponse:
+            self.sends.append(params)
+            await asyncio.sleep(0.05)
+            return SessionPeerSendResponse(
+                session_id=params.target_session_id, title="Flaky test", queued=True
+            )
+
+    peers = SlowToAnswer()
+
+    sent = await _executor(tmp_path, peers)(_send("first", "Deploy now"))
+
+    assert _opening_answer(sent) == {
+        "session_id": "other",
+        "title": "Flaky test",
+        "url": None,
+        "queued": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_same_text_sent_again_once_an_early_answered_message_landed_is_new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare: a send answers early, then its message lands.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+    peers = _OpeningTarget()
+    execute = _executor(tmp_path, peers)
+    await execute(_send("first", "Deploy now"))
+    peers.opened.set()
+    await _until_done(peers)
+
+    # Do: the model sends the same text again, as a new message.
+    again = await execute(_send("again", "Deploy now"))
+
+    # Assert: it is sent, under its own key, and answers for itself.
+    assert _opening_answer(again)["queued"] is False
+    assert [send.text for send in peers.sends] == ["Deploy now", "Deploy now"]
+    assert len({send.idempotency_key for send in peers.sends}) == 2
+    assert peers.landed == peers.sends
+    assert _session_peers._unconfirmed_sends == {}  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_a_message_resent_while_its_target_opens_waits_for_that_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare: the first send answers while the target still opens.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+    peers = _OpeningTarget()
+    execute = _executor(tmp_path, peers)
+    await execute(_send("first", "Deploy now"))
+
+    # Do: the model sends the same text again; the target then opens.
+    again = asyncio.ensure_future(execute(_send("again", "Deploy now")))
+    await asyncio.sleep(0.1)
+    peers.opened.set()
+
+    # Assert: one message, which the resend reports as delivered.
+    assert _opening_answer(await again) == {
+        "session_id": "other",
+        "title": "Flaky test",
+        "url": None,
+        "queued": False,
+    }
+    assert [send.text for send in peers.sends] == ["Deploy now"]
+    assert peers.landed == peers.sends
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_that_fails_after_its_answer_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Prepare: the send answers, then the open fails.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+    peers = _OpeningTarget()
+    peers.fail = True
+    starts = [0]
+    execute = _executor(tmp_path, peers, turn_starts=starts)
+    await execute(_send("first", "Deploy now"))
+
+    # Do
+    with caplog.at_level(logging.WARNING, logger=_session_peers.__name__):
+        peers.opened.set()
+        for _ in range(100):
+            if starts == [0]:
+                break
+            await asyncio.sleep(0.01)
+        held = starts[0]
+        retried = await execute(_send("retry", "Deploy now"))
+
+    # Assert: one warning names the target and why; the failed start holds no
+    # slot, and the retry is sent again under the same key.
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING
+    assert "other" in record.getMessage()
+    assert "archived" in record.getMessage()
+    assert "Deploy now" not in record.getMessage()
+    assert held == 0
+    assert isinstance(retried, RustToolSucceededEvent)
+    assert len(peers.sends) == 2
+    assert len({send.idempotency_key for send in peers.sends}) == 1
+    assert peers.landed == peers.sends[1:]
+    assert starts == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_send_answered_early_once_its_target_opens_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare: finding the target closed takes longer than the send's wait.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+
+    class OpensLate(_FakePeers):
+        async def send_to_peer_session(
+            self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
+        ) -> SessionPeerSendResponse:
+            self.sends.append(params)
+            await asyncio.sleep(0.1)
+            if opening is not None:
+                opening.set()
+            await asyncio.Event().wait()
+            raise AssertionError
+
+    peers = OpensLate()
+
+    async with asyncio.timeout(2):
+        sent = await _executor(tmp_path, peers)(_send("first", "Deploy now"))
+
+    assert _opening_answer(sent)["target_opening"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_send_cancelled_while_its_target_opens_gives_its_turn_start_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare: the sender is stopped while the target opens.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+    peers = _OpeningTarget()
+    starts = [0]
+    sending = asyncio.ensure_future(
+        _executor(tmp_path, peers, turn_starts=starts)(_send("first", "Deploy now"))
+    )
+    async with asyncio.timeout(5):
+        while not peers.sends:
+            await asyncio.sleep(0.01)
+    assert starts == [1]
+
+    # Do
+    sending.cancel()
+
+    # Assert: nothing waits for the open, and the start holds no slot.
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+    assert starts == [0]
+    assert peers.landed == []
+
+
+@pytest.mark.asyncio
+async def test_a_resend_that_outlives_the_target_limit_keeps_the_message_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare: a send answers early, then the target outlives the send limit.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+    peers = _OpeningTarget()
+    execute = _executor(tmp_path, peers)
+    await execute(_send("first", "Deploy now"))
+    monkeypatch.setattr(_session_peers, "PEER_TARGET_TIMEOUT_SECONDS", 0.05)
+
+    # Do: the model sends the same text again.
+    again = await execute(_send("again", "Deploy now"))
+
+    # Assert: unconfirmed, and still the one message.
+    assert "not confirmed in time" in _failure(again)
+    assert [send.text for send in peers.sends] == ["Deploy now"]
+
+
+@pytest.mark.asyncio
+async def test_a_resend_promised_to_a_timed_out_one_still_waits_once_it_landed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare: a send answers early; a resend of the same text then outlives the
+    # send limit and is told that sending it again waits for the delivery.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+    peers = _OpeningTarget()
+    execute = _executor(tmp_path, peers)
+    await execute(_send("first", "Deploy now"))
+    monkeypatch.setattr(_session_peers, "PEER_TARGET_TIMEOUT_SECONDS", 0.05)
+    assert "not confirmed in time" in _failure(
+        await execute(_send("again", "Deploy now"))
+    )
+
+    # Do: the delivery lands, then the model sends the same text once more.
+    peers.opened.set()
+    await _until_done(peers)
+    monkeypatch.setattr(_session_peers, "PEER_TARGET_TIMEOUT_SECONDS", 180.0)
+    once_more = await execute(_send("once-more", "Deploy now"))
+
+    # Assert: it is that delivery's answer, not a second message; the one
+    # after it is a new message.
+    assert _opening_answer(once_more)["queued"] is False
+    assert [send.text for send in peers.sends] == ["Deploy now"]
+    new = await execute(_send("new", "Deploy now"))
+    assert _opening_answer(new)["queued"] is False
+    assert [send.text for send in peers.sends] == ["Deploy now", "Deploy now"]
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_cancelled_after_its_answer_gives_its_turn_start_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Prepare: a send answers early; its delivery is given up once it expires.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+    peers = _OpeningTarget()
+    starts = [0]
+    execute = _executor(tmp_path, peers, turn_starts=starts)
+    await execute(_send("first", "Deploy now"))
+    [unconfirmed] = _session_peers._unconfirmed_sends.values()  # pyright: ignore[reportPrivateUsage]
+    unconfirmed.expires = 0
+
+    # Do: the same text is sent again, which drops the expired delivery.
+    with caplog.at_level(logging.WARNING, logger=_session_peers.__name__):
+        again = await execute(_send("again", "Deploy now"))
+        await asyncio.sleep(0.05)
+
+    # Assert: the new send holds the one slot; the old delivery is cancelled,
+    # and that is logged.
+    assert _opening_answer(again)["target_opening"] is True
+    assert len(peers.sends) == 2
+    assert starts == [1]
+    assert "cancelled" in _timeout_logged(caplog)
+    peers.opened.set()
+    for _ in range(100):
+        if peers.landed:
+            break
+        await asyncio.sleep(0.01)
+    assert peers.landed == peers.sends[1:]
+
+
+@pytest.mark.asyncio
+async def test_a_message_kept_when_the_open_fails_after_its_answer_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Prepare: the send answers early; the open then fails and the message is
+    # kept with the target for its next open.
+    monkeypatch.setattr(_session_peers, "OPENING_SEND_WAIT_SECONDS", 0.05)
+
+    class FailsToOpen(_OpeningTarget):
+        async def send_to_peer_session(
+            self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
+        ) -> SessionPeerSendResponse:
+            self.sends.append(params)
+            if opening is not None:
+                opening.set()
+            await self.opened.wait()
+            return SessionPeerSendResponse(
+                session_id=params.target_session_id,
+                queued=True,
+                stored=True,
+                open_error="The session was saved by a newer build",
+            )
+
+    peers = FailsToOpen()
+    starts = [0]
+    execute = _executor(tmp_path, peers, turn_starts=starts)
+    await execute(_send("first", "Deploy now"))
+
+    # Do
+    with caplog.at_level(logging.WARNING, logger=_session_peers.__name__):
+        peers.opened.set()
+        for _ in range(100):
+            if caplog.records:
+                break
+            await asyncio.sleep(0.01)
+
+    # Assert: one warning names both sessions and why; the slot is kept, as
+    # for an answer the sender reads itself. The message is still with the
+    # target, so the same text sent again joins it.
+    logged = _timeout_logged(caplog)
+    assert "me" in logged and "other" in logged
+    assert "newer build" in logged
+    assert "Deploy now" not in logged
+    assert starts == [1]
+    again = await execute(_send("again", "Deploy now"))
+    assert _opening_answer(again)["stored"] is True
+    assert len(peers.sends) == 1
+
+
 @pytest.mark.asyncio
 async def test_a_timed_out_start_that_later_fails_gives_its_turn_start_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1465,7 +2113,7 @@ async def test_a_message_whose_outcome_is_unknown_is_resent_under_its_first_key(
     # answered.
     class AnswerLost(_FakePeers):
         async def send_to_peer_session(
-            self, params: SessionPeerSendParams
+            self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
         ) -> SessionPeerSendResponse:
             self.sends.append(params)
             if len(self.sends) == 1:
@@ -1495,7 +2143,7 @@ async def test_a_message_whose_outcome_is_unknown_is_resent_under_its_first_key(
 async def test_a_refused_message_gives_its_turn_start_back(tmp_path: Path) -> None:
     class Refusing(_FakePeers):
         async def send_to_peer_session(
-            self, params: SessionPeerSendParams
+            self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
         ) -> SessionPeerSendResponse:
             raise SessionPeerError("The session is busy. Try again.")
 
@@ -1580,7 +2228,7 @@ async def test_a_send_waits_for_a_slow_target_past_the_other_requests_limit(
 
     class SlowToOpen(_FakePeers):
         async def send_to_peer_session(
-            self, params: SessionPeerSendParams
+            self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
         ) -> SessionPeerSendResponse:
             await asyncio.sleep(0.2)
             return await super().send_to_peer_session(params)
@@ -2520,3 +3168,211 @@ async def test_a_cleared_starter_and_child_keep_their_relation(tmp_path: Path) -
             listed.result.structured_content
         ).sessions
     } == {"parent": "started_you", "child": "started_by_you"}
+
+
+@pytest.mark.asyncio
+async def test_a_user_writing_during_the_pace_resets_the_hops_the_send_carries(
+    tmp_path: Path,
+) -> None:
+    time = FakeHopTime()
+    hops = [MAX_SESSION_HOPS]
+
+    async def sleep(seconds: float) -> None:
+        hops[0] = 0
+        await time.sleep(seconds)
+
+    pacer = HopPacer(clock=time.clock, sleep=sleep)
+    pacer.arrived(MAX_SESSION_HOPS)
+    peers = _FakePeers()
+
+    async def fix_ci(caller: str) -> SessionMessageSender:
+        return SessionMessageSender(session_id=caller)
+
+    execute = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            tmp_path,
+            max_todos=lambda: 10,
+            session_peers=peers,
+            hops_of=lambda _session_id: hops[0],
+            pace_hops=lambda _session_id: pacer.wait(),
+            sender_of=fix_ci,
+            starter_of=lambda _session_id: None,
+            session_hosts=NO_SESSION_HOSTS,
+        )
+    )("me")
+
+    sent = await execute(_send_call("send"))
+
+    assert isinstance(sent, RustToolSucceededEvent)
+    assert [send.hops for send in peers.sends] == [1]
+
+
+def _failed_delivery() -> asyncio.Future[Any]:
+    delivery: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    delivery.set_exception(RuntimeError("ack lost"))
+    delivery.exception()
+    return delivery
+
+
+def _unconfirmed_record(
+    delivery: asyncio.Future[Any], *, key: str, expires: float
+) -> _session_peers._UnconfirmedSend:
+    return _session_peers._UnconfirmedSend(key=key, delivery=delivery, expires=expires)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_waiting_out_the_pace_keeps_the_key_of_its_failed_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A send at the hop cap whose first delivery failed, its
+    record due to expire 10 s from now, and a pace of 30 s.
+    *Do*: The model sends the same text again.
+    *Assert*: The record expires during the wait, yet the one message goes
+    out under the failed delivery's key, so the target drops a duplicate.
+    """
+    time = FakeHopTime()
+    monkeypatch.setattr(_session_peers, "time", SimpleNamespace(monotonic=time.clock))
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    sending = ("me", "other", "start_turn", "Same text")
+    _session_peers._unconfirmed_sends[sending] = _unconfirmed_record(
+        _failed_delivery(), key="prior-key", expires=time.now + 10
+    )
+    peers = _FakePeers()
+
+    try:
+        sent = await _executor(tmp_path, peers, hops=MAX_SESSION_HOPS, pacer=pacer)(
+            _send_call("again", message="Same text")
+        )
+    finally:
+        _session_peers._unconfirmed_sends.pop(sending, None)  # type: ignore[call-overload]
+
+    assert isinstance(sent, RustToolSucceededEvent)
+    assert time.sleeps == [HOP_PACE_SECONDS]
+    assert [send.idempotency_key for send in peers.sends] == ["prior-key"]
+
+
+@pytest.mark.asyncio
+async def test_a_resend_joins_its_pending_delivery_without_waiting_out_the_pace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pending delivery whose record would expire within the pace is joined
+    at once: the confirmation does not wait for the pace.
+    """
+    time = FakeHopTime()
+    monkeypatch.setattr(_session_peers, "time", SimpleNamespace(monotonic=time.clock))
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    delivery: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    delivery.set_result(SessionPeerSendResponse(session_id="other", queued=False))
+    sending = ("me", "other", "start_turn", "Same text")
+    _session_peers._unconfirmed_sends[sending] = _unconfirmed_record(
+        delivery, key="pending", expires=time.now + 10
+    )
+    peers = _FakePeers()
+
+    try:
+        sent = await _executor(tmp_path, peers, hops=MAX_SESSION_HOPS, pacer=pacer)(
+            _send_call("again", message="Same text")
+        )
+    finally:
+        _session_peers._unconfirmed_sends.pop(sending, None)  # type: ignore[call-overload]
+
+    assert isinstance(sent, RustToolSucceededEvent)
+    assert time.sleeps == [] and peers.sends == []
+
+
+@pytest.mark.asyncio
+async def test_a_slot_opening_while_the_target_resolves_still_waits_for_the_pace(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A turn at the hop cap with its turn cap full, and a target
+    that takes a moment to resolve.
+    *Do*: A slot frees while the target resolves.
+    *Assert*: The send is admitted then and waits for the pace first.
+    """
+    time = FakeHopTime()
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    starts = [MAX_TURN_STARTED_SESSIONS]
+
+    class SlotFrees(_FakePeers):
+        async def list_peer_sessions(
+            self, params: SessionPeerListParams
+        ) -> SessionPeerListResponse:
+            starts[0] -= 1
+            return await super().list_peer_sessions(params)
+
+    peers = SlotFrees()
+
+    sent = await _executor(
+        tmp_path, peers, hops=MAX_SESSION_HOPS, pacer=pacer, turn_starts=starts
+    )(_send_call("send"))
+
+    assert isinstance(sent, RustToolSucceededEvent)
+    assert time.sleeps == [HOP_PACE_SECONDS]
+    assert starts == [MAX_TURN_STARTED_SESSIONS]
+
+
+@pytest.mark.asyncio
+async def test_a_send_the_turn_owes_a_reply_for_is_refused_without_waiting(
+    tmp_path: Path,
+) -> None:
+    time = FakeHopTime()
+    pacer = time.pacer()
+    pacer.arrived(MAX_SESSION_HOPS)
+    peers = _FakePeers()
+
+    refused = await _executor(
+        tmp_path,
+        peers,
+        hops=MAX_SESSION_HOPS,
+        pacer=pacer,
+        owes_reply_to=frozenset({"other"}),
+    )(_send_call("send"))
+
+    assert isinstance(refused, RustToolFailedEvent)
+    assert refused.result.error.details == {"reason": "reply_pending"}
+    assert time.sleeps == [] and peers.sends == []
+
+
+@pytest.mark.asyncio
+async def test_a_user_writing_releases_the_sends_waiting_for_the_pace(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A send waiting out the pace at the hop cap.
+    *Do*: The user writes to the session, which clears the pace.
+    *Assert*: The send goes out at once with the new chain's first hop.
+    """
+    hops = [MAX_SESSION_HOPS]
+    time = FakeHopTime()
+    release_sleep = asyncio.Event()
+
+    async def sleep(_seconds: float) -> None:
+        await release_sleep.wait()
+
+    pacer = HopPacer(clock=time.clock, sleep=sleep)
+    pacer.arrived(MAX_SESSION_HOPS)
+    peers = _FakePeers()
+    execute = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            tmp_path,
+            max_todos=lambda: 10,
+            session_peers=peers,
+            hops_of=lambda _session_id: hops[0],
+            pace_hops=lambda _session_id: pacer.wait(),
+            sender_of=None,
+            starter_of=lambda _session_id: None,
+            session_hosts=NO_SESSION_HOSTS,
+        )
+    )("me")
+    task = asyncio.ensure_future(execute(_send_call("send")))
+    await asyncio.sleep(0.01)
+    assert peers.sends == []
+
+    hops[0] = 0
+    pacer.arrived(0)
+    sent = await asyncio.wait_for(task, timeout=1)
+
+    assert isinstance(sent, RustToolSucceededEvent)
+    assert [send.hops for send in peers.sends] == [1]

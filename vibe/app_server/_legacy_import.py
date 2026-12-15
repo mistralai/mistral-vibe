@@ -4,13 +4,14 @@ A legacy session is a folder with a ``meta.json`` file and a ``messages.jsonl``
 transcript. The Unified runtime still lists those sessions in the picker,
 previews them, and imports one into a new Unified session on resume, but the
 legacy execution engine has been removed. This module is the one place the
-unified list, read, and import paths read legacy session files. Pin/delete
-cleanup fallbacks live outside this read-only importer.
+unified list, read, and import paths read legacy session files. Cleanup and
+metadata fallbacks (rename, pin, archive, delete) live outside this read-only
+importer.
 
 Everything here is read-only: the module never writes inside a legacy
 session folder, never constructs a legacy runtime object, and treats legacy
-files as untrusted input. Pinning and deleting a legacy session are
-user-requested cleanup operations and deliberately live elsewhere.
+files as untrusted input. Renaming, pinning, archiving, and deleting a legacy
+session are user-requested operations and deliberately live elsewhere.
 """
 
 from __future__ import annotations
@@ -136,6 +137,7 @@ class LegacySessionStore:
                         start_time=metadata.start_time,
                         bumped_at=metadata.bumped_at,
                         pinned_at=metadata.pinned_at,
+                        archived_at=metadata.archived_at,
                         updated_at=metadata.start_time,
                         parent_session_id=metadata.parent_session_id,
                     )
@@ -235,6 +237,7 @@ class LegacySessionStore:
             updated_at=time_ms(session.updated_at),
             bumped_at=optional_time_ms(session.bumped_at),
             pinned_at=optional_time_ms(session.pinned_at),
+            archived_at=optional_time_ms(session.archived_at),
             cwd=session.cwd or None,
             harness="legacy",
         )

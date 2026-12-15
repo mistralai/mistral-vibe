@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::app::{App, Status};
-use crate::commands::{clear, simple, CommandEvent};
+use crate::commands::{clear, whoami, CommandEvent};
 use crate::completion_manager;
 use crate::event_handler;
 use crate::post_ready::{self, AccountReads};
@@ -134,8 +134,6 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
             // No turn/completed will arrive; clear the busy state.
             app.set_status(Status::Ready);
             crate::thinking_picker::turn_ended(app);
-            app.user_hints
-                .on_turn_completed(None, false, crate::user_hints::context(app), false);
             // The interrupted retry never started, so no later turn inherits its interrupt.
             app.queue.interrupt_on_start = None;
             crate::rewind::give_up_take_back(app);
@@ -147,7 +145,7 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
                 .remember_completion(crate::program_status::ProgramState::Error);
         }
         CommandEvent::Whoami { model, reads, auth } => {
-            let text = simple::whoami_text(
+            let text = whoami::whoami_text(
                 reads.as_ref().unwrap_or(&AccountReads::default()),
                 auth.as_ref(),
             );
@@ -177,7 +175,7 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
 /// Cache reads under the model they were asked for, which may no longer be the active one.
 fn cache_reads(app: &mut App, model: String, reads: Option<AccountReads>) {
     if let Some(reads) = reads {
-        app.whoami.store(model, reads);
+        crate::model_picker::list_changed(app, |app| app.whoami.store(model, reads));
     }
 }
 

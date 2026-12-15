@@ -1353,6 +1353,8 @@ def _process_starting_goal_model(
 
 @pytest.mark.parametrize("inplace", [True, False], ids=["in-place", "fork"])
 @pytest.mark.asyncio
+# Multiple real turns and processes can use up the default timeout before teardown.
+@pytest.mark.timeout(30)
 async def test_a_rewind_to_a_goal_start_handles_background_processes(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],

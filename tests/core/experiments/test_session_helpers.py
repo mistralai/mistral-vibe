@@ -639,6 +639,160 @@ async def test_initialize_includes_workspace_id_from_identity(
 
 
 @pytest.mark.asyncio
+async def test_initialize_prefers_whoami_tenant_over_mismatched_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.mistral_credentials",
+        lambda _config, _credentials=None: _mistral(MagicMock()),
+    )
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.fetch_identity",
+        AsyncMock(
+            return_value=IdentityResult.model_validate({
+                "id": "user-1",
+                "organization": {"id": "org-browser-session", "name": "Domain Logic"},
+                "workspace": {"id": "ws-browser-session", "name": "Domain Logic WS"},
+            })
+        ),
+    )
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.fetch_whoami",
+        AsyncMock(
+            return_value=WhoAmIResult(
+                plan_type=AccountPlanKind.CHAT,
+                plan_name="FREE",
+                organization_id="org-personal",
+                workspace_id="ws-personal",
+                organization_kind="S",
+                customer_id="cust-personal",
+            )
+        ),
+    )
+    response = EvalResponse.model_validate({
+        "features": {"vibe_cli_system_prompt": {"defaultValue": "cli"}}
+    })
+    client = _StubClient(response)
+    manager = ExperimentManager(client=client)
+
+    result = await initialize_experiments(
+        harness=ExperimentSurface.LEGACY,
+        config=_make_config(),
+        manager=manager,
+        launch_context=None,
+    )
+
+    assert result[0] is True
+    assert client.attributes is not None
+    assert client.attributes.organizationId == "org-personal"
+    assert client.attributes.workspaceId == "ws-personal"
+    assert client.attributes.customerId == "cust-personal"
+    assert client.attributes.userId == "user-1"
+
+
+@pytest.mark.asyncio
+async def test_initialize_falls_back_to_identity_tenant_when_whoami_omits_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.mistral_credentials",
+        lambda _config, _credentials=None: _mistral(MagicMock()),
+    )
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.fetch_identity",
+        AsyncMock(
+            return_value=IdentityResult.model_validate({
+                "id": "user-1",
+                "organization": {"id": "org-api-key", "name": "Acme"},
+                "workspace": {"id": "ws-api-key", "name": "Default"},
+            })
+        ),
+    )
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.fetch_whoami",
+        AsyncMock(
+            return_value=WhoAmIResult(
+                plan_type=AccountPlanKind.API,
+                plan_name="PAY_AS_YOU_GO",
+                organization_kind="S",
+                customer_id="cust-api",
+            )
+        ),
+    )
+    response = EvalResponse.model_validate({
+        "features": {"vibe_cli_system_prompt": {"defaultValue": "cli"}}
+    })
+    client = _StubClient(response)
+    manager = ExperimentManager(client=client)
+
+    result = await initialize_experiments(
+        harness=ExperimentSurface.LEGACY,
+        config=_make_config(),
+        manager=manager,
+        launch_context=None,
+    )
+
+    assert result[0] is True
+    assert client.attributes is not None
+    assert client.attributes.organizationId == "org-api-key"
+    assert client.attributes.workspaceId == "ws-api-key"
+
+
+@pytest.mark.asyncio
+async def test_initialize_omits_identity_tenant_for_oidc_when_whoami_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    provider = MagicMock(
+        api_base="https://api.mistral.ai/v1", api_key_env_var="MISTRAL_API_KEY"
+    )
+    oidc_credentials = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(), id_token=None, stored_tokens=lambda: None
+    )
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.mistral_credentials",
+        lambda _config, _credentials=None: MistralCredentials(
+            provider, oidc_credentials
+        ),
+    )
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.fetch_identity",
+        AsyncMock(
+            return_value=IdentityResult.model_validate({
+                "id": "user-1",
+                "organization": {"id": "org-browser", "name": "Domain Logic"},
+                "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+            })
+        ),
+    )
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.fetch_whoami", AsyncMock(return_value=None)
+    )
+    response = EvalResponse.model_validate({
+        "features": {"vibe_cli_system_prompt": {"defaultValue": "cli"}}
+    })
+    client = _StubClient(response)
+    manager = ExperimentManager(client=client)
+
+    result = await initialize_experiments(
+        harness=ExperimentSurface.LEGACY,
+        config=_make_config(),
+        manager=manager,
+        launch_context=None,
+    )
+
+    assert result[0] is True
+    assert client.attributes is not None
+    assert client.attributes.userId == "user-1"
+    assert client.attributes.organizationId is None
+    assert client.attributes.workspaceId is None
+
+
+@pytest.mark.asyncio
 async def test_initialize_uses_resolve_whoami_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

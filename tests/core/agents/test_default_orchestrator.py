@@ -20,6 +20,7 @@ from vibe.core.config.layers.agent_profile import (
     AgentProfileLayer,
 )
 from vibe.core.config.layers.discovered import DiscoveredConfigLayer
+from vibe.core.config.layers.managed import LocalManagedConfigLayer
 from vibe.core.config.patch import AddOperationPatch
 from vibe.core.tools.base import ToolPermission
 from vibe.core.tools.manager import ToolManager, discover_tool_defaults
@@ -450,7 +451,12 @@ async def test_the_policy_layer_sits_between_the_agents_and_the_orgs() -> None:
     AgentManager(orchestrator)
 
     names = [layer.name for layer in orchestrator.layers]
-    assert names[-3:] == [AgentProfileLayer.NAME, APPROVAL_POLICY_LAYER, "admin"]
+    assert names[-4:] == [
+        AgentProfileLayer.NAME,
+        APPROVAL_POLICY_LAYER,
+        LocalManagedConfigLayer.NAME,
+        "admin",
+    ]
 
 
 @pytest.mark.asyncio

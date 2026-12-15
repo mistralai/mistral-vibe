@@ -77,6 +77,7 @@ from vibe.app_server._unified_scheduled_loops import ScheduledPrompt
 from vibe.app_server._utils import _REFUSED_CREDENTIAL_STATUSES, optional_time_ms
 from vibe.app_server.events import (
     ArtifactCreated,
+    ArtifactDismissed,
     ArtifactUpdated,
     HistoryEntryAdded,
     HistoryEntryUpdated,
@@ -87,6 +88,7 @@ from vibe.app_server.events import (
     TurnQueueUpdated,
     TurnRetrying,
     TurnStarted,
+    TurnSteered,
 )
 from vibe.app_server.models import (
     AgentSummary,
@@ -127,6 +129,7 @@ from vibe.app_server.protocol import (
     SESSION_LIST_CURSOR_INVALID,
     SESSION_LIST_CURSOR_MISMATCH,
     ArtifactCreatedParams,
+    ArtifactDismissedParams,
     ArtifactUpdatedParams,
     HistoryEntryAddedParams,
     HistoryEntryUpdatedParams,
@@ -150,6 +153,7 @@ from vibe.app_server.protocol import (
     TurnQueueUpdatedParams,
     TurnRetryingParams,
     TurnStartedParams,
+    TurnSteeredParams,
     TurnUserInputEntry,
 )
 from vibe.core.types import SessionMetadata, SessionProject
@@ -452,6 +456,10 @@ class ProjectedHistory:
     has_older: bool
     apps_linked: bool = False
     """Whether ``entries`` already link their MCP app routes and plugin owners."""
+    older_cursor: str | None = None
+    """The cursor that reads the history before ``entries``, when the entries'
+    source has one: a Session that is open. A state read from a closed Session
+    names the first entry's ID instead, which that route reads as a cursor."""
 
 
 def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-only
@@ -489,11 +497,13 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
         # Already projected from Session API entries, one entry at a time.
         history = projected_history.entries
         has_older = projected_history.has_older
+        older_cursor = projected_history.older_cursor
         if projected_history.apps_linked:
             mcp_apps = None
             plugin_owners = None
             tool_approvals = None
     else:
+        older_cursor = None
         entries = snapshot.state.history.entries
         history_limit = getattr(snapshot, "history_limit", len(entries))
         window, _before, older = _window_and_older(entries, history_limit)
@@ -535,7 +545,9 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             started_by_session_id=started_by_session_id,
             read_only_reason=read_only_reason,
         ),
-        history_before_cursor=history[0].id if history and has_older else None,
+        history_before_cursor=(
+            (older_cursor or history[0].id) if history and has_older else None
+        ),
         turns=(
             [public_turn(snapshot.state.latest_turn)]
             if snapshot.state.latest_turn is not None
@@ -580,6 +592,7 @@ def with_app_server_entries(
     plugin_owners: SessionPluginOwners | None,
     host_effects: Sequence[HostRow] = (),
     tool_approvals: Mapping[tuple[str, str], RecordedApproval] | None = None,
+    before_at: int | None = None,
 ) -> list[PublicHistoryEntry]:
     """A window of the Runtime's history with what the app server adds to it.
 
@@ -592,7 +605,10 @@ def with_app_server_entries(
     # Host effects first: a goal notice that heads a turn's output goes before
     # the worktree row there, as the local runtime records them.
     history = with_goal_notices(
-        history, [*host_effects, *goal_notices], complete=not has_older
+        history,
+        [*host_effects, *goal_notices],
+        complete=not has_older,
+        before_at=before_at,
     )
     if mcp_apps is not None:
         history = mcp_apps.apply(history)
@@ -1609,6 +1625,17 @@ def event_envelope(event: object, event_id: int) -> SessionBackendEvent:
             emitted_at=emitted_at,
             turn=event.turn,
         )
+    elif isinstance(event, TurnSteered):
+        method = "turn/steered"
+        session_id = event.session_id
+        params = TurnSteeredParams(
+            event_id=event_id,
+            session_id=session_id,
+            emitted_at=emitted_at,
+            turn_id=event.turn_id,
+            message_entry_id=event.message_entry_id,
+            delivery_id=event.delivery_id,
+        )
     elif isinstance(event, StatsUpdated):
         method = "session/statsUpdated"
         session_id = event.params.session_id
@@ -1618,6 +1645,15 @@ def event_envelope(event: object, event_id: int) -> SessionBackendEvent:
         method = "artifacts/created" if created else "artifacts/updated"
         session_id = event.artifact.session_id
         params = (ArtifactCreatedParams if created else ArtifactUpdatedParams)(
+            event_id=event_id,
+            session_id=session_id,
+            emitted_at=emitted_at,
+            artifact=event.artifact,
+        )
+    elif isinstance(event, ArtifactDismissed):
+        method = "artifacts/dismissed"
+        session_id = event.artifact.session_id
+        params = ArtifactDismissedParams(
             event_id=event_id,
             session_id=session_id,
             emitted_at=emitted_at,

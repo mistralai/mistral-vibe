@@ -7,11 +7,11 @@ from typing import Any
 from unittest.mock import patch
 import uuid
 
-from pydantic_settings import BaseSettings
+from pydantic import BaseModel
 import pytest
 
 from vibe.core.config import build_default_orchestrator
-from vibe.core.config.layers.environment import EnvironmentLayer
+from vibe.core.config.layers.environment import EnvironmentLayer, _VariablesSource
 from vibe.core.config.vibe_schema import VibeConfigSchema
 
 
@@ -143,6 +143,17 @@ async def test_an_ignored_var_is_a_config_validation_warning(
 
 
 @pytest.mark.asyncio
+async def test_unprefixed_vars_are_not_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENABLE", "false")
+    monkeypatch.setenv("TITLE", "from-the-environment")
+
+    config = (await build_default_orchestrator()).config
+
+    assert config.experiments.enable is True
+    assert config.utility_models.title == ""
+
+
+@pytest.mark.asyncio
 async def test_parseable_vars_leave_no_warning() -> None:
     with patch.dict(os.environ, {"VIBE_ACTIVE_MODEL": "mistral-large"}, clear=True):
         layer = EnvironmentLayer(schema=VibeConfigSchema)
@@ -169,15 +180,17 @@ async def test_layers_over_the_same_variables_parse_them_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     parsed: list[str] = []
-    original = BaseSettings.__init__
+    original = _VariablesSource.__init__
 
-    def counting_init(self: BaseSettings, *args: Any, **kwargs: Any) -> None:
-        parsed.append(type(self).__name__)
-        original(self, *args, **kwargs)
+    def counting_init(
+        self: _VariablesSource, model: type[BaseModel], *args: Any, **kwargs: Any
+    ) -> None:
+        parsed.append(model.__name__)
+        original(self, model, *args, **kwargs)
 
     model = f"model-{uuid.uuid4()}"
     with patch.dict(os.environ, {"VIBE_ACTIVE_MODEL": model}, clear=True):
-        monkeypatch.setattr(BaseSettings, "__init__", counting_init)
+        monkeypatch.setattr(_VariablesSource, "__init__", counting_init)
         await EnvironmentLayer(schema=VibeConfigSchema).load()
         second = await EnvironmentLayer(schema=VibeConfigSchema).load()
 

@@ -34,7 +34,7 @@ import httpx2
 from pydantic import Field, ValidationError
 
 from vibe.app_server._client_instance import is_dev_desktop_copy
-from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._dispatch import RequestFailure, validate_params
 from vibe.app_server._model import ProtocolModel, validate_wire
 from vibe.app_server._session_hosts import HostedSendParams, SessionHosts
 from vibe.app_server._session_peers import SessionPeerError
@@ -1378,7 +1378,7 @@ class VibeBotController:
     async def dispatch(self, method: str, raw_params: dict[str, Any]) -> ProtocolModel:
         match method:
             case "vibebot/follow":
-                params = validate_wire(VibeBotFollowParams, raw_params)
+                params = validate_params(VibeBotFollowParams, raw_params)
                 origin = (params.api_base_url or await self._api_origin()).rstrip("/")
                 self.sessions_url = f"{origin}/v2/agents/sessions"
                 client_id = self.client_id(params.bot_workflow_id)
@@ -1395,11 +1395,11 @@ class VibeBotController:
                 self._follow(params)
                 return VibeBotFollowResponse(client_id=client_id)
             case "vibebot/deliver":
-                params = validate_wire(VibeBotDeliverParams, raw_params)
+                params = validate_params(VibeBotDeliverParams, raw_params)
                 await self._deliver(params.bot_workflow_id, params.deliveries)
                 return VibeBotEmpty()
             case "vibebot/localTools":
-                validate_wire(VibeBotLocalToolsParams, raw_params)
+                validate_params(VibeBotLocalToolsParams, raw_params)
                 if self._local_tools is None:
                     return VibeBotLocalToolsResponse(servers=[], digest="")
                 return await self._local_tools.summary()

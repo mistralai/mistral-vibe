@@ -3,10 +3,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::core::config::{HarnessConfig, ImageDeliveryMode};
+use crate::core::config::{HarnessConfig, ImageDeliveryMode, ToolSettings};
 use crate::core::features::background_processes;
 use crate::core::features::file_system;
 use crate::core::features::programmatic_tool_calling::{ProgrammaticName, TypeScriptTool};
+use crate::core::features::sessions;
 use crate::core::features::sign_in;
 use crate::core::features::skills;
 use crate::core::features::subagents;
@@ -103,8 +104,13 @@ pub(super) fn bash_timeout(config: &HarnessConfig) -> file_system::BashTimeout {
 /// `read_file` description leaves the `native` image sentence out for it.
 fn direct_read_file_support(config: &HarnessConfig) -> file_system::ReadFileSupport {
     let support = config.settings.tools.file_system.read_file();
-    let shows_images =
-        config.settings.context.effective_image_delivery().agent == ImageDeliveryMode::Native;
+    let shows_images = config
+        .settings
+        .context
+        .effective_image_delivery()
+        .agent
+        .mode
+        == ImageDeliveryMode::Native;
     if support.images == file_system::ReadFileImages::Native && !shows_images {
         return file_system::ReadFileSupport {
             images: file_system::ReadFileImages::Unsupported,
@@ -211,6 +217,28 @@ fn background_process_tools() -> Vec<ToolBinding> {
         .collect()
 }
 
+pub(super) fn session_tools() -> Vec<ToolBinding> {
+    sessions::tools()
+        .into_iter()
+        .map(|spec| ToolBinding {
+            descriptor: TypeScriptTool {
+                name: spec.name.sandbox_name().to_string(),
+                programmatic_name: ProgrammaticName {
+                    namespace: sessions::NAMESPACE.to_string(),
+                    name: spec.name.function_name().to_string(),
+                },
+                description: spec.description.to_string(),
+                input_schema: spec.input_schema,
+                output_schema: Some(spec.output_schema),
+                runtime_builtin: Some(spec.name.runtime_tool()),
+            },
+            target: ToolTarget::RuntimeBuiltin {
+                name: spec.name.runtime_tool(),
+            },
+        })
+        .collect()
+}
+
 fn skill_tool() -> ToolBinding {
     let spec = skills::tool();
     ToolBinding {
@@ -272,6 +300,13 @@ pub(crate) const RESERVED_TOOL_NAMESPACES: [&str; 6] = [
     subagents::NAMESPACE,
 ];
 
+/// Whether a caller tool group cannot take `name`. `sessions` stays free while the session tools
+/// are disabled, so a caller's own `sessions` group keeps working.
+pub(crate) fn is_reserved_namespace(tools: &ToolSettings, name: &str) -> bool {
+    RESERVED_TOOL_NAMESPACES.contains(&name)
+        || (tools.sessions.is_enabled() && name == sessions::NAMESPACE)
+}
+
 /// Direct names a caller tool cannot take. `skill` stays free while skills are disabled, so a
 /// caller can declare its own; a Session that may gain skills later keeps it reserved.
 pub(crate) fn is_reserved_direct_name(
@@ -309,6 +344,9 @@ pub(crate) fn hook_tool_catalog(config: &HarnessConfig) -> Vec<HookToolKey> {
             &config.settings.tools.subagents,
             &config.settings.prompts.agent_tools,
         ));
+    }
+    if config.settings.tools.sessions.is_enabled() {
+        tools.extend(session_tools());
     }
     let mut keys = tools
         .into_iter()
@@ -352,6 +390,7 @@ pub(super) fn non_filesystem_runtime_builtin_tools(
     tools.extend(self_tools(max_sleep_ms));
     tools.push(skill_tool());
     tools.extend(background_process_tools());
+    tools.extend(session_tools());
     tools
 }
 
@@ -537,6 +576,7 @@ Example:
             &subagents::Mode::enabled(),
             &crate::core::prompt::PromptSettings::default().agent_tools,
         ))
+        .chain(session_tools())
         .collect::<Vec<_>>();
         let mut stable_ids = BTreeSet::new();
         let mut namespaces = BTreeSet::new();
@@ -555,12 +595,20 @@ Example:
             namespaces.insert(stable_id.split('.').next().unwrap().to_string());
         }
 
+        let mut tools = crate::core::testing::config().settings.tools;
+        tools.sessions = sessions::Mode::Enabled;
         assert_eq!(
             namespaces,
             RESERVED_TOOL_NAMESPACES
                 .into_iter()
+                .chain([sessions::NAMESPACE])
                 .map(str::to_string)
                 .collect()
+        );
+        assert!(
+            namespaces
+                .iter()
+                .all(|namespace| is_reserved_namespace(&tools, namespace))
         );
     }
 
@@ -575,6 +623,7 @@ Example:
         let mut config = config();
         config.settings.tools.background_processes = BackgroundProcessMode::Disabled;
         config.settings.tools.subagents = SubagentMode::Disabled;
+        config.settings.tools.sessions = sessions::Mode::Disabled;
 
         // Do
         let baseline = hook_tool_catalog(&config);
@@ -582,6 +631,7 @@ Example:
         config.settings.tools.subagents = SubagentMode::enabled();
         config.settings.tools.model_wait =
             serde_json::from_value(serde_json::json!({"mode": "enabled"})).unwrap();
+        config.settings.tools.sessions = sessions::Mode::Enabled;
         let enabled = hook_tool_catalog(&config);
 
         // Assert
@@ -627,6 +677,12 @@ Example:
             "self.wait",
         ] {
             assert!(enabled.iter().any(|key| key.qualified_name == expected));
+        }
+        for expected in ["sessions.list", "sessions.read"] {
+            assert!(enabled.contains(&HookToolKey {
+                target: HookToolTarget::Session,
+                qualified_name: expected.to_string(),
+            }));
         }
     }
 

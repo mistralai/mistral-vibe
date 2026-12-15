@@ -18,12 +18,41 @@ pub(super) fn mark_used(app: &mut App) {
 }
 
 /// Save a use the cache does not hold yet; only the event loop calls it, so tests never write the user's cache.
-pub fn save_use(app: &mut App) {
-    let Some(used_at) = app.rail.used_at.filter(|at| app.rail.saved_at != Some(*at)) else {
-        return;
-    };
+pub fn save_use(app: &mut App) -> Option<tokio::task::JoinHandle<()>> {
+    let used_at = app
+        .rail
+        .used_at
+        .filter(|at| app.rail.saved_at != Some(*at))?;
     app.rail.saved_at = Some(used_at);
-    cache_store::write_int(SECTION, KEY, used_at);
+    Some(crate::work::spawn(async move {
+        let result = cache_store::retry_on_contention(|| async move {
+            crate::work::spawn_blocking(move || save_timestamp(used_at))
+                .await
+                .map_err(std::io::Error::other)?
+        })
+        .await;
+        if let Err(err) = result {
+            tracing::debug!(%err, "Failed to persist status rail use");
+        }
+    }))
+}
+
+fn save_timestamp(used_at: i64) -> std::io::Result<()> {
+    cache_store::modify(|doc| {
+        let previous = doc
+            .get(SECTION)
+            .and_then(|table| table.get(KEY))
+            .and_then(toml_edit::Item::as_integer);
+        if previous.is_some_and(|at| at >= used_at) {
+            return false;
+        }
+        cache_store::insert_section(
+            doc,
+            SECTION,
+            &[(KEY, cache_store::SectionValue::Int(used_at))],
+        );
+        true
+    })
 }
 
 /// Whether the rail was used within the last week.

@@ -28,6 +28,8 @@ mod argument_hint;
 mod artifacts;
 #[path = "units/artifacts_actions.rs"]
 mod artifacts_actions;
+#[path = "units/artifacts_dismissed.rs"]
+mod artifacts_dismissed;
 #[path = "units/artifacts_guards.rs"]
 mod artifacts_guards;
 #[path = "units/artifacts_modal.rs"]
@@ -208,6 +210,10 @@ mod foreign_session;
 mod frames_oversized;
 #[path = "units/goal.rs"]
 mod goal;
+#[path = "units/goal_cost.rs"]
+mod goal_cost;
+#[path = "units/goal_cost_budget.rs"]
+mod goal_cost_budget;
 #[path = "units/goal_edit_save.rs"]
 mod goal_edit_save;
 #[path = "units/goal_notice.rs"]
@@ -356,6 +362,8 @@ mod mode_indicator;
 mod model_enforcement;
 #[path = "units/model_picker.rs"]
 mod model_picker;
+#[path = "units/model_picker_locked.rs"]
+mod model_picker_locked;
 #[path = "units/model_selection.rs"]
 mod model_selection;
 #[path = "units/mouse_pixels.rs"]
@@ -388,6 +396,8 @@ mod observability_scrub;
 mod observability_sentry_filter;
 #[path = "units/oidc_migration.rs"]
 mod oidc_migration;
+#[path = "units/oidc_tenant_picker.rs"]
+mod oidc_tenant_picker;
 #[path = "units/older_history.rs"]
 mod older_history;
 #[path = "units/onboarding_boot_pending.rs"]

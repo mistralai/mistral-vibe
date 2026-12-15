@@ -215,7 +215,7 @@ fn end_loader(app: &mut App) {
 /// Reset the session state the old conversation left; the screen was wiped by `start`.
 fn reset_session_views(app: &mut App) {
     crate::notices::clear(app);
-    app.user_hints.on_session_reset();
+    app.user_hints.clear_working();
     app.todo_tracker.clear();
     crate::goal::adopt(app, None, false);
     app.queue.clear();

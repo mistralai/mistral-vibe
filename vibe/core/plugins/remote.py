@@ -56,6 +56,7 @@ from pydantic import (
 from vibe.core.paths import PLUGIN_DATA_DIR, VIBE_HOME, GlobalPath
 from vibe.core.platform_auth import (
     CachedPrincipal,
+    KeyringCredential,
     PlatformCredentialFactory,
     PlatformCredentialProvider,
     PlatformCredentialRequired,
@@ -292,9 +293,11 @@ def _endpoint(
     """Where the list is read, with which credential.
 
     As ``mistral_credentials``, but tells a credential that is positively
-    absent (``has_credential`` False: no API key, no stored sign-in) from one
-    that could not be read, which that function folds into the same None.
-    Only the first is a sign-out.
+    absent (no API key, no stored sign-in) from one that could not be read,
+    which that function folds into the same None. Only the first is a
+    sign-out, which drops the list and its packages: a keyring that has not
+    answered yet, or failed to, or invalid sign-in settings are not
+    (``KeyringCredential``).
     """
     try:
         provider = config.get_mistral_provider()
@@ -303,7 +306,13 @@ def _endpoint(
         selected = (credentials or default_platform_credentials)(
             provider.api_key_env_var
         )
-        if isinstance(selected, CachedPrincipal) and not selected.has_credential():
+        if isinstance(selected, KeyringCredential):
+            presence = selected.credential_presence()
+            if presence is None:
+                return _UNKNOWN
+            if not presence:
+                return _SIGNED_OUT
+        elif isinstance(selected, CachedPrincipal) and not selected.has_credential():
             return _SIGNED_OUT
     except Exception:
         logger.warning("Could not read the Mistral credential", exc_info=True)

@@ -559,6 +559,10 @@ async def test_session_api_commands_write_plugins_coerces_target_models() -> Non
     assert isinstance(updated[0].skills[0], LocalSkill)
     assert isinstance(updated[0].subagents["qa:r"], LocalSubagentConfig)
 
+    await commands.write_plugins(lambda _cur: ([], None, {}))
+    assert updated[-1].skills == []
+    assert updated[-1].builtins.skills is True
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_at", ["push", "lock", "lock_and_restore"])

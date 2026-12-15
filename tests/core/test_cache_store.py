@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tomllib
 
+import pytest
+
 from vibe.utils.cache_store import FileSystemCacheStore
 
 
@@ -28,6 +30,22 @@ class TestFileSystemCacheStore:
         store = FileSystemCacheStore(cache_path)
 
         assert store.read_section("update_cache") == {}
+
+    @pytest.mark.parametrize("corrupt", [b"{bad toml", b"\xff"])
+    def test_rebuilds_corrupted_cache_without_losing_the_original(
+        self, tmp_path: Path, corrupt: bytes
+    ) -> None:
+        cache_path = tmp_path / "cache.toml"
+        cache_path.write_bytes(corrupt)
+        store = FileSystemCacheStore(cache_path)
+        assert store.read_section("feedback") == {}
+
+        store.write_section("feedback", {"last_shown_at": 100})
+
+        assert store.read_section("feedback") == {"last_shown_at": 100}
+        assert [
+            backup.read_bytes() for backup in tmp_path.glob("cache.corrupt-*.toml")
+        ] == [corrupt]
 
     def test_writes_new_file(self, tmp_path: Path) -> None:
         cache_path = tmp_path / "cache.toml"

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
@@ -21,6 +20,7 @@ from vibe.core.config._self_hosted import (
 )
 from vibe.observability.logging import logger
 from vibe.setup.auth.browser_sign_in_gateway import normalize_url_origin
+from vibe.utils.session_environment import environ_snapshot
 
 
 def resolve_browser_auth_urls(
@@ -78,7 +78,7 @@ CUSTOM_CONSOLE_URL_ENV_VAR = "VIBE_CUSTOM_CONSOLE_URL"
 
 def _find_env_value(name: str) -> str | None:
     expected_name = name.upper()
-    for env_name, value in os.environ.items():
+    for env_name, value in environ_snapshot().items():
         if env_name.upper() == expected_name:
             return value
     return None

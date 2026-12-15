@@ -1,4 +1,4 @@
-//! The second key of a Normal-mode operator (`d`, `c`) or prefix (`g`).
+//! The second key of a Normal-mode operator (`d`, `c`), prefix (`g`) or character command (`r`).
 
 use super::edit::past_mention;
 use super::motion::{
@@ -7,6 +7,25 @@ use super::motion::{
 use super::{insert, Plan, Vim};
 use crate::app::ChatInput;
 use crate::utils::input_edit::line_bounds;
+
+/// A Normal-mode command waiting for its next key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pending {
+    /// Motion-taking operator (`d`, `c`) or prefix (`g`).
+    Operator(char),
+    /// Literal-character command (`r`, and future `f`/`F`/`t`/`T`).
+    Char(char),
+}
+
+/// A Normal-mode command waiting for a literal character (`r`).
+pub(super) fn char_command(cmd: char, c: char, chat: &ChatInput) -> Plan {
+    let (input, cursor) = (chat.input.as_str(), chat.cursor);
+    let end = line_bounds(input, cursor).1;
+    match cmd {
+        'r' if cursor < end => Plan::replace(cursor, right(input, cursor), c),
+        _ => Plan::default(),
+    }
+}
 
 /// The second key of `d`, `c` or `g`; anything unbound cancels the operator.
 pub(super) fn operator(vim: &mut Vim, op: char, motion: char, chat: &ChatInput) -> Plan {

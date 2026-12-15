@@ -141,6 +141,18 @@ class AccountView(ProtocolModel):
     offer_oidc_migration: bool = Field(
         default=False, exclude_if=lambda value: not value
     )
+    organization_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    organization_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    workspace_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    workspace_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class IdentityEntityView(ProtocolModel):
@@ -1087,6 +1099,29 @@ type GoalNoticeEvent = Literal[
 ]
 
 
+class GoalModelCost(ProtocolModel):
+    """One model's share of a goal's estimated cost."""
+
+    # The model's display name, else its alias.
+    model: str
+    # None when the model has no configured rates: its usage is not counted.
+    amount_usd: float | None = None
+
+
+class GoalCost(ProtocolModel):
+    """A goal's estimated cost, from the configured rates of the models it used.
+
+    Only present once a model with configured rates was used: a goal that only
+    used unpriced models has no cost rather than a misleading $0.
+    """
+
+    amount_usd: float
+    # Some model used has no configured rates: its usage is not counted.
+    is_partial: bool = False
+    # Every model used, priced or not, in first-used order.
+    models: list[GoalModelCost] = Field(default_factory=list)
+
+
 class GoalNoticeDetail(ProtocolModel):
     """A goal event the transcript shows where it happened."""
 
@@ -1112,6 +1147,15 @@ class GoalNoticeDetail(ProtocolModel):
     # On the goal's first ``continued``: ``session/rewind`` can take the
     # goal's ``set`` notice, to go back to before the goal.
     starts_goal: bool | None = None
+    # The goal's estimated cost at this point, when it has one.
+    cost: GoalCost | None = Field(default=None, exclude_if=lambda value: value is None)
+    cost_budget_usd: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # As in ``PublicGoal``, at this point.
+    reached_budget: GoalBudget | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class UnreadableEntryNoticeDetail(ProtocolModel):
@@ -1570,6 +1614,13 @@ class GoalStatus(StrEnum):
     USAGE_LIMITED = auto()
 
 
+class GoalBudget(StrEnum):
+    """The budget that stopped a ``budget_limited`` goal."""
+
+    TOKEN = auto()
+    COST = auto()
+
+
 class GoalStatusReason(StrEnum):
     """Why a goal left ``active``; ``None`` on a goal the user set active."""
 
@@ -1596,3 +1647,15 @@ class PublicGoal(ProtocolModel):
     time_used_seconds: int = 0
     created_at: int
     updated_at: int
+    # Estimated from the configured rates of the models the goal used; omitted
+    # until one of them has rates.
+    cost: GoalCost | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The spend limit in US dollars, checked against ``cost``; omitted when unset.
+    cost_budget_usd: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # On a ``budget_limited`` goal, the budget that stopped it, recorded when
+    # it stopped: the token budget when it reached both. Omitted otherwise.
+    reached_budget: GoalBudget | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )

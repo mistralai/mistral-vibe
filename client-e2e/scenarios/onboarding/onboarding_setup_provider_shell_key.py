@@ -16,16 +16,16 @@ _MISTRAL = {
 handshake = {
     "setup/status": {
         "provider": {
-            "name": "litellm-anthropic",
+            "name": "custom-provider",
             "apiBase": "http://localhost:4000/v1",
-            "apiKeyEnvVar": "LITELLM_API_KEY",
+            "apiKeyEnvVar": "CUSTOM_API_KEY",
             "browserAuthBaseUrl": None,
             "browserAuthApiBaseUrl": None,
             "browserAuthAllowOriginRewrite": False,
         },
         "consoleBaseUrl": "https://console.mistral.ai",
         "vibeBaseUrl": "https://chat.mistral.ai",
-        "activeModel": "litellm-gpt",
+        "activeModel": "custom-model",
         "theme": "ansi-dark",
         "supportsBrowserSignIn": False,
         "hasApiKey": False,
@@ -36,7 +36,7 @@ handshake = {
     }
 }
 request_methods = {"setup/status"}
-screen_contains = ("LITELLM_API_KEY is set in your shell",)
+screen_contains = ("CUSTOM_API_KEY is set in your shell",)
 
 timeline: Timeline = [
     "\r",
@@ -48,5 +48,5 @@ timeline: Timeline = [
     "\x1b",
     take_snapshot(),  # back to the provider choice
     "\x1b[B\r",
-    take_snapshot(),  # Set up litellm-anthropic -> its API key screen, its own warning
+    take_snapshot(),  # Set up custom-provider -> its API key screen, its own warning
 ]

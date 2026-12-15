@@ -7,7 +7,7 @@ import contextlib
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -77,6 +77,66 @@ async def test_completed_turn_is_visible_in_the_persisted_session_log(
     assert log.enabled is True
     assert log.persisted is True
     assert backend_contract_persistent_session.exit_summary().session_id == (session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.unified_supported
+async def test_a_resume_whose_plugin_snapshot_is_missing_answers_a_conflict(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A persisted Session whose pinned plugin snapshot the store lost.
+    *Do*: Resume it from a new connection, through the real resume path.
+    *Assert*: The answer is a conflict that names `plugin_restore_failed` and why.
+    """
+    from mistralai_vibe_local_harness.vibe._host import UnifiedHarnessSessionBackendHost
+    from mistralai_vibe_local_harness.vibe.plugins import (
+        PluginRestoreDiagnostic,
+        PluginRestoreDiagnosticCode,
+        PluginRestoreError,
+    )
+
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("stored")
+    )
+    session = backend_contract_persistent_session
+    _ = [event async for event in session.act("save this")]
+    session_id = session.session_id
+    await session.close()
+
+    async def snapshot_is_gone(*_: Any, **__: Any) -> None:
+        raise PluginRestoreError([
+            PluginRestoreDiagnostic(
+                code=PluginRestoreDiagnosticCode.SNAPSHOT_UNAVAILABLE,
+                plugin_name="lint",
+                message="the snapshot is gone",
+            )
+        ])
+
+    monkeypatch.setattr(
+        UnifiedHarnessSessionBackendHost, "_restore_plugins", snapshot_is_gone
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        with pytest.raises(AppServerResponseError) as refused:
+            await connection.client.request(
+                "session/resume", SessionResumeParams(session_id=session_id)
+            )
+    finally:
+        await connection.host.close()
+
+    error = refused.value.error
+    assert error.code is ProtocolErrorCode.CONFLICT
+    data = cast(dict[str, Any], error.data)
+    assert data["harnessCode"] == "plugin_restore_failed"
+    assert data["details"]["diagnostics"][0]["code"] == "plugin_snapshot_unavailable"
 
 
 @pytest.mark.one_path

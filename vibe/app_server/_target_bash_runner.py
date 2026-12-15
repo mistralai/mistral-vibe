@@ -3,21 +3,25 @@
 Runs host shell commands directly on the event loop without occupying a worker
 thread while waiting, keeping ``sandbox_helpers`` shell resolution, workspace
 validation, timeout, output bounds, and result formatting while reusing the
-private POSIX process-group and Windows Job Object lifecycle helpers.
+private POSIX process-group, POSIX two-pipe in-memory capture, and Windows Job
+Object lifecycle helpers.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import suppress
 import os
 from pathlib import Path
 import shlex
 import tempfile
+import time
 from typing import IO, Protocol
 
 from mistralai.vibe.harness.sandbox_helpers import (
     DEFAULT_BASH_TIMEOUT_SECONDS,
+    MAX_BASH_CAPTURED_OUTPUT_BYTES,
     MAX_BASH_OUTPUT_BYTES,
 )
 from mistralai.vibe.harness.sandbox_helpers.results import (
@@ -34,15 +38,20 @@ from mistralai.vibe.harness.sandbox_helpers.shell import (
 )
 from mistralai.vibe.harness.sandbox_helpers.workspace import get_trusted_workspace
 
-from vibe.core.utils._posix_process_group import (
+from vibe.app_server._posix_output_capture import PosixOutputCapture
+from vibe.app_server._posix_output_discard import DiscardHandoffError
+from vibe.app_server._process._posix_process_group import (
     PosixProcessGroup,
     spawn_posix_process_group,
 )
-from vibe.core.utils._windows_job_process import spawn_in_windows_job
+from vibe.app_server._process._windows_job_process import spawn_in_windows_job
 from vibe.utils.platform import is_windows
 
 _TERM_GRACE_SECONDS = 0.5
 _KILL_GRACE_SECONDS = 1.0
+_CAPTURED_OUTPUT_LIMIT_BYTES = MAX_BASH_CAPTURED_OUTPUT_BYTES
+_LEFTOVER_WRITER_GRACE_SECONDS = 0.2
+_WINDOWS_OUTPUT_CHECK_INTERVAL_SECONDS = 0.01
 
 _WINDOWS_SHELLS: dict[str, WindowsCommandShell | None] = {
     "unix": None,
@@ -63,52 +72,20 @@ class _ManagedProcess(Protocol):
 async def run_target_bash(request: Mapping[str, object]) -> SandboxToolResponse:
     """Run a target Session foreground ``bash`` request asynchronously."""
     try:
-        workspace = get_trusted_workspace(request)
-        command = request.get("command")
-        if not isinstance(command, str):
-            raise ValueError("command must be a string")
-        timeout = request.get("timeout_seconds", DEFAULT_BASH_TIMEOUT_SECONDS)
-        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout < 1:
-            raise ValueError("timeout_seconds must be a positive integer")
-        command_spec = _in_command_shell(
-            command, request.get("command_environment", "unix")
-        )
-
-        with (
-            tempfile.TemporaryFile() as stdout_file,
-            tempfile.TemporaryFile() as stderr_file,
-        ):
-            managed = await _spawn_managed(
-                command_spec, cwd=workspace, stdout=stdout_file, stderr=stderr_file
+        workspace, command, timeout, command_spec = _parse_bash_request(request)
+        if is_windows():
+            return await _run_windows(
+                command=command,
+                command_spec=command_spec,
+                workspace=workspace,
+                timeout=timeout,
             )
-            ordinary_exit = False
-            released = False
-            try:
-                timed_out = False
-                try:
-                    await asyncio.wait_for(managed.wait(), timeout=timeout)
-                    ordinary_exit = True
-                except TimeoutError:
-                    timed_out = True
-                    if await _stop_uninterruptibly(managed, force=True):
-                        raise asyncio.CancelledError from None
-                except BaseException:
-                    await _stop_uninterruptibly(managed)
-                    raise
-                if ordinary_exit:
-                    managed.release_on_exit()
-                    released = True
-                stdout, stdout_truncated = _read_start_and_end(stdout_file)
-                stderr, stderr_truncated = _read_start_and_end(stderr_file)
-                returncode = (
-                    managed.returncode if managed.returncode is not None else -1
-                )
-            finally:
-                if ordinary_exit:
-                    if not released:
-                        managed.release_on_exit()
-                else:
-                    managed.close()
+        return await _run_posix(
+            command=command,
+            command_spec=command_spec,
+            workspace=workspace,
+            timeout=timeout,
+        )
     except SandboxToolError as error:
         return build_sandbox_tool_response(
             failure=build_sandbox_tool_failure(
@@ -116,6 +93,69 @@ async def run_target_bash(request: Mapping[str, object]) -> SandboxToolResponse:
             )
         )
 
+
+def _parse_bash_request(
+    request: Mapping[str, object],
+) -> tuple[Path, str, int, str | list[str]]:
+    workspace = get_trusted_workspace(request)
+    command = request.get("command")
+    if not isinstance(command, str):
+        raise ValueError("command must be a string")
+    timeout = request.get("timeout_seconds", DEFAULT_BASH_TIMEOUT_SECONDS)
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout < 1:
+        raise ValueError("timeout_seconds must be a positive integer")
+    command_spec = _in_command_shell(
+        command, request.get("command_environment", "unix")
+    )
+    return workspace, command, timeout, command_spec
+
+
+async def _run_windows(
+    *, command: str, command_spec: str | list[str], workspace: Path, timeout: int
+) -> SandboxToolResponse:
+    with (
+        tempfile.TemporaryFile() as stdout_file,
+        tempfile.TemporaryFile() as stderr_file,
+    ):
+        managed = await _spawn_managed(
+            command_spec, cwd=workspace, stdout=stdout_file, stderr=stderr_file
+        )
+        ordinary_exit = released = timed_out = output_limit_reached = False
+        try:
+            try:
+                output_limit_reached = await _await_windows_exit_or_limit(
+                    managed, (stdout_file, stderr_file), timeout=timeout
+                )
+                ordinary_exit = not output_limit_reached
+            except TimeoutError:
+                timed_out = True
+                if await _stop_uninterruptibly(managed, force=True):
+                    raise asyncio.CancelledError from None
+            except BaseException:
+                await _stop_uninterruptibly(managed)
+                raise
+            if output_limit_reached:
+                if await _stop_uninterruptibly(managed, force=True):
+                    raise asyncio.CancelledError from None
+            if ordinary_exit:
+                managed.release_on_exit()
+                released = True
+            stdout, stdout_truncated = _read_start_and_end(stdout_file)
+            stderr, stderr_truncated = _read_start_and_end(stderr_file)
+            returncode = managed.returncode if managed.returncode is not None else -1
+        finally:
+            if ordinary_exit:
+                if not released:
+                    managed.release_on_exit()
+            else:
+                managed.close()
+
+    stderr = _append_output_notes(
+        stderr,
+        output_limit_reached=output_limit_reached,
+        writers_left=False,
+        handoff_warning=None,
+    )
     return build_bash_tool_response(
         command=command,
         stdout=stdout,
@@ -127,8 +167,189 @@ async def run_target_bash(request: Mapping[str, object]) -> SandboxToolResponse:
     )
 
 
+def _windows_outputs_exceeded(outputs: tuple[IO[bytes], ...]) -> bool:
+    return any(
+        os.fstat(output.fileno()).st_size > _CAPTURED_OUTPUT_LIMIT_BYTES
+        for output in outputs
+    )
+
+
+async def _await_windows_exit_or_limit(
+    managed: _ManagedProcess, outputs: tuple[IO[bytes], ...], *, timeout: int
+) -> bool:
+    wait_task = asyncio.create_task(managed.wait())
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            done, _ = await asyncio.wait(
+                {wait_task},
+                timeout=min(_WINDOWS_OUTPUT_CHECK_INTERVAL_SECONDS, remaining),
+            )
+            if done:
+                wait_task.result()
+                return False
+            if managed.returncode is not None:
+                return False
+            if _windows_outputs_exceeded(outputs):
+                return True
+    finally:
+        await _cancel_and_join_uninterruptibly((wait_task,))
+
+
+async def _run_posix(
+    *, command: str, command_spec: str | list[str], workspace: Path, timeout: int
+) -> SandboxToolResponse:
+    capture = PosixOutputCapture.open(
+        asyncio.get_running_loop(),
+        limit_bytes=_CAPTURED_OUTPUT_LIMIT_BYTES,
+        max_output_bytes=MAX_BASH_OUTPUT_BYTES,
+    )
+    managed: _ManagedProcess | None = None
+    ordinary_exit = released = timed_out = output_limit_reached = False
+    try:
+        capture.start_reading()
+        managed = await _spawn_posix_managed(
+            command_spec, workspace=workspace, capture=capture
+        )
+        exit_observed = False
+
+        def _mark_exit_observed() -> None:
+            nonlocal exit_observed
+            exit_observed = True
+
+        try:
+            output_limit_reached = await asyncio.wait_for(
+                _await_exit_or_limit(
+                    managed, capture, on_exit_observed=_mark_exit_observed
+                ),
+                timeout=timeout,
+            )
+            ordinary_exit = not output_limit_reached
+        except TimeoutError:
+            if exit_observed:
+                ordinary_exit = True
+            else:
+                timed_out = True
+                await _stop_or_release_on_timeout(managed, capture)
+        except BaseException:
+            ordinary_exit = released = await _cleanup_on_cancel(managed, capture)
+            raise
+        if output_limit_reached:
+            ordinary_exit = await _finish_or_stop_on_limit(managed, capture)
+            output_limit_reached = not ordinary_exit
+            released = ordinary_exit
+        if ordinary_exit and not released:
+            managed.release_on_exit()
+            released = True
+        writers_left, handoff_warning = await _finish_posix_capture(capture)
+        (stdout, stdout_truncated), (stderr, stderr_truncated) = capture.read_outputs()
+        returncode = managed.returncode if managed.returncode is not None else -1
+    finally:
+        if managed is not None:
+            if ordinary_exit:
+                if not released:
+                    managed.release_on_exit()
+            else:
+                managed.close()
+        capture.abort_close()
+
+    stderr = _append_output_notes(
+        stderr,
+        output_limit_reached=output_limit_reached,
+        writers_left=writers_left,
+        handoff_warning=handoff_warning,
+    )
+    return build_bash_tool_response(
+        command=command,
+        stdout=stdout,
+        stderr=stderr,
+        returncode=returncode,
+        was_truncated=stdout_truncated or stderr_truncated,
+        timed_out=timed_out,
+        timeout_seconds=timeout,
+    )
+
+
+async def _stop_or_release_on_timeout(
+    managed: _ManagedProcess, capture: PosixOutputCapture
+) -> None:
+    """Release an already-exited leader without signaling, or force-stop a live group."""
+    if _leader_exited_unreaped(managed):
+        managed.release_on_exit()
+        return
+    if await _stop_uninterruptibly(managed, force=True):
+        await _handoff_on_cancel(capture)
+        raise asyncio.CancelledError from None
+
+
+async def _cleanup_on_cancel(
+    managed: _ManagedProcess, capture: PosixOutputCapture
+) -> bool:
+    if _leader_exited_unreaped(managed):
+        managed.release_on_exit()
+        ordinary_exit = True
+    else:
+        capture.enter_termination_drain()
+        await _stop_uninterruptibly(managed)
+        ordinary_exit = False
+    await _handoff_on_cancel(capture)
+    return ordinary_exit
+
+
+async def _handoff_on_cancel(capture: PosixOutputCapture) -> None:
+    with suppress(DiscardHandoffError):
+        await capture.finish_and_handoff(grace_seconds=0.0)
+
+
+async def _finish_or_stop_on_limit(
+    managed: _ManagedProcess, capture: PosixOutputCapture
+) -> bool:
+    """Return True if the leader exited ordinarily, False if stopped for the cap."""
+    stopped_for_limit, stop_cancelled = await _stop_unless_exited(managed)
+    if not stopped_for_limit:
+        managed.release_on_exit()
+    if stop_cancelled:
+        await _handoff_on_cancel(capture)
+        raise asyncio.CancelledError from None
+    return not stopped_for_limit
+
+
+async def _finish_posix_capture(capture: PosixOutputCapture) -> tuple[bool, str | None]:
+    try:
+        return await capture.finish_and_handoff(
+            grace_seconds=_LEFTOVER_WRITER_GRACE_SECONDS
+        ), None
+    except DiscardHandoffError as error:
+        return False, str(error)
+
+
+async def _spawn_posix_managed(
+    command_spec: str | list[str], *, workspace: Path, capture: PosixOutputCapture
+) -> _ManagedProcess:
+    try:
+        try:
+            return await _spawn_managed(
+                command_spec,
+                cwd=workspace,
+                stdout=capture.stdout_write_fd,
+                stderr=capture.stderr_write_fd,
+            )
+        finally:
+            capture.close_write_ends()
+    except asyncio.CancelledError:
+        await _handoff_on_cancel(capture)
+        raise
+
+
 async def _spawn_managed(
-    command_spec: str | list[str], *, cwd: Path, stdout: IO[bytes], stderr: IO[bytes]
+    command_spec: str | list[str],
+    *,
+    cwd: Path,
+    stdout: int | IO[bytes],
+    stderr: int | IO[bytes],
 ) -> _ManagedProcess:
     spawn_task = asyncio.create_task(
         _start_managed_process(command_spec, cwd=cwd, stdout=stdout, stderr=stderr)
@@ -150,7 +371,11 @@ async def _spawn_managed(
 
 
 async def _start_managed_process(
-    command_spec: str | list[str], *, cwd: Path, stdout: IO[bytes], stderr: IO[bytes]
+    command_spec: str | list[str],
+    *,
+    cwd: Path,
+    stdout: int | IO[bytes],
+    stderr: int | IO[bytes],
 ) -> _ManagedProcess:
     if is_windows():
         argv = command_spec if isinstance(command_spec, list) else [command_spec]
@@ -198,6 +423,41 @@ async def _stop_uninterruptibly(
     return cancelled
 
 
+async def _stop_unless_exited(managed: _ManagedProcess) -> tuple[bool, bool]:
+    """Stop the live group for an output cap unless the leader already exited."""
+    if not isinstance(managed, PosixProcessGroup):
+        return True, await _stop_uninterruptibly(managed, force=True)
+
+    stopped_for_limit = False
+
+    async def _terminate_if_live() -> bool:
+        nonlocal stopped_for_limit
+        if managed.has_exited_unreaped():
+            return True
+        stopped_for_limit = True
+        return await managed.terminate(
+            timeout_seconds=_KILL_GRACE_SECONDS,
+            term_grace_seconds=_TERM_GRACE_SECONDS,
+            force=True,
+        )
+
+    stop_task = asyncio.create_task(_terminate_if_live())
+    inner_cancelled = False
+    try:
+        stopped, cancelled = await _await_task_uninterruptibly(stop_task)
+    except asyncio.CancelledError:
+        stopped, cancelled, inner_cancelled = False, True, True
+    if stopped_for_limit and not stopped and not managed.is_reaped:
+        fallback_task = asyncio.create_task(
+            managed.terminate(timeout_seconds=_KILL_GRACE_SECONDS, force=True)
+        )
+        _, fallback_cancelled = await _await_task_uninterruptibly(fallback_task)
+        cancelled = cancelled or fallback_cancelled
+    if inner_cancelled:
+        raise asyncio.CancelledError
+    return stopped_for_limit, cancelled
+
+
 async def _await_task_uninterruptibly[T](task: asyncio.Task[T]) -> tuple[T, bool]:
     cancelled = False
     while True:
@@ -207,6 +467,60 @@ async def _await_task_uninterruptibly[T](task: asyncio.Task[T]) -> tuple[T, bool
             if task.cancelled():
                 raise
             cancelled = True
+
+
+async def _await_exit_or_limit(
+    managed: _ManagedProcess,
+    capture: PosixOutputCapture,
+    *,
+    on_exit_observed: Callable[[], None],
+) -> bool:
+    wait_task = asyncio.create_task(managed.wait())
+    limit_task = asyncio.create_task(capture.limit_hit.wait())
+    try:
+        await asyncio.wait({wait_task, limit_task}, return_when=asyncio.FIRST_COMPLETED)
+        if wait_task.done():
+            wait_task.result()
+            on_exit_observed()
+            return False
+        if isinstance(managed, PosixProcessGroup) and managed.has_exited_unreaped():
+            on_exit_observed()
+            await wait_task
+            return False
+        return True
+    finally:
+        await _cancel_and_join_uninterruptibly((wait_task, limit_task))
+
+
+def _leader_exited_unreaped(managed: _ManagedProcess) -> bool:
+    if not isinstance(managed, PosixProcessGroup):
+        return False
+    try:
+        return managed.has_exited_unreaped()
+    except ChildProcessError:
+        return False
+
+
+async def _cancel_and_join_uninterruptibly(
+    tasks: tuple[asyncio.Task[object], ...],
+) -> None:
+    pending = [task for task in tasks if not task.done()]
+    for task in pending:
+        task.cancel()
+    cancelled = False
+    while pending:
+        try:
+            await asyncio.wait(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+            pending = [task for task in pending if not task.done()]
+        else:
+            break
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def _in_command_shell(command: str, command_environment: object) -> str | list[str]:
@@ -235,6 +549,37 @@ def _read_start_and_end(handle: IO[bytes]) -> tuple[str, bool]:
     end = handle.read(kept)
     marker = f"\n[... {size - len(start) - len(end)} bytes omitted ...]\n"
     return (start + marker.encode() + end).decode("utf-8", errors="replace"), True
+
+
+def _append_output_notes(
+    stderr: str,
+    *,
+    output_limit_reached: bool,
+    writers_left: bool,
+    handoff_warning: str | None,
+) -> str:
+    notes: list[str] = []
+    if output_limit_reached:
+        notes.append(
+            "The command was stopped: its output passed "
+            f"{MAX_BASH_CAPTURED_OUTPUT_BYTES // (1024 * 1024)} MiB. Redirect it to a file, and "
+            "read parts of that file with `tail` or `grep`."
+        )
+    if writers_left:
+        notes.append(
+            "A background process still writes to the command's output: it keeps running, but "
+            "its further output is discarded. Redirect its output to a file, or start it with "
+            "process.start, to keep it."
+        )
+    if handoff_warning is not None:
+        notes.append(
+            "A background process still writes to the command's output, but discard "
+            f"handoff failed ({handoff_warning}). Its output pipe was closed."
+        )
+    if not notes:
+        return stderr
+    joined = "\n".join(notes)
+    return f"{stderr}\n{joined}" if stderr else joined
 
 
 __all__ = ["run_target_bash"]

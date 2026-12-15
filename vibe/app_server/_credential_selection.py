@@ -17,6 +17,7 @@ setup action on that connection rebinds it.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Literal, cast
 
 from vibe.app_server._connection_protocol import ClientInfo
@@ -39,8 +40,15 @@ from vibe.setup.auth._auth_mechanism import (
     resolve_cli_auth_mechanism,
 )
 from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+from vibe.utils.keyring_reads import after_keyring_reads
 
 _CLI_ENTRYPOINTS = frozenset({"cli", "programmatic", "acp"})
+# How long a CLI connection's ``initialize`` waits for the keyring reads that
+# decide its mechanism. The CLI gives the server 30 s to start and answer
+# ``initialize`` (vibe-rs ``SPAWN_DEADLINE``, ``shared_server/elect.rs``), then
+# runs a private server: this leaves a cold start half of it. Past it, the
+# connection binds what a cold keyring answers.
+CLI_MECHANISM_WAIT_SECONDS = 15.0
 MISTRAL_API_KEY_ENV = "MISTRAL_API_KEY"
 
 
@@ -144,6 +152,26 @@ def is_cli_connection(
     host-provided connection credentials).
     """
     return not has_connection_credentials and _is_cli(client)
+
+
+async def await_cli_mechanism_reads(
+    client: ClientInfo | None, *, has_connection_credentials: bool
+) -> None:
+    """Before a CLI connection binds its mechanism: await the keyring reads
+    deciding it that an app server's loop left to a thread
+    (``after_keyring_reads``), so a cold keyring never binds a guess for the
+    connection's lifetime; up to ``CLI_MECHANISM_WAIT_SECONDS``. Nothing for
+    any other connection.
+    """
+    if not is_cli_connection(
+        client, has_connection_credentials=has_connection_credentials
+    ):
+        return
+    entrypoint = client.entrypoint if client is not None else None
+    await after_keyring_reads(
+        partial(resolve_cli_auth_mechanism, entrypoint=entrypoint),
+        timeout=CLI_MECHANISM_WAIT_SECONDS,
+    )
 
 
 class ConnectionCredentialSelection:

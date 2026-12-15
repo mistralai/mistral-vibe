@@ -39,8 +39,8 @@ def _event(author: EventAuthor | None = None) -> SubscriptionEvent:
         (EventAuthor("copilot-pull-request-reviewer", "Bot", "NONE"), True),
         (EventAuthor("cursor", "Bot", "NONE"), True),
         (EventAuthor("mistralai-felix", "Bot", "NONE"), True),
-        (EventAuthor("some-bot", "Bot", "NONE"), False),
-        # A user cannot borrow a trusted bot's name.
+        (EventAuthor("coderabbitai", "Bot", "NONE"), True),
+        # A user cannot borrow a bot's name.
         (EventAuthor("copilot-pull-request-reviewer", "User", "NONE"), False),
         (EventAuthor("cursor", "User", "NONE"), False),
     ],
@@ -54,6 +54,46 @@ def test_an_untrusted_author_is_skipped() -> None:
 
     assert author_trust(_subscription(), untrusted) == "skip_untrusted"
     assert author_trust(_subscription(), _event()) == "deliver"
+
+
+@pytest.mark.parametrize(
+    ("author", "earlier", "verdict"),
+    [
+        (EventAuthor("coderabbitai", "Bot", "NONE"), (), "deliver"),
+        (
+            EventAuthor("coderabbitai", "Bot", "NONE"),
+            (
+                EventAuthor("ana", "User", "MEMBER"),
+                EventAuthor("cursor", "Bot", "NONE"),
+            ),
+            "deliver",
+        ),
+        (
+            EventAuthor("coderabbitai", "Bot", "NONE"),
+            (
+                EventAuthor("ana", "User", "MEMBER"),
+                EventAuthor("mallory", "User", "NONE"),
+            ),
+            "skip_untrusted",
+        ),
+        (
+            EventAuthor("ana", "User", "MEMBER"),
+            (EventAuthor("mallory", "User", "NONE"),),
+            "deliver",
+        ),
+    ],
+)
+def test_a_bot_answering_an_untrusted_author_is_skipped(
+    author: EventAuthor, earlier: tuple[EventAuthor, ...], verdict: str
+) -> None:
+    event = SubscriptionEvent(
+        kind="pull_request.review_comment",
+        dedupe_key="review_comment:2",
+        author=author,
+        earlier_thread_authors=earlier,
+    )
+
+    assert author_trust(_subscription(), event) == verdict
 
 
 def test_the_first_guard_that_objects_decides() -> None:

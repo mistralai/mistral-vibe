@@ -1,4 +1,4 @@
-"""The composer starts at one content row under a one-row loading area and grows as lines are added."""
+"""The composer starts at one content row under the status row and grows as lines are added."""
 
 from __future__ import annotations
 

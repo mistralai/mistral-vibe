@@ -2,8 +2,11 @@ use crate::core::error::CoreError;
 use std::collections::BTreeSet;
 
 use crate::core::config::OutputLimitRecovery;
+use crate::core::features::compaction::{reply_context_usage, reported_context_tokens};
 use crate::core::features::output_limit_recovery;
-use crate::core::hooks::{CompletionHookOutput, HookPoint, PreLlmCallOutput};
+use crate::core::features::text_tool_call_recovery::{self, TextToolCall};
+use crate::core::hooks::{CompletionHookOutput, HookContextUsage, HookPoint, PreLlmCallOutput};
+use crate::core::state::HarnessState;
 use crate::core::step_protocol::{DeterminismContext, TurnStopReason};
 use crate::core::tools::context::ToolContext;
 use crate::core::tools::execution::batch::{ToolBatchTransition, start_tool_batch};
@@ -27,7 +30,7 @@ use crate::core::turn::lifecycle_hooks::{
 
 pub(in crate::core::turn) struct CandidateContext<'a> {
     turn: CandidateTurn,
-    hooks: CandidateHooks,
+    hooks: CandidateHooks<'a>,
     tools: ToolContext<'a>,
     determinism: DeterminismContext,
 }
@@ -35,7 +38,7 @@ pub(in crate::core::turn) struct CandidateContext<'a> {
 impl<'a> CandidateContext<'a> {
     pub(in crate::core::turn) fn new(
         turn: CandidateTurn,
-        hooks: CandidateHooks,
+        hooks: CandidateHooks<'a>,
         tools: ToolContext<'a>,
         determinism: DeterminismContext,
     ) -> Self {
@@ -53,6 +56,10 @@ pub(in crate::core::turn) struct CandidateTurn {
     max_iterations: Option<u32>,
     output_limit_recovery: OutputLimitRecovery,
     output_limit_retries: u32,
+    text_tool_call_retries: u32,
+    /// The turn asks for an answer matching an output type, so its answer is
+    /// JSON that may name a tool without calling it.
+    structured_output: bool,
 }
 
 impl CandidateTurn {
@@ -61,12 +68,16 @@ impl CandidateTurn {
         max_iterations: Option<u32>,
         output_limit_recovery: OutputLimitRecovery,
         output_limit_retries: u32,
+        text_tool_call_retries: u32,
+        structured_output: bool,
     ) -> Self {
         Self {
             iterations,
             max_iterations,
             output_limit_recovery,
             output_limit_retries,
+            text_tool_call_retries,
+            structured_output,
         }
     }
 
@@ -78,19 +89,24 @@ impl CandidateTurn {
     }
 }
 
-pub(in crate::core::turn) struct CandidateHooks {
+pub(in crate::core::turn) struct CandidateHooks<'a> {
     post_llm_binding_ids: Vec<String>,
     post_agent_binding_ids: Vec<String>,
+    /// The state, before the reply joins its context, in which a hook reading the
+    /// reply measures how full the context is.
+    state: &'a HarnessState,
 }
 
-impl CandidateHooks {
+impl<'a> CandidateHooks<'a> {
     pub(in crate::core::turn) fn new(
         post_llm_binding_ids: Vec<String>,
         post_agent_binding_ids: Vec<String>,
+        state: &'a HarnessState,
     ) -> Self {
         Self {
             post_llm_binding_ids,
             post_agent_binding_ids,
+            state,
         }
     }
 }
@@ -117,12 +133,22 @@ pub(in crate::core::turn) enum CompletionResolution {
         action_id: String,
         next_iteration: u32,
         feedback: StoredMessage,
-        /// The discarded candidate reached the output token limit, so the
-        /// retry counts against the turn's output limit recovery budget.
-        output_limit: bool,
+        /// The recovery budget the retry counts against.
+        budget: RetryBudget,
     },
     Finish(CompletionFinish),
     Accept(AcceptedCompletion),
+}
+
+/// Why Core retries a completion, which decides the turn counter it spends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::core::turn) enum RetryBudget {
+    /// A Hook asked for the retry; no recovery budget applies.
+    Hook,
+    /// The completion reached the output token limit.
+    OutputLimit,
+    /// The completion held a tool call written as text.
+    TextToolCall,
 }
 
 pub(in crate::core::turn) enum CompletionWait {
@@ -186,13 +212,20 @@ pub(in crate::core::turn) fn resolve_completion(
                     resolution: output_limit_retry(&context, action_id, &candidate),
                 });
             }
+            if let Some(found) = recovers_from_text_tool_call(&context, &candidate) {
+                return Ok(CompletionTransition {
+                    resolution: text_tool_call_retry(&context, action_id, &found),
+                });
+            }
             settle_cut_off_tool_calls(&mut candidate);
             let resolution = if context.hooks.post_llm_binding_ids.is_empty() {
-                resolve_after_post_llm(&context, action_id, candidate)?
+                resolve_after_post_llm(&context, action_id, candidate, None)?
             } else {
                 wait_for_hook(
+                    &context,
                     action_id,
                     candidate,
+                    None,
                     HookPoint::PostLlmCall,
                     context.hooks.post_llm_binding_ids.clone(),
                 )?
@@ -233,14 +266,18 @@ fn resolve_completion_hook(
             stage,
             completion_action_id,
             mut candidate,
+            context: reading,
             output,
         } => match output {
             CompletionHookOutput::Accept { acceptance } => {
                 apply_acceptance(&mut candidate, acceptance)?;
                 match stage {
-                    CompletionHookStage::PostLlm => {
-                        resolve_after_post_llm(context, completion_action_id, candidate)
-                    }
+                    CompletionHookStage::PostLlm => resolve_after_post_llm(
+                        context,
+                        completion_action_id,
+                        candidate,
+                        Some(reading),
+                    ),
                     CompletionHookStage::PostAgent => {
                         resolve_accepted(context, completion_action_id, candidate)
                     }
@@ -263,16 +300,24 @@ fn resolve_completion_hook(
     }
 }
 
+/// Resolves `candidate` once the `post_llm_call` hooks accepted it, or without them.
+/// `reading` is what those hooks read of the context, which a `post_agent_turn` hook
+/// reads too: while the hook was pending nothing it is measured from could change, as
+/// context waits for the next model call, a reconfiguration waits for no pending Action,
+/// and an accepted replacement keeps the candidate's usage.
 fn resolve_after_post_llm(
     context: &CandidateContext<'_>,
     action_id: String,
     candidate: CompletionCandidate,
+    reading: Option<HookContextUsage>,
 ) -> Result<CompletionResolution, CoreError> {
     if candidate.message.tool_calls().is_empty() && !context.hooks.post_agent_binding_ids.is_empty()
     {
         return wait_for_hook(
+            context,
             action_id,
             candidate,
+            reading,
             HookPoint::PostAgentTurn,
             context.hooks.post_agent_binding_ids.clone(),
         );
@@ -280,16 +325,26 @@ fn resolve_after_post_llm(
     resolve_accepted(context, action_id, candidate)
 }
 
+/// Waits for the hooks at `point` to read `candidate` and how full the context is
+/// with it: `reading` when an earlier hook read it, or measured now, before the reply
+/// joins the context.
 fn wait_for_hook(
+    context: &CandidateContext<'_>,
     action_id: String,
     candidate: CompletionCandidate,
+    reading: Option<HookContextUsage>,
     point: HookPoint,
     hook_binding_ids: Vec<String>,
 ) -> Result<CompletionResolution, CoreError> {
+    let usage = match reading {
+        Some(usage) => usage,
+        None => reply_context_usage(context.hooks.state, &candidate)?,
+    };
     Ok(CompletionResolution::Wait(Box::new(
         CompletionWait::LifecycleHook(Box::new(PendingLifecycleHook::completion_candidate(
             action_id,
             candidate,
+            usage,
             hook_binding_ids,
             point,
         )?)),
@@ -317,7 +372,7 @@ fn resolve_retry(
         action_id,
         next_iteration,
         feedback,
-        output_limit: false,
+        budget: RetryBudget::Hook,
     })
 }
 
@@ -346,7 +401,40 @@ fn output_limit_retry(
             output_limit_recovery::CutOffAt::of(&candidate.message),
             output_tokens,
         ))),
-        output_limit: true,
+        budget: RetryBudget::OutputLimit,
+    }
+}
+
+/// A completion without tool calls whose text holds a tool call written as
+/// text asked for a tool that never ran. While the turn has fewer than
+/// `MAX_CONSECUTIVE_RETRIES` such discards in a row and an iteration to spend,
+/// discard it before any Hook sees it and ask the model to call the tool again.
+/// A completion cut off at the output limit is left to output-limit recovery,
+/// and a turn with an output type answers in JSON, so neither is read.
+fn recovers_from_text_tool_call(
+    context: &CandidateContext<'_>,
+    candidate: &CompletionCandidate,
+) -> Option<TextToolCall> {
+    if context.turn.text_tool_call_retries >= text_tool_call_recovery::MAX_CONSECUTIVE_RETRIES
+        || !context.turn.has_iteration_for_retry()
+        || context.turn.structured_output
+        || candidate.finish_reason == CompletionFinishReason::Length
+    {
+        return None;
+    }
+    text_tool_call_recovery::find(&candidate.message, context.tools.model_tool_names())
+}
+
+fn text_tool_call_retry(
+    context: &CandidateContext<'_>,
+    action_id: String,
+    found: &TextToolCall,
+) -> CompletionResolution {
+    CompletionResolution::Retry {
+        action_id,
+        next_iteration: context.turn.iterations + 1,
+        feedback: StoredMessage::injected(Message::user(text_tool_call_recovery::feedback(found))),
+        budget: RetryBudget::TextToolCall,
     }
 }
 
@@ -390,7 +478,7 @@ fn resolve_accepted(
             "maximum completion iterations exceeded",
         ));
     }
-    let context_tokens = candidate.usage.as_ref().map(|usage| usage.total_tokens);
+    let context_tokens = candidate.usage.as_ref().and_then(reported_context_tokens);
     let input_tokens = candidate.usage.as_ref().map(|usage| usage.input_tokens);
     let message = Message::assistant(candidate.message.content.clone());
     message.validate()?;

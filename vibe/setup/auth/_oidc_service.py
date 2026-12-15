@@ -45,6 +45,7 @@ from vibe.setup.auth._oidc_config import (
 )
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
+    OidcSignOutIncompleteError,
     OidcStorageError,
     OidcTokens,
     bump_oidc_slot_generation,
@@ -257,6 +258,7 @@ class OidcAttempt:
     task: asyncio.Task[None] | None = None
     started_at: float = field(default_factory=time.monotonic)
     started_timestamp: float = field(default_factory=time.time)
+    completed_tokens: OidcTokens | None = None
     _done_notified: bool = False
 
 
@@ -380,6 +382,7 @@ class OidcService:
                 )
                 async with self._lock:
                     await self._save_and_notify_credentials(tokens)
+                attempt.completed_tokens = tokens
                 attempt.status = "completed"
         except asyncio.CancelledError:
             raise
@@ -492,6 +495,7 @@ class OidcService:
                 )
             async with self._lock:
                 await self._save_and_notify_credentials(tokens)
+            attempt.completed_tokens = tokens
             attempt.status = "completed"
         except DeviceFlowUnsupportedError as exc:
             if allow_browser_fallback:
@@ -610,7 +614,9 @@ class OidcService:
     async def clear(self) -> None:
         await self.clear_session()
 
-    async def clear_session(self, *, require_flag: bool | None = None) -> bool:
+    async def clear_session(
+        self, *, require_flag: bool | None = None, cancel_attempt: bool = True
+    ) -> bool:
         enforce_flag = self._require_flag if require_flag is None else require_flag
         if enforce_flag and not oidc_enabled():
             if not has_configured_cli_oidc() and not await asyncio.to_thread(
@@ -629,16 +635,23 @@ class OidcService:
         clear_default_cli_tenant_resolver()
         self._notify_credentials_changed()
         async with self._lock:
-            await self.cancel()
-            taken_tokens = await self.store.take_all()
+            if cancel_attempt:
+                await self.cancel()
+            incomplete: OidcSignOutIncompleteError | None = None
+            try:
+                taken_tokens = await self.store.take_all()
+            except OidcSignOutIncompleteError as exc:
+                incomplete, taken_tokens = exc, exc.taken
             await asyncio.to_thread(_clear_persisted_oidc_mechanism)
             clear_default_cli_tenant_resolver()
             self._notify_replaced_credentials(taken_tokens)
+        for tokens in taken_tokens:
+            await self._revoke(tokens)
+        if incomplete is not None:
+            raise incomplete
         if not taken_tokens:
             logger.info("OIDC sign-out skipped revocation: no readable stored session")
             return False
-        for tokens in taken_tokens:
-            await self._revoke(tokens)
         return True
 
     async def _revoke(self, tokens: OidcTokens) -> None:
@@ -670,9 +683,11 @@ class OidcService:
                 "OIDC refresh token revocation failed (%s); signed out locally", reason
             )
 
-    async def access_tokens(self, *, force_refresh: bool = False) -> OidcTokens:
+    async def access_tokens(
+        self, *, force_refresh: bool = False, require_fresh_id_token: bool = False
+    ) -> OidcTokens:
         tokens, _generation = await self._access_tokens_with_generation(
-            force_refresh=force_refresh
+            force_refresh=force_refresh, require_fresh_id_token=require_fresh_id_token
         )
         return tokens
 

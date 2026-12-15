@@ -60,6 +60,9 @@ impl HarnessSession {
                 "initial history and conversation seed cannot both be supplied".into(),
             ));
         }
+        let waiting = conversation
+            .as_ref()
+            .map_or(0, ConversationSeed::waiting_notes);
         let imported = conversation.map(ConversationSeed::import).transpose()?;
         let initial_history = imported.as_ref().map_or(initial_history, |messages| {
             messages.iter().map(|item| item.message.clone()).collect()
@@ -71,6 +74,10 @@ impl HarnessSession {
             messages.retain(StoredMessage::is_generated_system);
             messages.extend(imported);
             state.context = crate::core::model_context::ModelContext::new(messages);
+            state
+                .context
+                .restore_waiting_context(waiting)
+                .map_err(RestoreError::Invalid)?;
             crate::core::validate_seeded_create(
                 state.config(),
                 state.resolved_tools(),
@@ -311,6 +318,36 @@ impl HarnessSession {
     /// `HarnessState::pending_model_input`.
     pub(crate) fn pending_model_input(&self) -> Vec<Message> {
         self.state.pending_model_input()
+    }
+
+    /// The model-facing names of the tools this Session runs itself: no tool
+    /// call Action reaches the Runtime for their calls.
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn core_tool_names(&self) -> Vec<&'static str> {
+        crate::core::tools::execution::batch::core_tool_names(
+            self.state.config().settings.tools.programmatic.is_enabled(),
+        )
+    }
+
+    /// Whether the model's tool list offers `search_tool_functions` under the
+    /// Session's current tools.
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn offers_tool_discovery(&self) -> bool {
+        self.state
+            .resolved_tools()
+            .top_level_tools()
+            .iter()
+            .any(|tool| crate::core::features::tool_discovery::is_direct_name(&tool.name))
+    }
+
+    /// The key of the tool each of `names` reaches as a top-level model call in
+    /// this Session, in order, or `None` for a name no top-level tool has.
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn direct_tool_keys(
+        &self,
+        names: &[String],
+    ) -> Vec<Option<crate::core::HookToolKey>> {
+        self.state.resolved_tools().direct_tool_keys(names)
     }
 }
 

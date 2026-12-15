@@ -100,6 +100,12 @@ async def _sent_api_key(credentials: PlatformCredentialProvider, base_url: str) 
     return snapshot.headers["Authorization"].removeprefix("Bearer ")
 
 
+def _account_reads(whoami: WhoAmIResult | None) -> SharedAccountGateway:
+    account_reads = MagicMock(spec=SharedAccountGateway)
+    account_reads.resolve_cached = AsyncMock(return_value=whoami)
+    return account_reads
+
+
 @pytest.mark.asyncio
 async def test_manage_connectors_url_builds_console_share_link(monkeypatch) -> None:
     config = build_test_vibe_config(enable_connectors=True)
@@ -120,7 +126,9 @@ async def test_manage_connectors_url_builds_console_share_link(monkeypatch) -> N
     identity_cache = IdentityCache()
     monkeypatch.setattr(identity_cache, "resolve", resolve)
 
-    url = await connector_catalog._manage_connectors_url(config, identity_cache)
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=_account_reads(None)
+    )
 
     # Identity must be fetched from the versioned API base (.../v1/users/me),
     # not the bare connectors bootstrap server root.
@@ -143,6 +151,288 @@ async def test_manage_connectors_url_builds_console_share_link(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
+async def test_manage_connectors_url_prefers_account_context_tenant_over_identity(
+    monkeypatch,
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from vibe.app_server.models import AccountPlanKind
+    from vibe.setup.auth.whoami import SharedAccountGateway, WhoAmIResult
+
+    config = build_test_vibe_config(enable_connectors=True)
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint="fp", base_url="https://api.mistral.ai", credentials=_key("k")
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    identity_resolve = AsyncMock(
+        return_value=IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-browser", "name": "Domain Logic"},
+            "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+        })
+    )
+    monkeypatch.setattr(identity_cache, "resolve", identity_resolve)
+    account_reads = MagicMock(spec=SharedAccountGateway)
+    account_reads.resolve_cached = AsyncMock(
+        return_value=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id="org-personal",
+            workspace_id="ws-personal",
+        )
+    )
+
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=account_reads
+    )
+
+    assert url is not None
+    share_context = parse_qs(urlsplit(url).query)["shareContext"][0]
+    assert json.loads(share_context) == {
+        "organizationId": "org-personal",
+        "workspaceId": "ws-personal",
+    }
+    identity_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manage_connectors_url_uses_account_context_when_fingerprint_is_none(
+    monkeypatch,
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from vibe.app_server.models import AccountPlanKind
+    from vibe.setup.auth.whoami import SharedAccountGateway, WhoAmIResult
+
+    config = build_test_vibe_config(enable_connectors=True)
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint=None, base_url="https://api.mistral.ai", credentials=_key("k")
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    identity_resolve = AsyncMock(
+        return_value=IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-browser", "name": "Domain Logic"},
+            "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+        })
+    )
+    monkeypatch.setattr(identity_cache, "resolve", identity_resolve)
+    account_reads = MagicMock(spec=SharedAccountGateway)
+    account_reads.resolve_cached = AsyncMock(
+        return_value=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id="org-personal",
+            workspace_id="ws-personal",
+        )
+    )
+
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=account_reads
+    )
+
+    assert url is not None
+    share_context = parse_qs(urlsplit(url).query)["shareContext"][0]
+    assert json.loads(share_context) == {
+        "organizationId": "org-personal",
+        "workspaceId": "ws-personal",
+    }
+    identity_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manage_connectors_url_never_mixes_partial_whoami_with_mismatched_identity(
+    monkeypatch,
+) -> None:
+    from vibe.app_server.models import AccountPlanKind
+    from vibe.setup.auth.whoami import SharedAccountGateway, WhoAmIResult
+
+    config = build_test_vibe_config(enable_connectors=True)
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint="fp", base_url="https://api.mistral.ai", credentials=_key("k")
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    monkeypatch.setattr(
+        identity_cache,
+        "resolve",
+        AsyncMock(
+            return_value=IdentityResult.model_validate({
+                "id": "user-1",
+                "organization": {"id": "org-browser", "name": "Domain Logic"},
+                "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+            })
+        ),
+    )
+    account_reads = MagicMock(spec=SharedAccountGateway)
+    account_reads.resolve_cached = AsyncMock(
+        return_value=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id="org-personal",
+            workspace_id=None,
+        )
+    )
+
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=account_reads
+    )
+
+    assert url is None
+
+
+@pytest.mark.asyncio
+async def test_manage_connectors_url_omits_link_for_oidc_when_account_context_unavailable(
+    monkeypatch,
+) -> None:
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    config = build_test_vibe_config(enable_connectors=True)
+    oidc_credentials = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(), id_token=None, stored_tokens=lambda: None
+    )
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint="fp",
+        base_url="https://api.mistral.ai",
+        credentials=oidc_credentials,
+        principal="oidc:v1:user-1:personal",
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    identity_resolve = AsyncMock(
+        return_value=IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-browser", "name": "Domain Logic"},
+            "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+        })
+    )
+    monkeypatch.setattr(identity_cache, "resolve", identity_resolve)
+
+    url = await connector_catalog._manage_connectors_url(
+        config, identity_cache, account_reads=_account_reads(None)
+    )
+
+    assert url is None
+    identity_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_read_request_uses_shared_account_reads_for_oidc_manage_url(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from vibe.app_server.protocol import ConnectorCatalogReadResponse
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    config = build_test_vibe_config(enable_connectors=True)
+    orchestrator = FakeConfigOrchestrator(config)
+    oidc_credentials = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(), id_token=None, stored_tokens=lambda: None
+    )
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint="fp-oidc",
+        base_url="https://api.mistral.ai",
+        credentials=oidc_credentials,
+        principal="oidc:v1:user-1:personal",
+    )
+    monkeypatch.setattr(
+        connector_catalog,
+        "_resolve_provider",
+        lambda _config, _credentials=None: provider,
+    )
+    identity_cache = IdentityCache()
+    identity_resolve = AsyncMock(
+        return_value=IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-browser", "name": "Domain Logic"},
+            "workspace": {"id": "ws-browser", "name": "Domain Logic WS"},
+        })
+    )
+    monkeypatch.setattr(identity_cache, "resolve", identity_resolve)
+
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="FREE",
+        organization_id="org-personal",
+        workspace_id="ws-personal",
+        can_access_private_resources=True,
+    )
+    account_reads = _account_reads(whoami)
+
+    async def fetch(
+        _base_url: str, _credentials: object, _builtins: tuple[str, ...] = ()
+    ) -> object:
+        return {"connectors": []}
+
+    async def sessionless_factory() -> FakeConfigOrchestrator:
+        return orchestrator
+
+    shared = SharedConnectorCatalog(
+        identity=identity_cache,
+        account_reads=account_reads,
+        cache_path=tmp_path / "connectors.json",
+        fetch_bootstrap=fetch,
+    )
+    service = ConnectorCatalogService(
+        shared,
+        implicit_source_enabled=False,
+        sessionless_catalog_factory=sessionless_factory,
+        credentials=lambda _env_var: oidc_credentials,
+    )
+
+    result = await service.dispatch(
+        "connector_catalog/read", {}, root=None, notify=AsyncMock()
+    )
+    assert isinstance(result, DispatchResult)
+    assert isinstance(result.response, ConnectorCatalogReadResponse)
+    assert result.response.manage_url is not None
+    share_context = parse_qs(urlsplit(result.response.manage_url).query)[
+        "shareContext"
+    ][0]
+    assert json.loads(share_context) == {
+        "organizationId": "org-personal",
+        "workspaceId": "ws-personal",
+    }
+    identity_resolve.assert_not_awaited()
+
+    # When account-context fails for OIDC, _read hides the manage link instead of
+    # falling back to /v1/users/me's browser-session tenant.
+    account_reads.resolve_cached = AsyncMock(return_value=None)
+    unavailable = await service.dispatch(
+        "connector_catalog/read", {}, root=None, notify=AsyncMock()
+    )
+    assert isinstance(unavailable, DispatchResult)
+    assert isinstance(unavailable.response, ConnectorCatalogReadResponse)
+    assert unavailable.response.manage_url is None
+    identity_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_manage_connectors_url_none_without_mistral_provider(monkeypatch) -> None:
     config = build_test_vibe_config(enable_connectors=True)
     monkeypatch.setattr(
@@ -150,7 +440,10 @@ async def test_manage_connectors_url_none_without_mistral_provider(monkeypatch) 
     )
 
     assert (
-        await connector_catalog._manage_connectors_url(config, IdentityCache()) is None
+        await connector_catalog._manage_connectors_url(
+            config, IdentityCache(), account_reads=_account_reads(None)
+        )
+        is None
     )
 
 
@@ -173,7 +466,10 @@ async def test_manage_connectors_url_none_when_identity_incomplete(monkeypatch) 
     monkeypatch.setattr(identity_cache, "resolve", AsyncMock(return_value=identity))
 
     assert (
-        await connector_catalog._manage_connectors_url(config, identity_cache) is None
+        await connector_catalog._manage_connectors_url(
+            config, identity_cache, account_reads=_account_reads(None)
+        )
+        is None
     )
 
 

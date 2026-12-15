@@ -45,12 +45,17 @@ The effective order is:
 6. session/runtime overrides;
 7. the active agent layer (`AgentProfileLayer`, named `agent-profile`);
 8. the active approval policy layer (an `AgentProfileLayer` named
-   `approval-policy`); and
-9. the enforced admin layer (`AdminConfigLayer`), which shadows every layer
-   below it.
+   `approval-policy`);
+9. the enforced local managed layer (`LocalManagedConfigLayer`, named
+   `managed-toml`), read-only from the MDM-deployed `managed_config.toml` in
+   the platform managed directory. The managed files must be readable by every
+   user (e.g. `644`): one Vibe cannot read is ignored and reported as a
+   session config issue; and
+10. the enforced admin layer (`AdminConfigLayer`), which shadows every layer
+    below it.
 
 `AgentProfileLayer` ships as a statically installed empty slot positioned just
-below the admin layer. `AgentManager` owns it and the approval policy layer it
+below the managed and admin layers. `AgentManager` owns it and the approval policy layer it
 inserts right above it: it fills both for the initial agent and policy and, on
 a switch of either, replaces both in place, then rebuilds the orchestrator once
 (`rebuild`, a `run_sync` bridge over `build`). The policy outranks the agent,
@@ -247,7 +252,7 @@ stderr and the export by `vibe -p`, and returned in `validation_warnings` by
 `config/read`. With `strict_config = true` in a config file, or
 `VIBE_STRICT_CONFIG=1`, the config is refused with `UnusedConfigKeysError`
 instead. Clients receive `invalid_params` with data `{"kind": "configuration"}`
-for a session start, a session read, and a picker read without a session
+for a session start, a session read, and a read without a session
 (`config/read`, `agents/list`, `skills/list`). `VIBE_STRICT_CONFIG` takes a boolean,
 such as `1`, `true`, `yes` or `on` to refuse and `0`, `false`, `no` or `off` to
 warn; any other non-empty value is refused, because the environment layer would
@@ -309,17 +314,18 @@ layer targets rather than infer them from a redacted view.
 
 ### Provenance and locked settings
 
-The environment and admin layers outrank every persistent write target and
-cannot be written through the config API. A value either one sets is
+The environment, managed (`managed-toml`) and admin layers outrank every
+persistent write target and cannot be written through the config API. A value
+any of them sets is
 **locked** for writes to a layer below it: the write is persisted, but the
 session keeps running the higher layer's value.
 
 - `config/fields/read` returns each field's `origin` (the layer its value comes
-  from) and `locked` (the origin is the environment or admin layer above the
-  default write target). Older servers send neither; clients treat a missing
-  `locked` as writable. The CLI's `/config` opens a field the admin config sets
-  read-only: its editor shows the layers, the admin one on top, and says the
-  administrator sets it.
+  from) and `locked` (the origin is the environment, managed or admin layer
+  above the default write target). Older servers send neither; clients treat a missing
+  `locked` as writable. The CLI's `/config` opens a field the admin or managed config
+  sets read-only: its editor shows the layers, the enforcing one on top, and
+  says the administrator sets it.
 - `config/write` keeps a shadowed write and lists it in `shadowed`
   (`{path, origin}` per top-level field), so a client can say why the value it
   wrote does not run. Only whole top-level fields are checked. The session's

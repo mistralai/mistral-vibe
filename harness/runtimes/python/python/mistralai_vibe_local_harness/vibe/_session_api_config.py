@@ -219,7 +219,14 @@ def session_config_from_agent_config(
     context = current_core.settings.context.model_copy(
         update={
             "model_facts": rust_model_facts(facts),
-            **({"compaction_model_input_modalities": None} if follows else {}),
+            **(
+                {
+                    "compaction_model_input_modalities": None,
+                    "compaction_model_max_images": None,
+                }
+                if follows
+                else {}
+            ),
         }
     )
     core = current_core.model_copy(

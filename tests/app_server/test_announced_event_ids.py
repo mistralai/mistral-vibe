@@ -51,6 +51,7 @@ from vibe.app_server.models import (
     validate_history_entry,
 )
 from vibe.app_server.protocol import (
+    ArtifactDismissedParams,
     ArtifactUpdatedParams,
     HistoryEntryAddedParams,
     Notification,
@@ -396,6 +397,37 @@ async def test_an_announcement_never_overtakes_one_held_before_it(
             if update["artifact"]["id"] in {first, second}
         ]
         assert announced == [first, second]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_model_config")
+async def test_a_dismissed_pr_takes_the_next_id_of_the_session(
+    tmp_path: Path, process_services: ProcessServices
+) -> None:
+    async with _connection(process_services) as connection:
+        session_id, watermark = await _start(connection, tmp_path)
+
+        await connection.server.notify(
+            "artifacts/dismissed",
+            ArtifactDismissedParams.model_validate({
+                "eventId": 0,
+                "sessionId": session_id,
+                "emittedAt": now_ms(),
+                "artifact": {
+                    "id": "018f3a2b-1c2d-7e8f-9a0b-1c2d3e4f5a6b",
+                    "sessionId": session_id,
+                    "provider": "github",
+                    "externalKey": "github.com/mistralai/vibe/pull/7",
+                    "externalUrl": "https://github.com/mistralai/vibe/pull/7",
+                    "discoveredAt": "2026-10-18T10:00:00+00:00",
+                },
+            }),
+        )
+        await connection.until("artifacts/dismissed")
+
+        numbered = connection.numbered(session_id)
+        assert "artifacts/dismissed" in [method for method, _ in numbered]
+        _assert_one_sequence(numbered, watermark)
 
 
 @pytest.mark.asyncio

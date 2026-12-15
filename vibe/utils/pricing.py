@@ -1,6 +1,27 @@
 from __future__ import annotations
 
 
+def has_configured_price(
+    *,
+    input_price_per_million: float,
+    output_price_per_million: float,
+    cached_input_price_per_million: float | None,
+) -> bool:
+    """Whether a model has any non-zero configured rate.
+
+    Input and output rates default to 0.0, which means unpriced: a catalog or
+    local model nobody set prices for.
+    """
+    return (
+        input_price_per_million > 0.0
+        or output_price_per_million > 0.0
+        or (
+            cached_input_price_per_million is not None
+            and cached_input_price_per_million > 0.0
+        )
+    )
+
+
 def session_token_cost(
     *,
     prompt_tokens: int,

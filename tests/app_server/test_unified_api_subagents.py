@@ -45,9 +45,13 @@ from tests.conftest import build_test_vibe_config
 from tests.core.telemetry.test_telemetry_send import _original_send_telemetry_event
 from tests.stubs.app_server import FakeSessionBackendServices
 from tests.stubs.subagent_programs import spawn_only, spawn_two
+from vibe.app_server._history_pages import before_cursor
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_api_session import context_size
-from vibe.app_server._session_backend_port import SessionBackendEvent
+from vibe.app_server._session_backend_port import (
+    SessionBackendError,
+    SessionBackendEvent,
+)
 from vibe.app_server._target_observations import CompactionRecord
 from vibe.app_server.events import (
     ChildSessionUpdated,
@@ -63,6 +67,8 @@ from vibe.app_server.models import (
 from vibe.app_server.protocol import (
     ArtifactCreatedParams,
     PageRequest,
+    ProtocolErrorCode,
+    SessionHistoryListParams,
     SessionOptions,
     SessionReadParams,
     TurnStartParams,
@@ -197,6 +203,32 @@ async def test_a_subscription_replaces_a_seeded_subagent_with_its_live_state(
     assert live.updated_at > 1
     [listed] = subscription.snapshot.state.child_sessions
     assert listed.status.type == "running"
+
+
+@pytest.mark.asyncio
+async def test_a_history_cursor_of_ours_is_stale_for_a_subagent_session(
+    root: ApiAdapter,
+) -> None:
+    """*Prepare*: A root with a subagent, and a position cursor of ours.
+    *Do*: List the subagent's history from that cursor.
+    *Assert*: It is refused as stale, not read as an entry ID that no history
+        holds, which would widen the read to the whole history.
+    """
+    # Prepare
+    adapter = root.adapter
+    child_id = (await _spawn_child(root)).child_id
+    cursor = before_cursor(child_id, 0, 3)
+
+    # Do
+    with pytest.raises(SessionBackendError) as refused:
+        await adapter._history_list(
+            SessionHistoryListParams(
+                session_id=child_id, page=PageRequest(cursor=cursor, limit=10)
+            )
+        )
+
+    # Assert
+    assert refused.value.code is ProtocolErrorCode.STALE_CURSOR
 
 
 @pytest.mark.asyncio

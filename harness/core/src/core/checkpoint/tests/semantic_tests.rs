@@ -2,8 +2,12 @@ use serde_json::{Value, json};
 
 use super::cases::*;
 use crate::core::checkpoint::{Checkpoint, decode_checkpoint};
+use crate::core::hooks::{HookCall, HookPoint};
 use crate::core::pending_input::PendingEntry;
-use crate::core::testing::config;
+use crate::core::step_protocol::Action;
+use crate::core::testing::{
+    add_always_hook, advance_llm, assistant_text, config, started_with, with_threshold,
+};
 use crate::core::{Message, StoredMessage, TurnState};
 
 #[test]
@@ -517,4 +521,51 @@ fn capture_rejects_noncanonical_derived_tool_identities() {
     };
     *hook_action_id = "other-hook".to_string();
     assert!(Checkpoint::capture(&wrong_hook_action_id).is_err());
+}
+
+/// *Prepare*: Automatic compaction, and a hook reading the reply at `post_llm_call` or
+/// `post_agent_turn`; a Turn waiting on that hook after a reply reporting its usage.
+/// *Do*: Checkpoint, encode, decode and restore under the same configuration.
+/// *Assert*: The checkpoint keeps no context reading, and the restored pending hook
+/// carries the same Action, with the same context reading, as the one dispatched.
+#[test]
+fn a_restored_reply_hook_reads_the_context_it_was_dispatched_with() {
+    for point in [HookPoint::PostLlmCall, HookPoint::PostAgentTurn] {
+        // Prepare
+        let mut config = with_threshold(40_000);
+        add_always_hook(&mut config, point);
+        let step = advance_llm(started_with(config.clone()), assistant_text("done"));
+        let dispatched = step.effect.expect("the hook is dispatched");
+        let Action::Hook {
+            call:
+                HookCall::PostLlmCall {
+                    context: Some(context),
+                    ..
+                }
+                | HookCall::PostAgentTurn {
+                    context: Some(context),
+                    ..
+                },
+            ..
+        } = &dispatched
+        else {
+            panic!("expected a {point:?} hook reading the context, got {dispatched:?}");
+        };
+        assert_eq!(context.tokens, Some(120), "{point:?}");
+
+        // Do
+        let encoded = serde_json::to_value(Checkpoint::capture(&step.state).unwrap()).unwrap();
+        let restored = decode_checkpoint(&encoded.to_string())
+            .unwrap()
+            .restore(config)
+            .expect("the checkpoint restores");
+
+        // Assert
+        assert_eq!(
+            encoded["turn"]["phase"]["pending"].get("context"),
+            None,
+            "{point:?}"
+        );
+        assert_eq!(restored.pending_actions(), vec![dispatched], "{point:?}");
+    }
 }

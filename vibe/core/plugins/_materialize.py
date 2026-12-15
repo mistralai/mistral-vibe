@@ -18,7 +18,7 @@ from vibe.core.plugins._native import (
     ResolvedPluginSet,
 )
 from vibe.core.plugins._snapshot import PluginSourceKind, PluginToolExposure
-from vibe.utils.session_environment import session_environ
+from vibe.utils.session_environment import session_environ, session_which
 
 if TYPE_CHECKING:
     from vibe.core.plugins._catalog import PluginConnectorCatalog, PluginMCPDiscovery
@@ -249,7 +249,9 @@ class PluginMaterializer:
     ) -> tuple[tuple[PluginLibraryDefinition, ...], Mapping[str, str]]:
         materialized: list[PluginLibraryDefinition] = []
         plugins = {plugin.name: plugin for plugin in resolution.plugins}
-        node_available = shutil.which("node") is not None
+        # The session's ``node``: its client's, on a shared server. Runs in a
+        # worker thread, which keeps the session environment of its caller.
+        node_available = session_which("node") is not None
         for definition in resolution.libraries:
             plugin = plugins[definition.plugin_name]
             if definition.language == "node" and not node_available:

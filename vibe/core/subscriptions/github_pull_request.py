@@ -71,6 +71,7 @@ def derive_events(current: PullRequestSnapshot) -> list[SubscriptionEvent]:
     for thread in activity.threads:
         if thread.resolved:
             continue
+        earlier_authors: list[EventAuthor] = []
         for comment in thread.comments:
             # The session answers as the PR's author: its own replies are not
             # requests.
@@ -88,8 +89,10 @@ def derive_events(current: PullRequestSnapshot) -> list[SubscriptionEvent]:
                     facts={"author": comment.author_login, "url": comment.url},
                     untrusted=(comment.body,),
                     author=author,
+                    earlier_thread_authors=tuple(earlier_authors),
                 )
             )
+            earlier_authors.append(author)
     for review in activity.reviews:
         # A review bot's body is an overview of the pull request; its requests
         # come as thread comments.

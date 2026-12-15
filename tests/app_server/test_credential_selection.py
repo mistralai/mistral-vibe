@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock
 from pydantic import SecretStr
 import pytest
 
+from vibe.app_server import _credential_selection
 from vibe.app_server._connection_protocol import (
     ClientCapabilities,
     ClientInfo,
+    InitializeResponse,
     PlatformCredentialsCapability,
 )
 from vibe.app_server._credential_selection import (
@@ -792,7 +794,7 @@ async def test_desktop_connection_never_touches_cli_oidc_keyring_or_ambient_mist
         assert not AUTH_MECHANISM_FILE.path.exists()
 
     monkeypatch.setenv("MISTRAL_API_KEY", "ambient-cli-mistral-key")
-    monkeypatch.setenv("LITELLM_API_KEY", "third-party-gateway-key")
+    monkeypatch.setenv("CUSTOM_API_KEY", "custom-provider-key")
     # Enable the real catalogue fetcher factory (conftest clears it) to verify
     # Desktop session start never resolves CLI OIDC or ambient MISTRAL_API_KEY
     # for the Mistral model catalogue either.
@@ -864,7 +866,7 @@ async def test_desktop_connection_never_touches_cli_oidc_keyring_or_ambient_mist
         with server._server._api_key_policy():
             assert uses_cli_oidc_credential("MISTRAL_API_KEY") is False
             assert resolve_api_key("MISTRAL_API_KEY") is None
-            assert resolve_api_key("LITELLM_API_KEY") == "third-party-gateway-key"
+            assert resolve_api_key("CUSTOM_API_KEY") == "custom-provider-key"
             assert (
                 _catalogue_endpoint(
                     ProviderConfig(
@@ -1568,3 +1570,106 @@ def test_cli_oidc_error_messages_mention_override_when_shell_key_ignored() -> No
     assert "VIBE_AUTH_MECHANISM=api_key" in str(config_err_ignored)
     assert "/logout" in str(config_err_ignored)
     assert "export MISTRAL_API_KEY" not in str(config_err_ignored)
+
+
+async def _initialize_cli_on_a_cold_legacy_keyring(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    *,
+    keyring_delay_s: float = 0.5,
+) -> tuple[InitializeResponse, float]:
+    """A legacy setup (no mechanism chosen yet) with a ``MISTRAL_API_KEY`` and
+    a CLI sign-in, both only in a keyring that takes ``keyring_delay_s`` and
+    that nothing has read yet; a CLI connection initialized on the loop the
+    reads are kept off.
+    What it answered, and how long it took.
+    """
+    import asyncio
+    import os
+
+    from tests.stubs.slow_keyring import SlowKeyring
+    from tests.stubs.slow_oidc_keyring import SlowOidcKeyring
+    from vibe.setup.auth._oidc_config import OidcConfig
+    from vibe.utils.api_keys import process_keyring_reads
+
+    for name in list(os.environ):
+        if name.startswith("VIBE_CLI_OIDC_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    config = OidcConfig.from_env(require_flag=False)
+    signed_in = OidcTokens(
+        issuer=config.issuer,
+        client_id=config.client_id,
+        audience=config.audience,
+        subject="subject-1",
+        access_token=SecretStr("access-secret"),
+        refresh_token=SecretStr("refresh-secret"),
+        id_token=SecretStr("id-secret"),
+        expires_at=time.time() + 3600,
+        id_token_expires_at=time.time() + 3600,
+    )
+    SlowOidcKeyring(signed_in, delay_s=keyring_delay_s).install(monkeypatch)
+    SlowKeyring("MISTRAL_API_KEY", "sk-legacy", delay_s=keyring_delay_s).install(
+        monkeypatch
+    )
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    try:
+        with process_keyring_reads().off_loop(on_read=lambda: None):
+            started = time.monotonic()
+            initialized = await client.initialize(_client("cli"), ClientCapabilities())
+            took = time.monotonic() - started
+            # No read left running into the next test.
+            assert await asyncio.to_thread(process_keyring_reads().wait_for_reads, 5)
+    finally:
+        await client.close()
+    return initialized, took
+
+
+@pytest.mark.asyncio
+async def test_a_cli_connection_on_a_cold_keyring_binds_what_the_keyring_holds(
+    monkeypatch, process_services: ProcessServices
+):
+    """*Prepare*: A legacy setup (no mechanism chosen yet) with a
+        ``MISTRAL_API_KEY`` and a CLI sign-in, both only in a keyring that
+        takes 0.5 s and that nothing has read yet.
+    *Do*: Initialize a CLI connection on the loop the reads are kept off.
+    *Assert*: It binds OIDC, as the stored sign-in decides: the connection
+        keeps it for its lifetime, so it never binds the API key the loop's
+        cold answer would guess.
+    """
+    # Do
+    initialized, _took = await _initialize_cli_on_a_cold_legacy_keyring(
+        monkeypatch, process_services
+    )
+
+    # Assert
+    assert initialized.cli_auth_mechanism == "oidc"
+
+
+@pytest.mark.asyncio
+async def test_a_cli_connection_waits_for_the_keyring_no_longer_than_its_cap(
+    monkeypatch, process_services: ProcessServices
+):
+    """*Prepare*: The same cold legacy keyring, at 2 s per read, and the wait
+        for it capped at 0.05 s, as 15 s keeps it under the CLI's 30 s
+        deadline for a shared server.
+    *Do*: Initialize a CLI connection.
+    *Assert*: ``initialize`` answers once the cap ran out, before the keyring.
+    """
+    # Prepare
+    monkeypatch.setattr(_credential_selection, "CLI_MECHANISM_WAIT_SECONDS", 0.05)
+
+    # Do
+    _initialized, took = await _initialize_cli_on_a_cold_legacy_keyring(
+        monkeypatch, process_services, keyring_delay_s=2.0
+    )
+
+    # Assert
+    assert took < 1.0

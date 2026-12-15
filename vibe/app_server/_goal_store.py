@@ -13,9 +13,18 @@ from pathlib import Path
 import secrets
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    JsonValue,
+    model_validator,
+)
 
-from vibe.app_server.models import PublicGoal
+from vibe.app_server._goal_cost import GoalSpend
+from vibe.app_server._goal_state import reached_budget
+from vibe.app_server.models import GoalBudget, GoalStatus, PublicGoal
 from vibe.utils.io import atomic_replace, file_write_lock, read_safe, read_safe_async
 from vibe.utils.platform import PRIVATE_DIRECTORY_MODE
 
@@ -46,6 +55,7 @@ class GoalTurn(BaseModel):
     objective_revision: int
     tokens: int = 0
     time_ms: int = 0
+    spend: GoalSpend = Field(default_factory=GoalSpend)
 
 
 class GoalAccounting(BaseModel):
@@ -61,6 +71,9 @@ class GoalAccounting(BaseModel):
     # Milliseconds charged but not yet a whole second of ``time_used_seconds``,
     # carried to the next charge so short turns add up instead of being dropped.
     time_remainder_ms: int = 0
+    # What the goal's charged turns spent, by model: the source of its ``cost``,
+    # which keeps the unpriced models a goal without a cost yet already used.
+    spend: GoalSpend = Field(default_factory=GoalSpend)
 
 
 class _Receipt(BaseModel):
@@ -79,6 +92,8 @@ class _SavedGoal(PublicGoal):
 def _known_goal_fields(value: object) -> object:
     if not isinstance(value, dict):
         return value
+    # Derived from the accounting's spend on load, never read back.
+    value = {key: field for key, field in value.items() if key != "cost"}
     saved = _SavedGoal.model_validate(value)
     return PublicGoal.model_validate(saved.model_dump())
 
@@ -92,6 +107,27 @@ class _StoredGoalV1(BaseModel):
     goal: Annotated[PublicGoal | None, BeforeValidator(_known_goal_fields)] = None
     accounting: GoalAccounting = Field(default_factory=GoalAccounting)
     receipts: list[_Receipt] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _derived_goal_fields(self) -> _StoredGoalV1:
+        goal = self.goal
+        if goal is None:
+            return self
+        if goal.cost is None:
+            cost = self.accounting.spend.cost(
+                cost_budgeted=goal.cost_budget_usd is not None
+            )
+            goal = goal.model_copy(update={"cost": cost})
+        # A goal an older build stopped did not record its budget. Builds
+        # without cost budgets could only stop it at its token budget, also
+        # mid-turn, before the counters held that turn.
+        if goal.status is GoalStatus.BUDGET_LIMITED and goal.reached_budget is None:
+            budget = reached_budget(goal) or (
+                GoalBudget.TOKEN if goal.cost_budget_usd is None else None
+            )
+            goal = goal.model_copy(update={"reached_budget": budget})
+        self.goal = goal
+        return self
 
 
 def read_stored_goal(path: Path) -> PublicGoal | None:
@@ -258,7 +294,12 @@ class UnifiedGoalStore:
             )
             # The objective is session content, so the file is owner-only.
             self._path.touch(mode=0o600, exist_ok=True)
-            payload = stored.model_dump_json(indent=2, exclude_none=True) + "\n"
+            payload = (
+                stored.model_dump_json(
+                    indent=2, exclude_none=True, exclude={"goal": {"cost"}}
+                )
+                + "\n"
+            )
             async with file_write_lock(self._path):
                 await atomic_replace(self._path, payload)
         except Exception as exc:

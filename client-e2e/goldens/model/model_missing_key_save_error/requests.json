@@ -5,7 +5,7 @@
    "apiKey": "test-key",
    "customDomain": false,
    "cwd": "<cwd>",
-   "provider": "mistral-ai-gateway"
+   "provider": "custom-provider"
   }
  }
 ]

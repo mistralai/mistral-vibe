@@ -4,10 +4,10 @@ from dataclasses import dataclass
 import importlib
 import os
 from pathlib import Path
-import shutil
 
 from vibe.core.tools.builtins.managed_shell.backend import ManagedShellBackendError
 from vibe.utils.platform import get_windows_bash_path
+from vibe.utils.session_environment import session_which
 
 WINDOWS_POWERSHELL_DEFAULT_SHELLS: tuple[str, ...] = ("pwsh.exe", "powershell.exe")
 
@@ -37,7 +37,9 @@ def _resolve_executable(candidate: str) -> str | None:
         if expanded.is_file():
             return str(expanded)
         return None
-    return shutil.which(candidate)
+    # The session's ``PATH``: its client's, on a shared server. A bare name
+    # left to ``CreateProcess`` would be searched on this process's.
+    return session_which(candidate)
 
 
 def resolve_git_bash_shell_spec(

@@ -128,22 +128,16 @@ pub async fn handle_onboarding_action(
             None
         }
         Action::SubmitApiKey(key) => submit_api_key(wizard, client, &key).await,
-        Action::CompleteOidc(cli_auth_mechanism) => {
-            let shell_key_override = wizard.context.shell_key_override.clone();
-            let close = submit_choices(
-                wizard,
-                client,
-                &mut Vec::new(),
-                Some(SavedCredential::OidcSignIn),
-                shell_key_override,
-            )
-            .await;
-            if matches!(close, Some(Close::Completed(..))) {
-                if let Some(mechanism) = cli_auth_mechanism {
-                    client.set_cli_auth_mechanism(mechanism);
-                }
-            }
-            close
+        Action::CompleteOidc(m) => super::oidc_tenant::complete_oidc(wizard, client, m).await,
+        Action::SelectTenant {
+            organization_id,
+            workspace_id,
+        } => {
+            super::oidc_tenant::select_tenant(wizard, client, &organization_id, &workspace_id).await
+        }
+        Action::SkipTenantSelection => {
+            super::oidc_tenant::finish_oidc_completion(wizard, client, wizard.tenant_auth_mechanism)
+                .await
         }
     }
 }
@@ -212,7 +206,7 @@ async fn submit_api_key(
             }
         }
     }
-    resolve_tenant(wizard, api_key).await;
+    super::oidc_tenant::resolve_api_key_tenant(wizard, api_key).await;
     let saved = persisted.then(|| SavedCredential::ApiKey {
         provider: wizard.context.provider.name.clone(),
         env_var: wizard.context.provider.api_key_env_var.clone(),
@@ -220,34 +214,8 @@ async fn submit_api_key(
     submit_choices(wizard, client, &mut warnings, saved, shell_key_override).await
 }
 
-/// The credentials' config half: a non-default console resolves
-/// the tenant's own API and chat hosts from /whoami first (client-side: it
-/// needs only the API key), then the wizard's choices land through
-/// `setup/submit-choices` — the full choices every time, drift judged
-/// server-side, the theme whenever one was selected.
-async fn resolve_tenant(wizard: &mut OnboardingState, api_key: &str) {
-    if wizard.context.console_base_url != context::DEFAULT_CONSOLE_BASE_URL
-        // Tenant domains are not re-resolved
-        // when provider, console, and vibe URL still equal the config
-        // snapshot: an unchanged on-prem run pays no extra authenticated
-        // request and keeps its configured bases.
-        && !context::matches_launch_snapshot(&wizard.context, &wizard.config)
-    {
-        let (provider, vibe) = crate::setup::auth::whoami::resolve_tenant_domains(
-            &wizard.context.provider,
-            &wizard.context.console_base_url,
-            api_key,
-            &wizard.context.vibe_base_url,
-            wizard.context.enable_system_trust_store,
-        )
-        .await;
-        wizard.context.provider = provider;
-        wizard.context.vibe_base_url = vibe;
-    }
-}
-
 /// Persist provider, URLs, and theme for either authentication path.
-async fn submit_choices(
+pub(super) async fn submit_choices(
     wizard: &mut OnboardingState,
     client: &Arc<Client>,
     warnings: &mut Vec<String>,

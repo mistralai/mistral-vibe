@@ -6,7 +6,7 @@ from e2e.app_server.events import SESSION_ID
 from e2e.app_server.scenario import Timeline
 from scenarios.model._locked import LARGE, handshake
 
-handshake = handshake(**{
+handshake = handshake({
     f"config/read#{SESSION_ID}": {
         "error": {"code": "invalid_params", "message": "refreshModelCatalog: extra"}
     }

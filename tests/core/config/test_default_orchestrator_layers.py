@@ -14,6 +14,11 @@ from vibe.core.config.harness_files import (
     init_harness_files_manager,
     reset_harness_files_manager,
 )
+from vibe.core.config.layers.admin import AdminConfigLayer
+from vibe.core.config.layers.growthbook import GrowthbookLayer, set_variants_and_reload
+from vibe.core.config.orchestrator import ConfigOrchestrator
+from vibe.core.config.vibe_schema import VibeConfigSchema
+from vibe.core.experiments.active import ExperimentName
 from vibe.core.trusted_folders import trusted_folders_manager
 
 
@@ -607,3 +612,69 @@ class TestSharedAppServerFollowsOnlyTheUsersConfig:
             "agent profile sets experimental_shared_app_server" in warning
             for warning in orch.config.validation_warnings
         )
+
+
+class TestGrowthBookTurnsOnTheSharedAppServer:
+    """GrowthBook's ``vibe_cli_shared_app_server`` sits below the user's
+    config and the organization's: it only fills in a value neither sets.
+    """
+
+    @staticmethod
+    async def _with_growthbook(on: object) -> ConfigOrchestrator[VibeConfigSchema]:
+        orch = await build_default_orchestrator()
+        layer = orch.get_layer(GrowthbookLayer.NAME)
+        assert isinstance(layer, GrowthbookLayer)
+        await set_variants_and_reload(
+            orch, layer, {ExperimentName.SHARED_APP_SERVER.value: on}
+        )
+        return orch
+
+    @pytest.mark.asyncio
+    async def test_growthbook_turns_it_on(self, config_dir: Path) -> None:
+        orch = await self._with_growthbook(True)
+
+        assert orch.config.experimental_shared_app_server is True
+        assert orch.config.origin_of("experimental_shared_app_server") == "growthbook"
+
+    @pytest.mark.asyncio
+    async def test_growthbook_off_leaves_it_off(self, config_dir: Path) -> None:
+        orch = await self._with_growthbook(False)
+
+        assert orch.config.experimental_shared_app_server is False
+
+    @pytest.mark.asyncio
+    async def test_the_users_config_wins_over_growthbook(
+        self, config_dir: Path
+    ) -> None:
+        _write_user_config(config_dir, {"experimental_shared_app_server": False})
+
+        orch = await self._with_growthbook(True)
+
+        assert orch.config.experimental_shared_app_server is False
+        assert orch.config.origin_of("experimental_shared_app_server") == "user-toml"
+
+    @pytest.mark.asyncio
+    async def test_the_organizations_config_wins_over_growthbook(
+        self, config_dir: Path
+    ) -> None:
+        orch = await self._with_growthbook(True)
+        orch.replace_or_append_layer(
+            AdminConfigLayer.NAME,
+            AdminConfigLayer(data={"experimental_shared_app_server": False}),
+        )
+        await orch.reload()
+
+        assert orch.config.experimental_shared_app_server is False
+        assert orch.config.origin_of("experimental_shared_app_server") == "admin"
+
+    @pytest.mark.asyncio
+    async def test_turning_growthbook_off_turns_it_off_again(
+        self, config_dir: Path
+    ) -> None:
+        orch = await self._with_growthbook(True)
+        layer = orch.get_layer(GrowthbookLayer.NAME)
+        assert isinstance(layer, GrowthbookLayer)
+
+        await set_variants_and_reload(orch, layer, {})
+
+        assert orch.config.experimental_shared_app_server is False

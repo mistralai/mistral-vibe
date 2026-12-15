@@ -25,6 +25,7 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationRef,
     MCPAuthorizationRejected,
     MCPAuthorizationSnapshot,
+    MCPClientInfo,
     MCPHTTPStatusFailure,
     MCPHTTPTransportPolicy,
     MCPRuntimeFailure,
@@ -58,6 +59,7 @@ class ConnectorGatewayClient:
         headers_resolver: Callable[[str], Awaitable[Mapping[str, str]]] | None = None,
         user_agent: str | None = None,
         http_transport_pool: HttpTransportPool | None = None,
+        client_info: MCPClientInfo | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
@@ -67,6 +69,7 @@ class ConnectorGatewayClient:
             client_certificate=client_certificate,
             user_agent=user_agent,
             http_transport_pool=http_transport_pool,
+            client_info=client_info,
         )
         self._startup_timeout_s = startup_timeout_s
         self._tool_timeout_s = tool_timeout_s

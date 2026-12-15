@@ -42,6 +42,10 @@ HELLO_VERSION: Final = 1
 HELLO_TIMEOUT_S: Final = 5.0
 # How long an answered connection that is not served may take to hang up.
 _HANG_UP_S: Final = 1.0
+# The steps of a hello before its ``connect`` is answered, each bounded by the
+# hello timeout: the access check before the hello, a check thread's wait
+# included; the hello read; the check of its intent.
+_TIMED_HELLO_STEPS: Final = 3
 
 type HelloIntent = Literal["connect", "status", "stop"]
 # ``bad_hello``: a first line that is not a hello v1 of a known intent.
@@ -228,6 +232,11 @@ class HelloGreeter:
         self._timeout_s = timeout_s
         self._pid = os.getpid()
         self._started_at_ms = now_ms()
+
+    @property
+    def longest_s(self) -> float:
+        """The longest a hello may take until its ``connect`` is answered."""
+        return _TIMED_HELLO_STEPS * self._timeout_s
 
     async def greet(
         self,

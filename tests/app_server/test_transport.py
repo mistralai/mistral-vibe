@@ -77,6 +77,8 @@ def _stub_stdio_main(monkeypatch: pytest.MonkeyPatch) -> list[object]:
             cli_plugins=False,
             agent_socket=None,
             shared=False,
+            disable_external_monitoring=False,
+            no_target_preload=False,
         ),
     )
     monkeypatch.setattr(
@@ -237,6 +239,8 @@ def test_stdio_main_neutralizes_stdout_after_serving(
             cli_plugins=False,
             agent_socket=None,
             shared=False,
+            disable_external_monitoring=False,
+            no_target_preload=False,
         ),
     )
     monkeypatch.setattr(

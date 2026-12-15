@@ -24,8 +24,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from vibe.app_server._dispatch import DispatchResult, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import DispatchResult, method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server.protocol import (
     VOICE_NARRATION_DONE_METHOD,
     VOICE_NARRATION_ERROR_METHOD,
@@ -196,7 +196,7 @@ class VoiceController:
         self._narrator_listener: _NarratorListener | None = None
 
     def _command(self, model: type[_ParamsT], raw_params: dict[str, Any]) -> _ParamsT:
-        params = validate_wire(model, raw_params)
+        params = validate_params(model, raw_params)
         self._require_session(params.session_id)
         return params
 

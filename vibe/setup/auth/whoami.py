@@ -28,15 +28,22 @@ from vibe.core.config import ProviderConfig
 from vibe.core.paths import WHOAMI_CACHE_FILE
 from vibe.core.platform_auth import (
     ApiKeyPlatformCredentialProvider,
+    AuthTelemetry,
+    AuthTelemetryProvider,
     CachedPrincipal,
     PlatformCredentialProvider,
     PlatformCredentialRequired,
+    PlatformCredentialSnapshot,
     PlatformCredentialUnavailable,
     PrincipalInvalidationTracker,
     ScopeKey,
     credential_scope,
 )
-from vibe.core.platform_auth._mistral import credential_request, resolve_snapshot
+from vibe.core.platform_auth._mistral import (
+    credential_request,
+    is_user_principal,
+    resolve_snapshot,
+)
 from vibe.core.utils.keyed_cache import KeyedCache
 from vibe.observability.logging import logger
 
@@ -61,6 +68,11 @@ _PRIVATE_ACCESS_BY_SCOPE: Final = {"shared_only": False, "personal_and_shared": 
 # real plan. Only the render layer gates on the active backend.
 NO_PLAN_DATA = "NO_PLAN_DATA"
 
+# Fail-closed sentinel for a present-but-malformed (non-string) api_key_scope
+# wire value. Distinct from None, which means the field was absent, null, or
+# blank (e.g. an older backend without api_key_scope, per ADR 0014).
+UNKNOWN_API_KEY_SCOPE: Final = "unknown"
+
 
 class WhoAmIResult(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
@@ -68,12 +80,17 @@ class WhoAmIResult(BaseModel):
     plan_type: AccountPlanKind
     plan_name: str
     prompt_switching_to_pro_plan: bool = False
+    organization_id: str | None = None
+    organization_name: str | None = None
+    workspace_id: str | None = None
+    workspace_name: str | None = None
     organization_kind: str | None = None
     customer_id: str | None = None
     api_base: str | None = None
     vibe_base: str | None = None
     has_paid_vibe_entitlement: bool = False
     can_access_private_resources: bool | None = None
+    api_key_scope: str | None = None
 
     @field_validator("plan_type", mode="before")
     @classmethod
@@ -84,6 +101,23 @@ class WhoAmIResult(BaseModel):
             return AccountPlanKind(value.strip().lower())
         except ValueError as exc:
             raise ValueError(f"Unsupported plan_type: {value}") from exc
+
+    @field_validator("api_key_scope", mode="before")
+    @classmethod
+    def parse_api_key_scope(cls, value: object) -> str | None:
+        """Normalize optional ``api_key_scope`` from backend responses.
+
+        ``None`` and blank strings normalize to ``None`` (absent / older backend
+        that does not emit ``api_key_scope``). Present non-string malformed
+        values map to ``UNKNOWN_API_KEY_SCOPE`` so eligibility gates fail closed
+        instead of falling back to ``plan_type``.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            return UNKNOWN_API_KEY_SCOPE
+        normalized = value.strip().lower()
+        return normalized or None
 
     @classmethod
     def from_whoami(cls, payload: object) -> WhoAmIResult:
@@ -392,7 +426,7 @@ async def fetch_whoami(
 
 _WHOAMI_CACHE_TTL_SECONDS: Final = 6 * 60 * 60
 # Bump when WhoAmIResult gains a field that older entries would silently default.
-_WHOAMI_CACHE_FORMAT: Final = 3
+_WHOAMI_CACHE_FORMAT: Final = 4
 
 
 def load_cached_whoami_record(
@@ -650,6 +684,71 @@ def derive_user_plan(result: WhoAmIResult | None) -> str | None:
     if result is None:
         return None
     return resolve_user_plan(result.plan_type, result.plan_name)
+
+
+async def trusts_identity_tenant(
+    credentials: PlatformCredentialProvider,
+    *,
+    base_url: str,
+    principal: str | None = None,
+) -> bool:
+    """Whether ``/v1/users/me`` tenant IDs can be trusted as a fallback when
+    ``whoami`` / ``account-context`` is unavailable.
+
+    API keys are bound to a single org/workspace, so ``/v1/users/me`` reports
+    the key's own tenant. OIDC user tokens are not tenant-bound on
+    ``/v1/users/me`` (which returns the browser session's org, INC-2085), so
+    OIDC sessions must never fall back to identity tenant IDs.
+    """
+    if isinstance(credentials, ApiKeyPlatformCredentialProvider):
+        return True
+    if isinstance(credentials, AuthTelemetryProvider):
+        telemetry = credentials.auth_telemetry()
+        if isinstance(telemetry, AuthTelemetry):
+            return telemetry.auth_mechanism != "oidc"
+    resolved_principal = (
+        principal
+        if isinstance(principal, str)
+        else (
+            credentials.cached_principal()
+            if isinstance(credentials, CachedPrincipal)
+            else None
+        )
+    )
+    if isinstance(resolved_principal, str):
+        return not is_user_principal(resolved_principal)
+    try:
+        snapshot = await resolve_snapshot(credentials, base_url)
+    except Exception:
+        return True
+    return (
+        snapshot.kind == "api_key"
+        if isinstance(snapshot, PlatformCredentialSnapshot)
+        else True
+    )
+
+
+def resolve_tenant_ids(
+    whoami: WhoAmIResult | None,
+    *,
+    fallback_organization_id: str | None = None,
+    fallback_workspace_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve ``(organization_id, workspace_id)`` preferring ``whoami`` over a
+    fallback source without ever pairing one tenant's org with another's
+    workspace.
+    """
+    whoami_org = (whoami.organization_id or None) if whoami is not None else None
+    whoami_ws = (whoami.workspace_id or None) if whoami is not None else None
+    fallback_org = fallback_organization_id or None
+    fallback_ws = fallback_workspace_id or None
+    if whoami_org and whoami_ws:
+        return whoami_org, whoami_ws
+    if whoami_org:
+        return whoami_org, (fallback_ws if fallback_org == whoami_org else None)
+    if whoami_ws:
+        return (fallback_org if fallback_ws == whoami_ws else None), whoami_ws
+    return fallback_org, fallback_ws
 
 
 def _sanitize_tenant_url(candidate: str, *, field: str) -> str | None:

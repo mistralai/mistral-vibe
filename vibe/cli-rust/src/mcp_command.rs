@@ -43,7 +43,8 @@ async fn run_command(command: &McpCommand, launch: Launch) -> Result<()> {
         McpCommand::Remove { name } => json!({"name": name}),
     };
     let mut shutdown = signal::install()?;
-    let (client, child, mut notifications, _crash) = Client::spawn(launch).await?;
+    let (client, child, mut notifications, _crash) =
+        Client::spawn(launch.without_target_preload()).await?;
     client.set_deny_callbacks(true);
     let operation = execute(&client, command, params);
     tokio::pin!(operation);

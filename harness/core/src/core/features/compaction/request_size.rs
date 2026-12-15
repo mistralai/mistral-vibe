@@ -16,6 +16,7 @@ use crate::core::state::HarnessState;
 #[cfg(test)]
 use crate::core::state::{ActivePhase, TurnState};
 use crate::core::step_protocol::ToolDefinition;
+use crate::core::wire::completion::TokenUsage;
 use crate::core::wire::message::{Message, StoredMessage};
 
 /// The least share of its corrected estimate a request is counted at when the
@@ -57,7 +58,6 @@ pub(crate) fn record_reply_size(
     context_tokens: Option<u64>,
 ) -> Result<(), CoreError> {
     let input_tokens = input_tokens.filter(|&tokens| tokens > 0);
-    let context_tokens = context_tokens.filter(|_| input_tokens.is_some());
     if let Some(input_tokens) = input_tokens {
         let estimate = estimate_agent_request_tokens(state)?;
         state.estimate_correction = EstimateCorrection::measured(input_tokens, estimate);
@@ -67,6 +67,12 @@ pub(crate) fn record_reply_size(
     // earlier reply would under-count everything added since.
     state.last_reported_context_tokens = context_tokens;
     Ok(())
+}
+
+/// The context size a reply's `usage` reports: the input it read plus the
+/// output it wrote. Usage reporting no input measures nothing.
+pub(crate) fn reported_context_tokens(usage: &TokenUsage) -> Option<u64> {
+    (usage.input_tokens > 0).then_some(usage.total_tokens)
 }
 
 /// Records that a compaction replaced the context.
@@ -176,7 +182,7 @@ pub(crate) fn corrected_request_tokens(
         r.apply(estimate_model_input_tokens(
             after_last_reply,
             &[],
-            image_delivery.agent,
+            image_delivery.agent.mode,
             image_cost,
         )?)
     };
@@ -201,7 +207,7 @@ fn estimate_request_tokens(
     estimate_model_input_tokens(
         messages,
         tools,
-        settings.context.effective_image_delivery().agent,
+        settings.context.effective_image_delivery().agent.mode,
         settings.context.model_facts.image_cost,
     )
 }

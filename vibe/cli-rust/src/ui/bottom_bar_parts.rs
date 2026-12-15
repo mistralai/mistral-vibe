@@ -25,7 +25,6 @@ pub fn spans(form: Form) -> Vec<Span<'static>> {
 fn style(tone: Tone) -> Style {
     match tone {
         Tone::Muted => theme::muted_style(),
-        Tone::Text => theme::text(theme::foreground()),
         Tone::Gauge => gauge(theme::gauge_fill()),
         Tone::GaugeWarn => gauge(theme::warning()),
         Tone::GaugeAlarm => gauge(theme::error()),
@@ -40,20 +39,18 @@ fn gauge(fill: ratatui::style::Color) -> Style {
 pub fn link_areas(
     left: &Line,
     area: Rect,
-    links: Vec<(usize, usize, BarLinkAction, bool)>,
+    links: Vec<(usize, usize, BarLinkAction)>,
 ) -> Vec<BarLink> {
     let x_at =
         |span: usize| area.x + left.spans[..span].iter().map(Span::width).sum::<usize>() as u16;
     links
         .into_iter()
-        .map(|(from, to, action, icon)| {
+        .map(|(from, to, action)| {
             let x = x_at(from);
-            // Many fonts draw the copy icon over the blank cell after it, so that cell clicks too.
-            let width = x_at(to) - x + u16::from(icon);
             BarLink {
                 area: Rect {
                     x,
-                    width: width.min(area.right().saturating_sub(x)),
+                    width: (x_at(to) - x).min(area.right().saturating_sub(x)),
                     height: 1,
                     ..area
                 },

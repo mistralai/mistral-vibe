@@ -213,8 +213,10 @@ impl ChatInput {
         let (lo, hi) = self.mentions.widen(prefix, old_end);
         if (lo, hi) != (prefix, old_end) {
             let inserted = self.input[prefix..new_end].to_owned();
+            // A caret the edit left on its replacement stays there; others follow the insert.
+            let offset = self.cursor.saturating_sub(prefix).min(inserted.len());
             self.input = format!("{}{inserted}{}", &before[..lo], &before[hi..]);
-            self.cursor = lo + inserted.len();
+            self.cursor = lo + offset;
             self.anchor = None;
         }
         self.sync_mentions_at(lo.min(at));

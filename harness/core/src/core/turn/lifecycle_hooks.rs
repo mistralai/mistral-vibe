@@ -1,7 +1,7 @@
 use crate::core::error::CoreError;
 use crate::core::hooks::{
-    CompletionHookOutput, HookCall, HookContextMessage, HookPoint, HookResult, PreAgentTurnOutput,
-    PreLlmCallOutput, hook_action_id,
+    CompletionHookOutput, HookCall, HookContextMessage, HookContextUsage, HookPoint, HookResult,
+    PreAgentTurnOutput, PreLlmCallOutput, hook_action_id,
 };
 use crate::core::require_action_id;
 use crate::core::step_protocol::Action;
@@ -37,12 +37,20 @@ pub(crate) enum PendingLifecycleHook {
         hook_binding_ids: Vec<String>,
         completion_action_id: String,
         candidate: CompletionCandidate,
+        /// What the hook reads of the context, measured when the hook is planned, before
+        /// the reply joins it. The checkpoint does not keep it: a restore measures it again
+        /// from the candidate's usage, the context and the configuration, which gives the
+        /// same numbers under the same configuration; a Runtime keeps the Action it
+        /// dispatched across a restore.
+        context: HookContextUsage,
     },
     PostAgentTurn {
         action_id: String,
         hook_binding_ids: Vec<String>,
         completion_action_id: String,
         candidate: CompletionCandidate,
+        /// As for `PostLlmCall`.
+        context: HookContextUsage,
     },
 }
 
@@ -93,6 +101,7 @@ impl PendingLifecycleHook {
     pub(in crate::core::turn) fn completion_candidate(
         completion_action_id: String,
         candidate: CompletionCandidate,
+        context: HookContextUsage,
         hook_binding_ids: Vec<String>,
         point: HookPoint,
     ) -> Result<Self, CoreError> {
@@ -108,12 +117,14 @@ impl PendingLifecycleHook {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
+                context,
             }),
             HookPoint::PostAgentTurn => Ok(Self::PostAgentTurn {
                 action_id,
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
+                context,
             }),
             _ => Err(CoreError::invalid_command(format!(
                 "invalid completion hook point {point:?}"
@@ -196,6 +207,7 @@ impl PendingLifecycleHook {
                 action_id,
                 hook_binding_ids,
                 candidate,
+                context,
                 ..
             } => (
                 action_id.clone(),
@@ -203,12 +215,14 @@ impl PendingLifecycleHook {
                 hook_binding_ids.clone(),
                 HookCall::PostLlmCall {
                     candidate: candidate.clone(),
+                    context: Some(context.clone()),
                 },
             ),
             Self::PostAgentTurn {
                 action_id,
                 hook_binding_ids,
                 candidate,
+                context,
                 ..
             } => (
                 action_id.clone(),
@@ -216,6 +230,7 @@ impl PendingLifecycleHook {
                 hook_binding_ids.clone(),
                 HookCall::PostAgentTurn {
                     candidate: candidate.clone(),
+                    context: Some(context.clone()),
                 },
             ),
         };
@@ -273,6 +288,8 @@ pub(in crate::core::turn) enum CompletionHookResolution {
         stage: CompletionHookStage,
         completion_action_id: String,
         candidate: CompletionCandidate,
+        /// What the hook read of the context.
+        context: HookContextUsage,
         output: CompletionHookOutput,
     },
     Failed {
@@ -344,6 +361,7 @@ pub(in crate::core::turn) fn resolve_lifecycle_hook(
             PendingLifecycleHook::PostLlmCall {
                 completion_action_id,
                 candidate,
+                context,
                 ..
             },
             HookResult::PostLlmCall(output),
@@ -352,6 +370,7 @@ pub(in crate::core::turn) fn resolve_lifecycle_hook(
                 stage: CompletionHookStage::PostLlm,
                 completion_action_id,
                 candidate,
+                context,
                 output,
             },
         )),
@@ -359,6 +378,7 @@ pub(in crate::core::turn) fn resolve_lifecycle_hook(
             PendingLifecycleHook::PostAgentTurn {
                 completion_action_id,
                 candidate,
+                context,
                 ..
             },
             HookResult::PostAgentTurn(output),
@@ -367,6 +387,7 @@ pub(in crate::core::turn) fn resolve_lifecycle_hook(
                 stage: CompletionHookStage::PostAgent,
                 completion_action_id,
                 candidate,
+                context,
                 output,
             },
         )),

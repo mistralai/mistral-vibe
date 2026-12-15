@@ -20,7 +20,6 @@ from pydantic import JsonValue, TypeAdapter
 
 from mistralai_vibe_local_harness import HarnessSession
 from mistralai_vibe_local_harness._deprecated_tools import deprecated_tool_failure
-from mistralai_vibe_local_harness._native import direct_tool_key
 from mistralai_vibe_local_harness.protocol import (
     DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES,
     RustAction,
@@ -130,6 +129,7 @@ from mistralai_vibe_local_harness.vibe._errors import (
     HarnessStaleTurnError,
 )
 from mistralai_vibe_local_harness.vibe._fact_recorder import FactRecorder, fact_recorder
+from mistralai_vibe_local_harness.vibe._file_images import is_image_media_type
 from mistralai_vibe_local_harness.vibe._fork import (
     SessionForkSnapshot,
     active_turn_start,
@@ -6789,7 +6789,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     def _routed_tool_name(self, model_name: str) -> str:
         """The name history gives the tool Core routes ``model_name`` to, else the name."""
-        key = direct_tool_key(self._config.model_dump_json(by_alias=True), model_name)
+        [key] = self._core.direct_tool_keys([model_name])
         if key is None:
             return model_name
         return RustHarnessHookToolKey.model_validate_json(key).qualified_name
@@ -7442,11 +7442,17 @@ def _context_measurement_changed(
     )
 
 
-def _image_delivery(context: RustContextSettings) -> tuple[bool, bool]:
-    """Whether the agent model and the compaction model each read images."""
+def _image_delivery(context: RustContextSettings) -> tuple[bool, bool, int | None]:
+    """Whether the agent model and the compaction model each read images, and the
+    compaction model's image limit (the agent's is in the model facts).
+    """
     compaction = context.compaction_model_input_modalities
     agent_images = "image" in context.model_facts.input_modalities
-    return (agent_images, agent_images if compaction is None else "image" in compaction)
+    return (
+        agent_images,
+        agent_images if compaction is None else "image" in compaction,
+        context.compaction_model_max_images or context.model_facts.max_images,
+    )
 
 
 def _settings_reconfigure_params(settings: RustHarnessSettings) -> dict[str, JsonValue]:
@@ -8041,10 +8047,14 @@ __all__ = [
 
 
 def is_image_block(block: object) -> bool:
+    """Whether `block` is an image block, or an embedded resource that holds an image.
+
+    The media type is read by `is_image_media_type`: Core's `embedded_image` rule.
+    """
     if isinstance(block, RustImageContentBlock):
         return True
     return (
         isinstance(block, RustEmbeddedResourceContentBlock)
         and isinstance(block.resource, RustBlobResourceContents)
-        and (block.resource.mime_type or "").startswith("image/")
+        and is_image_media_type(block.resource.mime_type)
     )

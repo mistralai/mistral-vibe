@@ -8,7 +8,7 @@
   "params": {
    "apiKey": "test-key-123",
    "customDomain": false,
-   "provider": "litellm-anthropic"
+   "provider": "custom-provider"
   }
  },
  {
@@ -17,11 +17,11 @@
    "consoleBaseUrl": "https://console.mistral.ai",
    "provider": {
     "apiBase": "http://localhost:4000/v1",
-    "apiKeyEnvVar": "LITELLM_API_KEY",
+    "apiKeyEnvVar": "CUSTOM_API_KEY",
     "browserAuthAllowOriginRewrite": false,
     "browserAuthApiBaseUrl": null,
     "browserAuthBaseUrl": null,
-    "name": "litellm-anthropic"
+    "name": "custom-provider"
    },
    "theme": "ansi-dark",
    "vibeBaseUrl": "https://chat.mistral.ai"

@@ -475,8 +475,21 @@ def _grant_scopes(
             )
         ]
     scopes: list[GrantScope] = []
+    command = _shell_command(detail.effect.input)
     for permission in granted:
         scope = _permission_scope(permission, reads=reads, home=home)
+        if scope.kind is GrantScopeKind.EXACT_COMMAND:
+            exact = next(
+                (i for i, s in enumerate(scopes) if s.kind is scope.kind), None
+            )
+            if exact is not None:
+                # Clients word every exact command alike: list the call's
+                # command once.
+                if command is not None:
+                    scopes[exact] = GrantScope(
+                        kind=scope.kind, subject=escaped_subject(command)
+                    )
+                continue
         if scope not in scopes:
             scopes.append(scope)
     return scopes

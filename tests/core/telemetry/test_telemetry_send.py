@@ -1379,3 +1379,108 @@ class TestTelemetryClient:
 
         client = TelemetryClient(config_getter=_raise_config_error)
         assert client.is_active() is False
+
+    def test_send_manual_shell_done_payload(
+        self, telemetry_events: list[dict[str, Any]]
+    ) -> None:
+        config = build_test_vibe_config(enable_telemetry=True)
+        client = TelemetryClient(
+            config_getter=lambda: config,
+            session_id_getter=lambda: "sess-123",
+            harness_backend=ExperimentSurface.UNIFIED,
+        )
+
+        client.send_manual_shell_done(
+            status="success",
+            is_exit_nonzero=False,
+            command_environment="unix",
+            duration_ms=42,
+        )
+        client.send_manual_shell_done(
+            status="error",
+            error_type="nonzero_exit",
+            is_exit_nonzero=True,
+            command_environment="git_bash",
+            duration_ms=120,
+        )
+
+        assert len(telemetry_events) == 2
+        assert telemetry_events[0]["event_name"] == "vibe.command.done"
+        assert telemetry_events[0]["properties"] == {
+            **_expected_system_metadata(),
+            "session_id": "sess-123",
+            "harness_backend": "unified",
+            "command_kind": "manual_shell",
+            "status": "success",
+            "is_exit_nonzero": False,
+            "command_environment": "unix",
+            "duration_ms": 42,
+        }
+        assert "error_type" not in telemetry_events[0]["properties"]
+
+        assert telemetry_events[1]["event_name"] == "vibe.command.done"
+        assert telemetry_events[1]["properties"]["status"] == "error"
+        assert telemetry_events[1]["properties"]["error_type"] == "nonzero_exit"
+        assert telemetry_events[1]["properties"]["is_exit_nonzero"] is True
+        assert telemetry_events[1]["properties"]["command_environment"] == "git_bash"
+        assert telemetry_events[1]["properties"]["duration_ms"] == 120
+
+    @pytest.mark.asyncio
+    async def test_send_manual_shell_done_posts_wire_body_and_respects_opt_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            TelemetryClient, "send_telemetry_event", _original_send_telemetry_event
+        )
+        monkeypatch.setenv("MISTRAL_API_KEY", "sk-manual-shell-test")
+        posted: list[dict[str, Any]] = []
+
+        async def _fake_post(_url: str, *, json: dict[str, Any], **_kwargs: Any) -> Any:
+            posted.append(json)
+            return MagicMock(status_code=201)
+
+        disabled_client = TelemetryClient(
+            config_getter=lambda: build_test_vibe_config(enable_telemetry=False),
+            session_id_getter=lambda: "sess-off",
+        )
+        disabled_client._client = MagicMock()
+        disabled_client._client.post = _fake_post
+        disabled_client._client.aclose = AsyncMock()
+        disabled_client.send_manual_shell_done(
+            status="success",
+            is_exit_nonzero=False,
+            command_environment="unix",
+            duration_ms=5,
+        )
+        await disabled_client.aclose()
+        assert posted == []
+
+        enabled_client = TelemetryClient(
+            config_getter=lambda: build_test_vibe_config(enable_telemetry=True),
+            session_id_getter=lambda: "sess-on",
+            harness_backend=ExperimentSurface.UNIFIED,
+        )
+        enabled_client._client = MagicMock()
+        enabled_client._client.post = _fake_post
+        enabled_client._client.aclose = AsyncMock()
+        enabled_client.send_manual_shell_done(
+            status="cancelled",
+            is_exit_nonzero=None,
+            command_environment="cmd",
+            duration_ms=9,
+        )
+        await enabled_client.aclose()
+
+        assert len(posted) == 1
+        assert set(posted[0].keys()) == {"event", "properties"}
+        assert posted[0]["event"] == "vibe.command.done"
+        props = posted[0]["properties"]
+        assert props["session_id"] == "sess-on"
+        assert props["command_kind"] == "manual_shell"
+        assert props["status"] == "cancelled"
+        assert props["is_exit_nonzero"] is None
+        assert props["command_environment"] == "cmd"
+        assert props["duration_ms"] == 9
+        assert "error_type" not in props
+        for forbidden in ("customer_uuid", "user_uuid", "workspace_uuid", "command"):
+            assert forbidden not in props

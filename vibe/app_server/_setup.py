@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Any
 
 from vibe import __version__
 from vibe.app_server._credential_selection import is_cli_connection
-from vibe.app_server._dispatch import RequestFailure, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._provider_auth import active_credential_source, exports_same_key
 from vibe.app_server.protocol import (
     ProtocolErrorCode,
@@ -101,19 +101,19 @@ class SetupRequestHandler:
     ) -> ProtocolModel:
         match method:
             case "setup/logout":
-                validate_wire(SetupLogoutParams, raw_params)
+                validate_params(SetupLogoutParams, raw_params)
                 response = await self._logout(
                     client_info,
                     desktop_credentials=desktop_credentials,
                     clear_oidc=clear_oidc,
                 )
             case "setup/status":
-                params = validate_wire(SetupStatusParams, raw_params)
+                params = validate_params(SetupStatusParams, raw_params)
                 response = await self._status(
                     params, client_info, desktop_credentials=desktop_credentials
                 )
             case "setup/store-credential":
-                params = validate_wire(SetupStoreCredentialParams, raw_params)
+                params = validate_params(SetupStoreCredentialParams, raw_params)
                 response = await self._store_credential(
                     params,
                     client_info,
@@ -121,10 +121,10 @@ class SetupRequestHandler:
                     desktop_credentials=desktop_credentials,
                 )
             case "setup/load-credential":
-                params = validate_wire(SetupLoadCredentialParams, raw_params)
+                params = validate_params(SetupLoadCredentialParams, raw_params)
                 response = await self._load_credential(params)
             case "setup/submit-choices":
-                params = validate_wire(SetupSubmitChoicesParams, raw_params)
+                params = validate_params(SetupSubmitChoicesParams, raw_params)
                 response = await self._submit_choices(params)
             case _:
                 raise method_not_found(method)

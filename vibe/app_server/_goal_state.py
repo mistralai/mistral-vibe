@@ -8,10 +8,11 @@ can be tested without a session.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import secrets
 from typing import Literal
 
-from vibe.app_server.models import GoalStatus, GoalStatusReason, PublicGoal
+from vibe.app_server.models import GoalBudget, GoalStatus, GoalStatusReason, PublicGoal
 
 __all__ = [
     "KEEP_BUDGET",
@@ -21,11 +22,14 @@ __all__ = [
     "ModelGoalStatus",
     "apply_model_status",
     "apply_user_set",
+    "budget_name",
     "budget_reached",
     "create_goal",
     "is_unfinished",
     "normalize_objective",
+    "reached_budget",
     "validate_budget",
+    "validate_cost_budget",
 ]
 
 MAX_OBJECTIVE_CHARS = 4000
@@ -56,6 +60,7 @@ class GoalSetRequest:
     objective: str | None = None
     status: Literal["active", "paused"] | None = None
     token_budget: int | None | _KeepBudget = KEEP_BUDGET
+    cost_budget_usd: float | None | _KeepBudget = KEEP_BUDGET
     replace: bool = False
     expected_goal_id: str | None = None
     expected_revision: int | None = None
@@ -89,16 +94,57 @@ def validate_budget(budget: int | None, max_budget: int | None) -> int | None:
     return budget
 
 
+def validate_cost_budget(budget: float | None) -> float | None:
+    if budget is None:
+        return None
+    if not math.isfinite(budget) or budget <= 0:
+        raise GoalError("invalid", "The cost budget must be a positive amount.")
+    return budget
+
+
 def is_unfinished(goal: PublicGoal) -> bool:
     return goal.status is not GoalStatus.COMPLETE
 
 
 def budget_reached(goal: PublicGoal) -> bool:
+    return _token_budget_reached(goal) or _cost_budget_reached(goal)
+
+
+def reached_budget(goal: PublicGoal) -> GoalBudget | None:
+    """The budget the goal's counters reached, the token budget when both."""
+    if _token_budget_reached(goal):
+        return GoalBudget.TOKEN
+    if _cost_budget_reached(goal):
+        return GoalBudget.COST
+    return None
+
+
+def budget_name(budget: GoalBudget | None) -> str:
+    """``budget`` as messages name it."""
+    if budget is None:
+        return "budget"
+    return f"{budget.value} budget"
+
+
+def _token_budget_reached(goal: PublicGoal) -> bool:
     return goal.token_budget is not None and goal.tokens_used >= goal.token_budget
 
 
+def _cost_budget_reached(goal: PublicGoal) -> bool:
+    return (
+        goal.cost_budget_usd is not None
+        and goal.cost is not None
+        and goal.cost.amount_usd >= goal.cost_budget_usd
+    )
+
+
 def create_goal(
-    objective: str, *, token_budget: int | None, max_budget: int | None, now_ms: int
+    objective: str,
+    *,
+    token_budget: int | None,
+    max_budget: int | None,
+    now_ms: int,
+    cost_budget_usd: float | None = None,
 ) -> PublicGoal:
     return PublicGoal(
         goal_id=f"goal-{secrets.token_hex(8)}",
@@ -107,6 +153,7 @@ def create_goal(
         objective=normalize_objective(objective),
         status=GoalStatus.ACTIVE,
         token_budget=validate_budget(token_budget, max_budget),
+        cost_budget_usd=validate_cost_budget(cost_budget_usd),
         created_at=now_ms,
         updated_at=now_ms,
     )
@@ -151,7 +198,13 @@ def apply_user_set(
                 }
             )
     if not isinstance(request.token_budget, _KeepBudget):
-        goal = _with_budget(goal, validate_budget(request.token_budget, max_budget))
+        goal = _with_budget(
+            goal, token_budget=validate_budget(request.token_budget, max_budget)
+        )
+    if not isinstance(request.cost_budget_usd, _KeepBudget):
+        goal = _with_budget(
+            goal, cost_budget_usd=validate_cost_budget(request.cost_budget_usd)
+        )
     # Pausing a paused goal changes nothing, whoever paused it.
     if request.status == "paused" and goal.status is not GoalStatus.PAUSED:
         goal = _with_status(goal, GoalStatus.PAUSED, GoalStatusReason.USER)
@@ -210,6 +263,11 @@ def _create_or_replace(
         ),
         max_budget=max_budget,
         now_ms=now_ms,
+        cost_budget_usd=(
+            None
+            if isinstance(request.cost_budget_usd, _KeepBudget)
+            else request.cost_budget_usd
+        ),
     )
     if request.status == "paused":
         goal = _with_status(goal, GoalStatus.PAUSED, GoalStatusReason.USER)
@@ -227,13 +285,23 @@ def _check_expected(current: PublicGoal, request: GoalSetRequest) -> None:
         raise GoalError("conflict", "The goal changed. Reload it and try again.")
 
 
-def _with_budget(goal: PublicGoal, budget: int | None) -> PublicGoal:
-    goal = goal.model_copy(update={"token_budget": budget})
+def _with_budget(goal: PublicGoal, **budget: int | float | None) -> PublicGoal:
+    """The goal with ``token_budget`` or ``cost_budget_usd`` changed, stopped
+    or resumed as its budgets now say.
+    """
+    goal = goal.model_copy(update=budget)
     if goal.status is GoalStatus.ACTIVE and budget_reached(goal):
         return _with_status(goal, GoalStatus.BUDGET_LIMITED, None)
-    if goal.status is GoalStatus.BUDGET_LIMITED and not budget_reached(goal):
+    if goal.status is not GoalStatus.BUDGET_LIMITED:
+        return goal
+    if not budget_reached(goal):
         return _with_status(goal, GoalStatus.ACTIVE, None)
-    return goal
+    if goal.reached_budget is GoalBudget.TOKEN and _token_budget_reached(goal):
+        return goal
+    if goal.reached_budget is GoalBudget.COST and _cost_budget_reached(goal):
+        return goal
+    # Still stopped, by the other budget now.
+    return _with_status(goal, GoalStatus.BUDGET_LIMITED, None)
 
 
 def _resumed(goal: PublicGoal) -> PublicGoal:
@@ -242,8 +310,8 @@ def _resumed(goal: PublicGoal) -> PublicGoal:
     if goal.status is GoalStatus.BUDGET_LIMITED:
         raise GoalError(
             "invalid",
-            "The goal reached its token budget. Raise or remove the budget to "
-            "resume it.",
+            f"The goal reached its {budget_name(goal.reached_budget)}. Raise or "
+            "remove the budget to resume it.",
         )
     if budget_reached(goal):
         return _with_status(goal, GoalStatus.BUDGET_LIMITED, None)
@@ -253,4 +321,12 @@ def _resumed(goal: PublicGoal) -> PublicGoal:
 def _with_status(
     goal: PublicGoal, status: GoalStatus, reason: GoalStatusReason | None
 ) -> PublicGoal:
-    return goal.model_copy(update={"status": status, "status_reason": reason})
+    return goal.model_copy(
+        update={
+            "status": status,
+            "status_reason": reason,
+            "reached_budget": (
+                reached_budget(goal) if status is GoalStatus.BUDGET_LIMITED else None
+            ),
+        }
+    )

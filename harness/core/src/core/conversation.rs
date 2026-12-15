@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::core::model_context::assign_turn_indexes;
 use crate::core::wire::content::text_content;
 use crate::core::wire::message::{
-    AssistantPart, AssistantSemanticPart, Message, StoredMessage, StoredMessageSource, ToolOutcome,
+    AssistantPart, AssistantSemanticPart, InstructionsNote, Message, StoredMessage,
+    StoredMessageSource, ToolOutcome, validate_runtime_instructions_key,
 };
 
 /// Portable conversation only: group indexes carry no execution identity.
@@ -26,6 +27,11 @@ pub(crate) struct ConversationMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     pub source: ConversationSource,
+    /// What the message does to the instructions held under a key, when it is an
+    /// instructions note, so the importing Session holds the same keys. Left out while unset,
+    /// so a seed without notes stays readable by a build without the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<InstructionsNote>,
 }
 
 /// What a spawned child starts from: `"fresh"`, or the parent's latest whole
@@ -109,7 +115,23 @@ pub(crate) enum ConversationSource {
 }
 
 impl ConversationSeed {
+    /// The instructions notes without a Turn group that end the seed: they were set after its
+    /// last Turn, so they wait for the importing Session's next Turn, as on the Session they
+    /// came from.
+    pub(super) fn waiting_notes(&self) -> usize {
+        self.messages
+            .iter()
+            .rev()
+            .take_while(|item| {
+                item.instructions.is_some()
+                    && item.turn_index.is_none()
+                    && matches!(item.source, ConversationSource::Injection)
+            })
+            .count()
+    }
+
     pub(super) fn import(self) -> Result<Vec<StoredMessage>, String> {
+        let waiting = self.waiting_notes();
         let mut previous = None;
         let mut messages = Vec::with_capacity(self.messages.len());
         for item in self.messages {
@@ -132,6 +154,9 @@ impl ConversationSeed {
             {
                 return Err("conversation Turn IDs must not be empty".into());
             }
+            if let Some(note) = &item.instructions {
+                validate_runtime_instructions_key(note.key())?;
+            }
             messages.push(StoredMessage {
                 message: item.message,
                 turn_index: item.turn_index,
@@ -140,7 +165,7 @@ impl ConversationSeed {
                     ConversationSource::History => StoredMessageSource::History,
                     ConversationSource::Injection => StoredMessageSource::Injection,
                 },
-                instructions: None,
+                instructions: item.instructions,
             });
         }
         if complete_prefix_len(&messages.iter().collect::<Vec<_>>()) != messages.len() {
@@ -148,6 +173,17 @@ impl ConversationSeed {
         }
         // Imported history counts as Turns, so a later forked spawn can count it.
         assign_turn_indexes(&mut messages);
+        // The waiting notes form the group of the next Turn, not part of the last one.
+        let first_waiting = messages.len() - waiting;
+        if let Some(next) = first_waiting
+            .checked_sub(1)
+            .and_then(|last| messages[last].turn_index)
+            .map(|index| index + 1)
+        {
+            for message in &mut messages[first_waiting..] {
+                message.turn_index = Some(next);
+            }
+        }
         Ok(messages)
     }
 }
@@ -280,6 +316,7 @@ pub(super) fn export(
                 } else {
                     ConversationSource::History
                 },
+                instructions: message.instructions.clone(),
             })
             .collect(),
     })
@@ -389,6 +426,7 @@ mod tests {
                     turn_index,
                     turn_id: None,
                     source: ConversationSource::History,
+                    instructions: None,
                 })
                 .collect(),
         }
@@ -406,6 +444,7 @@ mod tests {
                 turn_index: None,
                 turn_id: None,
                 source: ConversationSource::History,
+                instructions: None,
             }],
         };
 

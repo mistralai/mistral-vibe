@@ -11,9 +11,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
-
-from vibe.app_server._dispatch import RequestFailure, method_not_found
+from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
 from vibe.app_server._local_skills import (
     MAX_SKIPPED_PATHS,
     LocalSkillConflict,
@@ -26,7 +24,7 @@ from vibe.app_server._local_skills import (
     read_local_skill,
     write_local_skill,
 )
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._projection import writable_disabled_skills
 from vibe.app_server._skill_toggles import SkillToggles, set_skill_enabled
 from vibe.app_server.protocol import (
@@ -81,23 +79,23 @@ class LocalSkillsController:
             match method:
                 case "skills/local/list":
                     return await self._list(
-                        validate_wire(SkillsLocalListParams, raw_params)
+                        validate_params(SkillsLocalListParams, raw_params)
                     )
                 case "skills/local/read":
                     return await self._read(
-                        validate_wire(SkillsLocalReadParams, raw_params)
+                        validate_params(SkillsLocalReadParams, raw_params)
                     )
                 case "skills/local/write":
                     return await self._write(
-                        validate_wire(SkillsLocalWriteParams, raw_params)
+                        validate_params(SkillsLocalWriteParams, raw_params)
                     )
                 case "skills/local/setEnabled":
                     return await self._set_enabled(
-                        validate_wire(SkillsLocalSetEnabledParams, raw_params)
+                        validate_params(SkillsLocalSetEnabledParams, raw_params)
                     )
                 case "skills/local/delete":
                     return await self._delete(
-                        validate_wire(SkillsLocalDeleteParams, raw_params)
+                        validate_params(SkillsLocalDeleteParams, raw_params)
                     )
                 case _:
                     raise method_not_found(method)
@@ -114,8 +112,6 @@ class LocalSkillsController:
             raise RequestFailure(
                 ProtocolErrorCode.INVALID_PARAMS, str(exc), data
             ) from exc
-        except ValidationError as exc:
-            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
 
     async def _list(self, params: SkillsLocalListParams) -> SkillsLocalListResponse:
         project_root = _project_root(params.project_root)

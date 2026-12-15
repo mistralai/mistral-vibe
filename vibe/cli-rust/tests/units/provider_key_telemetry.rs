@@ -13,8 +13,8 @@ use vibe_rs::telemetry::{self, event, TelemetryEvent};
 use crate::support::{notify, press, stub, type_text};
 
 const SECRET: &str = "test-key";
-const PROVIDER: &str = "mistral-ai-gateway";
-const ENV_VAR: &str = "LITELLM_API_KEY";
+const PROVIDER: &str = "custom-provider";
+const ENV_VAR: &str = "CUSTOM_API_KEY";
 
 fn runtime(active: &str) -> Value {
     json!({"runtime": {"config": {
@@ -22,7 +22,7 @@ fn runtime(active: &str) -> Value {
         "defaultModelAlias": "medium",
         "models": [
             {"alias": "medium", "thinking": "off", "thinkingLevels": ["off", "low"]},
-            {"alias": "opus", "displayName": "Claude Opus 5.5 (AI Gateway)", "thinking": "high",
+            {"alias": "glm-5.3", "displayName": "GLM 5.3", "thinking": "high",
              "thinkingLevels": ["off", "high"],
              "missingApiKey": {"provider": PROVIDER, "envVar": ENV_VAR}},
             {"alias": "legacy", "missingApiKey": null}
@@ -36,7 +36,7 @@ fn watch(app: &mut App) -> mpsc::Receiver<TelemetryEvent> {
     rx
 }
 
-/// The prompt opened by picking opus in `/model`, with the events recorded since the pick.
+/// The prompt opened by picking GLM 5.3 in `/model`, with the events recorded since the pick.
 fn prompt() -> (App, mpsc::Receiver<TelemetryEvent>) {
     let mut app = App::default();
     app.session.cwd = Some("/work".into());
@@ -221,7 +221,7 @@ fn an_answer_after_cancel_does_not_record_a_second_done() {
 #[test]
 fn a_turn_failing_on_the_missing_key_records_the_failed_turn_trigger() {
     let mut app = App::default();
-    vibe_rs::event_handler::apply_runtime_value(&mut app, &runtime("opus"));
+    vibe_rs::event_handler::apply_runtime_value(&mut app, &runtime("glm-5.3"));
     app.set_status(vibe_rs::app::Status::Generating {
         since: vibe_rs::clock::now(),
     });

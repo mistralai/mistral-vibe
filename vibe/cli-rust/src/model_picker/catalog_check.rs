@@ -16,7 +16,7 @@ pub fn start(app: &mut App, client: &Arc<Client>) {
     let Some(session_id) = app.session.session_id.clone() else {
         return;
     };
-    if !app.model_picker.has_locked_models || app.events.is_none() {
+    if app.model_picker.locked.is_empty() || app.events.is_none() {
         return;
     }
     app.model_picker.checks_in_flight += 1;

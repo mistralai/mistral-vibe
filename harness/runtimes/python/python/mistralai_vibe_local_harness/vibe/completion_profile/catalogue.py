@@ -7,7 +7,7 @@ and caches the answer per process, endpoint and credential, a failure included, 
 later sessions with the same credential don't wait. Its warnings are handed out once
 per process: only the lookup that fetched returns them. A failed fetch never fails the caller: it returns no entry and a warning, and
 compile falls to the next layer. Values out of range are dropped with a warning.
-The catalogue fills the window, max output, image input and reasoning levels; it
+The catalogue fills the window, max output, image input, image limit and reasoning levels; it
 never sets the compaction threshold.
 """
 
@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from typing import Protocol
 from urllib.parse import quote
 
-from .bounds import MINIMUM_CONTEXT_WINDOW
+from .bounds import MAXIMUM_IMAGE_LIMIT, MINIMUM_CONTEXT_WINDOW
 from .known_models import KNOWN_MODELS, KnownModelRow, find_known_model
 from .types import (
     NO_REASONING,
@@ -186,8 +186,8 @@ class AnthropicCatalogueFetcher:
 
 
 def mistral_catalogue_entry(body: object) -> CatalogueEntry:
-    """Map a Mistral model card: `max_context_length`, `capabilities.vision` and the
-    `name` of the model an alias serves, which picks its known-models row.
+    """Map a Mistral model card: `max_context_length`, `capabilities.vision`, `max_images`
+    and the `name` of the model an alias serves, which picks its known-models row.
 
     A card whose `capabilities.reasoning` is false names a model without reasoning,
     which rejects every `reasoning_effort`. A true one gives no levels, so they
@@ -200,6 +200,7 @@ def mistral_catalogue_entry(body: object) -> CatalogueEntry:
         input_modalities=_modalities(_bool_or_none(capabilities.get("vision"))),
         reasoning=NO_REASONING if capabilities.get("reasoning") is False else None,
         name=_str_or_none(data.get("name")),
+        max_images=_int_or_none(data.get("max_images")),
     )
 
 
@@ -369,6 +370,10 @@ def _checked_entry(
     ):
         dropped.append(f"max output {max_output}")
         max_output = None
+    max_images = raw.max_images
+    if max_images is not None and not 0 < max_images <= MAXIMUM_IMAGE_LIMIT:
+        dropped.append(f"image limit {max_images}")
+        max_images = None
     warnings = tuple(
         CompletionWarning(
             WarningCode.CATALOGUE_UNAVAILABLE,
@@ -386,6 +391,7 @@ def _checked_entry(
             reasoning=raw.reasoning,
             structured_output=raw.structured_output,
             name=raw.name,
+            max_images=max_images,
         ),
         warnings,
     )

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crossterm::event::{
@@ -43,7 +44,7 @@ fn a_burst_takes_queued_motion_and_wheel_reports() {
         mouse(MouseEventKind::ScrollDown, 2),
         mouse(MouseEventKind::Moved, 3),
     ]);
-    let mut deferred = None;
+    let mut deferred = VecDeque::new();
 
     assert_eq!(burst_next(&mut input, &mut deferred), Some(mouse(drag, 1)));
     assert_eq!(
@@ -55,17 +56,17 @@ fn a_burst_takes_queued_motion_and_wheel_reports() {
         Some(mouse(MouseEventKind::Moved, 3))
     );
     assert_eq!(burst_next(&mut input, &mut deferred), None);
-    assert_eq!(deferred, None);
+    assert!(deferred.is_empty());
 }
 
 #[test]
 fn a_burst_defers_the_first_other_input_and_leaves_the_rest_queued() {
     let release = mouse(MouseEventKind::Up(MouseButton::Left), 4);
     let mut input = queue(vec![release.clone(), key('a')]);
-    let mut deferred = None;
+    let mut deferred = VecDeque::new();
 
     assert_eq!(burst_next(&mut input, &mut deferred), None);
-    assert_eq!(deferred, Some(release));
+    assert_eq!(deferred, VecDeque::from([release]));
     assert_eq!(input.try_recv().ok(), Some(key('a')));
 }
 
@@ -75,13 +76,99 @@ fn deferred_input_is_served_before_newer_input() {
         .build()
         .unwrap();
     let mut input = queue(vec![key('b')]);
-    let mut deferred = Some(key('a'));
+    let mut deferred = VecDeque::from([key('a')]);
 
     runtime.block_on(async {
         assert_eq!(next_input(&mut input, &mut deferred).await, Some(key('a')));
         assert_eq!(next_input(&mut input, &mut deferred).await, Some(key('b')));
     });
-    assert_eq!(deferred, None);
+    assert!(deferred.is_empty());
+}
+
+#[test]
+fn held_input_is_served_in_order_before_newer_input() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut input = queue(vec![key('c')]);
+    let mut deferred = VecDeque::from([key('a'), key('b')]);
+
+    runtime.block_on(async {
+        for expected in ['a', 'b', 'c'] {
+            assert_eq!(
+                next_input(&mut input, &mut deferred).await,
+                Some(key(expected))
+            );
+        }
+    });
+}
+
+#[test]
+fn held_input_survives_a_missing_key_exit_in_order_and_is_served_first_on_reentry() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut held = vec![key('a'), key('b'), key('c')];
+    let mut input = queue(vec![key('d')]);
+
+    runtime.block_on(async {
+        // The first loop handles one held key, then the missing-key verdict unwinds it.
+        let mut first = LoopState::new();
+        first.take_held(&mut held);
+        assert!(held.is_empty());
+        assert_eq!(
+            next_input(&mut input, &mut first.deferred_input).await,
+            Some(key('a'))
+        );
+        first.hand_back(&mut held);
+        assert_eq!(held, vec![key('b'), key('c')]);
+
+        // The loop that resumes after the wizard serves them before newer input.
+        let mut resumed = LoopState::new();
+        resumed.take_held(&mut held);
+        for expected in ['b', 'c', 'd'] {
+            assert_eq!(
+                next_input(&mut input, &mut resumed.deferred_input).await,
+                Some(key(expected))
+            );
+        }
+    });
+}
+
+#[test]
+fn held_input_goes_ahead_of_input_a_burst_already_deferred() {
+    let mut state = LoopState::new();
+    state.deferred_input.push_back(key('z'));
+    let mut held = vec![key('a'), key('b')];
+
+    state.take_held(&mut held);
+
+    assert_eq!(
+        state.deferred_input,
+        VecDeque::from([key('a'), key('b'), key('z')])
+    );
+}
+
+#[test]
+fn dropping_deferred_input_empties_it() {
+    let mut state = LoopState::new();
+    state.take_held(&mut vec![key('a'), key('b')]);
+
+    state.drop_deferred();
+
+    assert!(state.deferred_input.is_empty());
+}
+
+#[test]
+fn a_burst_takes_held_pointer_reports_before_queued_ones_and_keeps_a_held_key_first() {
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let mut input = queue(vec![mouse(drag, 3)]);
+    let mut deferred = VecDeque::from([mouse(drag, 1), key('a')]);
+
+    assert_eq!(burst_next(&mut input, &mut deferred), Some(mouse(drag, 1)));
+    assert_eq!(burst_next(&mut input, &mut deferred), None);
+    assert_eq!(deferred, VecDeque::from([key('a')]));
+    assert_eq!(input.try_recv().ok(), Some(mouse(drag, 3)));
 }
 
 /// A transcript drag still held, with pixel reports unsupported so no hold switches the terminal.
@@ -222,14 +309,14 @@ fn keys_and_clicks_the_composer_misses_cancel_a_vim_operator() {
     let click = mouse(MouseEventKind::Down(MouseButton::Left), 0);
     for event in [shift_tab, click, Event::Paste("X".into())] {
         handle_input_event(&mut app, &client, &config_tx, Some(key('d')));
-        assert_eq!(app.vim.pending, Some('d'));
+        assert_eq!(app.vim.pending, Some(crate::vim::Pending::Operator('d')));
         handle_input_event(&mut app, &client, &config_tx, Some(event));
         assert_eq!(app.vim.pending, None);
     }
     handle_input_event(&mut app, &client, &config_tx, Some(key('d')));
     let moved = mouse(MouseEventKind::Moved, 0);
     handle_input_event(&mut app, &client, &config_tx, Some(moved));
-    assert_eq!(app.vim.pending, Some('d'));
+    assert_eq!(app.vim.pending, Some(crate::vim::Pending::Operator('d')));
     // A digit rating feedback reaches the composer but bypasses vim.
     app.feedback.message = crate::feedback::Message::Prompt;
     handle_input_event(&mut app, &client, &config_tx, Some(key('0')));

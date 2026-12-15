@@ -41,7 +41,11 @@ from .types import (
     ReasoningSupport,
     Source,
     WarningCode,
+    WireFormat,
 )
+
+# The images a request to the Mistral API may hold when the route sets no other limit.
+_MISTRAL_API_MAX_IMAGES = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,8 +62,13 @@ def compile_profile(
     explicit: ExplicitFacts,
     catalogue: CatalogueEntry | None = None,
     known_models: Sequence[KnownModelRow] = KNOWN_MODELS,
+    *,
+    mistral_public_api: bool = False,
 ) -> CompiledProfile:
-    """Compile the profile of one model route, or raise `ProfileError`."""
+    """Compile the profile of one model route, or raise `ProfileError`.
+
+    `mistral_public_api` says whether the route goes to Mistral's public API.
+    """
     if not adapter.reports_usage:
         raise ProfileError(
             f"the {adapter.wire} adapter cannot report token usage, "
@@ -114,6 +123,12 @@ def compile_profile(
     image_cost, sources["image_cost"] = _first(
         None, None, known.image_cost, default=FixedImageCost()
     )
+    max_images, sources["max_images"] = _max_images(
+        adapter.wire,
+        entry.max_images,
+        known.max_images,
+        mistral_public_api=mistral_public_api,
+    )
 
     wire_max_tokens = (
         (explicit.max_tokens or max_output or REQUIRED_MAX_TOKENS_FALLBACK)
@@ -155,6 +170,7 @@ def compile_profile(
             model_modalities, adapter.input_modalities
         ),
         image_cost=image_cost,
+        max_images=max_images,
     )
     provider_format = ProviderFormat(
         wire=adapter.wire,
@@ -196,6 +212,30 @@ def _written_levels(
     if described is None:
         return written
     return replace(written, control=described.control)
+
+
+def _max_images(
+    wire: WireFormat,
+    catalogue: int | None,
+    known: int | None,
+    *,
+    mistral_public_api: bool,
+) -> tuple[int | None, Source]:
+    """The most images one request may hold, and the layer it came from.
+
+    The Mistral API refuses a request with more images than the route's
+    `max_number_images`: 8 unless its deployment sets another one. A model card that
+    states the route's limit wins. Older servers do not state it; there a known model's
+    own limit holds on Mistral's public API only, because another server, such as a
+    self-hosted install, can keep 8 for the same model.
+    """
+    if catalogue is not None:
+        return catalogue, Source.CATALOGUE
+    if wire is not WireFormat.MISTRAL:
+        return None, Source.DEFAULT
+    if mistral_public_api and known is not None:
+        return known, Source.KNOWN_MODEL
+    return _MISTRAL_API_MAX_IMAGES, Source.DEFAULT
 
 
 def _first[T, D](

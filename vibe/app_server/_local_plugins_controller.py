@@ -33,8 +33,8 @@ if TYPE_CHECKING:
 
 from pydantic import JsonValue, ValidationError
 
-from vibe.app_server._dispatch import RequestFailure, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._session_backend_port import (
     ResolvedConnector,
     ResolvedConnectorCatalog,
@@ -156,40 +156,37 @@ class LocalPluginsController:
         Dropped from every plugin the response carries, whether Vibe read it
         from its files or le-chat's library list (``unsupportedParts``).
         """
-        try:
-            match method:
-                case "plugins/local/list":
-                    listed = await self._list(
-                        validate_wire(PluginsLocalListParams, raw_params)
-                    )
-                    return listed.model_copy(
-                        update={
-                            "plugins": [
-                                _without_parts(plugin, supported)
-                                for plugin in listed.plugins
-                            ]
-                        }
-                    )
-                case "plugins/local/setEnabled":
-                    toggled = await self._set_enabled(
-                        validate_wire(PluginsLocalSetEnabledParams, raw_params)
-                    )
-                    return toggled.model_copy(
-                        update={"plugin": _without_parts(toggled.plugin, supported)}
-                    )
-                case "plugins/local/details":
-                    details = await self._details(
-                        validate_wire(PluginsLocalDetailsParams, raw_params)
-                    )
-                    if details.contents is None:
-                        return details
-                    return details.model_copy(
-                        update={"contents": _without_parts(details.contents, supported)}
-                    )
-                case _:
-                    raise method_not_found(method)
-        except ValidationError as exc:
-            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
+        match method:
+            case "plugins/local/list":
+                listed = await self._list(
+                    validate_params(PluginsLocalListParams, raw_params)
+                )
+                return listed.model_copy(
+                    update={
+                        "plugins": [
+                            _without_parts(plugin, supported)
+                            for plugin in listed.plugins
+                        ]
+                    }
+                )
+            case "plugins/local/setEnabled":
+                toggled = await self._set_enabled(
+                    validate_params(PluginsLocalSetEnabledParams, raw_params)
+                )
+                return toggled.model_copy(
+                    update={"plugin": _without_parts(toggled.plugin, supported)}
+                )
+            case "plugins/local/details":
+                details = await self._details(
+                    validate_params(PluginsLocalDetailsParams, raw_params)
+                )
+                if details.contents is None:
+                    return details
+                return details.model_copy(
+                    update={"contents": _without_parts(details.contents, supported)}
+                )
+            case _:
+                raise method_not_found(method)
 
     async def _list(self, params: PluginsLocalListParams) -> PluginsLocalListResponse:
         project_root = _project_root(params.project_root)

@@ -33,7 +33,7 @@ from bisect import bisect_left, insort
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from pydantic import JsonValue, ValidationError
 
@@ -52,6 +52,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     InputContextMessageHistoryEntry,
     JsonPatchOperation as ApiJsonPatchOperation,
     MessageHistoryEntry,
+    NoticeEvent,
     NoticeHistoryEntry,
     ReasoningHistoryEntry,
     ResourceLinkContentBlock,
@@ -108,6 +109,17 @@ from vibe.app_server.models import (
     UserInputCallbackOutput,
     UserQuestionRequest,
 )
+
+
+class EarlierInputsReader(Protocol):
+    """What the reads of a Session found before the Turns they start in."""
+
+    def get(self, turn_id: str, first_index: int) -> tuple[int, str] | None:
+        """The (API index, entry ID) of the last user message of Turn
+        ``turn_id`` before a read whose first entry has index ``first_index``.
+        """
+        ...
+
 
 INJECTED = "vibe.injected"
 """``meta`` key marking a Turn's input as the host's, not the user's.
@@ -244,16 +256,19 @@ class ApiHistoryProjection:
         root: bool = True,
         read_projections: ReadProjections | None = None,
         inputs_from_history: bool = False,
+        earlier_inputs: EarlierInputsReader | None = None,
     ) -> None:
         """``root`` says whether the Session has a user to ask: a subagent's
         question is refused, so it settles no callback. ``inputs_from_history``
         works out each entry's input from the history: a target Session's
         entries carry none, a local Session's carry the local runtime's.
+        ``earlier_inputs`` has the input a page that starts inside a Turn lacks.
         """
         self._session_id = session_id
         self._display_roots = tuple(display_roots)
         self._root = root
         self._read_projections = read_projections
+        self._earlier_inputs = earlier_inputs
         # The settled callback of each question its resolution gave, by the
         # question's ID: shown from the resolution on, before the result.
         self._settled: dict[str, JsonObject] = {}
@@ -317,6 +332,7 @@ class ApiHistoryProjection:
         self._inputs = {}
         self._answered = {}
         ordered = sorted(entries, key=lambda entry: entry.index)
+        self._seed_earlier_input(ordered)
         for entry in ordered:
             self._entries[entry.id] = entry
             self._record_opener(entry)
@@ -374,6 +390,16 @@ class ApiHistoryProjection:
             changes.extend(self._reproject_turn_messages(entry.turn_id, replaced))
         return changes
 
+    def index_of(self, entry_id: str) -> tuple[int, bool] | None:
+        """The API index of the entry that shows as public entry ``entry_id``,
+        and whether ``entry_id`` is the first public entry it shows.
+        """
+        for index, api_id in self._order:
+            for position, shown in enumerate(self._slots[api_id]):
+                if shown.id == entry_id:
+                    return index, position == 0
+        return None
+
     def turn_input(self, turn_id: str | None) -> str | None:
         """The user message ``turn_id`` answers now, when worked out from history.
 
@@ -394,7 +420,7 @@ class ApiHistoryProjection:
     def may_be_input(self, entry_id: str) -> bool:
         """Whether ``entry_id`` can be a Turn's input: a shown user message, or an entry outside the page."""
         entry = self._entries.get(entry_id)
-        return not self._inputs_from_history or entry is None or _shown_input(entry)
+        return not self._inputs_from_history or entry is None or shown_input(entry)
 
     def _input_before(self, entry: HistoryEntry) -> str | None:
         """The last user message of ``entry``'s Turn before it; None for a user message."""
@@ -415,7 +441,7 @@ class ApiHistoryProjection:
             known = self._answered.get(entry.turn_id, -1)
             self._answered[entry.turn_id] = max(known, entry.index)
             return
-        if not _shown_input(entry):
+        if not shown_input(entry):
             return
         inputs = self._inputs.setdefault(entry.turn_id, [])
         key = (entry.index, entry.id)
@@ -472,6 +498,22 @@ class ApiHistoryProjection:
         self._history[start:end] = self._slots[entry.id]
         self._unchanged = min(self._unchanged, start)
         return changes
+
+    def _seed_earlier_input(self, ordered: Sequence[HistoryEntry]) -> None:
+        """A page that starts inside a Turn lacks the user message its first
+        entries answer: ``earlier_inputs`` has the last one before the page.
+        """
+        first = ordered[0] if ordered else None
+        if (
+            not self._inputs_from_history
+            or first is None
+            or first.turn_id is None
+            or self._earlier_inputs is None
+        ):
+            return
+        found = self._earlier_inputs.get(first.turn_id, first.index)
+        if found is not None:
+            self._inputs[first.turn_id] = [found]
 
     def _record_opener(self, entry: HistoryEntry) -> TurnOpener | None:
         """Record ``entry`` as its Turn's first input when none before it is known.
@@ -681,7 +723,7 @@ def _answers(entry: HistoryEntry) -> bool:
     return isinstance(entry, ReasoningHistoryEntry | ToolCallHistoryEntry)
 
 
-def _shown_input(entry: HistoryEntry) -> bool:
+def shown_input(entry: HistoryEntry) -> bool:
     """Whether ``entry`` is a user message Vibe shows: not its own hidden prompt."""
     return is_user_message(entry) and not (
         isinstance(entry, MessageHistoryEntry) and _injected(entry)
@@ -728,6 +770,7 @@ def _raw_record(  # noqa: PLR0911 - one return per entry type
                 "text": entry.text,
                 "summary": list(entry.summary),
                 **vibe_fields(entry.annotations, (OUTCOME,)),
+                **_outcome_field(entry),
             }
         case CheckpointHistoryEntry():
             return _raw_checkpoint(entry, session_id)
@@ -1024,6 +1067,17 @@ def _display_field(blocks: Sequence[Any]) -> JsonObject:
     return {"userDisplayContent": display} if display is not None else {}
 
 
+def _outcome_field(entry: MessageHistoryEntry | ReasoningHistoryEntry) -> JsonObject:
+    outcome = entry.outcome
+    if (
+        outcome is not None
+        and outcome.type == "discarded"
+        and outcome.cause is not None
+    ):
+        return {"outcome": {"type": "discarded", "cause": str(outcome.cause)}}
+    return {}
+
+
 def _raw_message(
     entry: MessageHistoryEntry | AgentContextMessageHistoryEntry,
     session_id: str,
@@ -1046,6 +1100,7 @@ def _raw_message(
         # The local runtime still names the source it set; it wins until that
         # runtime is replaced.
         **vibe_fields(entry.annotations, (SOURCE, USER_DISPLAY_CONTENT, OUTCOME)),
+        **(_outcome_field(entry) if isinstance(entry, MessageHistoryEntry) else {}),
     }
 
 
@@ -1332,14 +1387,19 @@ def _raw_block(block: object) -> JsonObject:
     return {"type": "text", "text": ""}
 
 
-def runtime_notice_data(entry: NoticeHistoryEntry) -> dict[str, object] | None:
+def runtime_notice_data(
+    entry: NoticeHistoryEntry | NoticeEvent,
+) -> dict[str, object] | None:
     """The ``warning`` notification payload for a target runtime notice, or None.
 
     Vibe's own notices (hooks, goals) carry ``details.kind`` and stay in
     history; tool discovery and background process notices carry no
     ``details.code``.
     """
-    if entry.notice_kind is not None or not isinstance(entry.details, dict):
+    is_history = isinstance(entry, NoticeHistoryEntry)
+    if (is_history and entry.notice_kind is not None) or not isinstance(
+        entry.details, dict
+    ):
         return None
     if "kind" in entry.details:
         return None
@@ -1349,7 +1409,7 @@ def runtime_notice_data(entry: NoticeHistoryEntry) -> dict[str, object] | None:
     return {
         "type": "notice",
         "message": entry.message,
-        "level": str(entry.level),
+        "level": str(entry.level) if is_history else "warning",
         "code": code,
         "details": entry.details,
     }

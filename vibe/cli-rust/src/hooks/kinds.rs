@@ -97,6 +97,7 @@ pub fn allows_strict(kind: &str) -> bool {
 /// Where a file's hooks come from, as the list's section heading reads.
 pub fn scope_label(scope: &str) -> &'static str {
     match scope {
+        "managed" => "Managed",
         "project" => "Project",
         "user" => "User",
         "project_plugin" => "Project plugin",

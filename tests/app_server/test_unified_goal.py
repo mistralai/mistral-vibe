@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from vibe.app_server._goal_cost import GoalSpend, ModelSpend
 from vibe.app_server._goal_engine import TurnEnd, TurnOrigin, TurnOutcome
 from vibe.app_server._goal_notices import GoalNotice
 from vibe.app_server._unified_goal import (
@@ -15,6 +16,7 @@ from vibe.app_server._unified_goal import (
     goal_turn_outcome,
 )
 from vibe.app_server.models import (
+    GoalBudget,
     GoalNoticeDetail,
     GoalStatus,
     GoalStatusReason,
@@ -142,6 +144,7 @@ def _session_goal(session_dir: Path, hooks: _FakeGoalHooks) -> UnifiedSessionGoa
         require_session=lambda _session_id: None,
         available=lambda: True,
         max_token_budget=lambda: None,
+        cost_budget_available=lambda: True,
         persistent=lambda: True,
     )
 
@@ -461,6 +464,149 @@ async def test_a_turn_split_by_a_replacement_charges_each_goal_its_share(
     assert goal.goal is not None
     assert goal.goal.objective == "Second"
     assert (goal.goal.tokens_used, goal.goal.time_used_seconds) == (550, 3)
+
+
+def _opus(amount: float, tokens: int) -> GoalSpend:
+    return GoalSpend(
+        models={"Opus": ModelSpend(amount_usd=amount, priced_tokens=tokens)}
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_turn_split_by_a_replacement_charges_each_goal_its_cost(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal already charged $1 by an earlier turn. A turn
+    completes it after spending $0.25, then creates a new goal the running
+    turn joins, and ends at $0.80.
+    *Do*: End the turn.
+    *Assert*: The completion notice costs $1.25; the new goal only $0.55.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="First")
+    await goal.turn_started("t-0", TurnOrigin.CONTINUATION)
+    await goal.turn_progressed("t-0", tokens=100, time_ms=0, spend=_opus(1.0, 100))
+    await goal.turn_ended(_turn_end("t-0"))
+    await goal.flush_notices()
+    hooks.notices.clear()
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool(
+        "update_goal", {"status": "complete"}, call_id="call-1"
+    )
+    await goal.turn_progressed("t-1", tokens=25, time_ms=0, spend=_opus(0.25, 25))
+    await goal.controller.run_tool(
+        "create_goal", {"objective": "Second"}, call_id="call-2"
+    )
+    await goal.track_turn("t-1", TurnOrigin.CONTINUATION, started=False)
+    await goal.turn_progressed("t-1", tokens=80, time_ms=0, spend=_opus(0.8, 80))
+
+    # Do
+    await goal.turn_ended(_turn_end("t-1"))
+
+    # Assert
+    [completed] = [n.detail for n in hooks.notices if n.detail.event == "completed"]
+    assert completed.cost is not None
+    assert completed.cost.amount_usd == pytest.approx(1.25)
+    assert goal.goal is not None and goal.goal.cost is not None
+    assert goal.goal.cost.amount_usd == pytest.approx(0.55)
+
+
+@pytest.mark.asyncio
+async def test_the_cost_budget_stops_the_goal_mid_turn(tmp_path: Path) -> None:
+    """*Prepare*: A goal with a $0.50 cost budget and a turn bound to it.
+    *Do*: Report the turn at $0.30, then at $0.60, then end it.
+    *Assert*: The goal stops at $0.60, not at the turn end, and the notice
+    carries the cost and names the budget it reached.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="First", costBudgetUsd=0.5)
+    await goal.flush_notices()
+    hooks.notices.clear()
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+
+    # Do
+    await goal.turn_progressed("t-1", tokens=30, time_ms=0, spend=_opus(0.3, 30))
+    early = goal.goal
+    await goal.turn_progressed("t-1", tokens=60, time_ms=0, spend=_opus(0.6, 60))
+    stopped = goal.goal
+    await goal.turn_ended(_turn_end("t-1"))
+
+    # Assert
+    assert early is not None and early.status is GoalStatus.ACTIVE
+    assert stopped is not None and stopped.status is GoalStatus.BUDGET_LIMITED
+    [stop] = [n for n in hooks.notices if n.detail.event == "budget_limited"]
+    assert stop.message == "Goal stopped: cost budget reached"
+    notice = stop.detail
+    assert notice.cost_budget_usd == 0.5
+    assert notice.cost is not None
+    assert notice.cost.amount_usd == pytest.approx(0.6)
+
+
+@pytest.mark.asyncio
+async def test_a_goal_keeps_the_budget_that_stopped_it_mid_turn(tmp_path: Path) -> None:
+    """*Prepare*: A goal with a $0.50 cost budget and a 50-token budget.
+    *Do*: Report a turn at 30 tokens and $0.60, which stops the goal on its
+    cost, then at 60 tokens, past the token budget too, then end it.
+    *Assert*: The goal and its stop notice name the cost budget, the one that
+    stopped it, not the token budget the turn's end also passed.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="First", costBudgetUsd=0.5, tokenBudget=50)
+    await goal.flush_notices()
+    hooks.notices.clear()
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+
+    # Do
+    await goal.turn_progressed("t-1", tokens=30, time_ms=0, spend=_opus(0.6, 30))
+    await goal.turn_progressed("t-1", tokens=60, time_ms=0, spend=_opus(0.6, 60))
+    await goal.turn_ended(_turn_end("t-1"))
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.tokens_used == 60
+    assert goal.goal.reached_budget is GoalBudget.COST
+    [stop] = [n for n in hooks.notices if n.detail.event == "budget_limited"]
+    assert stop.message == "Goal stopped: cost budget reached"
+    assert stop.detail.reached_budget is GoalBudget.COST
+
+
+@pytest.mark.asyncio
+async def test_a_goal_without_priced_usage_has_no_cost_anywhere(tmp_path: Path) -> None:
+    """*Prepare*: A goal turn that only used an unpriced model.
+    *Do*: Read the live goal mid-turn, then complete the goal and end the turn.
+    *Assert*: Neither the goal nor its notice carries a cost.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="First")
+    await goal.flush_notices()
+    hooks.notices.clear()
+    unpriced = GoalSpend(models={"GLM": ModelSpend(unpriced_tokens=500)})
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.turn_progressed("t-1", tokens=500, time_ms=0, spend=unpriced)
+
+    # Do
+    live = goal.live_goal
+    await goal.controller.run_tool(
+        "update_goal", {"status": "complete"}, call_id="call-1"
+    )
+    await goal.turn_ended(_turn_end("t-1"))
+
+    # Assert
+    assert live is not None and live.cost is None
+    assert "cost" not in live.model_dump(mode="json", by_alias=True)
+    assert [notice.detail.cost for notice in hooks.notices] == [None]
 
 
 @pytest.mark.asyncio

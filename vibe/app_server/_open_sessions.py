@@ -162,6 +162,7 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
         self.sessions_opened = 0
         self._opened_listeners: list[Callable[[], None]] = []
         self._hold_listeners: list[Callable[[str], None]] = []
+        self._released_listeners: list[Callable[[], None]] = []
         self._ownership = False
 
     def enforce_ownership(self) -> None:
@@ -254,6 +255,22 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
     def on_opened(self, listener: Callable[[], None]) -> None:
         self._opened_listeners.append(listener)
 
+    def on_released(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Call ``listener`` each time a channel closes or a parked session
+        stops, until the returned callable is called.
+        """
+        self._released_listeners.append(listener)
+
+        def remove() -> None:
+            if listener in self._released_listeners:
+                self._released_listeners.remove(listener)
+
+        return remove
+
+    def _note_released(self) -> None:
+        for listener in tuple(self._released_listeners):
+            listener()
+
     def add_channel(self, channel: OwnedChannel) -> None:
         """A channel's server, so the owner's turns in flight are found on
         every channel of the process (``_turns_in_flight``).
@@ -265,6 +282,7 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
     def remove_channel(self, channel: OwnedChannel) -> None:
         if channel in self._channels:
             self._channels.remove(channel)
+            self._note_released()
 
     def channels(self) -> tuple[OwnedChannel, ...]:
         return tuple(self._channels)
@@ -603,6 +621,8 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
             if not await _stop(session_id, parked):
                 # Kept, so the process exit tries the stop again.
                 self._parked[session_id] = parked
+            else:
+                self._note_released()
         finally:
             self.attached(session_id)
 

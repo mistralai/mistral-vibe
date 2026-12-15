@@ -146,6 +146,18 @@ pub struct Launch {
 /// app server do not get.
 pub const DEFAULT_APP_SERVER_ARGS: &[&str] = &["--cli-plugins"];
 
+/// Tells the app-server not to load the target runtime before serving, for a
+/// command that opens no Session.
+pub const NO_TARGET_PRELOAD_ARG: &str = "--no-target-preload";
+
+impl Launch {
+    /// The same launch, for a command that opens no Session.
+    pub fn without_target_preload(mut self) -> Self {
+        self.args.push(NO_TARGET_PRELOAD_ARG.to_owned());
+        self
+    }
+}
+
 /// uv python request forcing a GIL build of a supported CPython: uv may select a
 /// free-threaded build, for which the locked dependencies ship no wheels.
 pub const UV_PYTHON_REQUEST: &str = "cpython>=3.12+gil";

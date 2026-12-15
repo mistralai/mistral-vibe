@@ -13,6 +13,9 @@ pub const HELLO_VERSION: u32 = 1;
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest answer line read: a `status` lists every open session.
 const MAX_ANSWER_BYTES: u64 = 8 * 1024 * 1024;
+/// The hello error of a server with too many peers to check at once. It says nothing about the
+/// peer: the same hello may get through a moment later.
+pub const OVERLOADED: &str = "overloaded";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,7 +76,7 @@ pub struct SharedSession {
 pub struct HelloAnswer {
     pub vibe_hello: u32,
     pub ok: bool,
-    /// `bad_hello`, `build_mismatch`, `not_allowed`, `busy`, or a later one.
+    /// `bad_hello`, `build_mismatch`, `not_allowed`, `overloaded`, `busy`, or a later one.
     #[serde(default)]
     pub error: Option<String>,
     /// Why `not_allowed`.

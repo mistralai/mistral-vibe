@@ -1,10 +1,14 @@
-"""Only the user's own config or the organization's turns on the shared app server.
+"""Only the organization's config, the user's own config or GrowthBook turns
+on the shared app server.
 
 ``experimental_shared_app_server`` picks the process that serves every
 interactive CLI of a Vibe home, so a value that follows one folder or one
 session cannot hold it. The merge drops it from every other layer: a trusted
-project's ``.vibe/config.toml``, an agent profile, a session's overrides and
-GrowthBook (until the rollout experiment of VIBE-6440 resolves it there).
+project's ``.vibe/config.toml``, an agent profile and a session's overrides.
+GrowthBook (``vibe_cli_shared_app_server``, VIBE-6440) sits below the user's
+config, so a user who sets the key keeps their value, and it only ever turns
+the key on: once the rollout stops serving it, the next value the CLI caches
+is off again.
 
 ``VIBE_EXPERIMENTAL_SHARED_APP_SERVER`` is dropped as well. The CLI reads it
 itself, for one launch, before any app server runs. The value the app server
@@ -21,9 +25,11 @@ SHARED_APP_SERVER_KEY: Final = "experimental_shared_app_server"
 # The only layers whose value the merge keeps.
 SHARED_APP_SERVER_LAYERS: frozenset[str] = frozenset({
     "default",
+    "growthbook",
     "user-fragments-toml",
     "user-toml",
     "user-supplied",
+    "managed-toml",
     "admin",
 })
 # Layers a person writes that may not set it, with how a warning names them.

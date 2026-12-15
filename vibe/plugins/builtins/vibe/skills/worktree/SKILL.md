@@ -52,7 +52,13 @@ be removed. A temporary holder protects a worktree while a session attaches.
 
 Before removal, inspect the worktree state:
 - Uncommitted changes or untracked files: `git -c core.fsmonitor= status --porcelain --untracked-files=all`
-- New commits since start: `git rev-list --count <base_commit>..HEAD`
+- New commits since start: `git rev-list --missing=allow-any --count <base_commit>..HEAD`
+
+A commit that is not stored locally, as on a shallow clone, ends the count
+without failing it. When the commit the worktree started from is itself
+missing, or when the installed Git cannot get past a commit that is not
+stored, the commits cannot be counted: the worktree counts as not clean and
+removal saves its whole checkout first.
 
 The worktree is clean only if all three are absent. If dirty, confirm with
 the user before proceeding — removal discards uncommitted work, untracked

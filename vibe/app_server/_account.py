@@ -43,6 +43,7 @@ from vibe.setup.auth.api_key_persistence import (
 )
 from vibe.setup.auth.whoami import (
     NO_PLAN_DATA,
+    UNKNOWN_API_KEY_SCOPE,
     AccountGateway,
     AccountGatewayForbidden,
     AccountGatewayUnauthorized,
@@ -59,6 +60,8 @@ from vibe.utils.session_environment import current_session_environment
 
 if TYPE_CHECKING:
     from vibe.core.config import ProviderConfig
+    from vibe.core.identity import IdentityGateway
+    from vibe.core.identity_cache import IdentityCache
     from vibe.setup.auth._oidc_migration import OidcMigrationEligibility
 
 # Re-exports for existing callers (server.py, _resources.py, tests) that used to
@@ -97,7 +100,7 @@ _CHAT_PLAN_TITLES = {
     "TEAM": "Team",
 }
 _RECONCILE_REASON = "tenant-domain-reconcile"
-# /whoami answers the plan type from the key scope, so the mapping is one-to-one.
+# Fallback when an older backend omits api_key_scope on /api/vibe/whoami.
 _KEY_SCOPES = {
     AccountPlanKind.API: "workspace",
     AccountPlanKind.CHAT: "vibe",
@@ -269,12 +272,16 @@ class AccountController:
         billing_gateway: BillingGateway | None = None,
         credentials: PlatformCredentialFactory | None = None,
         client_entrypoint: Callable[[], str | None] | None = None,
+        identity_cache: IdentityCache | None = None,
+        identity_gateway: IdentityGateway | None = None,
     ) -> None:
         self._agent_loop = agent_loop
         self._gateway = gateway or HttpAccountGateway()
         self._billing_gateway = billing_gateway or default_billing_gateway()
         self._credentials = credentials
         self._client_entrypoint = client_entrypoint
+        self._identity_cache = identity_cache
+        self._identity_gateway = identity_gateway
         self._lock = asyncio.Lock()
 
     async def read(self) -> AccountView:
@@ -366,15 +373,14 @@ class AccountController:
             # The credential was rejected: drop any cached plan so telemetry
             # reports null ("lookup failed"), not a stale cached plan for the TTL.
             await self._agent_loop.clear_account_whoami(principal=principal)
-            # Suppress the account UI entirely for a non-Mistral active model;
-            # otherwise surface the usual upgrade prompts.
+            # Suppress the account UI entirely for a non-Mistral active model.
+            # Otherwise offer no plan, since the user must fix the key, not buy
+            # one; the rate-limit action still opens the key page.
             return None, (
                 AccountView(status=AccountStatus.UNAVAILABLE)
                 if not self._agent_loop.config.is_active_model_mistral()
                 else AccountView(
-                    status=AccountStatus.UNAUTHORIZED,
-                    plan_offer=_upgrade_offer(vibe_base_url),
-                    rate_limit_action=upgrade,
+                    status=AccountStatus.UNAUTHORIZED, rate_limit_action=upgrade
                 )
             )
         except AccountGatewayUnavailable as exc:
@@ -407,7 +413,12 @@ class AccountController:
             if api_key is None
             else AccountApiKeyView(
                 preview=_key_preview(api_key),
-                scope=_KEY_SCOPES[plan.kind],
+                scope=(
+                    result.api_key_scope
+                    if result.api_key_scope
+                    and result.api_key_scope != UNKNOWN_API_KEY_SCOPE
+                    else _KEY_SCOPES[plan.kind]
+                ),
                 access_scope=(
                     "personal_and_shared"
                     if result.can_access_private_resources
@@ -445,6 +456,10 @@ class AccountController:
                 plan=plan_view,
                 api_key=api_key_view,
                 offer_oidc_migration=offer_oidc_migration,
+                organization_id=result.organization_id,
+                organization_name=result.organization_name,
+                workspace_id=result.workspace_id,
+                workspace_name=result.workspace_name,
             )
 
         switch_key = _account_action(AccountActionKind.SWITCH_API_KEY, vibe_base_url)
@@ -462,6 +477,10 @@ class AccountController:
             api_key=api_key_view,
             budget=_budget_view(reads),
             offer_oidc_migration=offer_oidc_migration,
+            organization_id=result.organization_id,
+            organization_name=result.organization_name,
+            workspace_id=result.workspace_id,
+            workspace_name=result.workspace_name,
         )
 
     async def _resolve_verified_whoami(
@@ -565,9 +584,36 @@ class AccountController:
         ):
             return ineligible
         customer_id = (whoami.customer_id or "").strip() or None
+        expected_organization_id: str | None = None
+        expected_workspace_id: str | None = None
+        if self._identity_cache is not None:
+            try:
+                identity = await self._identity_cache.resolve(
+                    base_url=mistral.provider.api_base,
+                    credentials=mistral.credentials,
+                    gateway=self._identity_gateway,
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not resolve identity for OIDC migration tenant suggestion (%s)",
+                    type(exc).__name__,
+                )
+                identity = None
+            if identity is not None:
+                if identity.organization is not None:
+                    expected_organization_id = (
+                        identity.organization.id or ""
+                    ).strip() or None
+                if identity.workspace is not None:
+                    expected_workspace_id = (
+                        identity.workspace.id or ""
+                    ).strip() or None
         return OidcMigrationEligibility(
             eligible=True,
             expected_customer_id=customer_id,
+            expected_organization_id=expected_organization_id,
+            expected_workspace_id=expected_workspace_id,
             is_process_env=source is ProviderCredentialSourceKind.PROCESS_ENV,
         )
 
@@ -645,8 +691,8 @@ def _account_action(kind: AccountActionKind, vibe_base_url: str) -> AccountActio
     )
 
 
-def _upgrade_offer(vibe_base_url: str) -> AccountAction:
-    # The plans page only sells Mistral's own Vibe: tenants keep their key page.
+def _upgrade_offer(vibe_base_url: str) -> AccountAction | None:
+    # The plans page only sells Mistral's own Vibe; a tenant's plan is Enterprise.
     if vibe_base_url.rstrip("/") != DEFAULT_VIBE_BASE_URL:
-        return _account_action(AccountActionKind.UPGRADE_TO_PRO, vibe_base_url)
+        return None
     return AccountAction(kind=AccountActionKind.UPGRADE_TO_PRO, url=_UPGRADE_PLANS_URL)

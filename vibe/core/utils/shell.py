@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+from typing import Literal
 
 from vibe.utils.platform import WindowsShellKind, is_windows, resolve_windows_shell
 from vibe.utils.session_environment import fallback_cwd, session_environ
@@ -10,11 +11,23 @@ from vibe.utils.session_environment import fallback_cwd, session_environ
 # Lets a command or script tell it was started by Vibe.
 VIBE_SESSION_ENV = {"VIBE_SESSION": "1"}
 
+type ManualShellEnvironment = Literal["unix", "git_bash", "cmd"]
+
 
 def uses_posix_shell() -> bool:
     if not is_windows():
         return True
     return resolve_windows_shell().kind is WindowsShellKind.BASH
+
+
+def manual_shell_command_environment() -> ManualShellEnvironment:
+    """The host shell ``spawn_shell_command`` spawns for a manual `!` command."""
+    if not is_windows():
+        return "unix"
+    shell = resolve_windows_shell()
+    if shell.kind is WindowsShellKind.BASH and shell.executable is not None:
+        return "git_bash"
+    return "cmd"
 
 
 async def spawn_shell_command(
@@ -94,4 +107,10 @@ def _shell_environment() -> dict[str, str]:
     }
 
 
-__all__ = ["VIBE_SESSION_ENV", "spawn_shell_command", "uses_posix_shell"]
+__all__ = [
+    "VIBE_SESSION_ENV",
+    "ManualShellEnvironment",
+    "manual_shell_command_environment",
+    "spawn_shell_command",
+    "uses_posix_shell",
+]

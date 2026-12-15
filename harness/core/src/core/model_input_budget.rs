@@ -2,7 +2,10 @@ use serde::Serialize;
 
 use crate::core::config::{ImageCostRule, ImageDeliveryMode};
 use crate::core::error::CoreError;
-use crate::core::model_input_projection::project_model_input_messages;
+use crate::core::helpers::json_len;
+use crate::core::model_input_projection::{
+    ImageOmission, project_model_input_message, project_model_input_messages,
+};
 use crate::core::step_protocol::ToolDefinition;
 use crate::core::wire::content::{ContentBlock, strip_model_hidden_content_fields};
 use crate::core::wire::message::{
@@ -17,13 +20,28 @@ pub(crate) fn estimate_model_input_tokens(
     image_delivery: ImageDeliveryMode,
     image_cost: ImageCostRule,
 ) -> Result<u64, CoreError> {
-    let mut messages = project_model_input_messages(messages, image_delivery);
+    let mut messages = project_model_input_messages(messages, image_delivery, ImageOmission::NONE);
     let mut image_tokens = 0u64;
     for message in &mut messages {
         image_tokens = image_tokens.saturating_add(budget_message(message, image_cost));
     }
     let estimate = estimate_serialized_tokens(&(messages, tools), "model input")?;
     Ok(estimate.saturating_add(image_tokens))
+}
+
+/// The bytes one message adds to the estimate of a model input, its native
+/// images counted at the bytes of the tokens their image cost rule gives.
+pub(crate) fn model_input_message_bytes(
+    stored: &StoredMessage,
+    image_delivery: ImageDeliveryMode,
+    image_cost: ImageCostRule,
+) -> Result<u64, CoreError> {
+    // Like the estimate, every image counts: none is left out.
+    let mut omission = ImageOmission::NONE;
+    let mut message = project_model_input_message(&stored.message, image_delivery, &mut omission);
+    let image_tokens = budget_message(&mut message, image_cost);
+    let bytes = serialized_bytes(&message, "model input message")?;
+    Ok(bytes.saturating_add(image_tokens.saturating_mul(APPROX_BYTES_PER_TOKEN as u64)))
 }
 
 /// Prepares one content block for estimation. A native image returns the token
@@ -99,10 +117,17 @@ pub(crate) fn estimate_serialized_tokens(
     value: &impl Serialize,
     label: &str,
 ) -> Result<u64, CoreError> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|error| CoreError::invariant(format!("{label} cannot be measured: {error}")))?
-        .len();
-    Ok(u64::try_from(bytes.div_ceil(APPROX_BYTES_PER_TOKEN)).unwrap_or(u64::MAX))
+    Ok(serialized_bytes(value, label)?.div_ceil(APPROX_BYTES_PER_TOKEN as u64))
+}
+
+/// The length of `value` serialized as JSON.
+pub(crate) fn serialized_bytes<T: Serialize + ?Sized>(
+    value: &T,
+    label: &str,
+) -> Result<u64, CoreError> {
+    let bytes = json_len(value)
+        .map_err(|error| CoreError::invariant(format!("{label} cannot be measured: {error}")))?;
+    Ok(u64::try_from(bytes).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

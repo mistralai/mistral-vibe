@@ -33,6 +33,7 @@ impl FallbackReason {
             Self::Refused(_) => "refused".into(),
             Self::ServerExited(_) => "server_exited".into(),
             Self::NotResponding => "not_responding".into(),
+            // CLIs built before `overloaded` existed (VIBE-6939) report it as `not_allowed`.
             Self::HelloRefused(error) => match error.as_str() {
                 "build_mismatch"
                 | "bad_hello"
@@ -63,11 +64,6 @@ impl FallbackReason {
                 format!("the shared app server exited with code {code}")
             }
             Self::ServerExited(None) => "the shared app server exited".into(),
-            // `vibe stop --force` ends no process on Windows yet; `vibe status` names the pid.
-            Self::NotResponding if cfg!(windows) => {
-                "the shared app server did not answer; `vibe status` names its process if it is stuck"
-                    .into()
-            }
             Self::NotResponding => {
                 "the shared app server did not answer; run `vibe stop --force` if it is stuck"
                     .into()

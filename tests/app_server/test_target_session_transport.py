@@ -13,6 +13,8 @@ import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     AgentConfig,
+    BackgroundProcess,
+    BackgroundProcessesUpdatedEvent,
     Event,
     MessageHistoryEntry,
     Page,
@@ -899,3 +901,85 @@ async def test_a_read_sent_before_a_steered_context_does_not_clear_its_turn() ->
 
     # Assert
     assert transport.active_turn_id == "turn-2"
+
+
+def _processes_updated(status: str) -> Event:
+    return Event(
+        event_id=f"processes-{status}",
+        emitted_at=1,
+        session_id=SESSION_ID,
+        root_session_id=SESSION_ID,
+        payload=BackgroundProcessesUpdatedEvent(
+            processes=[
+                BackgroundProcess(
+                    process_id="p1",
+                    command="sleep 20 && false",
+                    status=cast(Any, status),
+                    exit_code=1 if status == "failed" else None,
+                    started_at=1,
+                )
+            ]
+        ),
+    )
+
+
+def _target_runtime_session(transport: Any) -> Any:
+    from vibe.app_server._target_runtime_session import TargetRuntimeSession
+
+    return TargetRuntimeSession(
+        transport,
+        cwd="/tmp",
+        ephemeral=False,
+        started_by_session_id=None,
+        ended_left_turn=False,
+        on_shutdown=lambda: None,
+        derived=cast(Any, object()),
+        provider=None,
+        pins=cast(Any, None),
+        observations=cast(Any, object()),
+        mcp=cast(Any, None),
+        connectors=cast(Any, None),
+    )
+
+
+def test_a_target_session_stays_busy_while_a_main_agent_process_runs() -> None:
+    # Prepare
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, _Attachment()), SESSION_ID, start=None
+    )
+    session = _target_runtime_session(transport)
+
+    # Do
+    transport._batch([_processes_updated("running")])
+    while_running = session.has_active_work
+    transport._batch([_processes_updated("failed")])
+
+    # Assert
+    assert while_running is True
+    assert session.has_active_work is False
+    assert session.has_turn_work is False
+
+
+@pytest.mark.asyncio
+async def test_a_read_sent_before_a_process_update_does_not_overwrite_it() -> None:
+    # Prepare
+    attachment = _LateReadAttachment()
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, attachment), SESSION_ID, start=None
+    )
+    read = asyncio.create_task(
+        transport.request(
+            "app_server/session/read",
+            SessionReadParams(session_id=SESSION_ID),
+            SessionReadResponse,
+        )
+    )
+    await asyncio.sleep(0)
+
+    # Do
+    transport._batch([_processes_updated("running")])
+    attachment.release.set()
+    await read
+
+    # Assert
+    assert transport.processes_run is True

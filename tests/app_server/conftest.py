@@ -44,6 +44,7 @@ _KEEPS_THE_WORKER_PROCESS = frozenset({
 # Besides ``backend_contract``: the session tests whose services would
 # otherwise start a worker process per test.
 _RUN_BACKGROUND_JOBS_IN_PROCESS = frozenset({
+    "test_announced_event_ids.py",
     "test_held_session_routing.py",
     "test_idle_session_release.py",
     "test_parked_sessions.py",

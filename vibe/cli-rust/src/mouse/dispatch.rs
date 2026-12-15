@@ -28,7 +28,7 @@ pub(super) fn dispatch(
         MouseTarget::Transcript | MouseTarget::Composer => {
             selection_event(app, client, target, event)
         }
-        MouseTarget::BottomBar => bottom_bar_event(app, client, event),
+        MouseTarget::BottomBar => super::footer::event(app, client, event),
         MouseTarget::Loading => loading_event(app, event),
         MouseTarget::CodePreview => owned_region_event(app, event, |app, at| {
             selection::press_owned(app, at, RegionId::CodePreview)
@@ -58,11 +58,7 @@ pub(super) fn dispatch(
                 connector_auth::select(app);
             }
         }
-        MouseTarget::OidcMigration => {
-            if picked(app, event, |app| &mut app.oidc_migration.list) {
-                crate::oidc_migration::select(app, client);
-            }
-        }
+        MouseTarget::OidcMigration => crate::oidc_migration::mouse(app, client, event),
         MouseTarget::ModelPicker => model_picker::mouse(app, event, client),
         MouseTarget::ThemePicker => {
             if picked(app, event, |app| &mut app.theme_picker.list) {
@@ -125,8 +121,12 @@ pub(super) fn dispatch(
         }
         MouseTarget::BottomApp => bottom_app_event(app, event, |_, _| {}),
         MouseTarget::Trust => crate::trust_folders::handle_mouse(app, event),
+        // Buttons act on release, so a drag over their label selects it instead.
         MouseTarget::JumpToBottom => {
-            if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+            let at = (event.column, event.row);
+            if matches!(event.kind, MouseEventKind::Up(MouseButton::Left))
+                && crate::mouse::clicked(app, at)
+            {
                 crate::mouse::scroll_chat(app, false, u16::MAX);
             }
         }
@@ -134,7 +134,10 @@ pub(super) fn dispatch(
             let at = (event.column, event.row);
             let separator = crate::mouse::region_at(app, at)
                 .is_some_and(|(_, area)| crate::ui::transcript::sticky::on_separator(area, at));
-            if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) && !separator {
+            if matches!(event.kind, MouseEventKind::Up(MouseButton::Left))
+                && !separator
+                && crate::mouse::clicked(app, at)
+            {
                 let steer = app.view.sticky_steer.filter(|&(_, row)| row == event.row);
                 let prompt = app.view.sticky_prompt.map(|(index, _)| index);
                 app.view.scroll_to_entry = steer.map(|(index, _)| index).or(prompt);
@@ -152,9 +155,10 @@ pub(super) fn dispatch(
             }
         }),
         MouseTarget::Rail => {
-            let press = matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+            let release = matches!(event.kind, MouseEventKind::Up(MouseButton::Left))
+                && crate::mouse::clicked(app, (event.column, event.row))
                 && crate::rail::item_at(app, event.column, event.row).is_some();
-            if press && crate::rail::leave_box(app, client) {
+            if release && crate::rail::leave_box(app, client) {
                 crate::rail::click(app, client, event.column, event.row);
             }
         }
@@ -174,7 +178,9 @@ pub(super) fn dispatch(
             match event.kind {
                 MouseEventKind::ScrollUp => crate::debug_console::wheel(app, client, true),
                 MouseEventKind::ScrollDown => crate::debug_console::wheel(app, client, false),
-                MouseEventKind::Up(MouseButton::Left) => {
+                MouseEventKind::Up(MouseButton::Left)
+                    if crate::mouse::clicked(app, (event.column, event.row)) =>
+                {
                     crate::debug_console::copy_entry_at(app, event.row)
                 }
                 _ => {}
@@ -190,6 +196,7 @@ pub(super) fn dispatch(
         | MouseTarget::Completion
         | MouseTarget::Onboarding
         | MouseTarget::OnboardingThemeList
+        | MouseTarget::OnboardingTenantList
         | MouseTarget::OnboardingPreview
         | MouseTarget::OnboardingLinks
         | MouseTarget::OnboardingInputs => {}
@@ -244,7 +251,7 @@ fn confirmed(
     matches!(click, Some(Click::Confirm(_)))
 }
 
-/// Drags select text; a press, and a release on the pressed cell, also click.
+/// Drags select text; a press, and a release that never left the pressed cell, also click.
 fn bottom_app_event(app: &mut App, event: MouseEvent, click: impl FnOnce(&mut App, MouseEvent)) {
     let at = (event.column, event.row);
     match event.kind {
@@ -254,9 +261,9 @@ fn bottom_app_event(app: &mut App, event: MouseEvent, click: impl FnOnce(&mut Ap
         }
         MouseEventKind::Drag(MouseButton::Left) => selection::drag(app, at),
         MouseEventKind::Up(MouseButton::Left) => {
-            let same_cell = app.selection.press == Some(at);
+            let clicked = crate::mouse::clicked(app, at);
             let selected = matches!(selection::release(app), Release::Selected);
-            if same_cell && !selected {
+            if clicked && !selected {
                 click(app, event);
             }
         }
@@ -315,70 +322,6 @@ fn loading_event(app: &mut App, event: MouseEvent) {
     owned_region_event(app, event, |app, at| {
         selection::press_owned(app, at, selection::RegionId::Loading)
     });
-}
-
-fn bottom_bar_event(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
-    let at = (event.column, event.row);
-    match event.kind {
-        MouseEventKind::Down(MouseButton::Left) => {
-            // Honor a copy armed by the previous release before this press drops
-            // it; the text was cached at paint time, so no buffer is read.
-            crate::ui::bottom_bar::honor_pending_copy(app);
-            app.overlays.notice = None;
-            // A press on a clickable item is a button press: no text selection, no click chain.
-            if crate::ui::bottom_bar::clickable_at(app, at) {
-                selection::cancel_drag(app);
-                app.selection.chain = Default::default();
-                app.selection.press = Some(at);
-            } else {
-                selection::bottom_bar::press(app, at);
-            }
-        }
-        MouseEventKind::Drag(MouseButton::Left) => selection::bottom_bar::drag(app, at),
-        MouseEventKind::Up(MouseButton::Left) => {
-            // The press cell and drag flag are cleared by release; read them first.
-            let pressed = app.selection.press;
-            let dragged = app.selection.dragged;
-            let release = selection::release(app);
-            // A press and release on the path copies it; on the sessions button it opens Sessions like Left.
-            if !matches!(release, Release::Selected) {
-                let action = crate::ui::bottom_bar::link_at(app, at)
-                    .filter(|link| pressed.is_some_and(|press| link.area.contains(press.into())))
-                    .map(|link| link.action.clone());
-                match action {
-                    Some(crate::ui::bottom_bar::BarLinkAction::CopyPath(path)) => {
-                        crate::ui::notice::copied(app, &path)
-                    }
-                    Some(crate::ui::bottom_bar::BarLinkAction::OpenSessions) => {
-                        crate::sessions_page::open(
-                            app,
-                            client,
-                            crate::sessions_page::Trigger::Footer,
-                        );
-                        // A session switch in flight keeps the page shut: nothing to record.
-                        if app.sessions_page.open {
-                            crate::telemetry::slash_command_clicked(app, "/sessions", "footer");
-                        }
-                    }
-                    None => {}
-                }
-            }
-            // A plain click on the context gauge toggles `/context`, a side-channel
-            // read that also works while a turn generates.
-            let tokens_click = !dragged
-                && pressed.is_some_and(|press| crate::ui::bottom_bar::tokens_at(app, press))
-                && crate::ui::bottom_bar::tokens_at(app, at);
-            if matches!(release, Release::Nothing) && tokens_click {
-                if app.context_app.open {
-                    crate::context_app::close(app);
-                } else {
-                    crate::context_app::open(app, client);
-                    crate::telemetry::slash_command_clicked(app, "/context", "footer");
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 fn selection_event(app: &mut App, client: &Arc<Client>, target: MouseTarget, event: MouseEvent) {

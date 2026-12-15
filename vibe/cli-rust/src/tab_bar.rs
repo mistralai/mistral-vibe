@@ -20,9 +20,12 @@ impl Label {
     }
 }
 
-/// The tab, among those drawn at `areas`, a left press lands on.
-pub fn pressed<T: Copy>(areas: &[(T, Rect)], event: &MouseEvent) -> Option<T> {
-    if event.kind != MouseEventKind::Down(MouseButton::Left) {
+/// The tab, among those drawn at `areas`, a left press or release lands on. A tab opens on a release that ends a click, so a drag over its label selects it.
+pub fn at<T: Copy>(areas: &[(T, Rect)], event: &MouseEvent) -> Option<T> {
+    if !matches!(
+        event.kind,
+        MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+    ) {
         return None;
     }
     let at = Position::new(event.column, event.row);

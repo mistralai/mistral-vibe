@@ -5,9 +5,13 @@ Opt-in (``--scenarios target_memory``, target runtime only). Each shape is a ses
 app server. A fresh multiplexed app server, driven over stdio like Desktop, takes each shape
 through the phases of a session's life, and the scenario reports for each phase:
 
-- ``peak``: the process's peak memory during the phase over its level just before it
-  (``memory_probe``: the kernel's high-water mark, reset before the phase, so a transient
-  that the allocator hands back right after still counts);
+- ``peak``: the highest the process got during the phase, over the level before the session was
+  touched (``memory_probe``: the kernel's high-water mark, reset before the phase, so a transient
+  that the allocator hands back right after still counts). It is an absolute mark, not a rise
+  over the phase's own start: a phase that starts lower because the one before freed more
+  would otherwise read a bigger peak for the same allocations. The quiet phases (``idle``,
+  ``close``, ``reopen_close``) allocate nothing on top of an earlier phase's leftovers and keep
+  the rise over their own start, which is what makes a few MiB of transient visible there;
 - ``held``: its steady level after the phase over the level before the session was touched.
 
 Phases: ``attach`` (``session/resume``), ``turn`` (one turn with big tool outputs), ``idle``,
@@ -51,10 +55,14 @@ from scripts.perf.workload import user_message
 NAME = "target_memory"
 PHASES = ("attach", "turn", "idle", "close", "reopen", "reopen_close")
 HISTORY_LIMIT = 500
+# glibc gives each thread that allocates its own arena, so the memory of a phase, and how much it
+# varies from one server to the next, depends on which threads happened to run (README).
+SERVER_ENV = {"MALLOC_ARENA_MAX": "1"}
 WARM_UP_SETTLE_S = 2.0
 GENERATION_SEED = 7
 FLATNESS_FLOOR_MIB = 20.0
-FLAT_NONE = {("idle", "peak"), ("close", "peak"), ("reopen_close", "peak")}
+QUIET_PHASES = ("idle", "close", "reopen_close")
+FLAT_NONE = {(phase, "peak") for phase in QUIET_PHASES}
 FLAT_PHASES = tuple(
     (phase, kind)
     for phase in PHASES
@@ -74,6 +82,7 @@ MIN_BIG_OVER_SMALL_OTHER = 2.0
 class _Run:
     base_mib: float
     phases: dict[str, dict[str, float]]
+    cpu: int | None = None
 
 
 def shape_label(turns: int) -> str:
@@ -87,10 +96,16 @@ async def _phase(
     *,
     settle_s: float,
     cpu: Callable[[], float] | None = None,
+    rise_over_start: bool = False,
 ) -> dict[str, float]:
-    # The baseline is the median of steady samples, not the level the reset starts from: pages the
-    # kernel reclaims in between lower a peak by a few MiB at most, which the headroom covers.
-    before = await memory_probe.steady_mib(meter, samples=3, gap_s=0.1)
+    # A quiet phase's baseline is the median of steady samples, not the level the reset starts
+    # from: pages the kernel reclaims in between lower a peak by a few MiB at most, which the
+    # headroom covers.
+    start_mib = (
+        await memory_probe.steady_mib(meter, samples=3, gap_s=0.1)
+        if rise_over_start
+        else base_mib
+    )
     meter.reset_peak()
     memory_probe.check_reset(meter)
     cpu_before = cpu() if cpu else 0.0
@@ -99,14 +114,25 @@ async def _phase(
         await action()
     wall_s = time.monotonic() - t0
     await asyncio.sleep(settle_s)
-    peak = meter.peak_mib() - before
+    memory_probe.check_sampled(meter, time.monotonic() - t0)
+    peak = meter.peak_mib() - start_mib
+    seen = {
+        key: round(max(read() - start_mib, 0.0), 1)
+        for key, reading in (
+            ("peak_hwm_mib", "hwm_mib"),
+            ("peak_sampled_mib", "sampled_mib"),
+        )
+        if (read := getattr(meter, reading, None)) is not None
+    }
     cpu_s = cpu() - cpu_before if cpu else 0.0
-    held = await memory_probe.steady_mib(meter) - base_mib
+    steady = await memory_probe.steady_mib(meter)
+    held = steady - base_mib
     return {
-        "peak_mib": round(max(peak, 0.0), 1),
+        "peak_mib": round(max(peak, steady - start_mib, 0.0), 1),
         "held_mib": round(held, 1),
         "cpu_s": round(max(cpu_s, 0.0), 2),
         "wall_s": round(wall_s, 2),
+        **seen,
     }
 
 
@@ -162,7 +188,11 @@ def _generation_port(home: Path) -> int:
 
 
 async def _measure(
-    launcher: Launcher, spec: shared.TargetMemorySpec, store: Path, scratch: Path
+    launcher: Launcher,
+    spec: shared.TargetMemorySpec,
+    store: Path,
+    scratch: Path,
+    cpu_pin: int | None = None,
 ) -> _Run:
     manifest = json.loads((store / "home" / store_gen.MANIFEST).read_text())
     session_id = str(manifest["big"])
@@ -185,9 +215,13 @@ async def _measure(
             scratch / "server.stderr",
             control_dir=None,
             traced=False,
+            cpu_pin=cpu_pin,
+            extra_env=SERVER_ENV,
         )
         try:
-            return await _run_phases(driver, spec, session_id, project)
+            run = await _run_phases(driver, spec, session_id, project)
+            run.cpu = cpu_pin
+            return run
         finally:
             await driver.app.stop(close_first=True)
     finally:
@@ -240,23 +274,28 @@ async def _run_phases(
     pid = driver.app.pid
     assert pid is not None
     meter = memory_probe.meter_for(pid)
-    await driver.init_channel(CATALOGUE_CHANNEL)
-    await _warm_up(driver, project)
-    await asyncio.sleep(WARM_UP_SETTLE_S)
-    base_mib = await memory_probe.steady_mib(meter)
+    try:
+        await driver.init_channel(CATALOGUE_CHANNEL)
+        await _warm_up(driver, project)
+        await asyncio.sleep(WARM_UP_SETTLE_S)
+        base_mib = await memory_probe.steady_mib(meter)
 
-    async def run_phase(
-        _name: str, action: Callable[[], Awaitable[object]], wait: float
-    ) -> dict[str, float]:
-        return await _phase(
-            meter,
-            base_mib,
-            action,
-            settle_s=wait,
-            cpu=lambda: cpu_probe.cpu_seconds(pid),
-        )
+        async def run_phase(
+            name: str, action: Callable[[], Awaitable[object]], wait: float
+        ) -> dict[str, float]:
+            return await _phase(
+                meter,
+                base_mib,
+                action,
+                settle_s=wait,
+                cpu=lambda: cpu_probe.cpu_seconds(pid),
+                rise_over_start=name in QUIET_PHASES,
+            )
 
-    phases = await drive_phases(driver, session_id, project, spec, run_phase)
+        phases = await drive_phases(driver, session_id, project, spec, run_phase)
+    finally:
+        memory_probe.close(meter)
+
     return _Run(base_mib=round(base_mib, 1), phases=phases)
 
 
@@ -392,7 +431,8 @@ async def run_scenario(
     del name, workdir
     tm = spec.target_memory
     scratch_root.mkdir(parents=True, exist_ok=True)
-    calibration = memory_probe.calibrate()
+    pin = memory_probe.pick_cpu()
+    calibration = memory_probe.calibrate(pin=pin)
     memory_probe.check_calibration(calibration)
     cpu_calibration = cpu_probe.calibrate()
     cpu_probe.check_calibration(cpu_calibration)
@@ -419,6 +459,7 @@ async def run_scenario(
                     tm,
                     scratch_root / f"store_{turns}",
                     scratch_root / f"run_{turns}_{repeat}",
+                    cpu_pin=await asyncio.to_thread(memory_probe.pick_cpu),
                 )
             )
     for repeat in range(tm.work_repeats):
@@ -441,6 +482,8 @@ async def run_scenario(
         "status": "ok",
         "shapes_turns": list(tm.shapes_turns),
         "repeats": tm.repeats,
+        "server_env": SERVER_ENV,
+        "peak_meter": memory_probe.PEAK_METER,
         "method": calibration,
         "cpu_method": cpu_calibration,
         "wall_s": round(time.monotonic() - t0, 1),
@@ -452,7 +495,10 @@ async def run_scenario(
             for turns, manifest in stores.items()
         },
         "runs": {
-            str(turns): [{"base_mib": r.base_mib, "phases": r.phases} for r in repeats]
+            str(turns): [
+                {"base_mib": r.base_mib, "cpu": r.cpu, "phases": r.phases}
+                for r in repeats
+            ]
             for turns, repeats in runs.items()
         },
         "work_repeats": tm.work_repeats,
@@ -473,8 +519,9 @@ def render_section(name: str, sc: dict[str, Any]) -> list[str]:
         "",
         f"Meter `{sc['method']['method']}`: a {sc['method']['allocated_mib']:g} MiB transient "
         f"reads {sc['method']['peak_mib']:g} MiB. Median of {sc['repeats']} run(s) per shape, "
-        "MiB over the level before the phase (peak) and over the level before the session "
-        "was touched (held).",
+        "MiB over the level before the session was touched: the highest level of the phase "
+        "(peak; over the phase's start for idle, close and reopen_close) and its steady level "
+        "after (held).",
         "",
         "| phase | "
         + " | ".join(f"{turns}-turn peak | {turns}-turn held" for turns in shapes)

@@ -673,6 +673,10 @@ pub(crate) struct ActiveTurn {
     /// Agent completions this turn discarded because they reached the output
     /// token limit; bounded by `settings.turn.output_limit_recovery`.
     pub output_limit_retries: u32,
+    /// Agent completions discarded in a row because their text held a tool
+    /// call written as text; reset when a completion is accepted. Not saved in
+    /// the checkpoint: a restored turn starts it again.
+    pub text_tool_call_retries: u32,
     /// The JSON Schema this Turn's answer must match, from the message that
     /// started it. Every agent completion of this Turn, and only of this Turn,
     /// asks for it.

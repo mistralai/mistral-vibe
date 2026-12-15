@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
@@ -51,7 +51,12 @@ from vibe.app_server._unified_history_projection import (
     project_history_entry,
     project_raw_history_entry,
 )
-from vibe.app_server.models import PublicCallbackEntry, PublicHistoryEntry, PublicTurn
+from vibe.app_server.models import (
+    OpenCallbackState,
+    PublicCallbackEntry,
+    PublicHistoryEntry,
+    PublicTurn,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +74,14 @@ class EndedTurn:
 
 
 @dataclass(frozen=True, slots=True)
+class FollowedProcess:
+    process_id: str
+    command: str
+    status: str
+    exit_code: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class FollowedSessionState:
     """What a root Session's state says of whether it needs its user."""
 
@@ -78,6 +91,9 @@ class FollowedSessionState:
     # The root Session's own open callbacks, waiting on an answer: not its
     # subagents'.
     open_callback_ids: frozenset[str]
+    # Not compared: a process changing is no change of whether the session
+    # needs its user.
+    processes: tuple[FollowedProcess, ...] = field(default=(), compare=False)
 
 
 class SessionFollowerConsumer:
@@ -126,6 +142,11 @@ class SessionFollowerConsumer:
     def callback_resolved(self, callback_id: str) -> None:
         """A root callback reported opened closed: answered, cancelled, or its
         Turn ended. Reported once, only for a callback reported opened.
+        """
+
+    def callback_settled(self, callback: PublicCallbackEntry) -> None:
+        """A root callback reached a terminal state (answered, cancelled, or
+        expired), whether or not it was previously reported opened.
         """
 
     def history_reset(self) -> None:
@@ -448,7 +469,7 @@ class SessionFollower:
             return
         self._report_opened(callback)
 
-    def report_callback_resolved(self, raw: object) -> None:
+    def report_callback_resolved(self, raw: object, roots: Sequence[Path] = ()) -> None:
         """For feeds: a root callback, in the Runtime's shape, closed."""
         if not isinstance(raw, Mapping) or raw.get("sessionId") != self.session_id:
             return
@@ -459,6 +480,27 @@ class SessionFollower:
             self._report_closed(callback_id)
         else:
             _remember(self._closed_callbacks, callback_id)
+        try:
+            callback = project_history_entry(raw, roots)
+        except Exception:
+            logger.warning(
+                "The Session follower could not read a settled callback",
+                extra={"session_id": self.session_id},
+                exc_info=True,
+            )
+            return
+        if not isinstance(callback, PublicCallbackEntry) or isinstance(
+            callback.state, OpenCallbackState
+        ):
+            return
+        for consumer in tuple(self._consumers):
+            try:
+                consumer.callback_settled(callback)
+            except Exception:
+                logger.exception(
+                    "A Session follower consumer failed on a settled callback",
+                    extra={"session_id": self.session_id},
+                )
 
     async def catch_up_callbacks(
         self, read_open: Callable[[], Awaitable[Sequence[PublicCallbackEntry]]]
@@ -619,10 +661,12 @@ class RuntimeSessionFeed:
         *,
         display_roots: Callable[[], Sequence[Path]],
         public_turn: Callable[[object], PublicTurn],
+        rewrite_resolved_callback: Callable[[object], object] | None = None,
     ) -> None:
         self._session = session
         self._display_roots = display_roots
         self._public_turn = public_turn
+        self._rewrite_resolved_callback = rewrite_resolved_callback
         self._follower: SessionFollower | None = None
         # The root's raw entries as last published, and which were completed.
         self._raw_prefix: tuple[StoredHistoryChunk, ...] = ()
@@ -664,7 +708,15 @@ class RuntimeSessionFeed:
                 )
         self._follower = follower
         follower.report_state(
-            _own_state(state.session.status.type, state.active_callbacks, session_id)
+            _own_state(
+                state.session.status.type,
+                state.active_callbacks,
+                session_id,
+                processes=_raw_processes([
+                    process.model_dump(mode="json", by_alias=True)
+                    for process in state.background_processes
+                ]),
+            )
         )
         # It shows nothing to anyone, so held notices wait for a client.
         self._session.observe_events(_OBSERVER_ID, self._observe, places_notices=False)
@@ -695,7 +747,10 @@ class RuntimeSessionFeed:
             )
             return
         if follower is not None and event.get("type") == "callback_resolved":
-            follower.report_callback_resolved(event.get("callback"))
+            raw_callback = event.get("callback")
+            if self._rewrite_resolved_callback is not None:
+                raw_callback = self._rewrite_resolved_callback(raw_callback)
+            follower.report_callback_resolved(raw_callback, self._display_roots())
             return
         if follower is None or event.get("type") != "session_state_updated":
             return
@@ -858,13 +913,40 @@ def _followed_state(
     if not isinstance(status_type, str):
         return None
     callbacks = state.get("activeCallbacks")
+    processes = state.get("backgroundProcesses")
     return _own_state(
-        status_type, callbacks if isinstance(callbacks, list) else [], session_id
+        status_type,
+        callbacks if isinstance(callbacks, list) else [],
+        session_id,
+        processes=_raw_processes(processes if isinstance(processes, list) else []),
+    )
+
+
+def _raw_processes(processes: Sequence[object]) -> tuple[FollowedProcess, ...]:
+    return tuple(
+        FollowedProcess(
+            process_id=process_id,
+            command=command,
+            status=status,
+            exit_code=exit_code if isinstance(exit_code, int) else None,
+        )
+        for process in processes
+        if isinstance(process, Mapping)
+        and isinstance(process_id := process.get("processId"), str)
+        and isinstance(command := process.get("command"), str)
+        and isinstance(status := process.get("status"), str)
+        and (
+            (exit_code := process.get("exitCode")) is None or isinstance(exit_code, int)
+        )
     )
 
 
 def _own_state(
-    status_type: str, callbacks: Sequence[object], session_id: str
+    status_type: str,
+    callbacks: Sequence[object],
+    session_id: str,
+    *,
+    processes: tuple[FollowedProcess, ...] = (),
 ) -> FollowedSessionState:
     return FollowedSessionState(
         status=status_type,
@@ -877,6 +959,7 @@ def _own_state(
             and callback.get("sessionId") in {None, session_id}
             and isinstance(callback_id := callback.get("callbackId"), str)
         ),
+        processes=processes,
     )
 
 

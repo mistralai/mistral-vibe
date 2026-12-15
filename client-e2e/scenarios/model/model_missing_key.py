@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 from e2e.app_server.scenario import Timeline, take_snapshot
-from scenarios.model._missing_key import PICK_OPUS, handshake
+from scenarios.model._missing_key import PICK_CUSTOM, handshake
 
 handshake = handshake()
 request_methods = {"setup/store-credential"}
 
 timeline: Timeline = [
-    *PICK_OPUS[:-1],
+    *PICK_CUSTOM[:-1],
     take_snapshot("picker"),
-    PICK_OPUS[-1],
+    PICK_CUSTOM[-1],
     "test-key",
     take_snapshot("prompt"),
     "\r",
 ]
 screen_contains = ("Select Thinking Level",)
-screen_excludes = ("test-key", "requires LITELLM_API_KEY")
+screen_excludes = ("test-key", "requires CUSTOM_API_KEY")

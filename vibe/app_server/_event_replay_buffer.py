@@ -60,18 +60,21 @@ def event_gap(
     )
 
 
-def _serialized_replay_event_size(replay_event: ReplayEvent) -> int:
-    """Measure exact JSON wire bytes using the same encoder as the transports."""
+def _serialized_replay_event(replay_event: ReplayEvent) -> bytes:
+    """Encode the event as JSON wire bytes with the same encoder as the transports."""
     dumped = replay_event.model_dump(mode="json", by_alias=True)
-    return len(json.dumps(dumped, separators=(",", ":")).encode())
+    return json.dumps(dumped, separators=(",", ":")).encode()
 
 
 @dataclass(frozen=True, slots=True)
 class _BufferedEvent:
     event_id: int
     method: str
-    replay_event: ReplayEvent
-    byte_size: int
+    encoded: bytes
+
+    @property
+    def byte_size(self) -> int:
+        return len(self.encoded)
 
 
 @dataclass(slots=True)
@@ -193,8 +196,8 @@ class EventReplayBuffer:
             method=method,
             params=wire_params,
         )
-        byte_size = _serialized_replay_event_size(replay_event)
-        if byte_size > self._max_event_bytes:
+        encoded = _serialized_replay_event(replay_event)
+        if len(encoded) > self._max_event_bytes:
             # Oversized payload: keep live delivery untouched, clear pre-gap
             # events, and advance the watermark so replay across this omission
             # fails closed with event_gap.
@@ -212,14 +215,11 @@ class EventReplayBuffer:
             self._pop_oldest(bucket)
 
         buffered = _BufferedEvent(
-            event_id=params.event_id,
-            method=method,
-            replay_event=replay_event,
-            byte_size=byte_size,
+            event_id=params.event_id, method=method, encoded=encoded
         )
         bucket.events.append(buffered)
-        bucket.total_bytes += byte_size
-        self._total_bytes += byte_size
+        bucket.total_bytes += buffered.byte_size
+        self._total_bytes += buffered.byte_size
         self._evict_excess_bytes(
             protected_session_id=effective_root, active_session_id=session_id
         )
@@ -333,7 +333,10 @@ class EventReplayBuffer:
             reply_bytes = next_bytes
 
         return EventBatch(
-            events=[event.replay_event for event in matched],
+            events=[
+                ReplayEvent.model_validate(json.loads(event.encoded))
+                for event in matched
+            ],
             oldest_event_id=oldest,
             has_more=has_more,
         )

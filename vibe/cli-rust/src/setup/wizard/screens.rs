@@ -25,6 +25,7 @@ pub fn handle_key(state: &mut OnboardingState, key: KeyEvent) -> Option<Action> 
         Screen::SignInTarget => handle_sign_in_target(state, key),
         Screen::CustomDomain => handle_custom_domain(state, key),
         Screen::BrowserSignIn => handle_browser_sign_in(state, key),
+        Screen::TenantSelection => super::oidc_tenant::handle_key(state, key),
         Screen::ApiKey => handle_api_key(state, key),
     }
 }
@@ -280,6 +281,7 @@ pub fn paste(state: &mut OnboardingState, text: &str) {
             input_edit::insert(&mut input.value, &mut input.cursor, &text);
             validate_custom_domain_input(state);
         }
+        Screen::TenantSelection => state.tenant_picker.paste(&text),
         Screen::ApiKey => {
             input_edit::insert(
                 &mut state.api_key_input.value,

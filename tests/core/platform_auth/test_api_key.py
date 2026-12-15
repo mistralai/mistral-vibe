@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from keyring.errors import KeyringError
 import pytest
 
 from vibe.core.platform_auth import (
@@ -8,8 +9,14 @@ from vibe.core.platform_auth import (
     PlatformCredentialRequired,
     PlatformCredentialSnapshot,
     PlatformCredentialTarget,
+    _api_key,
 )
-from vibe.utils.api_keys import session_credentials
+from vibe.utils.api_keys import (
+    keyring_read_problem,
+    process_keyring_reads,
+    session_credentials,
+)
+import vibe.utils.keyring as keyring_utils
 
 
 def _target() -> PlatformCredentialTarget:
@@ -299,3 +306,109 @@ async def test_credential_request_post_does_not_replay_on_401_and_ignores_403_an
                 client=client,
             )
     credentials.reject.assert_not_awaited()
+
+
+def _keyring_that(
+    monkeypatch: pytest.MonkeyPatch, *, holds: str | None = None, fails: bool = False
+) -> None:
+    """MISTRAL_API_KEY only in a keyring that holds ``holds``, or fails to read."""
+
+    def read(username: str, **_: object) -> str | None:
+        if fails:
+            raise KeyringError("The Keychain is locked")
+        return holds if username == "MISTRAL_API_KEY" else None
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(keyring_utils, "_is_keyring_disabled", lambda: False)
+    monkeypatch.setattr(keyring_utils, "_get_uncached_password", read)
+
+
+def test_a_keyring_that_answered_no_key_is_no_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _keyring_that(monkeypatch, holds=None)
+    provider = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY", bypass_oidc=True)
+
+    assert provider.credential_presence() is False
+
+
+def test_a_keyring_that_failed_to_read_cannot_tell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _keyring_that(monkeypatch, fails=True)
+    provider = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY", bypass_oidc=True)
+
+    assert provider.credential_presence() is None
+
+
+def test_a_keyring_answer_gone_between_the_looks_must_be_read_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A keyring that fails to read; between the provider's two
+        looks, a save empties the keyring cache, so the failure goes.
+    *Do*: Ask whether a key is held.
+    *Assert*: The second look reads the keyring again, which fails: whether
+        a key is held cannot be told, never "no key".
+    """
+    # Prepare
+    _keyring_that(monkeypatch, fails=True)
+    provider = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY", bypass_oidc=True)
+    checks = 0
+
+    def emptied_after_the_first_look(env_key: str) -> str | None:
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            keyring_utils.forget_api_key_in_keyring_cache(env_key)
+        return keyring_read_problem(env_key)
+
+    monkeypatch.setattr(_api_key, "keyring_read_problem", emptied_after_the_first_look)
+
+    # Do
+    presence = provider.credential_presence()
+
+    # Assert
+    assert presence is None
+
+
+@pytest.mark.asyncio
+async def test_a_read_a_look_started_that_lands_before_the_check_is_looked_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: On an app server's loop, a keyring that answered no key;
+        right after the first look, a key is saved, which empties the cache.
+    *Do*: Ask whether a key is held, while the read the second look starts
+        lands before the next check.
+    *Assert*: The key is found, never "no key".
+    """
+    # Prepare
+    stored: dict[str, str] = {}
+
+    def read(username: str, **_: object) -> str | None:
+        return stored.get(username)
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(keyring_utils, "_is_keyring_disabled", lambda: False)
+    monkeypatch.setattr(keyring_utils, "_get_uncached_password", read)
+    assert keyring_utils.get_api_key_from_keyring("MISTRAL_API_KEY") is None
+    provider = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY", bypass_oidc=True)
+    checks = 0
+
+    def saved_then_landed(env_key: str) -> str | None:
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            stored[env_key] = "saved-meanwhile"
+            keyring_utils.forget_api_key_in_keyring_cache(env_key)
+        elif checks == 2:
+            assert process_keyring_reads().wait_for_reads(timeout=5)
+        return keyring_read_problem(env_key)
+
+    monkeypatch.setattr(_api_key, "keyring_read_problem", saved_then_landed)
+
+    # Do
+    with process_keyring_reads().off_loop(on_read=lambda: None):
+        presence = provider.credential_presence()
+
+    # Assert
+    assert presence is True

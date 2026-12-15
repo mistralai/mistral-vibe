@@ -151,19 +151,29 @@ async def connect_backend_contract_client(
     return client
 
 
-def add_alternate_model(config_dir: Path) -> None:
-    """Add a model with the alias ``alternate`` to the user config."""
+def add_models(
+    config_dir: Path,
+    models: list[dict[str, Any]],
+    *,
+    providers: list[dict[str, Any]] | None = None,
+) -> None:
+    """Append ``models``, and the ``providers`` they may name, to the user config."""
     # GitPython's first import briefly changes the environment, which would
     # make the derivation differ by more than the model. Import it up front.
     importlib.import_module("vibe.core.git.repository")
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    config["models"].append({
-        "name": "alternate-model",
-        "provider": "mistral",
-        "alias": "alternate",
-    })
+    config["providers"].extend(providers or [])
+    config["models"].extend(models)
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+def add_alternate_model(config_dir: Path) -> None:
+    """Add a model with the alias ``alternate`` to the user config."""
+    add_models(
+        config_dir,
+        [{"name": "alternate-model", "provider": "mistral", "alias": "alternate"}],
+    )
 
 
 async def read_session(client: AppServerClient, session_id: str) -> SessionReadResponse:

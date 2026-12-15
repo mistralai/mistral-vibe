@@ -161,6 +161,8 @@ fn statuses(events: &[SignInEvent]) -> Vec<&'static str> {
             SignInEvent::Completed { .. } => "completed",
             SignInEvent::Failed { .. } => "failed",
             SignInEvent::OidcCompleted { .. } => "oidc_completed",
+            SignInEvent::OidcTenantSelectionRequired { .. } => "oidc_tenant_selection_required",
+            SignInEvent::OidcTenantSelectionFailed { .. } => "oidc_tenant_selection_failed",
         })
         .collect()
 }

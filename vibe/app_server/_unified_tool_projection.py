@@ -2602,6 +2602,38 @@ def _project_pull_request_switch(
     )
 
 
+def _project_pull_request_list(
+    detail: GenericEffectDetail, *, verb: str, settled: str, place: str
+) -> _ProjectedCall:
+    arguments = detail.input if isinstance(detail.input, dict) else {}
+    pull_request = arguments.get("pull_request")
+    if not isinstance(pull_request, str) or not pull_request.strip():
+        raise ValueError(f"{detail.tool_name} names no pull request")
+    message = f"{_pull_request_name(pull_request)} {place} this session's pull requests"
+    display = EffectCallDisplay(
+        summary=f"{verb} {message}",
+        verb=verb,
+        message=message,
+        settled_verb=settled,
+        settled_message=message,
+        status_text=f"Waiting for approval: {verb.lower()} {message}",
+    )
+
+    def project_result(state: CompletedEffectState) -> CompletedEffectState:
+        return state.model_copy(
+            update={
+                "display": state.display.model_copy(
+                    update={"verb": settled, "message": message}
+                )
+            }
+        )
+
+    return _ProjectedCall(
+        detail=detail.model_copy(update={"display": display}),
+        project_result=project_result,
+    )
+
+
 _PATH_PROJECTORS: dict[
     str, Callable[[GenericEffectDetail, Sequence[Path]], _ProjectedCall]
 ] = {
@@ -2644,6 +2676,12 @@ _CALL_PROJECTORS: dict[str, Callable[[GenericEffectDetail], _ProjectedCall]] = {
     ),
     "vibe.set_pr_auto_merge": partial(
         _project_pull_request_switch, switch="auto-merge"
+    ),
+    "vibe.attach_pull_request": partial(
+        _project_pull_request_list, verb="Adding", settled="Added", place="to"
+    ),
+    "vibe.detach_pull_request": partial(
+        _project_pull_request_list, verb="Removing", settled="Removed", place="from"
     ),
 }
 
