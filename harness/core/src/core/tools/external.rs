@@ -2,7 +2,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::core::features::sign_in;
+use crate::core::features::{sessions, sign_in};
 use crate::core::hooks::{HookToolKey, HookToolTarget};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -42,6 +42,8 @@ pub(crate) enum RuntimeBuiltinToolName {
     DeprecatedSubagentInterrupt,
     /// Deprecated: `file_system.search_replace` is replay-only; use `file_system.edit`.
     DeprecatedFileSystemSearchReplace,
+    SessionsList,
+    SessionsRead,
 }
 
 impl RuntimeBuiltinToolName {
@@ -86,6 +88,8 @@ impl RuntimeBuiltinToolName {
             Self::DeprecatedSubagentSendMessage => "subagent.send_message",
             Self::DeprecatedSubagentInterrupt => "subagent.interrupt",
             Self::DeprecatedFileSystemSearchReplace => "file_system.search_replace",
+            Self::SessionsList => "sessions.list",
+            Self::SessionsRead => "sessions.read",
         }
     }
 
@@ -117,6 +121,8 @@ impl RuntimeBuiltinToolName {
             "subagent.send_message" => Some(Self::DeprecatedSubagentSendMessage),
             "subagent.interrupt" => Some(Self::DeprecatedSubagentInterrupt),
             "file_system.search_replace" => Some(Self::DeprecatedFileSystemSearchReplace),
+            "sessions.list" => Some(Self::SessionsList),
+            "sessions.read" => Some(Self::SessionsRead),
             _ => None,
         }
     }
@@ -163,7 +169,8 @@ impl RuntimeBuiltinToolName {
     /// Pure orchestration tools only coordinate the agent tree or pause the
     /// agent: they act on nothing outside the Session tree, so asking a user to
     /// approve them adds prompts that guard nothing. Starting an agent is not
-    /// pure orchestration, because the new agent can act.
+    /// pure orchestration, because the new agent can act. The session tools
+    /// read Sessions outside the current Session tree.
     pub(crate) fn is_permission_checked(self) -> bool {
         match self {
             Self::SelfWait
@@ -191,7 +198,9 @@ impl RuntimeBuiltinToolName {
             | Self::ProcessList
             | Self::ProcessStop
             | Self::SubagentSpawn
-            | Self::DeprecatedSubagentSpawn => true,
+            | Self::DeprecatedSubagentSpawn
+            | Self::SessionsList
+            | Self::SessionsRead => true,
         }
     }
 
@@ -223,7 +232,9 @@ impl RuntimeBuiltinToolName {
             | Self::DeprecatedSubagentList
             | Self::DeprecatedSubagentSpawn
             | Self::DeprecatedSubagentSendMessage
-            | Self::DeprecatedSubagentInterrupt => None,
+            | Self::DeprecatedSubagentInterrupt
+            | Self::SessionsList
+            | Self::SessionsRead => None,
         }
     }
 
@@ -254,6 +265,8 @@ impl RuntimeBuiltinToolName {
             Self::DeprecatedSubagentSpawn => Some("agent_spawn".to_string()),
             Self::DeprecatedSubagentSendMessage => Some("agent_message".to_string()),
             Self::DeprecatedSubagentInterrupt => Some("agent_interrupt".to_string()),
+            Self::SessionsList => Some(sessions::ToolName::List.sandbox_name().to_string()),
+            Self::SessionsRead => Some(sessions::ToolName::Read.sandbox_name().to_string()),
         }
     }
 
@@ -284,6 +297,7 @@ impl RuntimeBuiltinToolName {
             | Self::DeprecatedSubagentSpawn
             | Self::DeprecatedSubagentSendMessage
             | Self::DeprecatedSubagentInterrupt => HookToolTarget::Subagent,
+            Self::SessionsList | Self::SessionsRead => HookToolTarget::Session,
         };
         HookToolKey {
             target,

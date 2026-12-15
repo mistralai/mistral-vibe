@@ -15,7 +15,9 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     CompletedTermination,
     HistoryEntryAddedEvent,
     MessageHistoryEntry,
+    Outcome,
     PageRequest,
+    ReasoningHistoryEntry,
     RetryState,
     SessionRetryUpdatedEvent,
     SessionTokenUsage,
@@ -50,6 +52,7 @@ from tests.app_server._session_api_harness import (
 )
 from vibe.app_server._session_api_session import (
     ApiSessionState,
+    _commits_reply,
     context_reading,
     final_answer,
     runtime_turn,
@@ -1345,3 +1348,60 @@ def test_a_turn_without_an_input_in_history_answers_its_details_then_its_start(
 
     # Assert
     assert raw["inputEntryId"] == expected
+
+
+@pytest.mark.parametrize("entry_kind", ["message", "reasoning"])
+@pytest.mark.parametrize(
+    ("outcome", "annotations", "expected"),
+    [
+        pytest.param(None, {}, True, id="committed"),
+        pytest.param(Outcome(cause="interrupt"), {}, False, id="outcome interrupt"),
+        pytest.param(Outcome(cause="retry"), {}, False, id="outcome retry"),
+        pytest.param(
+            Outcome.model_validate({"type": "future_type"}),
+            {},
+            True,
+            id="unknown outcome type",
+        ),
+        pytest.param(
+            None,
+            {"vibe.outcome": {"type": "discarded", "cause": "interrupt"}},
+            False,
+            id="annotation discarded",
+        ),
+    ],
+)
+def test_commits_reply_excludes_discarded_entries(
+    entry_kind: Literal["message", "reasoning"],
+    outcome: Outcome | None,
+    annotations: dict[str, JsonValue],
+    expected: bool,
+) -> None:
+    entry: MessageHistoryEntry | ReasoningHistoryEntry = (
+        MessageHistoryEntry(
+            id="msg-1",
+            index=1,
+            turn_id="turn-1",
+            created_at=1,
+            updated_at=1,
+            generation_status="complete",
+            role="assistant",
+            content=[TextContentBlock(text="answer")],
+            outcome=outcome,
+            annotations=annotations,
+        )
+        if entry_kind == "message"
+        else ReasoningHistoryEntry(
+            id="reason-1",
+            index=1,
+            turn_id="turn-1",
+            created_at=1,
+            updated_at=1,
+            generation_status="complete",
+            text="thinking",
+            outcome=outcome,
+            annotations=annotations,
+        )
+    )
+
+    assert _commits_reply(entry) is expected

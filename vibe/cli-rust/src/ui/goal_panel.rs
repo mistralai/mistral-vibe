@@ -28,7 +28,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         }
         _ => app.goal.goal.as_ref().map_or(0, |goal| {
             let extra = hint_line::extra(&detail_hints(goal), area.width);
-            objective_rows(goal, width).len() as u16 + 8 + extra
+            let cost = cost_lines(goal, width).len() as u16;
+            objective_rows(goal, width).len() as u16 + 8 + cost + extra
         }),
     };
     let kind = super::bottom_app::Kind::Goal;
@@ -70,7 +71,7 @@ fn draw_detail(app: &App, f: &mut Frame, area: Rect) {
         Span::styled(format!("{glyph} "), glyph_style),
         heading("Goal"),
         Span::styled(
-            format!(" · {}", format::status_label(goal.status)),
+            format!(" · {}", format::status_label(goal)),
             theme::muted_style(),
         ),
     ];
@@ -88,10 +89,7 @@ fn draw_detail(app: &App, f: &mut Frame, area: Rect) {
     y += 1;
     let mut tokens = vec![label("Tokens"), Span::styled(format::usage(goal), text)];
     if let Some(budget) = goal.token_budget.filter(|budget| *budget > 0) {
-        let percent = goal.tokens_used as f64 * 100.0 / budget as f64;
-        let (bar, tone) = footer_gauge::bar(percent, BAR_CELLS);
-        tokens.push(Span::raw("  "));
-        tokens.extend(super::bottom_bar_parts::spans(vec![(bar, tone)]));
+        gauge(&mut tokens, goal.tokens_used as f64 * 100.0 / budget as f64);
     }
     put_line(f, body, y, Line::from(tokens));
     let time = vec![
@@ -99,6 +97,12 @@ fn draw_detail(app: &App, f: &mut Frame, area: Rect) {
         Span::styled(format::duration(goal.time_used_seconds), text),
     ];
     put_line(f, body, y + 1, Line::from(time));
+    for (row, line) in cost_lines(goal, content.width as usize)
+        .into_iter()
+        .enumerate()
+    {
+        put_line(f, body, y + 2 + row as u16, line);
+    }
     draw_hints(f, content, &hints);
 }
 
@@ -132,6 +136,45 @@ pub(super) fn put_line(f: &mut Frame, body: Rect, y: u16, line: Line) {
 
 fn label(text: &str) -> Span<'static> {
     Span::styled(format!("{text:<8}"), theme::muted_style())
+}
+
+/// `Cost ~$1.42` (with its budget and gauge), then its basis note wrapped under the value and each model's share.
+fn cost_lines(goal: &PublicGoal, width: usize) -> Vec<Line<'static>> {
+    let Some(spent) = format::cost_spent(goal.cost.as_ref(), goal.cost_budget_usd) else {
+        return Vec::new();
+    };
+    let text = theme::text(theme::foreground());
+    let mut head = vec![label("Cost"), Span::styled(spent, text)];
+    if let Some(budget) = goal.cost_budget_usd {
+        let amount = goal.cost.as_ref().map_or(0.0, |cost| cost.amount_usd);
+        gauge(&mut head, amount * 100.0 / budget);
+    }
+    let mut lines = vec![Line::from(head)];
+    let Some(cost) = &goal.cost else {
+        return lines;
+    };
+    let indent = label("");
+    let value = width.saturating_sub(indent.width()).max(1);
+    let note = format::cost_basis_note(cost, goal.cost_budget_usd.is_some());
+    let note_style = match format::cost_budget_misses_usage(goal) {
+        true => theme::text(theme::warning()),
+        false => theme::muted_style(),
+    };
+    let note = crate::utils::text::wrap_hard(&note, value);
+    let note = note.into_iter().map(|row| (row, note_style));
+    let models = format::cost_model_lines(cost).into_iter();
+    let rows = note.chain(models.map(|model| (model, text)));
+    lines.extend(
+        rows.map(|(row, style)| Line::from(vec![indent.clone(), Span::styled(row, style)])),
+    );
+    lines
+}
+
+/// A budget's gauge after a row's value.
+fn gauge(spans: &mut Vec<Span<'static>>, percent: f64) {
+    let (bar, tone) = footer_gauge::bar(percent, BAR_CELLS);
+    spans.push(Span::raw("  "));
+    spans.extend(super::bottom_bar_parts::spans(vec![(bar, tone)]));
 }
 
 /// The objective wrapped to `width`, its last shown row ellipsized past the cap.

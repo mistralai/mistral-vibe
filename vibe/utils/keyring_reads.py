@@ -15,6 +15,11 @@ path that needs the key to act wraps itself in ``after_keyring_reads``, which
 awaits the reads it started and runs it again, so a cold cache never makes it
 answer "missing". Anywhere else (a worker thread, ``vibe-acp``, the CLI) the
 read stays synchronous.
+
+API keys are read by environment variable name (``read``); another keyring
+entry with a cache of its own, such as the CLI OIDC session or the probe
+of a legacy key that decides the CLI's auth mechanism, goes through
+``read_entry`` under a name no environment variable takes.
 """
 
 from __future__ import annotations
@@ -26,12 +31,15 @@ from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import Enum, auto
+from functools import partial
 import threading
 
 from vibe.observability.logging import logger
 from vibe.utils.keyring import (
     SECURITY_TIMEOUT_SECONDS,
     cached_keyring_answer,
+    fill_api_key_cache,
     get_api_key_from_keyring,
     keyring_read_failure,
     remember_keyring_read_failure,
@@ -65,6 +73,18 @@ class KeyringWait:
         return keyring_read_failure(env_key)
 
 
+class ReadOutcome(Enum):
+    """How a read a thread ran for ``KeyringReads.read_entry`` ended."""
+
+    # The keyring answered: the connections are told, to look again.
+    ANSWERED = auto()
+    # It answered as it last did: nothing to tell.
+    UNCHANGED = auto()
+    # It never will (a host with no keyring backend, whose answer is never
+    # cached): the loop never reads the entry again.
+    UNANSWERED = auto()
+
+
 # What the action under ``traced_after_keyring_reads`` reads; ``None`` outside it.
 _keyring_wait: ContextVar[KeyringWait | None] = ContextVar(
     "_keyring_wait", default=None
@@ -80,8 +100,8 @@ class KeyringReads:
         # One per server serving on the loop: each tells its own connections.
         self._on_read: list[Callable[[], None]] = []
         self._pending: dict[str, Future[None]] = {}
-        # Keys whose last read left nothing in the keyring cache (a host with
-        # no keyring backend): the loop never reads them again, or every
+        # Keys whose last read the keyring never answered (a host with no
+        # keyring backend): the loop never reads them again, or every
         # lookup would start a read, and every read tell the connections,
         # which look up again.
         self._unanswered: set[str] = set()
@@ -118,17 +138,58 @@ class KeyringReads:
 
     def read(self, env_key: str) -> str | None:
         """``env_key``'s keyring value; on the loop, as cached (see the module)."""
-        if (wait := _keyring_wait.get()) is not None:
-            wait.read_keys.add(env_key)
+        return self.read_entry(
+            env_key,
+            cached=partial(cached_keyring_answer, env_key),
+            read=partial(get_api_key_from_keyring, env_key),
+            # ``get_api_key_from_keyring`` caches a ``KeyringError`` itself;
+            # one outside it (a broken backend) is named, and read again
+            # later, the same way: never taken for a missing key.
+            remember_failure=partial(remember_keyring_read_failure, env_key),
+            fill=partial(_fill_api_key, env_key),
+        )
+
+    def read_entry[T](
+        self,
+        name: str,
+        *,
+        cached: Callable[[], tuple[T, bool]],
+        read: Callable[[], T],
+        remember_failure: Callable[[Exception], None],
+        fill: Callable[[], ReadOutcome] | None = None,
+    ) -> T:
+        """A keyring entry with a cache of its own, as ``read`` reads an API key.
+
+        ``read`` reads the entry and caches the answer. ``cached`` answers from
+        that cache alone, and whether ``read`` must run first: on the loop its
+        answer stands, and ``read`` runs on a thread when due. A ``read`` there
+        that raises is given to ``remember_failure``, which must make
+        ``cached`` answer it until the entry is due again.
+
+        ``fill``, when given, runs on that thread instead of ``read``, and
+        tells how it ended (``ReadOutcome``): whether to tell the connections,
+        and whether the loop may read the entry again. A ``read`` that returns
+        or raises always answered.
+        """
+        wait = _keyring_wait.get()
+        if wait is not None:
+            wait.read_keys.add(name)
         loop = self._loop
         if loop is None or not _running_on(loop):
-            return get_api_key_from_keyring(env_key)
-        answer, due = cached_keyring_answer(env_key)
-        if due and not self._left_unanswered(env_key):
-            started = self._start(env_key, loop)
+            return read()
+        answer, due = cached()
+        if due and not self._left_unanswered(name):
+            started = self._start(
+                name, loop, _EntryRead(fill or _answering(read), remember_failure)
+            )
             if wait is not None:
-                wait.started.setdefault(env_key, started)
+                wait.started.setdefault(name, started)
         return answer
+
+    def on_its_loop(self) -> bool:
+        """Whether the caller runs on the loop reads are kept off."""
+        loop = self._loop
+        return loop is not None and _running_on(loop)
 
     def wait_for_reads(self, timeout: float) -> bool:
         """Wait up to ``timeout`` for the reads started off the loop; whether
@@ -149,48 +210,81 @@ class KeyringReads:
         with self._lock:
             return env_key in self._unanswered
 
-    def _start(self, env_key: str, loop: asyncio.AbstractEventLoop) -> Future[None]:
+    def _start(
+        self, name: str, loop: asyncio.AbstractEventLoop, entry: _EntryRead
+    ) -> Future[None]:
         with self._lock:
-            if (started := self._pending.get(env_key)) is not None:
+            if (started := self._pending.get(name)) is not None:
                 return started
             started = Future()
-            self._pending[env_key] = started
+            self._pending[name] = started
         # A daemon thread, not the default executor: a read waiting on the
         # unlock dialog would hold up the exit, and fill the pool meanwhile.
         threading.Thread(
             target=self._read_in_background,
-            args=(env_key, started, loop),
-            name=f"vibe-keyring-read-{env_key}",
+            args=(name, entry, started, loop),
+            name=f"vibe-keyring-read-{name}",
             daemon=True,
         ).start()
         return started
 
     def _read_in_background(
-        self, env_key: str, done: Future[None], loop: asyncio.AbstractEventLoop
+        self,
+        name: str,
+        entry: _EntryRead,
+        done: Future[None],
+        loop: asyncio.AbstractEventLoop,
     ) -> None:
-        # ``get_api_key_from_keyring`` caches every answer but one: a host
-        # with no keyring backend, which will not get one while it runs.
+        # Whether the keyring answered is this read's own outcome, never the
+        # shared cache's after it: a save or a sign-out may empty that cache
+        # meanwhile, and the entry must then be read again, not left alone.
+        outcome = ReadOutcome.ANSWERED
         try:
-            get_api_key_from_keyring(env_key)
+            outcome = entry.fill()
         except Exception as error:
-            logger.warning("Keyring read failed for %s", env_key, exc_info=True)
-            # Named, and read again later, as a ``KeyringError`` read is: never
-            # taken for a missing key.
-            remember_keyring_read_failure(env_key, error)
+            logger.warning("Keyring read failed for %s", name, exc_info=True)
+            entry.remember_failure(error)
         finally:
-            _answer, unanswered = cached_keyring_answer(env_key)
             with self._lock:
-                self._pending.pop(env_key, None)
-                if unanswered:
-                    self._unanswered.add(env_key)
+                self._pending.pop(name, None)
+                if outcome is ReadOutcome.UNANSWERED:
+                    self._unanswered.add(name)
                 else:
-                    self._unanswered.discard(env_key)
-                listeners = tuple(self._on_read) if self._loop is loop else ()
+                    self._unanswered.discard(name)
+                listeners = (
+                    tuple(self._on_read)
+                    if self._loop is loop and outcome is not ReadOutcome.UNCHANGED
+                    else ()
+                )
             done.set_result(None)
         for on_read in listeners:
             # The loop may have closed since: then nobody follows the config.
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(on_read)
+
+
+@dataclass(frozen=True, slots=True)
+class _EntryRead:
+    """How a thread reads one keyring entry for ``KeyringReads.read_entry``."""
+
+    fill: Callable[[], ReadOutcome]
+    remember_failure: Callable[[Exception], None]
+
+
+def _answering(read: Callable[[], object]) -> Callable[[], ReadOutcome]:
+    """``read`` as a ``fill``: one that returns always answered."""
+
+    def fill() -> ReadOutcome:
+        read()
+        return ReadOutcome.ANSWERED
+
+    return fill
+
+
+def _fill_api_key(env_key: str) -> ReadOutcome:
+    return (
+        ReadOutcome.ANSWERED if fill_api_key_cache(env_key) else ReadOutcome.UNANSWERED
+    )
 
 
 async def after_keyring_reads[T](
@@ -242,6 +336,7 @@ __all__ = [
     "SETTLE_TIMEOUT_SECONDS",
     "KeyringReads",
     "KeyringWait",
+    "ReadOutcome",
     "after_keyring_reads",
     "traced_after_keyring_reads",
 ]

@@ -60,9 +60,13 @@ pub mod action {
     pub const FULL_CHANGELOG: &str = "full changelog";
     pub const SAVE: &str = "save";
     pub const SESSION_ONLY: &str = "session only";
+    pub const UPGRADE: &str = "upgrade";
+    pub const COPY_UPGRADE_LINK: &str = "copy upgrade link";
     pub const CANCEL: &str = "cancel";
     pub const CLOSE: &str = "close";
     pub const LATER: &str = "later";
+    pub const SKIP: &str = "skip";
+    pub const WORKSPACES: &str = "workspaces";
     pub const CLOSE_KEEP_RUNNING: &str = "close, keep running";
     pub const BACK: &str = "back";
     pub const EXIT: &str = "exit";
@@ -129,6 +133,7 @@ pub mod action {
     pub const UNPIN: &str = "unpin";
     pub const MORE_KEYS: &str = "all keys & marks";
     pub const RENAME: &str = "rename";
+    pub const READ_UNREAD: &str = "read/unread";
     pub const FOLD: &str = "fold";
     pub const THIS_FOLDER: &str = "this folder";
     pub const SORT: &str = "sort";

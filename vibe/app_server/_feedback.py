@@ -13,8 +13,8 @@ import random
 import time
 from typing import Any, Protocol
 
-from vibe.app_server._dispatch import DispatchResult, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import DispatchResult, method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server.models import PublicHistoryEntry, PublicMessageEntry
 from vibe.app_server.protocol import (
     EmptyResponse,
@@ -84,11 +84,11 @@ class FeedbackController:
         match method:
             case "feedback/shouldShow":
                 response: ProtocolModel = await self._should_show(
-                    validate_wire(FeedbackShouldShowParams, raw_params)
+                    validate_params(FeedbackShouldShowParams, raw_params)
                 )
             case "feedback/record":
                 response = await self._record(
-                    validate_wire(FeedbackRecordParams, raw_params)
+                    validate_params(FeedbackRecordParams, raw_params)
                 )
             case _:
                 raise method_not_found(method)

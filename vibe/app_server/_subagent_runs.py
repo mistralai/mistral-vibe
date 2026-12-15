@@ -122,7 +122,7 @@ class SubagentPricing:
         none of its calls or it called several models, it is priced at the
         root's rates.
         """
-        model = self._configured(called[0]) if len(called) == 1 else None
+        model = self.model_of(called)
         if model is None:
             return _Price(alias=self.root_alias, prices=self.root_prices, fallback=True)
         return _Price(
@@ -134,6 +134,12 @@ class SubagentPricing:
             ),
             fallback=False,
         )
+
+    def model_of(self, called: Sequence[str]) -> ModelConfig | None:
+        """The configured model a child whose agent called ``called`` is priced
+        at, or None when it falls back to the root's rates.
+        """
+        return self._configured(called[0]) if len(called) == 1 else None
 
     def _configured(self, name: str) -> ModelConfig | None:
         # Aliases may share a provider model name: the root's alias first.

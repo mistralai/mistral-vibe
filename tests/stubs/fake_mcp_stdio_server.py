@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -34,6 +35,9 @@ class _MethodNotFoundError(Exception):
 
 def _result(method: str, params: dict[str, Any], log: Path | None, fail: bool) -> Any:
     if method == "initialize":
+        if client_info_log := os.environ.get("FAKE_MCP_CLIENT_INFO_LOG"):
+            with Path(client_info_log).open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(params.get("clientInfo")) + "\n")
         return {
             "protocolVersion": params["protocolVersion"],
             "capabilities": {"tools": {}},

@@ -31,7 +31,7 @@ from vibe.app_server._connection_protocol import (
     ClientInfo,
     InitializeParams,
 )
-from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._dispatch import RequestFailure, SessionOpenFailure
 from vibe.app_server._platform_credential_lenders import (
     AccountKey,
     LenderAvailability,
@@ -456,6 +456,11 @@ async def request_on_own_channel(
             await client.request(
                 "session/resume", SessionResumeParams(session_id=session_id)
             )
+        except AppServerResponseError as exc:
+            raise SessionOpenFailure(
+                exc.error.code, exc.error.message, exc.error.data
+            ) from exc
+        try:
             return await client.request(method, request_params)
         except AppServerResponseError as exc:
             raise RequestFailure(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -19,6 +19,7 @@ from vibe.utils.secrets import holding_secrets
 from vibe.utils.session_environment import (
     SessionEnvironment,
     current_session_environment,
+    environ_snapshot,
     using_session_environment,
 )
 
@@ -109,6 +110,35 @@ def connection_api_key_policy(
     finally:
         _ambient_mistral_api_key_allowed.reset(mistral_token)
         _cli_oidc_allowed.reset(oidc_token)
+
+
+@dataclass(frozen=True, slots=True)
+class ApiKeyPolicy:
+    """The ``connection_api_key_policy`` in effect in a context, kept to apply
+    it again where that context is not inherited (a process-wide task).
+    """
+
+    allow_cli_oidc: bool
+    allow_ambient_mistral_api_key: bool
+    environment: SessionEnvironment | None
+
+
+def current_api_key_policy() -> ApiKeyPolicy:
+    """The API-key policy in effect here: the connection's, else the defaults."""
+    return ApiKeyPolicy(
+        allow_cli_oidc=_cli_oidc_allowed.get(),
+        allow_ambient_mistral_api_key=_ambient_mistral_api_key_allowed.get(),
+        environment=current_session_environment(),
+    )
+
+
+def using_api_key_policy(policy: ApiKeyPolicy) -> AbstractContextManager[None]:
+    """Apply a policy ``current_api_key_policy`` kept, as its connection did."""
+    return connection_api_key_policy(
+        allow_cli_oidc=policy.allow_cli_oidc,
+        allow_ambient_mistral_api_key=policy.allow_ambient_mistral_api_key,
+        environment=policy.environment,
+    )
 
 
 @contextmanager
@@ -341,7 +371,7 @@ def child_process_environ() -> dict[str, str]:
         )
         env_file[name] = (loaded.get(name), current)
     environ = environ_with_env_file_now(
-        os.environ, env_file, windows=names_ignore_case()
+        environ_snapshot(), env_file, windows=names_ignore_case()
     )
     if not ambient_mistral_allowed:
         # As in resolution, whatever put it in the process environment: the

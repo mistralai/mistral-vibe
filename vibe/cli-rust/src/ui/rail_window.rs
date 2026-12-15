@@ -197,7 +197,7 @@ fn title(app: &App, item: Item) -> Vec<Span<'static>> {
             return vec![
                 Span::styled(format!("{glyph} "), style),
                 Span::styled("Goal", bold),
-                Span::styled(format!(" {}", format::status_label(goal.status)), muted),
+                Span::styled(format!(" {}", format::status_label(goal)), muted),
             ];
         }
         Item::Plan => (
@@ -235,7 +235,7 @@ fn hints(app: &App, item: Item, scrolls: bool) -> Vec<Hint> {
     }
 }
 
-/// The objective wrapped to `width`, then its time and token usage.
+/// The objective wrapped to `width`, then its token usage, cost and time.
 fn goal_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(goal) = &app.goal.goal else {
         return Vec::new();
@@ -245,12 +245,10 @@ fn goal_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         .into_iter()
         .map(|row| Line::styled(row, text))
         .collect();
-    let stats = format!(
-        "{} · {} tokens",
-        format::duration(goal.time_used_seconds),
-        format::usage(goal)
-    );
-    lines.push(Line::styled(stats, theme::muted_style()));
+    lines.push(Line::styled(
+        format::spent_summary(goal),
+        theme::muted_style(),
+    ));
     lines
 }
 

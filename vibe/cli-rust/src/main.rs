@@ -423,6 +423,7 @@ async fn run(
     }
 
     let mut retry_version: Option<Option<String>> = None;
+    let mut held_input = Vec::new();
     let (client, server, notifications, crash_rx, ready_tx, ready_rx, trust_tx, mut replay) =
         match early {
             Some(early) => {
@@ -492,9 +493,41 @@ async fn run(
             }
             None => {
                 // The shared app server when the flag and its gates hold (ADR 0023), else a private child.
-                let started =
-                    vibe_rs::shared_server::start_server(&launch, &cwd_text, stdin_was_terminal)
-                        .await?;
+                // Its connect can last the shared server's whole boot, so it runs behind the
+                // drawn frame: the loading animation moves, Ctrl+C quits, other input waits.
+                let start =
+                    vibe_rs::shared_server::start_server(&launch, &cwd_text, stdin_was_terminal);
+                let waited = vibe_rs::startup::frame_wait::behind_first_frame(
+                    start,
+                    &mut input,
+                    shutdown.wait(),
+                    || {
+                        app.view.pulse_frame = app.view.pulse_frame.wrapping_add(1);
+                        app.view.loading.tick();
+                        terminal::draw(&mut terminal, &mut app)
+                    },
+                )
+                .await?;
+                let started = match waited {
+                    vibe_rs::startup::frame_wait::Waited::Done { value, held } => {
+                        held_input = held;
+                        value?
+                    }
+                    vibe_rs::startup::frame_wait::Waited::Quit(reason) => {
+                        // The loop's own quit teardown: nothing has a session to stop yet.
+                        let _paused = event_loop::release_terminal(
+                            &mut app,
+                            &mut input,
+                            &input_reader,
+                            terminal_guard,
+                            terminal,
+                            Some(reason),
+                        )
+                        .await;
+                        setup::exit::exit_flushes(&history_flush, &timings);
+                        return Ok(std::process::ExitCode::SUCCESS);
+                    }
+                };
                 let client = started.client;
                 if let Some(line) = started
                     .shared
@@ -556,6 +589,7 @@ async fn run(
         show_unready_config,
         sources,
         input,
+        held_input,
         input_reader,
         crash_rx,
         shutdown,

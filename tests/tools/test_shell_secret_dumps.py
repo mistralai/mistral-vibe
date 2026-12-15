@@ -2577,3 +2577,265 @@ def test_repeated_env_split_flags_do_not_blow_up_recursively() -> None:
     started = time.thread_time()
     _dump(cmd)
     assert time.thread_time() - started < 0.2
+
+
+_SESSION = "logs/session/unified/20260101_120000_abcd1234"
+
+
+@pytest.fixture
+def scratchpad(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A session scratchpad with ``probe.py`` and ``data/`` in it, nothing
+    linked, beside the session's messages.
+    """
+    vibe_home = tmp_path / ".vibe"
+    monkeypatch.setenv("VIBE_HOME", str(vibe_home))
+    folder = vibe_home / _SESSION / "scratchpad"
+    (folder / "data").mkdir(parents=True)
+    (folder / "probe.py").write_text("print(1)\n")
+    (vibe_home / _SESSION / "messages.jsonl").write_text("{}\n")
+    return folder
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat {pad}/probe.py",
+        "timeout 60 python3 {pad}/probe.py",
+        "python3 ~/.vibe/{session}/scratchpad/probe.py 2>&1",
+        'grep -n "def" "{pad}/probe.py"',
+        "ls {pad}/data",
+        "cat {pad}/data/new.txt",
+    ],
+)
+def test_a_file_in_the_session_scratchpad_is_not_held(
+    command: str, scratchpad: Path
+) -> None:
+    line = command.format(pad=scratchpad, session=_SESSION)
+
+    assert (
+        shell_secret_dump(line, cwd=Path("/repo"), home=scratchpad.parents[5]) is None
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat {pad}/../messages.jsonl",
+        "cat {pad}/../tool-results/out.txt",
+        "cat {pad}/.[.]/messages.jsonl",
+        "cat {pad}/.*/messages.jsonl",
+        "cat {pad}/{{.,.}}./messages.jsonl",
+        "cat {pad}/'.'./messages.jsonl",
+        "cat {pad}/\\.\\./messages.jsonl",
+        "cat {pad}/$up/messages.jsonl",
+        "HOME=/tmp cat ~/.vibe/{session}/scratchpad/probe.py",
+        "cat '~/.vibe/{session}/scratchpad/probe.py'",
+        "cat {pad}/probe.py {pad}/../messages.jsonl",
+        "cat {pad}2/probe.py",
+        "cat {home}/{session}/messages.jsonl",
+        "cat {home}/{session}/tool-results/out.txt",
+        "cat {home}/logs/vibe.log",
+        # More than one command, a move or a link: one may make a link the
+        # other reads through.
+        "cat {pad}/probe.py | head",
+        "cat {pad}/probe.py; cat {pad}/data/x",
+        "git clone https://x/r {pad}/r && cat {pad}/r/l",
+        "cp -r /tmp/x/. {pad}/data/ && cat {pad}/data/l",
+        "cd {pad} && python3 probe.py",
+        "cd -P {pad} && cat data/notes.md",
+        # A word another program splits into paths.
+        "xargs -d, cat <<< {pad}/probe.py,{home}/logs/vibe.log",
+        "xargs -d@ cat < {pad}/probe.py",
+        "x''args -d@ cat < {pad}/probe.py",
+        '"xargs" -d@ cat < {pad}/probe.py',
+        "x\\args -d@ cat < {pad}/probe.py",
+        "xarg? -d@ cat < {pad}/probe.py",
+        # A new name under a folder that is not there yet.
+        "cat {pad}/r/l",
+    ],
+)
+def test_a_way_out_of_the_session_scratchpad_is_still_held(
+    command: str, scratchpad: Path
+) -> None:
+    vibe_home = scratchpad.parents[4]
+    line = command.format(pad=scratchpad, session=_SESSION, home=vibe_home)
+
+    assert shell_secret_dump(line, cwd=Path("/repo"), home=vibe_home.parent) is not None
+
+
+def test_a_link_in_or_as_the_session_scratchpad_holds_every_word_in_it(
+    scratchpad: Path,
+) -> None:
+    vibe_home = scratchpad.parents[4]
+    session = vibe_home / _SESSION
+
+    def held(line: str) -> bool:
+        found = shell_secret_dump(line, cwd=Path("/repo"), home=vibe_home.parent)
+        return found is not None
+
+    (scratchpad / "data" / "up").symlink_to(vibe_home)
+    assert held(f"cat {scratchpad}/data/up/{_SESSION}/messages.jsonl")
+    assert held(f"env -C {scratchpad} cat data/up/{_SESSION}/messages.jsonl")
+    assert held(f"cat {scratchpad}/probe.py")
+    (scratchpad / "data" / "up").unlink()
+    (scratchpad / "alias").hardlink_to(session / "messages.jsonl")
+    assert held(f"cat {scratchpad}/alias")
+    assert held(f"env -C {scratchpad} cat alias")
+    (scratchpad / "alias").unlink()
+    linked = vibe_home / "logs" / "session" / "unified" / "s3" / "scratchpad"
+    linked.parent.mkdir(parents=True)
+    linked.symlink_to(session)
+    assert held(f"cat {linked}/messages.jsonl")
+    assert not held(f"cat {scratchpad}/probe.py")
+
+
+def test_a_file_read_in_the_session_scratchpad_is_held_only_out_of_it(
+    scratchpad: Path,
+) -> None:
+    def read(path: Path) -> str | None:
+        return file_read_secret_dump(str(path), limit=None, resolved=path.resolve())
+
+    assert read(scratchpad / "probe.py") is None
+    assert read(scratchpad / ".." / "messages.jsonl") is not None
+    (scratchpad / "alias").hardlink_to(scratchpad.parent / "messages.jsonl")
+    assert read(scratchpad / "alias") is not None
+    assert read(scratchpad / "probe.py") is not None
+    (scratchpad / "alias").unlink()
+    (scratchpad / "up").symlink_to(scratchpad.parents[4])
+    assert read(scratchpad / "up" / _SESSION / "messages.jsonl") is not None
+
+
+@pytest.fixture
+def tool_results(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """This session's saved tool outputs, ``a.json`` and ``data/`` in them,
+    nothing linked, beside the session's messages.
+    """
+    vibe_home = tmp_path / ".vibe"
+    monkeypatch.setenv("VIBE_HOME", str(vibe_home))
+    folder = vibe_home / _SESSION / "tool-results"
+    (folder / "data").mkdir(parents=True)
+    (folder / "a.json").write_text("{}\n")
+    (vibe_home / _SESSION / "messages.jsonl").write_text("{}\n")
+    return folder
+
+
+def _results_dump(line: str, folder: Path) -> str | None:
+    """What ``line`` prints or changes whole, for the session that saves its
+    tool outputs in ``folder``.
+    """
+    return shell_secret_dump(
+        line, cwd=Path("/repo"), home=folder.parents[5], tool_results=folder
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat {tr}/a.json",
+        "jq . {tr}/a.json",
+        "jq -r .structured_content.values {tr}/a.json",
+        "sed -n '1,40p' {tr}/a.json",
+        "head -c 2000 {tr}/a.json",
+        'grep -n "error" "{tr}/a.json"',
+        "wc -l {tr}/a.json 2>&1",
+        "cat ~/.vibe/{session}/tool-results/a.json",
+        "cat {tr}/data/b.json",
+    ],
+)
+def test_reading_a_saved_tool_output_is_not_held(
+    command: str, tool_results: Path
+) -> None:
+    line = command.format(tr=tool_results, session=_SESSION)
+
+    assert _results_dump(line, tool_results) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Writes, edits and deletes of a saved output.
+        "rm {tr}/a.json",
+        "rm -f {tr}/a.json",
+        "echo x > {tr}/a.json",
+        "echo x >> {tr}/a.json",
+        "tee {tr}/b.json",
+        "sed -i s/a/b/ {tr}/a.json",
+        "touch {tr}/b.json",
+        "truncate -s 0 {tr}/a.json",
+        "chmod 600 {tr}/a.json",
+        "mkdir {tr}/d",
+        "dd if=/dev/zero of={tr}/a.json",
+        "cat ~/.ssh/id_rsa > {tr}/k",
+        # A read that also writes, or runs a program that may.
+        "cat {tr}/a.json > /tmp/x",
+        'python3 -c "print(1)" {tr}/a.json',
+        # The folder itself, in any spelling.
+        "cat {tr}",
+        "cat {tr}/",
+        "cat {tr}/.",
+        "cat {tr}//",
+        "rm -rf {tr}",
+        "rmdir {tr}",
+        "chmod 777 {tr}",
+        # More than one command, or a way out of the folder.
+        "cat {tr}/a.json | head",
+        "cat {tr}/a.json; cat {tr}/../messages.jsonl",
+        "cat {tr}/../messages.jsonl",
+        "cat {tr}/*",
+        "cat {tr}2/a.json",
+        "cat {home}/{session}/messages.jsonl",
+        "cat {home}/logs/session/plugins/packages/ab/cd/SKILL.md",
+    ],
+)
+def test_anything_but_a_read_of_a_saved_tool_output_is_still_held(
+    command: str, tool_results: Path
+) -> None:
+    line = command.format(
+        tr=tool_results, home=tool_results.parents[4], session=_SESSION
+    )
+
+    assert _results_dump(line, tool_results) is not None
+
+
+def test_another_sessions_tool_results_are_still_held(tool_results: Path) -> None:
+    other = tool_results.parents[1] / "s-2" / "tool-results"
+    other.mkdir(parents=True)
+    (other / "out.json").write_text("{}\n")
+
+    assert _results_dump(f"cat {other}/out.json", tool_results) is not None
+
+
+def test_a_link_in_or_as_the_tool_results_holds_every_word_in_it(
+    tool_results: Path,
+) -> None:
+    def held(line: str) -> bool:
+        return _results_dump(line, tool_results) is not None
+
+    (tool_results / "data" / "up").symlink_to(tool_results.parents[4])
+    assert held(f"cat {tool_results}/data/up/{_SESSION}/messages.jsonl")
+    assert held(f"cat {tool_results}/a.json")
+    (tool_results / "data" / "up").unlink()
+    (tool_results / "alias").hardlink_to(tool_results.parent / "messages.jsonl")
+    assert held(f"cat {tool_results}/alias")
+    (tool_results / "alias").unlink()
+    assert not held(f"cat {tool_results}/a.json")
+    moved = tool_results.with_name("moved")
+    tool_results.rename(moved)
+    tool_results.symlink_to(moved)
+    assert held(f"cat {tool_results}/a.json")
+
+
+def test_a_file_read_in_the_tool_results_is_held_only_out_of_it(
+    tool_results: Path,
+) -> None:
+    def read(path: Path) -> str | None:
+        return file_read_secret_dump(
+            str(path), limit=None, resolved=path.resolve(), tool_results=tool_results
+        )
+
+    assert read(tool_results / "a.json") is None
+    assert read(tool_results) is not None
+    assert read(tool_results / ".." / "messages.jsonl") is not None
+    (tool_results / "alias").hardlink_to(tool_results.parent / "messages.jsonl")
+    assert read(tool_results / "alias") is not None
+    assert read(tool_results / "a.json") is not None

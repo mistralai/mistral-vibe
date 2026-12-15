@@ -93,6 +93,20 @@ class ResolvedMCPServerConfig:
     # The project whose config declares the server, if one does: the same
     # command there is another program, so its app another one.
     project_root: Path | None = None
+    # A ``PATH`` a bare stdio ``command`` is looked up on before it starts,
+    # and refused when it is not there. Set by a host whose sessions have a
+    # ``PATH`` different from the process's: on Windows the MCP SDK and
+    # ``CreateProcess`` would search the process's ``PATH``, not the one
+    # ``env`` gives the server.
+    command_search_path: str | None = field(default=None, repr=False)
+    # The program ``command`` names on ``command_search_path``, looked up once
+    # per configuration by the Runtime: the server's descriptors, its pooled
+    # process and its start all use this one, so they never disagree.
+    program: str | None = field(default=None, repr=False)
+    # Why that lookup found no program it can start, when it did not: the
+    # server is then unavailable and never discovered, in this configuration
+    # only.
+    command_not_found: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
@@ -185,6 +199,12 @@ class MCPDescriptorCachePolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class MCPClientInfo:
+    name: str
+    version: str
+
+
+@dataclass(frozen=True, slots=True)
 class MCPHTTPTransportPolicy:
     enable_system_trust_store: bool = False
     client_certificate: ClientCertificate | None = None
@@ -193,6 +213,28 @@ class MCPHTTPTransportPolicy:
     http_transport_pool: HttpTransportPool | None = field(
         default=None, compare=False, repr=False
     )
+    client_info: MCPClientInfo | None = None
+    pre_call_max_retries: int = 3
+    pre_call_retry_base_delay_s: float = 0.25
+    pre_call_retry_max_delay_s: float = 2.0
+
+    def __post_init__(self) -> None:
+        base, cap = self.pre_call_retry_base_delay_s, self.pre_call_retry_max_delay_s
+        if (
+            isinstance(self.pre_call_max_retries, bool)
+            or not isinstance(self.pre_call_max_retries, int)
+            or self.pre_call_max_retries < 0
+        ):
+            raise ValueError("pre_call_max_retries must be a non-negative integer")
+        if not (base >= 0 and math.isfinite(base)):
+            raise ValueError(
+                "pre_call_retry_base_delay_s must be a non-negative finite number"
+            )
+        if not (cap >= base and math.isfinite(cap)):
+            raise ValueError(
+                "pre_call_retry_max_delay_s must be finite and at least "
+                "pre_call_retry_base_delay_s"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +412,22 @@ class MCPAuthorizationRejected(MCPRuntimeFailure):
         super().__init__("mcp_authorization_required", message)
 
 
+# The code of a stdio server's command its search path does not find, or
+# finds but cannot run.
+MCP_COMMAND_NOT_FOUND = "mcp_command_not_found"
+
+
+class MCPCommandNotFound(MCPRuntimeFailure):
+    """A stdio server's command its search path does not find, or cannot run.
+
+    Its message names the command and what is wrong, for the user: the
+    server's source error and a failed call's message carry it.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(MCP_COMMAND_NOT_FOUND, message)
+
+
 class MCPTransportDisconnected(MCPRuntimeFailure):
     def __init__(self, message: str) -> None:
         super().__init__("mcp_transport_disconnected", message, retryable=True)
@@ -434,6 +492,7 @@ class MCPTransportFactory(Protocol):
 
 
 __all__ = [
+    "MCP_COMMAND_NOT_FOUND",
     "MCP_DESCRIPTOR_CACHE_FORMAT_VERSION",
     "MCP_DISCOVERY_PENDING",
     "JsonObject",
@@ -447,6 +506,8 @@ __all__ = [
     "MCPAuthorizationSnapshot",
     "MCPCallAdmit",
     "MCPClientConnection",
+    "MCPClientInfo",
+    "MCPCommandNotFound",
     "MCPDescriptorCacheFormatVersion",
     "MCPDescriptorCacheKey",
     "MCPDescriptorCachePolicy",

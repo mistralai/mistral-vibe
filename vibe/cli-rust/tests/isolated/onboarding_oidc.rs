@@ -218,9 +218,10 @@ async fn complete_oidc_submits_choices_without_changing_the_gateway() {
     .await;
     assert!(matches!(close, Some(actions::Close::Completed(..))));
     let requests = fake_server::requests(&client).await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["method"], "setup/submit-choices");
-    assert_eq!(requests[0]["params"], expected);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["method"], oidc::SETUP_OIDC_LIST_TENANTS);
+    assert_eq!(requests[1]["method"], "setup/submit-choices");
+    assert_eq!(requests[1]["params"], expected);
     assert_eq!(wizard.context, wizard.config);
     assert!(!wizard.open);
 }
@@ -359,6 +360,8 @@ fn server_device_early_failed() {
                 "status": "failed",
                 "authorizationUrl": null,
                 "detail": "OIDC issuer does not support the device authorization flow",
+                "errorType": "oidc_error",
+                "errorReason": "provider_error",
             }),
             _ => json!({}),
         })
@@ -434,11 +437,17 @@ async fn device_flow_early_failure_emits_device_flow_started_and_retry_keeps_chr
         .await
         .unwrap()
     {
-        Some(SignInEvent::Failed { message }) => {
+        Some(SignInEvent::Failed {
+            message,
+            error_type,
+            error_reason,
+        }) => {
             assert_eq!(
                 message,
                 "OIDC issuer does not support the device authorization flow"
             );
+            assert_eq!(error_type.as_deref(), Some("oidc_error"));
+            assert_eq!(error_reason.as_deref(), Some("provider_error"));
         }
         other => panic!("expected Failed, got {other:?}"),
     }

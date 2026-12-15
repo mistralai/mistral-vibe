@@ -43,8 +43,8 @@ fn no_cache_shows_nothing_and_stamps_nothing() {
     assert!(!whats_new_cache::should_show("1.2.3"));
 }
 
-#[test]
-fn a_cache_shows_until_the_version_is_marked_seen() {
+#[tokio::test]
+async fn a_cache_shows_until_the_version_is_marked_seen() {
     let home = TempHome::new("seen");
     std::fs::write(
         home.0.join("cache.toml"),
@@ -58,7 +58,23 @@ fn a_cache_shows_until_the_version_is_marked_seen() {
     // The seen version itself does not show again.
     assert!(!whats_new_cache::should_show("1.2.3"));
 
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(home.0.join(".cache.toml.lock"))
+        .unwrap();
+    lock.lock().unwrap();
     whats_new_cache::mark_seen("2.25.6");
+    assert!(whats_new_cache::should_show("2.25.6"));
+    drop(lock);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !vibe_rs::work::idle() {
+            vibe_rs::work::finished().await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(!whats_new_cache::should_show("2.25.6"));
     assert!(whats_new_cache::should_show("2.26.0"));
 

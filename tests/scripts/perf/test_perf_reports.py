@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tomllib
 
@@ -387,3 +388,160 @@ def test_metrics_compute_exposes_kids_n_peak_and_report_renders_it(
     table = report.compare_table("a", [{"kids_n_peak": 30}], "b", [{"kids_n_peak": 3}])
     assert "peak child processes" in table
     assert "-90%" in table
+
+
+def _jsonl(path: Path, records: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+
+def _two_process_run(tmp_path: Path) -> float:
+    """A run of the catalogue process A and the pool process A1, spawned 40 s after A was ready:
+    ``ps`` every 2 s and the probe every second on each. Returns the time A was ready.
+    """
+    t0 = 1_765_380_000.0
+    _jsonl(
+        tmp_path / "meta.jsonl",
+        [
+            {
+                "event": "server_spawned",
+                "tag": "A",
+                "pid": 101,
+                "t": t0 - 3,
+                "phase": "A",
+            },
+            {"event": "catalogue_ready", "tag": "A", "ms": 2900, "t": t0, "phase": "A"},
+            {
+                "event": "server_spawned",
+                "tag": "A1",
+                "pid": 202,
+                "t": t0 + 40,
+                "phase": "A",
+            },
+            {"event": "quit", "t": t0 + 150, "phase": "quit"},
+        ],
+    )
+    for stream in ("actors", "model", "user"):
+        (tmp_path / f"{stream}.jsonl").write_text("")
+
+    def rss_a(dt: int) -> int:
+        return 60 if dt < 0 else 300 if dt == 20 else 100 if dt < 100 else 140
+
+    def rss_a1(dt: int) -> int:
+        return 50 if dt < 60 else 200 if dt == 120 else 80
+
+    def ps(dt: int, tag: str, pid: int, rss: int, skew: float) -> dict[str, object]:
+        return {
+            "server": tag,
+            "pid": pid,
+            "cpu": 12.0,
+            "rss_mb": rss,
+            "cputime": f"0:{dt // 4 + 10:02d}.00",
+            "kids_cpu": 0.0,
+            "kids_n": 1,
+            "sessions": 1,
+            "load": 3.1,
+            "t": round(t0 + dt + skew, 4),
+            "phase": "A",
+        }
+
+    # One ps tick logs the processes one after the other, a few ms apart.
+    ticks = range(-2, 150, 2)
+    _jsonl(
+        tmp_path / "ps.jsonl",
+        [ps(dt, "A", 101, rss_a(dt), 0.0) for dt in ticks]
+        + [ps(dt, "A1", 202, rss_a1(dt), 0.003) for dt in ticks if dt >= 40],
+    )
+
+    def probe(dt: int, pid: int, footprint: float) -> dict[str, object]:
+        return {
+            "t": round(t0 + dt + 0.4 * (pid == 202), 3),
+            "dt": 1.0,
+            "pid": pid,
+            "process": {
+                "cpu_s": 1.5,
+                "cpu_interval_s": 0.1,
+                "rss_mb": footprint + 20,
+                "footprint_mb": footprint,
+                "footprint_peak_mb": footprint,
+                "disk_read_bytes": 0,
+                "disk_write_bytes": 1000,
+                "py_threads": 9,
+            },
+        }
+
+    _jsonl(
+        tmp_path / "probe-A" / "metrics-101.jsonl",
+        [probe(dt, 101, 70.0 if dt < 0 else 90.0) for dt in range(-2, 150)]
+        + [{"t": t0 + 30.5, "pid": 101, "error": "RuntimeError()"}],
+    )
+    _jsonl(
+        tmp_path / "probe-A1" / "metrics-202.jsonl",
+        [probe(dt, 202, 40.0 if dt < 60 else 60.0) for dt in range(41, 150)],
+    )
+    return t0
+
+
+def test_memory_is_summed_over_the_placements_processes_at_each_time(
+    tmp_path: Path,
+) -> None:
+    from scripts.perf import metrics
+
+    _two_process_run(tmp_path)
+
+    computed = metrics.compute(tmp_path)
+
+    # A peaks (300) before A1 starts, and A1 (200) when A is at 140.
+    assert {k: v for k, v in computed.items() if "_sum_" in k} == {
+        "rss_sum_startup_mb": 150,
+        "rss_sum_busy_p50_mb": 220,
+        "rss_sum_peak_mb": 340,
+        "footprint_sum_startup_mb": 130,
+        "footprint_sum_busy_p50_mb": 150,
+        "footprint_sum_peak_mb": 150,
+    }
+    table = report.compare_table(
+        "local", [computed], "target", [{**computed, "rss_sum_busy_p50_mb": 330}]
+    )
+    row = next(
+        line for line in table.splitlines() if "RSS, all processes, busy p50" in line
+    )
+    assert row == "| RSS, all processes, busy p50 | 220 MB | 330 MB | +50% | 🔺 |"
+
+
+@pytest.mark.parametrize("probe_a1", ["missing", "failing"])
+def test_footprint_sums_are_none_when_a_process_has_no_footprint(
+    tmp_path: Path, probe_a1: str
+) -> None:
+    from scripts.perf import metrics
+
+    t0 = _two_process_run(tmp_path)
+    metrics_a1 = tmp_path / "probe-A1" / "metrics-202.jsonl"
+    if probe_a1 == "missing":
+        shutil.rmtree(metrics_a1.parent)
+    else:
+        _jsonl(
+            metrics_a1,
+            [
+                {
+                    "t": round(t0 + dt + 0.4, 3),
+                    "dt": 1.0,
+                    "pid": 202,
+                    "process": {
+                        "error": "PermissionError(1, 'Operation not permitted')"
+                    },
+                }
+                for dt in range(41, 150)
+            ],
+        )
+
+    computed = metrics.compute(tmp_path)
+
+    assert {k: v for k, v in computed.items() if "_sum_" in k} == {
+        "rss_sum_startup_mb": 150,
+        "rss_sum_busy_p50_mb": 220,
+        "rss_sum_peak_mb": 340,
+        "footprint_sum_startup_mb": None,
+        "footprint_sum_busy_p50_mb": None,
+        "footprint_sum_peak_mb": None,
+    }

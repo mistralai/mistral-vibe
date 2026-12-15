@@ -238,15 +238,49 @@ pub(super) async fn call(
     method_name: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, SetupError> {
-    match client.request_err(method_name, params).await {
-        Ok(value) => Ok(value),
-        Err(error) if is_method_not_found(&error) => Err(SetupError::Unavailable),
-        Err(error) => Err(SetupError::Failed(format!(
-            "[{}] {}",
-            error.code(),
-            error.message
-        ))),
+    client
+        .request_err(method_name, params)
+        .await
+        .map_err(into_setup_error)
+}
+
+pub(super) fn into_setup_error(error: RpcError) -> SetupError {
+    if is_method_not_found(&error) {
+        SetupError::Unavailable
+    } else {
+        SetupError::Failed(format!("[{}] {}", error.code(), error.message))
     }
+}
+
+/// Whether `error` is an `invalid_params` / `-32602` rejection naming `field`
+/// in `data.issues` (app-server's wire format) or directly in `error.message`.
+pub(super) fn is_unknown_param(error: &RpcError, field: &str) -> bool {
+    let invalid_params =
+        error.code.as_str() == Some("invalid_params") || error.code.as_i64() == Some(-32602);
+    if !invalid_params {
+        return false;
+    }
+    if error.message.contains(field) || error.message.contains("Extra inputs are not permitted") {
+        return true;
+    }
+    error
+        .data
+        .as_ref()
+        .and_then(|d| d.get("issues"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|issues| {
+            issues.iter().any(|issue| {
+                let path_hit = issue
+                    .get("path")
+                    .and_then(|p| p.as_array())
+                    .is_some_and(|path| path.iter().any(|seg| seg.as_str() == Some(field)));
+                let msg_hit = issue
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .is_some_and(|m| m.contains(field));
+                path_hit || msg_hit
+            })
+        })
 }
 
 fn is_false(value: &bool) -> bool {

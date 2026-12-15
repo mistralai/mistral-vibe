@@ -57,9 +57,9 @@ from vibe._experimental_harness import (
 )
 from vibe.app_server._channel_host import ChannelHost
 from vibe.app_server._eager_imports import importing_eagerly
-from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._peer_process import move_to_own_cgroup
 from vibe.app_server._process_services import ProcessServices, StartupTiming
+from vibe.app_server._released_session_gc import runs_a_turn
 from vibe.app_server._run_dir import RunDirRejected, boot_id, machine_id
 from vibe.app_server._shared_access import (
     AccessChecks,
@@ -72,7 +72,6 @@ from vibe.app_server._shared_exit_report import (
     ExitReason,
     SessionLoad,
     SharedExitTelemetry,
-    runs_turn_work,
 )
 from vibe.app_server._shared_hello import (
     HELLO_TIMEOUT_S,
@@ -166,7 +165,6 @@ class SharedListenerServer:
                 f"A check waits up to {peer_checks.wait_s:g}s for a thread, "
                 f"not less than the {hello_timeout_s:g}s hello timeout"
             )
-        self._hello_timeout_s = hello_timeout_s
         # Held by the idle exit while it takes the endpoint down and maybe
         # binds it again, and by each self-check: neither sees the other's
         # half-done endpoint.
@@ -348,7 +346,7 @@ class SharedListenerServer:
         client queues once the queue is taken; then the clients already
         queued are taken, and a connection the loop accepted just before gets
         a moment to arrive. The server then hears the hellos under way, those
-        of the queued clients too, for at most a hello's timeout. On a named
+        of the queued clients too, for at most the longest a hello may take. On a named
         pipe, no client is queued, but one that read the published name
         before it went may still connect until the listener closes: its
         hello is heard the same way. A client whose ``connect`` it accepted
@@ -394,11 +392,13 @@ class SharedListenerServer:
         return True
 
     async def _hellos_heard(self) -> None:
-        """Until no connection is in its hello, for at most a hello's
-        timeout: its own timeout ends each one before that.
+        """Until no connection is in its hello, for at most the longest a
+        hello may take until its ``connect`` is answered (both access checks,
+        their wait for a check thread, and the hello read): the timeouts of
+        each hello end it before that.
         """
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._hello_timeout_s + _ACCEPTED_SETTLE_S
+        deadline = loop.time() + self._hello.longest_s + _ACCEPTED_SETTLE_S
         while self._greeting:
             left = deadline - loop.time()
             if left <= 0:
@@ -521,17 +521,6 @@ class SharedListenerServer:
             await asyncio.wait(pending)
 
 
-def _runs_a_turn(open_sessions: OpenSessions) -> bool:
-    """Whether a session of the process runs a turn: a parked one, or one on
-    a channel, such as the server's own channel for a left turn or a loop.
-    """
-    return any(
-        parked.runs_turn() for parked in open_sessions.parked_sessions().values()
-    ) or any(
-        runs_turn_work(channel.held_root()) for channel in open_sessions.channels()
-    )
-
-
 def _registration(setup: SharedServerEndpoint) -> SharedRegistration:
     return SharedRegistration(
         build=setup.build,
@@ -543,8 +532,13 @@ def _registration(setup: SharedServerEndpoint) -> SharedRegistration:
     )
 
 
-def _start_services(services: ProcessServices, setup: SharedServerEndpoint) -> None:
+def _start_services(
+    services: ProcessServices, setup: SharedServerEndpoint, *, tune_gc: bool
+) -> None:
     services.worktrees.schedule_startup_sweep()
+    if tune_gc:
+        # The tuned collector leaves closed sessions' cycles for a long while.
+        services.released_session_gc.start(services.open_sessions)
     # How `vibe status` and `vibe stop` find it, from its registration.
     services.turns_in_flight_peers.register_as_shared(_registration(setup))
     # Only a session's holder connection writes to it.
@@ -636,7 +630,7 @@ def _peer_checks(
     )
 
 
-def _prepare_to_serve(
+async def _prepare_to_serve(
     setup: SharedServerEndpoint, *, startup_started_at: float | None, tune_gc: bool
 ) -> StartupTiming | None:
     """What runs before serving: the Runtime check, then the GC tuning."""
@@ -644,7 +638,10 @@ def _prepare_to_serve(
     if tune_gc:
         from vibe.app_server._gc_tuning import tune_gc_for_serving
 
-        tune_gc_for_serving()
+        # Only CLI terminals connect (ADR 0023), and the CLI sends its
+        # environment in ``initialize``, which keeps its Sessions on the local
+        # runtime.
+        await tune_gc_for_serving(target_sessions_possible=False)
     if startup_started_at is None:
         return None
     return StartupTiming(startup_started_at, "shared")
@@ -677,7 +674,7 @@ async def serve_shared(
     """Serve until it stops as the module's docstring says, then wind down in
     that order.
     """
-    startup_timing = _prepare_to_serve(
+    startup_timing = await _prepare_to_serve(
         setup, startup_started_at=startup_started_at, tune_gc=tune_gc
     )
     loop = asyncio.get_running_loop()
@@ -704,7 +701,7 @@ async def serve_shared(
         services.turns_in_flight_peers.refuse_writes()
         sampling: asyncio.Task[None] | None = None
         try:
-            _start_services(services, setup)
+            _start_services(services, setup, tune_gc=tune_gc)
             async with ChannelHost(
                 services,
                 additional_builtin_plugin_roots=additional_builtin_plugin_roots,
@@ -725,7 +722,7 @@ async def serve_shared(
                     setup,
                     self_check_interval_s=setup.timings.self_check_interval_s,
                     linger_s=setup.timings.linger_s,
-                    runs_turn=functools.partial(_runs_a_turn, services.open_sessions),
+                    runs_turn=functools.partial(runs_a_turn, services.open_sessions),
                     install_changed=InstallWatch.of_running_install(
                         setup.build
                     ).changed,

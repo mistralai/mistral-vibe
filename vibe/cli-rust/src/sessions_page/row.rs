@@ -48,6 +48,9 @@ pub struct Session {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub token_usage: Option<Tokens>,
+    /// `legacy` for a session an older Vibe saved, which keeps no unread state.
+    #[serde(default)]
+    pub harness: Option<String>,
 }
 
 /// What a session spent, as `session/list` reports it.

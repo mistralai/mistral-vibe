@@ -9,8 +9,10 @@ Every turn the driver sends carries a marker, ``BENCH:<label>:<turn>:<profile>:<
 model reads everything it needs from it:
 
 - ``profile`` sets the stream: ``normal`` (32 chunks of 38 characters every 20 ms, like
-  ``benchmark_app_server_multiplex.py``), ``saturated`` (32 chunks of 608 characters every 2 ms)
-  or ``fast`` (one chunk, no delay, to build history quickly);
+  ``benchmark_app_server_multiplex.py``), ``saturated`` (32 chunks of 608 characters every 2 ms),
+  ``agent`` (``normal``, after the model thinks 1 s before every answer, tool calls included, as
+  a real model takes time to its first token) or ``fast`` (one chunk, no delay, to build history
+  quickly);
 - ``tools`` = 1 makes the first round answer with one shell tool call (``sleep 0.5``); when
   the model knows MCP servers (``mcp_servers``), the next round calls each of them once through
   ``run_typescript``, which starts them; the last round streams the text. A tool the request does
@@ -36,7 +38,6 @@ from typing import Any
 
 from scripts.perf.budget.fake_model import _chunk, _read_request, _send_json
 
-MARKER = re.compile(r"BENCH:([A-Za-z0-9_-]+):(\d+):(normal|saturated|fast):([01])")
 STAMP = "BENCHTS{{{:.6f}|{}}}"
 TOOL_COMMAND = "sleep 0.5"
 TOOL_SECONDS = 0.5
@@ -48,13 +49,17 @@ class Profile:
     chunks: int
     chars: int
     interval_s: float
+    think_s: float = 0.0
+    """How long the model waits before it answers (its time to the first token)."""
 
 
 PROFILES = {
     "normal": Profile(chunks=32, chars=38, interval_s=0.020),
     "saturated": Profile(chunks=32, chars=608, interval_s=0.002),
+    "agent": Profile(chunks=32, chars=38, interval_s=0.020, think_s=1.0),
     "fast": Profile(chunks=1, chars=38, interval_s=0.0),
 }
+MARKER = re.compile(rf"BENCH:([A-Za-z0-9_-]+):(\d+):({'|'.join(PROFILES)}):([01])")
 
 _FILLER = "benchmark response "
 
@@ -332,6 +337,10 @@ class SessionsFakeModel:
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Transfer-Encoding: chunked\r\n\r\n"
         )
+        profile = PROFILES[turn.profile if turn else "fast"]
+        if profile.think_s:
+            await writer.drain()
+            await asyncio.sleep(profile.think_s)
         call = self._tool_call(body, turn) if turn is not None and turn.tools else None
         if turn is not None and call is not None:
             await _write_tool_call(writer, turn, *call[:2])
@@ -341,7 +350,6 @@ class SessionsFakeModel:
                 )
             )
             return
-        profile = PROFILES[turn.profile if turn else "fast"]
         achieved = await _write_text(writer, profile, turn)
         if turn is not None and profile.interval_s:
             self.streams.append(

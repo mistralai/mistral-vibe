@@ -10,7 +10,13 @@ from vibe.app_server._goal_state import (
     apply_user_set,
     create_goal,
 )
-from vibe.app_server.models import GoalStatus, GoalStatusReason, PublicGoal
+from vibe.app_server.models import (
+    GoalBudget,
+    GoalCost,
+    GoalStatus,
+    GoalStatusReason,
+    PublicGoal,
+)
 
 _NOW = 1_000
 
@@ -218,6 +224,174 @@ def test_resuming_a_budget_limited_goal_asks_for_a_budget_change() -> None:
 
     # Do / Assert
     with pytest.raises(GoalError, match="Raise or remove the budget"):
+        apply_user_set(
+            current, GoalSetRequest(status="active"), max_budget=None, now_ms=_NOW
+        )
+
+
+def _costed_goal(
+    status: GoalStatus = GoalStatus.ACTIVE,
+    *,
+    spent_usd: float,
+    cost_budget_usd: float | None,
+) -> PublicGoal:
+    return _goal(status).model_copy(
+        update={
+            "cost": GoalCost(amount_usd=spent_usd),
+            "cost_budget_usd": cost_budget_usd,
+        }
+    )
+
+
+@pytest.mark.parametrize("budget", [0.0, -1.0, float("inf"), float("nan")])
+def test_a_cost_budget_must_be_a_positive_amount(budget: float) -> None:
+    # Do / Assert
+    with pytest.raises(GoalError, match="positive amount") as error:
+        apply_user_set(
+            None,
+            GoalSetRequest(objective="Ship it", cost_budget_usd=budget),
+            max_budget=None,
+            now_ms=_NOW,
+        )
+    assert error.value.kind == "invalid"
+
+
+def test_a_new_goal_keeps_its_cost_budget() -> None:
+    # Do
+    goal = apply_user_set(
+        None,
+        GoalSetRequest(objective="Ship it", cost_budget_usd=2.5),
+        max_budget=None,
+        now_ms=_NOW,
+    )
+
+    # Assert
+    assert goal.cost_budget_usd == 2.5
+    assert goal.status is GoalStatus.ACTIVE
+
+
+@pytest.mark.parametrize(
+    ("status", "budget", "expected"),
+    [
+        # Lowered below the spend: the goal stops.
+        (GoalStatus.ACTIVE, 0.25, GoalStatus.BUDGET_LIMITED),
+        # Raised or removed: a budget-stopped goal runs again.
+        (GoalStatus.BUDGET_LIMITED, 1.0, GoalStatus.ACTIVE),
+        (GoalStatus.BUDGET_LIMITED, None, GoalStatus.ACTIVE),
+        # Paused: a budget change never restarts it.
+        (GoalStatus.PAUSED, 1.0, GoalStatus.PAUSED),
+    ],
+)
+def test_cost_budget_changes_follow_the_status_table(
+    status: GoalStatus, budget: float | None, expected: GoalStatus
+) -> None:
+    # Prepare
+    current = _costed_goal(status, spent_usd=0.5, cost_budget_usd=0.4)
+
+    # Do
+    edited = apply_user_set(
+        current, GoalSetRequest(cost_budget_usd=budget), max_budget=None, now_ms=_NOW
+    )
+
+    # Assert
+    assert edited.status is expected
+    assert edited.cost_budget_usd == budget
+
+
+def test_a_token_budget_edit_keeps_the_cost_budget() -> None:
+    # Prepare
+    current = _costed_goal(spent_usd=0.1, cost_budget_usd=1.0)
+
+    # Do
+    edited = apply_user_set(
+        current, GoalSetRequest(token_budget=5_000), max_budget=None, now_ms=_NOW
+    )
+
+    # Assert
+    assert (edited.token_budget, edited.cost_budget_usd) == (5_000, 1.0)
+
+
+def test_raising_one_budget_keeps_a_goal_the_other_budget_stopped() -> None:
+    # Prepare
+    current = _costed_goal(
+        GoalStatus.BUDGET_LIMITED, spent_usd=0.5, cost_budget_usd=0.4
+    ).model_copy(
+        update={
+            "tokens_used": 100,
+            "token_budget": 200,
+            "reached_budget": GoalBudget.COST,
+        }
+    )
+
+    # Do
+    edited = apply_user_set(
+        current, GoalSetRequest(token_budget=1_000), max_budget=None, now_ms=_NOW
+    )
+
+    # Assert
+    assert edited.status is GoalStatus.BUDGET_LIMITED
+    assert edited.reached_budget is GoalBudget.COST
+
+
+def test_raising_the_budget_that_stopped_a_goal_names_the_other_one() -> None:
+    # Prepare
+    current = _costed_goal(
+        GoalStatus.BUDGET_LIMITED, spent_usd=0.5, cost_budget_usd=0.4
+    ).model_copy(
+        update={
+            "tokens_used": 300,
+            "token_budget": 200,
+            "reached_budget": GoalBudget.COST,
+        }
+    )
+
+    # Do
+    edited = apply_user_set(
+        current, GoalSetRequest(cost_budget_usd=5.0), max_budget=None, now_ms=_NOW
+    )
+
+    # Assert
+    assert edited.status is GoalStatus.BUDGET_LIMITED
+    assert edited.reached_budget is GoalBudget.TOKEN
+
+
+def test_a_goal_resumed_by_a_raised_budget_records_no_budget() -> None:
+    # Prepare
+    current = _costed_goal(
+        GoalStatus.BUDGET_LIMITED, spent_usd=0.5, cost_budget_usd=0.4
+    ).model_copy(update={"reached_budget": GoalBudget.COST})
+
+    # Do
+    edited = apply_user_set(
+        current, GoalSetRequest(cost_budget_usd=5.0), max_budget=None, now_ms=_NOW
+    )
+
+    # Assert
+    assert edited.status is GoalStatus.ACTIVE
+    assert edited.reached_budget is None
+
+
+def test_a_goal_without_a_priced_spend_never_reaches_its_cost_budget() -> None:
+    # Prepare
+    current = _goal().model_copy(update={"cost": None})
+
+    # Do
+    edited = apply_user_set(
+        current, GoalSetRequest(cost_budget_usd=0.01), max_budget=None, now_ms=_NOW
+    )
+
+    # Assert
+    assert edited.status is GoalStatus.ACTIVE
+
+
+def test_resuming_a_cost_limited_goal_names_the_cost_budget() -> None:
+    # Prepare
+    current = _costed_goal(
+        GoalStatus.BUDGET_LIMITED, spent_usd=0.5, cost_budget_usd=0.4
+    ).model_copy(update={"reached_budget": GoalBudget.COST})
+
+    # Do / Assert
+    with pytest.raises(GoalError, match="reached its cost budget"):
         apply_user_set(
             current, GoalSetRequest(status="active"), max_budget=None, now_ms=_NOW
         )

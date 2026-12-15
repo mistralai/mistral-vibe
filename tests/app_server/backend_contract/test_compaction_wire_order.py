@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+import contextlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -72,6 +73,32 @@ class _Peer:
                 "session/compact", SessionCompactParams(session_id=self.session_id)
             )
         ).state
+
+    async def read(self) -> PublicSessionState:
+        """The session's state, once the stream reached it."""
+        state = (await read_session(self.client, self.session_id)).state
+        await self.until_streamed(state.event_id)
+        return state
+
+    async def until_streamed(self, event_id: int) -> None:
+        """Until the notifications up to ``event_id`` arrived: a read's reply may
+        come before notifications its event ID covers, which clients then ignore.
+        """
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(5):
+                while self.streamed < event_id:
+                    await self.changed.wait()
+                    self.changed.clear()
+        assert self.streamed >= event_id
+
+    @property
+    def streamed(self) -> int:
+        """The event ID of the last notification received."""
+        if not self.notifications:
+            return self.baseline.event_id
+        last = self.notifications[-1].params["eventId"]
+        assert isinstance(last, int)
+        return last
 
     async def inject(self) -> str:
         reply = ContextInjectResponse.model_validate(
@@ -194,7 +221,7 @@ async def test_next_compact_does_not_reopen_the_previous_checkpoint(
     async with asyncio.timeout(10):
         first = await peer.compact()
         second = await peer.compact()
-        final = (await read_session(peer.client, peer.session_id)).state
+    final = await peer.read()
     (old,) = _checkpoints(first)
     assert old.generation_status == "completed"
     previous, new = _checkpoints(second)
@@ -256,7 +283,7 @@ async def test_later_entry_follows_compaction_terminal_on_the_wire(
             await peer.changed.wait()
             peer.changed.clear()
     assert history_order() == ["compact terminal", "later entry"]
-    final = (await read_session(peer.client, peer.session_id)).state
+    final = await peer.read()
     _check_stream(peer, final)
 
 
@@ -353,7 +380,7 @@ async def test_prepared_compact_replies_before_later_host_updates(
             )
         finally:
             published.set()
-        final = (await read_session(peer.client, peer.session_id)).state
+    final = await peer.read()
     assert phases == [
         "compact reply",
         "terminal",
@@ -482,7 +509,7 @@ async def test_an_artifact_announced_behind_a_compact_reply_follows_its_updates(
             finally:
                 published.set()
         artifact = await _until_artifact(peer)
-        final = (await read_session(peer.client, peer.session_id)).state
+    final = await peer.read()
     assert phases == ["compact reply", "terminal", "pin patch", "artifact"]
     assert artifact.event_id > reply.result().event_id
     _check_stream(peer, final)
@@ -511,7 +538,7 @@ async def test_what_is_held_when_a_compact_numbers_its_updates_follows_them(
     async with asyncio.timeout(5):
         reply = await peer.compact()
         artifact = await _until_artifact(peer)
-        final = (await read_session(peer.client, peer.session_id)).state
+    final = await peer.read()
     assert held
     assert adapter._held_announcements == []
     assert artifact.event_id > reply.event_id
@@ -535,7 +562,7 @@ async def test_a_compact_behind_an_undrained_prefix_keeps_its_held_writes(
             await asyncio.sleep(0)
         await peer.compact()
         pin = SessionPinResponse.model_validate(await pin_request)
-        final = (await read_session(peer.client, peer.session_id)).state
+    final = await peer.read()
     assert adapter._host_shell.compact_prefix is None
     assert pin.pinned_at is not None and final.session.pinned_at == pin.pinned_at
     _check_stream(peer, final)
@@ -575,7 +602,7 @@ async def test_read_behind_a_prepared_compact_reply_matches_the_wire(
         reply = await compact
         pinned_at = (await pin).pinned_at
         assert (await peer.pin(pinned=False)).pinned_at is None
-        final = (await read_session(peer.client, peer.session_id)).state
+    final = await peer.read()
     # The read describes the stream sent so far: the pin is not in it yet.
     assert read.last_event_id == last_sent
     assert read.state.session.pinned_at is None
@@ -640,7 +667,7 @@ async def test_refused_compact_keeps_previously_numbered_host_events_first(
         injected = await peer.inject()
         with pytest.raises(AppServerResponseError, match="compaction refused"):
             await compact
-        final = (await read_session(peer.client, peer.session_id)).state
+    final = await peer.read()
     assert any(entry.id == injected for entry in final.history or [])
     assert not _checkpoints(final)
     pin_patches = [

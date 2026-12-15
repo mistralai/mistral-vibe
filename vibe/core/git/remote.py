@@ -108,3 +108,17 @@ def parse_github_url(url: str) -> tuple[str, str] | None:
     if parsed.github and parsed.owner and parsed.repo:
         return parsed.owner, parsed.repo
     return None
+
+
+def names_github_repository(url: str, repository: str) -> bool:
+    # The path names the repository: an SSH host alias (`git@github-work:o/r`)
+    # or `ssh.github.com:443` is GitHub under another host name. giturlparse
+    # files every unknown host, aliases included, under GitLab, so only a host
+    # that names another forge, or a subgroup GitHub never has, rules it out.
+    parsed = parse_git_url(url)
+    if not parsed.valid or not parsed.owner or not parsed.repo or parsed.groups:
+        return False
+    host = parsed.host.lower()
+    if "gitlab" in host or "bitbucket" in host:
+        return False
+    return f"{parsed.owner}/{parsed.repo}".lower() == repository.lower()

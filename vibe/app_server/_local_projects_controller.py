@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from vibe.app_server._dispatch import RequestFailure, method_not_found
+from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
 from vibe.app_server._local_projects import (
     CloudBacking,
     CloudOwner,
@@ -18,7 +18,7 @@ from vibe.app_server._local_projects import (
     LocalProjectStore,
     LocalProjectStoreUnreadable,
 )
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server.protocol import (
     EmptyResponse,
     LocalProjectCloudOwner,
@@ -69,14 +69,14 @@ class LocalProjectsController:
         try:
             match method:
                 case "projects/list":
-                    validate_wire(ProjectsListParams, raw_params)
+                    validate_params(ProjectsListParams, raw_params)
                     projects = await _THREADS.run(store.list_projects)
                     views = await asyncio.gather(
                         *(_THREADS.run(_view, project) for project in projects)
                     )
                     return ProjectsListResponse(projects=list(views))
                 case "projects/create":
-                    params = validate_wire(ProjectsCreateParams, raw_params)
+                    params = validate_params(ProjectsCreateParams, raw_params)
                     root = _root_path(params.root_path)
                     project = await _THREADS.run(
                         lambda: store.create(
@@ -85,7 +85,7 @@ class LocalProjectsController:
                         )
                     )
                 case "projects/link":
-                    params = validate_wire(ProjectsLinkParams, raw_params)
+                    params = validate_params(ProjectsLinkParams, raw_params)
                     root = _root_path(params.root_path)
                     project = await _THREADS.run(
                         lambda: store.link_cloud(
@@ -96,22 +96,22 @@ class LocalProjectsController:
                         )
                     )
                 case "projects/rename":
-                    params = validate_wire(ProjectsRenameParams, raw_params)
+                    params = validate_params(ProjectsRenameParams, raw_params)
                     project = await _THREADS.run(store.rename, params.id, params.name)
                 case "projects/setRoots":
-                    params = validate_wire(ProjectsSetRootsParams, raw_params)
+                    params = validate_params(ProjectsSetRootsParams, raw_params)
                     roots = [_project_path(root) for root in params.root_paths]
                     project = await _THREADS.run(store.set_roots, params.id, roots)
                 case "projects/remove":
-                    params = validate_wire(ProjectsRemoveParams, raw_params)
+                    params = validate_params(ProjectsRemoveParams, raw_params)
                     await _THREADS.run(_remove_local_project, store, params.id)
                     return EmptyResponse()
                 case "projects/retireCloud":
-                    params = validate_wire(ProjectsRetireCloudParams, raw_params)
+                    params = validate_params(ProjectsRetireCloudParams, raw_params)
                     await _THREADS.run(store.retire_cloud, params.cloud_project_id)
                     return EmptyResponse()
                 case "projects/setCloud":
-                    params = validate_wire(ProjectsSetCloudParams, raw_params)
+                    params = validate_params(ProjectsSetCloudParams, raw_params)
                     project = await _THREADS.run(
                         store.set_cloud,
                         params.id,

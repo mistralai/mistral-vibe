@@ -5,8 +5,10 @@
 pub mod browser_sign_in;
 pub mod oidc;
 mod oidc_sink;
+pub mod oidc_tenants;
 pub mod rpc;
 pub mod sign_in_flow;
 pub mod sign_in_gateway;
 pub mod sign_in_url;
+pub mod tenant_picker;
 pub mod whoami;

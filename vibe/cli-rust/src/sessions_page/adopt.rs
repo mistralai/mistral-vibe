@@ -17,7 +17,7 @@ pub fn adopt(app: &mut App, client: &Arc<Client>, state: &PublicSessionState, ve
     // The rows this client added to the session it leaves (its notices, its
     // own "Resumed" row) go with it; the adopted session mounts its own.
     app.view.transcript.clear();
-    app.user_hints.on_session_reset();
+    app.user_hints.clear_working();
     // The startup warnings belong to the session the page was opened on.
     crate::notices::close_startup(app);
     app.set_session_id(state.session.id.clone());

@@ -127,12 +127,15 @@ class ModelFacts:
     # The kinds of input the model and its adapter accept; text is always one.
     input_modalities: tuple[InputModality, ...]
     image_cost: ImageCostRule = field(default_factory=FixedImageCost)
+    # The most images one request may hold; None when no limit is known.
+    max_images: int | None = None
 
     def __post_init__(self) -> None:
         _require_positive("context_window", self.context_window)
         _require_positive("compaction_threshold", self.compaction_threshold)
         _require_positive("compaction_threshold_max", self.compaction_threshold_max)
         _require_optional_positive("max_output_tokens", self.max_output_tokens)
+        _require_optional_positive("max_images", self.max_images)
         _require_modalities(self.input_modalities)
         if not (
             self.compaction_threshold
@@ -227,6 +230,8 @@ class CatalogueEntry:
     structured_output: bool | None = None
     # The model the catalogue says the id serves, such as an alias's current one.
     name: str | None = None
+    # The most images one request may hold; None when the catalogue does not say.
+    max_images: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +243,8 @@ class KnownModel:
     input_modalities: tuple[InputModality, ...] | None = None
     reasoning: ReasoningSupport | None = None
     image_cost: ImageCostRule | None = None
+    # The most images one request may hold on Mistral's public API.
+    max_images: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

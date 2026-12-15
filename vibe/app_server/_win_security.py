@@ -18,6 +18,16 @@ import functools
 import sys
 from typing import Any, Final
 
+from vibe.core.utils._windows_file_security import (
+    INHERIT_ONLY_ACE,
+    Ace,
+    DirectoryState,
+    SecurityInfo,
+    directory_state,
+    security_info,
+    sid_string,
+)
+
 SYSTEM_SID: Final = "S-1-5-18"
 ADMINISTRATORS_SID: Final = "S-1-5-32-544"
 # Every network logon: a client on another machine. A client of this machine
@@ -25,8 +35,6 @@ ADMINISTRATORS_SID: Final = "S-1-5-32-544"
 # it, which is why the pipe also rejects remote clients.
 NETWORK_SID: Final = "S-1-5-2"
 
-_ACCESS_DENIED_ACE_TYPE: Final = 1
-_INHERIT_ONLY_ACE: Final = 0x08
 # On a directory: add a file or a subdirectory, write extended attributes,
 # delete a child, write attributes, delete it, change its DACL or owner, and
 # the generic rights that include them.
@@ -53,26 +61,6 @@ def owner_only_dir_sddl(user_sid: str) -> str:
 def read_only_dir_sddl(user_sid: str) -> str:
     """The server's working directory: the user may list it, not write in it."""
     return f"O:{user_sid}D:P(A;OICI;FRFX;;;{user_sid})(A;OICI;FA;;;SY)"
-
-
-@dataclass(frozen=True, slots=True)
-class Ace:
-    ace_type: int
-    flags: int
-    mask: int
-    # Empty when the ACE type carries its SID elsewhere (object ACEs).
-    sid: str
-
-    @property
-    def denies(self) -> bool:
-        return self.ace_type == _ACCESS_DENIED_ACE_TYPE
-
-
-@dataclass(frozen=True, slots=True)
-class SecurityInfo:
-    owner: str
-    # None for a NULL DACL, which lets everyone in.
-    dacl: tuple[Ace, ...] | None
 
 
 def owner_only_problem(info: SecurityInfo, user_sid: str) -> str | None:
@@ -104,7 +92,7 @@ def shared_parent_problem(info: SecurityInfo, user_sid: str) -> str | None:
         return "it has no access control list, so everyone may write in it"
     trusted = {user_sid, SYSTEM_SID, ADMINISTRATORS_SID}
     for ace in info.dacl:
-        if ace.denies or ace.flags & _INHERIT_ONLY_ACE or ace.sid in trusted:
+        if ace.denies or ace.flags & INHERIT_ONLY_ACE or ace.sid in trusted:
             continue
         if ace.mask & _DIRECTORY_WRITE_RIGHTS:
             return f"it lets {ace.sid or 'an unknown account'} write in it"
@@ -127,18 +115,7 @@ _DUPLICATE_SAME_ACCESS: Final = 0x2
 # Long paths: QueryFullProcessImageNameW gives at most this many characters.
 _IMAGE_PATH_CHARS: Final = 32768
 _SDDL_REVISION_1: Final = 1
-_SE_FILE_OBJECT: Final = 1
 _SE_KERNEL_OBJECT: Final = 6
-_OWNER_SECURITY_INFORMATION: Final = 0x1
-_DACL_SECURITY_INFORMATION: Final = 0x4
-_READ_CONTROL: Final = 0x00020000
-_FILE_READ_ATTRIBUTES: Final = 0x80
-_FILE_SHARE_ALL: Final = 0x7
-_OPEN_EXISTING: Final = 3
-_FILE_FLAG_BACKUP_SEMANTICS: Final = 0x02000000
-_FILE_FLAG_OPEN_REPARSE_POINT: Final = 0x00200000
-_FILE_ATTRIBUTE_DIRECTORY: Final = 0x10
-_FILE_ATTRIBUTE_REPARSE_POINT: Final = 0x400
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: Final = 9
 _JOB_OBJECT_BASIC_PROCESS_ID_LIST: Final = 3
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Final = 0x2000
@@ -146,9 +123,6 @@ _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: Final = 0x1000
 _JOB_OBJECT_LIMIT_BREAKAWAY_OK: Final = 0x800
 _JOB_PROCESS_IDS_LISTED: Final = 16
 _ERROR_MORE_DATA: Final = 234
-# The ACE types whose SID follows the access mask (ACCESS_ALLOWED_ACE and
-# its siblings); object ACEs put a GUID there first.
-_SID_AFTER_MASK_ACE_TYPES: Final = frozenset({0, 1, 2, 3, 9, 10, 13, 17, 18, 19})
 
 PIPE_ACCESS_DUPLEX: Final = 0x3
 FILE_FLAG_OVERLAPPED: Final = 0x40000000
@@ -257,18 +231,6 @@ def _api() -> Any:
     )
     declare(kernel32.CreateDirectoryW, wintypes.BOOL, wintypes.LPCWSTR, pointer)
     declare(
-        kernel32.CreateFileW,
-        handle,
-        wintypes.LPCWSTR,
-        dword,
-        dword,
-        pointer,
-        dword,
-        dword,
-        handle,
-    )
-    declare(kernel32.GetFileInformationByHandle, wintypes.BOOL, handle, pointer)
-    declare(
         kernel32.GetNamedPipeClientProcessId,
         wintypes.BOOL,
         handle,
@@ -303,12 +265,6 @@ def _api() -> Any:
         out_dword,
     )
     declare(
-        advapi32.ConvertSidToStringSidW,
-        wintypes.BOOL,
-        pointer,
-        ctypes.POINTER(wintypes.LPWSTR),
-    )
-    declare(
         advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW,
         wintypes.BOOL,
         wintypes.LPCWSTR,
@@ -316,19 +272,6 @@ def _api() -> Any:
         out_pointer,
         ctypes.POINTER(wintypes.ULONG),
     )
-    declare(
-        advapi32.GetSecurityInfo,
-        dword,
-        handle,
-        ctypes.c_int,
-        dword,
-        out_pointer,
-        out_pointer,
-        out_pointer,
-        out_pointer,
-        out_pointer,
-    )
-    declare(advapi32.GetAce, wintypes.BOOL, pointer, dword, out_pointer)
     declare(kernel32.CreateJobObjectW, handle, pointer, wintypes.LPCWSTR)
     declare(kernel32.AssignProcessToJobObject, wintypes.BOOL, handle, handle)
     declare(
@@ -363,18 +306,6 @@ def _invalid_handle() -> int:
     return value
 
 
-def _sid_string(sid: int | None) -> str:
-    import ctypes
-    from ctypes import wintypes
-
-    text = wintypes.LPWSTR()
-    _check(_api().advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)))
-    try:
-        return text.value or ""
-    finally:
-        _api().kernel32.LocalFree(ctypes.cast(text, ctypes.c_void_p))
-
-
 def _token_information(token: int, kind: int) -> Any:
     import ctypes
     from ctypes import wintypes
@@ -407,7 +338,7 @@ def _token_user_sid(token: int) -> str:
     buffer = _token_information(token, _TOKEN_USER)
     # TOKEN_USER starts with the user's SID_AND_ATTRIBUTES, whose first
     # field is the SID pointer.
-    return _sid_string(ctypes.c_void_p.from_buffer(buffer).value)
+    return sid_string(ctypes.c_void_p.from_buffer(buffer).value)
 
 
 def current_user_sid() -> str:
@@ -851,93 +782,9 @@ def create_directory(path: str, sddl: str) -> None:
         _check(_api().kernel32.CreateDirectoryW(path, ctypes.byref(attributes)))
 
 
-def _security_info(handle: int, object_type: int) -> SecurityInfo:
-    import ctypes
-
-    api = _api()
-    owner = ctypes.c_void_p()
-    dacl = ctypes.c_void_p()
-    descriptor = ctypes.c_void_p()
-    error = api.advapi32.GetSecurityInfo(
-        handle,
-        object_type,
-        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
-        ctypes.byref(owner),
-        None,
-        ctypes.byref(dacl),
-        None,
-        ctypes.byref(descriptor),
-    )
-    if error:
-        raise _win_error(error)
-    try:
-        owner_sid = _sid_string(owner.value) if owner.value else ""
-        if not dacl.value:
-            return SecurityInfo(owner_sid, None)
-        # ACL: BYTE revision, BYTE pad, WORD size, WORD ace count, WORD pad.
-        count = ctypes.c_uint16.from_address(dacl.value + 4).value
-        aces: list[Ace] = []
-        for index in range(count):
-            ace = ctypes.c_void_p()
-            _check(api.advapi32.GetAce(dacl, index, ctypes.byref(ace)))
-            assert ace.value is not None
-            # ACE_HEADER: BYTE type, BYTE flags, WORD size; then the mask.
-            ace_type = ctypes.c_uint8.from_address(ace.value).value
-            flags = ctypes.c_uint8.from_address(ace.value + 1).value
-            mask = ctypes.c_uint32.from_address(ace.value + 4).value
-            sid = (
-                _sid_string(ace.value + 8)
-                if ace_type in _SID_AFTER_MASK_ACE_TYPES
-                else ""
-            )
-            aces.append(Ace(ace_type, flags, mask, sid))
-        return SecurityInfo(owner_sid, tuple(aces))
-    finally:
-        api.kernel32.LocalFree(descriptor)
-
-
-@dataclass(frozen=True, slots=True)
-class DirectoryState:
-    is_directory: bool
-    is_reparse_point: bool
-    security: SecurityInfo
-
-
-def directory_state(path: str, *, follow: bool = False) -> DirectoryState:
-    """What sits at ``path``: its kind and its owner and DACL, read through
-    one handle. ``follow``: of what a link or junction there points to;
-    otherwise of the link itself.
-    """
-    import ctypes
-
-    api = _api()
-    flags = _FILE_FLAG_BACKUP_SEMANTICS
-    if not follow:
-        flags |= _FILE_FLAG_OPEN_REPARSE_POINT
-    handle = api.kernel32.CreateFileW(
-        path,
-        _READ_CONTROL | _FILE_READ_ATTRIBUTES,
-        _FILE_SHARE_ALL,
-        None,
-        _OPEN_EXISTING,
-        flags,
-        None,
-    )
-    with _closing_handle(handle) as opened:
-        # BY_HANDLE_FILE_INFORMATION starts with dwFileAttributes.
-        information = ctypes.create_string_buffer(64)
-        _check(api.kernel32.GetFileInformationByHandle(opened, information))
-        attributes = ctypes.c_uint32.from_buffer(information).value
-        return DirectoryState(
-            is_directory=bool(attributes & _FILE_ATTRIBUTE_DIRECTORY),
-            is_reparse_point=bool(attributes & _FILE_ATTRIBUTE_REPARSE_POINT),
-            security=_security_info(opened, _SE_FILE_OBJECT),
-        )
-
-
 def kernel_object_security(handle: int) -> SecurityInfo:
     """The owner and DACL of a kernel object, such as a pipe instance."""
-    return _security_info(handle, _SE_KERNEL_OBJECT)
+    return security_info(handle, _SE_KERNEL_OBJECT)
 
 
 def create_pipe_instance(name: str, attributes: Any, *, first: bool) -> int:

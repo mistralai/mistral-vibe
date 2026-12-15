@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use serde_json::{json, Value};
 use vibe_rs::app::App;
 use vibe_rs::focus::tab_navigates;
+use vibe_rs::mouse::MouseTarget;
 use vibe_rs::server::SkillCatalog;
 use vibe_rs::skills_browser::list::Row;
 use vibe_rs::skills_browser::{self, Tab};
@@ -14,7 +15,7 @@ use crate::skills_browser_support::{
     catalog, catalog_row, highlight, highlighted, installed_row, open_page, opened, press,
     registry, shared,
 };
-use crate::support::{mouse, render, rows, stub};
+use crate::support::{down, mouse, render, rows, send_mouse, stub, up};
 
 #[test]
 fn tab_switches_tabs_each_from_its_first_row() {
@@ -87,16 +88,17 @@ fn back_from_a_shared_skills_page_lands_on_the_shared_tab() {
 }
 
 #[test]
-fn a_press_on_a_tab_opens_it() {
-    let client = stub();
+fn a_click_on_a_tab_opens_it_on_release() {
     let mut app = opened(vec![registry("deploy", "global", 2, None)], Some(shared()));
     highlight(&mut app, &installed_row("deploy"));
     app.skills_browser.tab_areas = vec![
         (Tab::Mine, Rect::new(10, 3, 11, 1)),
         (Tab::Shared, Rect::new(22, 3, 8, 1)),
     ];
-    let press_at = mouse(MouseEventKind::Down(MouseButton::Left), 24, 3);
-    skills_browser::mouse(&mut app, &client, press_at);
+    vibe_rs::mouse::register_region(&mut app, Rect::new(0, 3, 40, 1), MouseTarget::Skills);
+    send_mouse(&mut app, down(24, 3));
+    assert_eq!(app.skills_browser.tab, Tab::Mine);
+    send_mouse(&mut app, up(24, 3));
     assert_eq!(app.skills_browser.tab, Tab::Shared);
     assert!(app.skills_browser.rows().contains(&catalog_row("id-alpha")));
     assert!(!app.skills_browser.rows().contains(&Row::InstalledColumns));

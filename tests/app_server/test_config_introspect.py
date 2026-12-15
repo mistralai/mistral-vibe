@@ -37,6 +37,28 @@ def test_popular_settings_are_valid_fields() -> None:
     assert not unknown, f"POPULAR_SETTINGS names not in schema: {sorted(unknown)}"
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "active_model",
+        "theme",
+        "bypass_tool_permissions",
+        "autocopy_to_clipboard",
+        "ask_confirmation_on_exit",
+        "voice_mode_enabled",
+        "enable_telemetry",
+        "providers",
+        "models",
+    ],
+)
+def test_popular_settings_and_the_model_lists_are_described(
+    make_config: Callable[..., VibeConfigSchema], name: str
+) -> None:
+    by_name = {wire.name: wire for wire in build_field_wires(make_config(), {})}
+
+    assert by_name[name].description
+
+
 def test_hidden_settings_are_valid_fields() -> None:
     unknown = HIDDEN_SETTINGS - set(VibeConfigSchema.model_fields)
     assert not unknown, f"HIDDEN_SETTINGS names not in schema: {sorted(unknown)}"
@@ -530,9 +552,12 @@ async def test_locking_layers_are_the_environment_and_admin_above_the_target(
 
     orchestrator = await build_default_orchestrator()
 
-    assert locking_layers(orchestrator) == {"environment", "admin"}
+    assert locking_layers(orchestrator) == {"environment", "managed-toml", "admin"}
     # The session override sits above the environment.
-    assert locking_layers(orchestrator, OverridesLayer.NAME) == {"admin"}
+    assert locking_layers(orchestrator, OverridesLayer.NAME) == {
+        "managed-toml",
+        "admin",
+    }
 
 
 @pytest.mark.asyncio

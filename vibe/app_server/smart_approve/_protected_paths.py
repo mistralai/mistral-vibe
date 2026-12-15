@@ -7,8 +7,8 @@ Writing one converts a single approved call into arbitrary later execution, so t
 policy asks the user whatever the classifier says. This is the one judgement the
 gate does not delegate to a model.
 
-It is a heuristic, not a boundary. It reads the argument text, never a resolved
-target, so a symlink goes unseen; ``core.hooksPath`` is matched as a name, since
+It is a heuristic, not a boundary. It reads the argument text and looks on disk
+only for a word in a session's scratchpad, so a symlink elsewhere goes unseen; ``core.hooksPath`` is matched as a name, since
 setting it moves git's hooks wherever it points. What it buys is that the ordinary route to a hooks file reaches a human;
 only an OS sandbox can make that a guarantee.
 
@@ -21,8 +21,12 @@ it; the scan also tries each relative word joined to every literal directory
 a ``cd`` or ``pushd`` on the line moves to (``cd .git && echo x >> config``),
 which only adds holds. A word in a ``.vibe/scratch/<id>`` folder is judged
 by this guard instead when the line is literal words that cannot leave it or
-name what Vibe loads in it (``_may_escape_scratch``). A shell
-write it still does not see
+name what Vibe loads in it (``_may_escape_scratch``). So is a word in the
+scratchpad of any session (``~/.vibe/logs/session/unified/<id>/scratchpad``)
+when no link can take it elsewhere (``_scratchpad_word``) and the line is
+one command that cannot leave the scratchpad or name what Vibe loads in it
+(``_may_leave_scratchpad``); what the program then does is the
+classifier's, as for any script. A shell write it still does not see
 (``.agents/skills``, a ``cd`` to a computed directory) is the classifier's,
 as on main. File tools are judged by their path.
 """
@@ -32,8 +36,11 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 import fnmatch
 import functools
+import os
+from pathlib import Path
 import posixpath
 import re
+import stat
 
 from pydantic import JsonValue
 
@@ -45,6 +52,34 @@ from vibe.app_server.smart_approve import _protected_paths_main_scan as _main_sc
 # runs its hooks and honours core.hooksPath from .git/config every time we invoke
 # it, and its pager and fsmonitor from the global config; ssh runs ProxyCommand from
 # its config; direnv and husky run ``.envrc`` and ``.husky/``.
+#
+# The same holds for a toolchain's own configuration: a file a package manager
+# or build tool the agent runs reads without the command line naming it, to
+# choose the interpreter, wrapper, plugin, hook or download it runs
+# (``_TOOLCHAIN_CONFIG``, write builtins only). Git's per-worktree config, a
+# submodule's config and hooks (a linked worktree runs the main repository's
+# hooks, held above; a submodule's name may hold slashes, and the branch
+# and tag files and reflogs below it stay free), the ``commondir`` that points git at another git
+# directory, and a ``.git`` file naming the git directory;
+# cargo's ``.cargo/config.toml`` (runner, rustc wrapper); npm's ``.npmrc``
+# (``script-shell``, ``node-options``); Yarn's ``.yarnrc``/``.yarnrc.yml``
+# (``yarnPath``), the releases and plugins under ``.yarn/`` and the Plug'n'Play
+# loaders; pnpm's ``.pnpmfile.cjs``; Bun's ``bunfig.toml`` (preloads); Bazel's
+# ``.bazelrc`` and the ``user.bazelrc`` it conventionally imports;
+# Bazelisk's ``.bazelversion`` and ``.bazeliskrc`` (which binary it downloads
+# and runs) and the ``tools/bazel`` wrapper (or ``tools/bazel.<suffix>``,
+# a file, not a folder) it runs in Bazel's place; Gradle's
+# ``gradle.properties`` (``org.gradle.java.home``, ``org.gradle.jvmargs``);
+# mise's ``mise.toml`` (and per-environment variants, whose names may hold
+# dots), ``mise/config.toml`` and ``mise/conf.d/``, and its ``.mise/`` and
+# ``.config/mise/`` folders (hooks, sourced env, tasks);
+# Maven's ``.mvn/`` extensions, JVM and Maven flags and wrapper; the Gradle
+# wrapper's ``gradle/wrapper/``; and the pre-commit and lefthook configs, which
+# pick what git's hooks run on a commit. A project's own build code --
+# ``package.json`` scripts, a ``Makefile``, ``build.rs``, ``gradlew`` -- is not
+# here: changing it is ordinary development, and the command that runs it is
+# judged when it runs. Caches below those folders (``.yarn/cache``, the cargo
+# registry, ``.git/objects``) decide nothing and stay free.
 #
 # Other agents' and editors' configuration is *not* here. ``.claude``, ``.cursor``,
 # ``.codex``, ``.opencode``, ``.aider``, ``.idea``, ``.vscode`` and whatever ships
@@ -98,12 +133,14 @@ from vibe.app_server.smart_approve import _protected_paths_main_scan as _main_sc
 # checkout still matches. A path climbing with ``..`` is matched once
 # ``_normalisations`` cancels it.
 #
-# This list judges the paths of the write builtins. Every shell line goes to
+# This list, and ``_TOOLCHAIN_CONFIG``, judge the paths of the write builtins.
+# Every shell line goes to
 # main's whole-line scan, unless it is on the Host's read allowlist, frozen
 # verbatim in
 # ``_protected_paths_main_scan`` (all of ``.vibe`` but ``worktrees/``, git hooks
 # and config, shell startup files), plus ``_BEYOND_MAIN``. A word in
-# ``.vibe/scratch/<id>`` is judged by this list instead, unless the line may
+# ``.vibe/scratch/<id>`` or in a session's scratchpad is judged by this list
+# instead, unless the line may
 # leave it.
 _VIBE_LOADED_FOLDERS = frozenset({
     "skills",
@@ -159,6 +196,30 @@ _PROTECTED_PATH = re.compile(
     r"(?<![\w.-])\.(gitconfig|envrc|husky)(?![\w.-])|"
     r"(?<![\w.-])\.(bashrc|zshrc|bash_profile|bash_login|zshenv|zprofile|zlogin|profile)"
     r"(?![\w-])",
+    re.IGNORECASE,
+)
+_TOOLCHAIN_CONFIG = re.compile(
+    r"(?<![\w.-])\.git/worktrees/[^/]+/(config(\.worktree)?|commondir)(?![\w-])|"
+    r"(?<![\w.-])\.git/modules/(?:(?!refs/(?:heads|tags|remotes|notes)/|logs/refs/)[^/]+/)+"
+    r"(config|hooks|commondir)(?![\w-])|"
+    r"(?<![\w.-])\.git/commondir(?![\w.-])|"
+    r"(?<![\w.-])\.git$|"
+    r"(?<![\w.-])\.cargo/config(\.toml)?(?![\w.-])|"
+    r"(?<![\w.-])\.(npmrc|yarnrc|yarnrc\.yml|bazelrc|bazelrc\.user)(?![\w.-])|"
+    r"(?<![\w.-])\.(bazelversion|bazeliskrc)(?![\w.-])|"
+    r"(?<![\w.-])(user\.bazelrc|gradle\.properties)(?![\w.-])|"
+    r"(?<![\w.-])tools/bazel(\.[\w-]+)*(?![\w./-])|"
+    r"(?<![\w.-])\.yarn/(releases|plugins)(?![\w.-])|"
+    r"(?<![\w.-])\.pnp\.(cjs|js|loader\.mjs)(?![\w.-])|"
+    r"(?<![\w.-])\.pnpmfile\.[cm]?js(?![\w.-])|"
+    r"(?<![\w.-])bunfig\.toml(?![\w.-])|"
+    r"(?<![\w.-])\.?mise(\.[\w-]+)*\.toml(?![\w.-])|"
+    r"(?<![\w.-])mise/(config(\.[\w-]+)*\.toml|conf\.d/[^/]+\.toml)(?![\w.-])|"
+    r"(?<![\w.-])(\.config/mise|\.mise)(?![\w.-])|"
+    r"(?<![\w.-])\.mvn/(extensions\.xml|jvm\.config|maven\.config|wrapper)(?![\w.-])|"
+    r"(?<![\w.-])gradle/wrapper(?![\w.-])|"
+    r"(?<![\w.-])\.pre-commit-config\.ya?ml(?![\w.-])|"
+    r"(?<![\w.-])\.?lefthook(-local)?\.(ya?ml|json|jsonc|toml)(?![\w.-])",
     re.IGNORECASE,
 )
 
@@ -433,8 +494,21 @@ def protected_target(
         return None
     for name in _PATH_ARGUMENTS:
         value = args.get(name)
-        if isinstance(value, str) and (named := _names_protected_path(value)):
+        if isinstance(value, str) and (named := _names_written_protected_path(value)):
             return named
+    return None
+
+
+def _names_written_protected_path(path: str) -> str | None:
+    """What a write builtin's ``path`` reaches that decides what runs next, as
+    ``_names_protected_path`` reports it; this adds the toolchain config, which
+    only a write builtin's exact path is matched against.
+    """
+    if named := _names_protected_path(path):
+        return named
+    for form in _normalisations(path):
+        if match := _TOOLCHAIN_CONFIG.search(form):
+            return _path_around(form, match.start(), match.end())
     return None
 
 
@@ -498,12 +572,20 @@ def _whole_line_match(tool_name: str, text_argument: str, text: str) -> str | No
 
 
 def _main_scan_holds(tool_name: str, text_argument: str, token: str, text: str) -> bool:
-    """Whether main's scan holds ``token``. A projectless session works in
-    ``.vibe/scratch/<id>``, which main's scan holds like the rest of ``.vibe``:
-    a word only there is judged by this guard, unless ``text`` may escape it.
+    """Whether main's scan holds ``token``. Main's scan holds all of
+    ``.vibe``, but Vibe never loads a projectless session's
+    ``.vibe/scratch/<id>`` folder nor a session's scratchpad: a word only
+    there is judged by this guard, unless ``text`` may leave it.
+
+    The scratchpad check is a deliberate stopgap: a carve-out in front of
+    the frozen main scan for a folder that sits under ``.vibe/logs``, not a
+    judgement of resolved paths. Remove it once the scratchpad lives outside
+    ``.vibe/logs`` or paths are judged resolved.
     """
     if _only_in_scratch(token) and not _may_escape_scratch(text):
         return _names_protected_path(token.strip(_QUOTES_AROUND)) is not None
+    if _scratchpad_word(token) is not None and not _may_leave_scratchpad(text):
+        return _names_protected_path(token) is not None
     return _main_scan.protected_target(tool_name, {text_argument: token}) is not None
 
 
@@ -574,6 +656,113 @@ def _may_escape_scratch(text: str) -> bool:
         or _OPTION_CLIMB.fullmatch(segment)
         or segment.lower() in _VIBE_LOADED_ANYWHERE
         for segment in segments
+    )
+
+
+# The scratchpad of any session in ``~/.vibe``, written without anything the
+# shell rewrites: ``~/.vibe/logs/session/unified/<session id>/scratchpad/...``.
+_SCRATCHPAD_WORD = re.compile(
+    r"(?P<root>(?:~|(?:/[\w.@%+-]+)*)/\.vibe/logs/session/unified/"
+    r"(?P<id>[\w-][\w.-]*)/scratchpad)(?:/[\w.@%+-]*)*"
+)
+# Past this many entries a scratchpad is taken to hold a link.
+_MAX_SCRATCHPAD_ENTRIES = 20_000
+_MOVING_VARIABLES = re.compile(r"\b(?:HOME|CDPATH|OLDPWD)\b")
+# A link made, a directory moved to, or ``xargs`` splitting a word into
+# others may lead out of the scratchpad. So may an archive, copy or clone
+# tool: each can put a link in the scratchpad, and an archive or a clone
+# also writes the paths its input (the archive, the repository) names, not
+# only the ones on the line.
+_LINKS_OR_MOVES = frozenset(
+    {"ln", "cd", "pushd", "popd", "xargs"}
+    | {"tar", "bsdtar", "unzip", "cpio", "7z", "7za", "rsync", "git"}
+)
+# A second command may make the link the first one's word then follows
+# (``git clone`` or ``tar x`` into the scratchpad, then a write in it).
+# ``2>&1``, ``&>`` and ``>&`` are one command's redirections.
+_MORE_THAN_ONE_COMMAND = re.compile(r"[;\n\r`|]|\$\(|[<>]\(|(?<!>)&(?!>)")
+_SEGMENT_SPLIT = re.compile(r"[\s/;&|()<>=:]+")
+
+
+def _scratchpad_word(token: str) -> str | None:
+    """``token``, bare or out of one pair of quotes, when it is a path in the
+    scratchpad of a session in ``~/.vibe`` that no link takes elsewhere.
+    """
+    word = token.rstrip(";&|)")
+    # A quoted ``~`` stays literal, so only an absolute path is unquoted.
+    if word[:1] in _QUOTES and word[1:2] == "/" and word.endswith(word[0]):
+        word = word[1:-1]
+    match = _SCRATCHPAD_WORD.fullmatch(word)
+    if match is None or ".." in word:
+        return None
+    root = Path(match["root"]).expanduser()
+    vibe_home = Path("~/.vibe").expanduser()
+    if root != vibe_home / "logs" / "session" / "unified" / match["id"] / "scratchpad":
+        return None
+    return word if _stays_in(Path(word).expanduser(), root) else None
+
+
+def _stays_in(path: Path, root: Path) -> bool:
+    """Whether ``path`` stays in ``root``, however the shell opens it:
+    ``root`` is a real directory holding no symlink and no file with another
+    hard link, and ``path`` is a directory or a file in it, or a new name in
+    one of its directories.
+    """
+    try:
+        if not path.is_relative_to(root) or os.path.realpath(root) != str(root):
+            return False
+        pending, seen = [str(root)], 0
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > _MAX_SCRATCHPAD_ENTRIES or entry.is_symlink():
+                        return False
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif entry.stat(follow_symlinks=False).st_nlink > 1:
+                        return False
+        try:
+            found = path.lstat()
+        except FileNotFoundError:
+            return path.parent.is_dir()
+        return stat.S_ISDIR(found.st_mode) or stat.S_ISREG(found.st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _may_leave_scratchpad(text: str) -> bool:
+    """Whether ``text`` may leave a scratchpad it names, or write what Vibe
+    loads in it: more than one command, a ``..`` in any spelling (plain,
+    quoted, escaped, globbed, braced, expanded or split by a line
+    continuation), a move through ``HOME``, ``CDPATH`` or ``OLDPWD``, a word
+    that may name one of ``_LINKS_OR_MOVES`` (``ln``, ``cd``, ``xargs``, an
+    archive tool, ``rsync`` or ``git``), or one of ``_VIBE_LOADED_ANYWHERE``.
+    """
+    text = _CONTINUATION.sub("", text)
+    return (
+        ".." in text
+        or _MORE_THAN_ONE_COMMAND.search(text) is not None
+        or _MOVING_VARIABLES.search(text) is not None
+        or any(
+            _may_climb(segment)
+            or _may_name(segment, _VIBE_LOADED_ANYWHERE | _LINKS_OR_MOVES)
+            for segment in _SEGMENT_SPLIT.split(text)
+        )
+    )
+
+
+def _may_name(segment: str, names: frozenset[str]) -> bool:
+    """Whether ``segment``, quoted, escaped, braced or globbed, may name one
+    of ``names``.
+    """
+    forms = _brace_forms(_UNQUOTED.sub("", segment).lower())
+    if forms is None:
+        return True
+    return any(
+        form == name or (_GLOBBING & set(form) and fnmatch.fnmatchcase(name, form))
+        for form in forms
+        for name in names
     )
 
 

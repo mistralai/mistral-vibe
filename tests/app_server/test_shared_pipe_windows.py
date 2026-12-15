@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -56,7 +57,9 @@ from vibe.app_server._shared_server import (
     take_lifetime_lock,
 )
 from vibe.app_server._shared_serving import SharedListenerServer
+from vibe.app_server._turns_in_flight_peers import APP_SERVERS, _register, _unregister
 from vibe.app_server._win_security import (
+    ADMINISTRATORS_SID,
     NETWORK_SID,
     SYSTEM_SID,
     assign_to_job,
@@ -237,6 +240,57 @@ def test_a_server_refuses_a_publication_parent_that_is_a_junction(
     finally:
         os.close(lock_fd)
     assert not (elsewhere / "shared-app-server").exists()
+
+
+def test_a_shared_server_takes_the_active_directory_any_app_server_made_first(
+    tmp_path: Path, user_sid: str
+) -> None:
+    # A multiplexed app server may register first, an elevated one too, where
+    # a plain mkdir would give `active` to Administrators.
+    home = prepare_owner_only_dir(tmp_path / "home", user_sid)
+    registry = home / APP_SERVERS
+    registration = _register(registry, "private", 1, "token", os.getpid())
+    try:
+        active = home / "active"
+        assert directory_state(os.fspath(active)).security.owner == user_sid
+        endpoint = SharedEndpoint(prepare_owner_only_dir(home / "run", user_sid), "k")
+        lock_fd = take_lifetime_lock(endpoint.lock, wait_s=0)
+        try:
+            setup = listen_and_publish(
+                endpoint, IN_PROCESS_BUILD, lock_fd, user_sid, home
+            )
+        except BaseException:
+            os.close(lock_fd)
+            raise
+        if setup.first_instance is not None:
+            close_instance(setup.first_instance)
+        setup.release_lock()
+    finally:
+        _unregister(registry, "private", registration)
+
+
+def test_a_server_refuses_an_active_directory_administrators_own_and_says_why(
+    tmp_path: Path, user_sid: str
+) -> None:
+    home = prepare_owner_only_dir(tmp_path / "home", user_sid)
+    try:
+        # What a plain mkdir from an elevated token makes.
+        create_directory(os.fspath(home / "active"), f"O:{ADMINISTRATORS_SID}")
+    except OSError as e:
+        pytest.skip(f"this runner may not give a folder to Administrators: {e}")
+    endpoint = SharedEndpoint(prepare_owner_only_dir(home / "run", user_sid), "k")
+    lock_fd = take_lifetime_lock(endpoint.lock, wait_s=0)
+    try:
+        with pytest.raises(
+            SharedServerRefused,
+            match=(
+                rf"active belongs to Administrators \({ADMINISTRATORS_SID}\), as "
+                "when an elevated Vibe made it: close every Vibe, then delete"
+            ),
+        ):
+            listen_and_publish(endpoint, IN_PROCESS_BUILD, lock_fd, user_sid, home)
+    finally:
+        os.close(lock_fd)
 
 
 def test_the_users_own_vibe_home_passes(tmp_path: Path, user_sid: str) -> None:
@@ -580,11 +634,31 @@ async def test_a_detached_server_serves_on_its_published_pipe_until_hello_stop(
         logged = log.read_text(errors="replace")
         assert f"Process {published.pid}: in " in logged
         if published.pid != process.pid:
-            # Started through a launcher: the exemption ran on its job.
+            # Started through a launcher: restarted out of its job, or, where
+            # a job further out keeps the new process, served from it.
+            restarted = (
+                f"Process {published.pid}: restarted out of its launcher's job "
+                "by process "
+            )
             assert (
-                f"Process {published.pid}: in a job of 1 process(es) "
-                f"[{published.pid}], kill on close True, silent breakaway True"
-            ) in logged, logged
+                restarted in logged
+                or (
+                    f"Process {published.pid}: could not restart out of its "
+                    "launcher's job"
+                )
+                in logged
+            ), logged
+            if restarted in logged:
+                assert f"Process {published.pid}: in no job" in logged, logged
+                # The first process waits for the server's whole life.
+                assert process.poll() is None, (
+                    f"the first process exited early ({process.poll()}): {logged}"
+                )
+            else:
+                assert (
+                    f"Process {published.pid}: in a job of 1 process(es) "
+                    f"[{published.pid}], kill on close True, silent breakaway True"
+                ) in logged, logged
 
         reader, writer = await _open(published.pipe)
         writer.write(hello_line(build, "connect"))
@@ -612,6 +686,121 @@ async def test_a_detached_server_serves_on_its_published_pipe_until_hello_stop(
         os.close(take_lifetime_lock(servers.endpoint.lock, wait_s=0))
     finally:
         servers.stop_all()
+
+
+def test_a_detached_server_that_loses_the_election_exits_with_its_code(
+    tmp_path: Path, user_sid: str
+) -> None:
+    # Through a launcher, the code of the restarted process reaches the CLI.
+    build = current_build_id()
+    if build is None:
+        pytest.skip("this checkout has no build id")
+    vibe_home = prepare_owner_only_dir(tmp_path / "home", user_sid)
+    servers = SharedServers(vibe_home, build)
+    prepare_owner_only_dir(servers.run_dir, user_sid)
+    held = take_lifetime_lock(servers.endpoint.lock, wait_s=0)
+    try:
+        process = _start_detached(servers)
+        exit_code = process.wait(120)
+        assert exit_code == EXIT_LOST_ELECTION, (
+            f"exit code {exit_code}, logs:\n{_server_logs(vibe_home)}"
+        )
+    finally:
+        os.close(held)
+        servers.stop_all()
+
+
+# Restarts out of its launcher's job as the shared server does (unless
+# ``--no-restart``), joins a job of its own, starts a sleeper, writes what it
+# saw to argv[1], and exits 5 at once.
+_SURVIVOR = """
+import json, os, subprocess, sys
+from vibe.app_server._shared_restart import restart_note, restart_out_of_launcher_job
+from vibe.app_server._win_security import join_new_job, own_job
+
+if "--no-restart" not in sys.argv:
+    code = restart_out_of_launcher_job()
+    if code is not None:
+        sys.exit(code)
+before = own_job()
+join_new_job()
+base = getattr(sys, "_base_executable", sys.executable)
+# CREATE_NO_WINDOW
+sleeper = subprocess.Popen(
+    [base, "-c", "import time; time.sleep(120)"], creationflags=0x08000000
+)
+with open(sys.argv[1], "w") as out:
+    json.dump({
+        "sleeper": sleeper.pid,
+        "note": restart_note(),
+        "launcher_job": before is not None and before.kills_on_close,
+    }, out)
+sys.exit(5)
+"""
+
+
+def _run_survivor(out: Path, *args: str) -> tuple[int, dict[str, Any]]:
+    command = [sys.executable, "-c", _SURVIVOR, str(out), *args]
+    flags = _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
+    try:
+        process = subprocess.Popen(
+            command, creationflags=flags | _CREATE_BREAKAWAY_FROM_JOB
+        )
+    except PermissionError:
+        # This runner's job refuses breakaway.
+        process = subprocess.Popen(command, creationflags=flags)
+    exit_code = process.wait(120)
+    return exit_code, json.loads(out.read_text())
+
+
+def _end(pid: int) -> None:
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+
+
+def _gone_within(pid: int, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while pid_is_running(pid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def test_a_process_a_restarted_server_leaves_running_outlives_its_launcher(
+    tmp_path: Path,
+) -> None:
+    exit_code, seen = _run_survivor(tmp_path / "seen.json")
+    try:
+        note = seen["note"]
+        if note is None:
+            pytest.skip(f"{sys.executable} puts this process in no launcher's job")
+        if note.startswith("could not restart"):
+            # As on CI, whose runner's job (this test's) refuses breakaway.
+            pytest.skip(
+                f"a job further out keeps the new process: {note}; "
+                f"this test's job: {own_job()}"
+            )
+        assert note.startswith("restarted out of its launcher's job by process ")
+        assert exit_code == 5
+        # The launcher and the first process are gone, its job closed.
+        assert not _gone_within(seen["sleeper"], 3)
+    finally:
+        _end(seen["sleeper"])
+
+
+def test_without_the_restart_the_launchers_job_ends_that_process(
+    tmp_path: Path,
+) -> None:
+    # The control: the case VIBE-6813 fixes still happens without the restart.
+    exit_code, seen = _run_survivor(tmp_path / "seen.json", "--no-restart")
+    try:
+        if not seen["launcher_job"]:
+            pytest.skip(f"{sys.executable} puts this process in no launcher's job")
+        assert exit_code == 5
+        assert _gone_within(seen["sleeper"], 10)
+    finally:
+        _end(seen["sleeper"])
 
 
 @pytest.mark.asyncio

@@ -65,6 +65,10 @@ from vibe.app_server.protocol import (
     SessionListResponse,
     SessionMarkAsSeenParams,
     SessionOptions,
+    SessionPeerArchiveParams,
+    SessionPeerListParams,
+    SessionPeerRenameParams,
+    SessionPeerRestoreParams,
     SessionPinParams,
     SessionPinResponse,
     SessionReadParams,
@@ -437,7 +441,7 @@ async def test_a_target_session_records_its_first_prompt_when_its_first_turn_end
 
 
 @pytest.mark.asyncio
-async def test_a_target_session_saved_before_its_first_prompt_was_kept_lists_its_last_reply(
+async def test_a_target_session_saved_before_its_first_prompt_was_kept_lists_the_runtime_s_preview(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
     cwd: Path,
@@ -445,8 +449,8 @@ async def test_a_target_session_saved_before_its_first_prompt_was_kept_lists_its
 ) -> None:
     """*Prepare*: A target Session whose ``meta.json`` has no first prompt.
     *Do*: List it; then resume it and run a Turn.
-    *Assert*: It lists the best text the runtime has, its last reply, until a
-        Turn of its own records the first prompt.
+    *Assert*: It lists the runtime's own preview, which is the first prompt
+        too, and a Turn of its own records the first prompt again.
     """
     # Prepare
     session_id = await _saved(monkeypatch, process_services, cwd, target=True)
@@ -463,7 +467,7 @@ async def test_a_target_session_saved_before_its_first_prompt_was_kept_lists_its
         after = (await _listing(client)).items[0].preview
 
     # Assert
-    assert before == "Done"
+    assert before == "persist me"
     assert after == "persist me"
 
 
@@ -525,7 +529,8 @@ async def test_a_failed_first_prompt_lookup_does_not_fail_a_save_and_is_retried(
     """*Prepare*: A target Session saved without a first prompt preview, in an
         app server whose lookup of it fails.
     *Do*: Resume it and run a Turn.
-    *Assert*: Saves still work and list the last reply; each save tries again.
+    *Assert*: Saves still work and list the runtime's own preview, the first
+        prompt; each save tries again.
     """
     # Prepare
     session_id = await _saved(monkeypatch, process_services, cwd, target=True)
@@ -553,7 +558,7 @@ async def test_a_failed_first_prompt_lookup_does_not_fail_a_save_and_is_retried(
         preview = (await _listing(client)).items[0].preview
 
     # Assert
-    assert preview == "Done"
+    assert preview == "persist me"
     assert lookups > 1
 
 
@@ -637,9 +642,9 @@ async def test_a_rewind_whose_first_prompt_lookup_fails_clears_it_until_the_next
     """*Prepare*: A target Session open in a client, which was told its first
         prompt, and an app server whose lookup of it fails during a rewind only.
     *Do*: Rewind it to its second message, list it, then run a Turn and list it.
-    *Assert*: The rewind goes through; the client is told the preview is the
-        last reply again, and the row shows no recorded prompt (the rewind may
-        have cut it) until the next save reads it again.
+    *Assert*: The rewind goes through; the client is told no new preview and
+        the row shows the runtime's own, the first prompt it kept, until the
+        next save reads the recorded one again.
     """
     # Prepare
     monkeypatch.setenv(_OPT_IN, "true")
@@ -700,8 +705,8 @@ async def test_a_rewind_whose_first_prompt_lookup_fails_clears_it_until_the_next
 
     # Assert
     assert told[-1:] == ["persist me"]
-    assert previews(updates)[len(told) :] == ["Done"]
-    assert cleared == "Done"
+    assert previews(updates)[len(told) :] == []
+    assert cleared == "persist me"
     assert reread == "persist me"
 
 
@@ -1904,3 +1909,69 @@ async def test_project_stamp_rebuild_keeps_target_owner_and_unknown_context(
         resumed = await _resumed(client, session_id)
         assert resumed.state.session.model == "alternate"
         await stop_session(client, session_id)
+
+
+@pytest.mark.asyncio
+async def test_closed_target_session_and_peers_archive_restore_rename(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices, cwd: Path
+) -> None:
+    from vibe.app_server._served_session_peers import ServedSessionPeers
+    from vibe.app_server._session_peer_routing import ChannelPeerRouting
+    from vibe.app_server._session_peers import SessionPeerError
+
+    sid = await _saved(monkeypatch, process_services, cwd, target=True)
+    async with _client(process_services) as client:
+
+        async def _req(method: str, params: Any) -> dict[str, Any]:
+            res = await client.request(method, params)
+            assert isinstance(res, dict)
+            return res
+
+        async def _list(p: SessionListParams) -> SessionListResponse:
+            return SessionListResponse.model_validate(await _req("session/list", p))
+
+        async def _none(*_: Any) -> None:
+            return None
+
+        r = await _req("session/rename", {"sessionId": sid, "title": "  Renamed  "})
+        assert r["title"] == "Renamed"
+        assert (await read_session(client, sid)).state.session.title == "Renamed"
+        p_arch = SessionArchiveParams(session_id=sid, archived=True, require_idle=True)
+        arch_at = (await _req("session/archive", p_arch))["archivedAt"]
+        assert arch_at is not None and await _listed(client) == []
+        all_s = (await _listing(client, include_archived=True)).items
+        assert [(s.id, s.archived_at) for s in all_s] == [(sid, arch_at)]
+        assert (await read_session(client, sid)).state.session.archived_at == arch_at
+        rest = await _req("session/archive", {"sessionId": sid, "archived": False})
+        assert rest["archivedAt"] is None and await _listed(client) == [sid]
+        for method, params in (
+            ("session/archive", {"sessionId": "missing", "archived": True}),
+            ("session/rename", {"sessionId": "missing", "title": "No"}),
+        ):
+            err = await refused(client.request(method, params))
+            assert err.code is ProtocolErrorCode.NOT_FOUND
+
+        peers = ServedSessionPeers(
+            ChannelPeerRouting(
+                "caller", None, _list, _none, _req, None, None, None, None
+            )
+        )
+
+        async def _rows(**kw: Any) -> list[tuple[str, str | None, str]]:
+            page = await peers.list(SessionPeerListParams(limit=20, **kw))
+            return [(s.session_id, s.title, s.status) for s in page.sessions]
+
+        title = "Peer target"
+        ren = await peers.rename(SessionPeerRenameParams(session_id=sid, title=title))
+        assert ren.title == title
+        with pytest.raises(SessionPeerError, match="missing"):
+            await peers.rename(SessionPeerRenameParams(session_id="missing", title="x"))
+        pa = await peers.archive(SessionPeerArchiveParams(session_ids=[sid, "missing"]))
+        assert [i.session_id for i in pa.archived] == [sid]
+        assert [f.session_id for f in pa.failed] == ["missing"]
+        assert await _rows() == []
+        assert await _rows(statuses=["archived"]) == [(sid, title, "archived")]
+        pr = await peers.restore(SessionPeerRestoreParams(session_ids=[sid, "missing"]))
+        assert [i.session_id for i in pr.restored] == [sid]
+        assert [f.session_id for f in pr.failed] == ["missing"]
+        assert await _rows() == [(sid, title, "idle")]

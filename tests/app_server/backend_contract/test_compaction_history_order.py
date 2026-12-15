@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+import contextlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -120,6 +121,7 @@ class _Peer:
     client: AppServerClient
     baseline: PublicSessionState
     notifications: list[Notification]
+    changed: asyncio.Event
 
     @property
     def session_id(self) -> str:
@@ -150,15 +152,38 @@ class _Peer:
         return entry.id
 
     async def settled(self) -> PublicSessionState:
-        """The state once the checkpoint's terminal update, which follows the reply, landed."""
+        """The state once the checkpoint's terminal update, which follows the reply,
+        landed, and the stream reached it.
+        """
         while True:
             state = (await read_session(self.client, self.session_id)).state
             if all(
                 getattr(entry, "generation_status", None) != "in_progress"
                 for entry in state.history or []
             ):
+                await self.until_streamed(state.event_id)
                 return state
             await asyncio.sleep(0.02)
+
+    async def until_streamed(self, event_id: int) -> None:
+        """Until the notifications up to ``event_id`` arrived: a read's reply may
+        come before notifications its event ID covers, which clients then ignore.
+        """
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(5):
+                while self.streamed < event_id:
+                    await self.changed.wait()
+                    self.changed.clear()
+        assert self.streamed >= event_id
+
+    @property
+    def streamed(self) -> int:
+        """The event ID of the last notification received."""
+        if not self.notifications:
+            return self.baseline.event_id
+        last = self.notifications[-1].params["eventId"]
+        assert isinstance(last, int)
+        return last
 
     def check_stream(self, final: PublicSessionState) -> None:
         """A client following the stream ends with the server's history, in order."""
@@ -203,6 +228,7 @@ async def peer(
         await until_idle(client, sid)
         baseline = (await read_session(client, sid)).state
         seen: list[Notification] = []
+        changed = asyncio.Event()
         dispatch = client._dispatch
 
         async def record(message: dict[str, Any]) -> None:
@@ -214,10 +240,11 @@ async def peer(
                 and "eventId" in params
             ):
                 seen.append(Notification.model_validate(message))
+                changed.set()
             await dispatch(message)
 
         monkeypatch.setattr(client, "_dispatch", record)
-        yield _Peer(client, baseline, seen)
+        yield _Peer(client, baseline, seen, changed)
     finally:
         await client.close()
 

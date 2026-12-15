@@ -1,10 +1,12 @@
-//! Sessions page actions: refusals, archive outcomes, and adopting an opened session.
+//! Sessions page actions: refusals, archive and unread outcomes, and adopting an opened session.
+
+use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use vibe_rs::app::{App, Severity, Status};
-use vibe_rs::server::PublicSessionState;
+use vibe_rs::server::{Client, PublicSessionState};
 use vibe_rs::sessions_page::actions::{self, Event};
 use vibe_rs::sessions_page::{keys, leases};
 
@@ -275,4 +277,49 @@ fn a_session_busy_refusal_from_the_server_is_a_warning() {
     let event = Event::Opened(ticket, Err(BUSY.into()));
     actions::apply_event(&mut app, &stub(), event);
     assert_eq!(notice(&app), Some((Severity::Warning, BUSY)));
+}
+
+#[tokio::test]
+async fn a_second_u_is_ignored_until_the_first_answers() {
+    let mut app = with_page();
+    let _channels = vibe_rs::channels::connect(&mut app);
+    let (client, mut frames) = Client::stub_silent();
+    let client = Arc::new(client);
+    for _ in 0..2 {
+        keys::handle_key(&mut app, &client, KeyEvent::from(KeyCode::Char('u')));
+    }
+    vibe_rs::clock::sleep_real(std::time::Duration::from_millis(50)).await;
+    let methods: Vec<Value> = std::iter::from_fn(|| frames.try_recv().ok())
+        .map(|frame| frame["method"].clone())
+        .collect();
+    assert_eq!(methods, [json!("session/markAsUnseen")]);
+    let answer = Event::Marked {
+        id: "busy".into(),
+        unseen: true,
+        answer: Ok(()),
+    };
+    actions::apply_event(&mut app, &client, answer);
+    assert!(app.sessions_page.sessions[0].is_unseen);
+    keys::handle_key(&mut app, &client, KeyEvent::from(KeyCode::Char('u')));
+    vibe_rs::clock::sleep_real(std::time::Duration::from_millis(50)).await;
+    let next = frames.try_recv().expect("the next u is sent");
+    assert_eq!(next["method"], "session/markAsSeen");
+}
+
+#[tokio::test]
+async fn an_unread_answer_after_the_session_opened_keeps_it_read() {
+    let mut app = with_page();
+    let _channels = vibe_rs::channels::connect(&mut app);
+    let (client, mut frames) = Client::stub_silent();
+    app.set_session_id("busy".into());
+    let answer = Event::Marked {
+        id: "busy".into(),
+        unseen: true,
+        answer: Ok(()),
+    };
+    actions::apply_event(&mut app, &Arc::new(client), answer);
+    assert!(!app.sessions_page.sessions[0].is_unseen);
+    vibe_rs::clock::sleep_real(std::time::Duration::from_millis(50)).await;
+    let next = frames.try_recv().expect("read is said again");
+    assert_eq!(next["method"], "session/markAsSeen");
 }

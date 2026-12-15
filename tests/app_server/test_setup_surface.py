@@ -820,16 +820,16 @@ async def test_setup_status_offers_mistral_next_to_a_non_mistral_active_provider
 ) -> None:
     config = get_base_config()
     config["providers"].append({
-        "name": "litellm",
+        "name": "custom-provider",
         "api_base": "http://localhost:4000/v1",
-        "api_key_env_var": "LITELLM_API_KEY",
+        "api_key_env_var": "CUSTOM_API_KEY",
     })
     config["models"].append({
-        "name": "gpt-5",
-        "provider": "litellm",
-        "alias": "litellm-gpt",
+        "name": "glm-5.3",
+        "provider": "custom-provider",
+        "alias": "custom-model",
     })
-    config["active_model"] = "litellm-gpt"
+    config["active_model"] = "custom-model"
     (config_dir / "config.toml").write_text(tomli_w.dumps(config), encoding="utf-8")
     client, client_transport, server_transport = await setup_client(
         process_services=process_services
@@ -840,7 +840,7 @@ async def test_setup_status_offers_mistral_next_to_a_non_mistral_active_provider
         await client_transport.close()
         await server_transport.close()
 
-    assert response.provider.name == "litellm"
+    assert response.provider.name == "custom-provider"
     assert response.supports_browser_sign_in is False
     assert response.mistral_provider is not None
     assert response.mistral_provider.name == "mistral"
@@ -856,16 +856,16 @@ async def test_setup_status_offers_mistral_on_the_configured_console(
     config = get_base_config()
     config["console_base_url"] = "https://console.acme.internal"
     config["providers"].append({
-        "name": "litellm",
+        "name": "custom-provider",
         "api_base": "http://localhost:4000/v1",
-        "api_key_env_var": "LITELLM_API_KEY",
+        "api_key_env_var": "CUSTOM_API_KEY",
     })
     config["models"].append({
-        "name": "gpt-5",
-        "provider": "litellm",
-        "alias": "litellm-gpt",
+        "name": "glm-5.3",
+        "provider": "custom-provider",
+        "alias": "custom-model",
     })
-    config["active_model"] = "litellm-gpt"
+    config["active_model"] = "custom-model"
     (config_dir / "config.toml").write_text(tomli_w.dumps(config), encoding="utf-8")
     client, client_transport, server_transport = await setup_client(
         process_services=process_services
@@ -892,18 +892,18 @@ async def test_setup_status_reports_the_offered_mistral_provider_shell_key(
     """The offered Mistral provider's own shell key, not the seeded one's."""
     config = get_base_config()
     config["providers"].append({
-        "name": "litellm",
+        "name": "custom-provider",
         "api_base": "http://localhost:4000/v1",
-        "api_key_env_var": "LITELLM_API_KEY",
+        "api_key_env_var": "CUSTOM_API_KEY",
     })
     config["models"].append({
-        "name": "gpt-5",
-        "provider": "litellm",
-        "alias": "litellm-gpt",
+        "name": "glm-5.3",
+        "provider": "custom-provider",
+        "alias": "custom-model",
     })
-    config["active_model"] = "litellm-gpt"
+    config["active_model"] = "custom-model"
     (config_dir / "config.toml").write_text(tomli_w.dumps(config), encoding="utf-8")
-    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+    monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
     monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
     client, client_transport, server_transport = await setup_client(
         process_services=process_services

@@ -84,8 +84,16 @@ def load_prompt(
             return read_safe(path).text.strip()
 
     builtin_path = builtins.get(prompt_id.lower())
-    if builtin_path is not None and builtin_path.is_file():
-        return read_safe(builtin_path).text.strip()
+    if builtin_path is not None:
+        if builtin_path.is_file():
+            return read_safe(builtin_path).text.strip()
+        # The id is valid: the file Vibe ships with it is gone, e.g. the app
+        # was updated or removed on disk while this process kept running.
+        raise ValueError(
+            f"Built-in {setting_name} '{prompt_id}' is missing from this Vibe "
+            f"installation ({builtin_path}): the installation changed or is "
+            "incomplete. Restart Vibe, or reinstall it if this persists."
+        )
 
     custom_ids = sorted({p.stem for d in custom_dirs for p in d.glob("*.md")})
     raise MissingPromptFileError(

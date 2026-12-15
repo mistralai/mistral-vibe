@@ -142,6 +142,22 @@ class SharedServers:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        if sys.platform == "win32":
+            self._end_published_server()
+
+    def _end_published_server(self) -> None:
+        """On Windows, a server restarted out of its launcher's job outlives
+        the process the test started: end the one its publication names.
+        """
+        from vibe.app_server._shared_pipe import published_path
+
+        try:
+            published = json.loads(
+                published_path(self.vibe_home, self.endpoint.key).read_text()
+            )
+            os.kill(int(published["pid"]), signal.SIGTERM)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
 
 @contextlib.contextmanager

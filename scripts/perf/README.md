@@ -109,6 +109,11 @@ better for every metric. The metrics are defined in `metrics.py`:
   send → model.
 - **Resources**: memory per held session (physical footprint on macOS), disk bytes written and
   fsyncs per minute, quiet-phase CPU.
+- **Memory of the placement**: RSS and physical footprint summed over the busy phase's processes
+  (`10x1`: all ten), at startup (the first sample of each process, however late it spawned), as
+  the busy-window median and as the peak. Each process counts with its latest sample at each point
+  in time. RSS is each server process's own, without its child processes (tools, MCP servers,
+  workers). Footprint needs the probe, and is left out when a process has no footprint samples.
 - **Context**: machine load and mean active sessions. Compare runs only at similar load.
 
 The in-process probe (`probe/`) also writes per-process time series to
@@ -290,16 +295,120 @@ It repeats this on 3 fresh app servers per shape (`--tm-repeats`, 3 by default, 
 the median; a report of fewer repeats is refused by `check` and cannot seed limits. Per phase and
 shape:
 
-- `peak`: the process's peak memory during the phase and the second after it, over its level just
-  before the phase. It is read from the kernel's high-water mark, reset before the phase (and
-  checked to have dropped), so a transient that the allocator hands back right after still
-  counts. macOS uses `proc_reset_footprint_interval` (physical footprint); Linux writes `5` to
-  `/proc/<pid>/clear_refs` and reads `VmHWM` (peak resident set).
+- `peak`: the highest the process got from the phase's start until its steady level has been
+  sampled (about two seconds after the action returns), over its level before the session was
+  touched (the same baseline as `held`; for `idle`, `close` and `reopen_close`, over the phase's own
+  start). It is read from the kernel's high-water mark, reset before the phase (and checked to have
+  dropped), so a transient that the allocator hands back right after still counts. macOS uses
+  `proc_reset_footprint_interval` (physical footprint); Linux writes `5` to
+  `/proc/<pid>/clear_refs` and reads `VmHWM` (peak resident set), together with a 2 ms sampler of
+  `VmRSS`, with the server pinned to one CPU (next section). The peak is the higher of the two.
 - `held`: the steady level after the phase over the level before the session was touched.
 
+**Why the peak is an absolute mark.** It used to be the rise over the level just before the
+phase. The same transients then read bigger whenever the phase before had left less memory
+resident: the first turn parses the Core's apply result and dumps the checkpoint, about 56 MiB of
+short-lived allocations on the 12-turn session, and the allocator fits them into heap that attach
+freed but kept. A change that makes attach hand that heap back reads a bigger turn peak for the
+same allocations. A mark over a fixed baseline cannot move because another phase got cheaper, and
+still moves with what the phase reaches. A peak is never below its own `held` (the steady level
+sampled at the end of the phase counts, over the same baseline).
+
+The case that showed it (build 477490 of #98529, which keeps less memory resident after attach;
+two lane attempts, 6 repeats of the 12-turn session, one arena, the old meter):
+
+| 12-turn session, MiB | `main` (15 repeats, #101999) | #98529 | what each meter says |
+|---|---:|---:|---|
+| attach held | 53 | 33 | |
+| turn peak, old meter (rise over the level before the turn) | 48 | 72 | +24: over the limit of 63 |
+| turn peak, absolute (the old figure plus attach held) | about 101 | 104 to 105 (turn held 94 to 105) | +3 to +4: within noise |
+
+The absolute figure for #98529 is derived from its reports (per repeat, the old peak plus the
+attach's held level, which the old meter used as its baseline); the same tree gets an absolute
+reading in its own lane once this meter is on `main`. On `main` the new meter reads 100.6 to 104.3
+for the turn over 9 repeats.
+
+Which rows use which baseline:
+
+- `attach`, `turn` and `reopen` peaks: absolute, over the level before the session was touched.
+  These are the phases that allocate on top of what an earlier phase left. The attach rows read the
+  same as before (the level before attach is that baseline); the turn and reopen rows are metered
+  again (below).
+- `idle`, `close` and `reopen_close` peaks: unchanged, the rise over the phase's own start. They
+  allocate nothing on top of a leftover, the rise is the transient (0.0 to 1.2 MiB on `main`,
+  limit 8), and an absolute mark would hide it under a level of 100 to 400 MiB.
+- `held` rows: unchanged, they were already over the pre-session baseline.
+- `flat_turn_peak_ratio` and the other peak ratios compare marks that include the level the
+  attach left, not what the turn adds; they are reported, not budgeted.
+
+**Limits metered again.** The turn and reopen peak rows changed meaning, so they were set again
+with `shared_budget update --only target_memory:_turn_peak_mib --only
+target_memory:_reopen_peak_mib` from 3 lane reports of one head (build 477979: the first attempt
+and its two retries, 9 repeats; worst median of 3 plus 10 % and 8 MiB). The attach rows read about the
+same as before (the 12-turn one 59 here, 53 in the #101999 data of another build) and keep their limits; the quiet-phase peaks and the `held`, CPU and work rows are
+as they were. Measured on Linux CI (MiB, 9 repeats, median [min-max], lane medians of 3):
+
+| row | measured | lane medians | limit before | limit now |
+|---|---|---|---:|---:|
+| 12-turn attach peak | 59 [48-60] | 59.3, 59.0, 59.3 | 74 | 74 |
+| 12-turn turn peak | 102.5 [100.6-104.3] | 102.5, 102.8, 101.8 | 63 | 122 |
+| 12-turn reopen peak | 58 [56-109] | 58.2, 59.5, 57.3 | 44 | 75 |
+| 96-turn attach peak | 138 [138-149] | 138.1, 138.5, 138.1 | 172 | 172 |
+| 96-turn turn peak | 433 [405-437] | 413.8, 435.2, 433.0 | 335 | 487 |
+| 96-turn reopen peak | 194 [139-239] | 194.3, 239.1, 150.3 | 59 | 272 |
+
+The turn and reopen limits went up because the baseline they are measured over is now the level
+before the session was touched, not the level before the phase; a limit means a different thing
+now, and no phase got bigger (the 12-turn turn holds 102 over that baseline after the turn, as it
+did before). The three lane reports pass the new limits and fail the previous ones on the turn and
+reopen rows. The reopen peaks follow what the close before them did with the heap: the 96-turn
+one reads 139 to 239 from one repeat to the next, and one 12-turn repeat read 109 where the other
+eight read 56 to 60 (that close left 103 MiB held instead of about 27, probably the allocator not
+handing the heap back once). The limits cover the worst lane median, not that repeat: two such
+repeats in one lane (about 4 % of lanes in a bootstrap over the 9 repeats) fail the 12-turn
+reopen row, and the lane's retry covers it. All limits come from one build, whose three lane
+medians agree within 5 % on the 96-turn turn; a second build in the pool is the next ratchet's
+first step.
+
 `memory_probe.calibrate` runs at the start of every run: a child allocates, touches and frees
-24 MiB between two samples and the meter must read 24 +/- 3 MiB (23.0 to 23.1 on CI), or the run
-fails instead of passing with low numbers.
+24 MiB, once holding it for 30 ms and five times freeing it at once, and the meter must read
+24 +/- 3 MiB (23.0 to 23.1 on CI), or the run fails instead of passing with low numbers. The
+report carries the node's `diagnostics` and the lowest of the five bursts.
+
+#### Meter accuracy on many-CPU kernels (VIBE-7019)
+
+Since Linux 6.2 the resident-set counters of a process are per-CPU, flushed to the shared total
+every `max(32, 2 x online CPUs)` pages. `VmHWM` is updated from the shared total, so it leaves out
+what each CPU has not flushed yet, and `clear_refs 5` resets it to the same approximate figure: the
+error is up to one batch for every CPU the process ran on, in either direction (for each of the
+anonymous, file-backed and shared counters; a phase moves the anonymous one). `VmRSS` reads the same
+counters on a 6.8 kernel, so it is not exact there either: it is sampled 500 times a second, where
+`VmHWM` is only updated by some events (an attach read 87.6 by `VmHWM` where the sampler saw
+104.2). On the Linux CI pool (kernel `6.8.0-1074-azure`, 160 online CPUs, a `cpu.max` quota of 6, so a
+batch of 320 pages = 1.25 MiB per CPU) a child free to move across the CPUs read, for the same 24 MiB
+transient freed at once, 23.0 in four children and 20.56 in the fifth (the "20.5 of 24" that failed
+the calibration in 17 main and 150 PR jobs); the 96-turn turn read 297 by `VmHWM` against 319
+sampled; a reset left `VmHWM` 17.7 MiB above the current level once, which fails `check_reset`.
+This is what made a fixed budget flake from one node to the next.
+
+So the meter does three things, and none of them widens a tolerance (the bound is for anonymous memory, which is what a phase allocates; the file-backed and shared counters have a batch each too and are not covered by the calibration, which only allocates anonymous pages):
+
+- a sampler reads `VmRSS` every 2 ms (a transient that lives longer than a few ms is seen in
+  full, and a phase in which the sampler thread polled fewer than 10 times a second fails instead of
+  running on `VmHWM` alone);
+- the server and the calibration child run under `taskset -c <one CPU>`, so the counters hold at
+  most one batch of error whatever the node: 1.25 MiB here, 0.12 MiB with 8 CPUs. The CPU is the
+  idlest of a 50 ms look (ties at random), chosen again for every server, since a pinned process
+  cannot leave a busy neighbour. Pinned, five bursts
+  read 22.96 to 23.11 MiB and `VmHWM` and the sampler agree to about 1 MiB;
+- the calibration fails on a node whose error bound (one batch per CPU used, in the report as
+  `error_bound_mib`) is over the 3 MiB tolerance, and on a burst freed at once that reads more
+  than 3 MiB away from the allocation (what the 20.56 was): the meter is checked against the kernel, not trusted from
+  the bound.
+
+The cgroup `memory.peak` was checked and is not an option on these nodes: it is readable but not
+writable (it cannot be reset per phase before kernel 6.12 anyway), and it covers the whole pod, not
+the app server.
 
 The summary names are `t<turns>_<phase>_<peak|held>_mib` (`t96_attach_peak_mib`). Every phase and
 both kinds are budgeted (`[runtimes.target.target_memory]`), so a regression that only costs
@@ -322,6 +431,59 @@ To measure another tree's server (a harness checkout, a PR), set `--pythonpath
 Mac measures the physical footprint, CI the resident set, so a Mac run shows the direction of a
 change (compare two trees on the same machine), not whether CI passes. Calibrate and ratchet on
 the lane's artifacts only.
+
+#### A steady measurement (HAR-1898)
+
+`t12_turn_peak_mib` went over its 94 MiB limit on 7 of 7 main builds in a day, at 94.1 to 101.5,
+on the same code. Two things moved it, and neither is the code under test:
+
+1. **The meter** (see "Meter accuracy on many-CPU kernels"): `VmHWM` read 5 to 20 MiB low or high
+   depending on how many CPUs the server happened to run on, and on which node.
+2. **glibc arenas.** A thread that allocates gets an arena of its own (up to 8 x the CPU count glibc
+   sees), so how much a phase holds, and how much that varies from one server to the next, depends
+   on which pool threads ran. The guard's server now runs with `MALLOC_ARENA_MAX=1`. Measured on the
+   same CI nodes with the final meter (15 repeats with one arena, from 5 lane reports; 9 with the
+   default, from 3), MiB, median [min-max] and population sd:
+
+| row | default arenas | one arena |
+|---|---|---|
+| 12-turn attach peak | 110 [95-133] sd 10.9 | 53 [52-60] sd 3.1 |
+| 12-turn turn peak | 79 [70-114] sd 14.2 | 48 [42-81] sd 9.0 |
+| 12-turn turn held | 184 [173-209] sd 12.2 | 102 [94-107] sd 2.6 |
+| 96-turn attach peak | 325 [275-346] sd 20.7 | 139 [138-161] sd 6.4 |
+| 96-turn turn peak | 329 [289-350] sd 18.8 | 277 [246-342] sd 22.5 |
+| 96-turn turn held | 442 [347-474] sd 36.2 | 199 [176-258] sd 21.3 |
+| 12-turn reopen peak | 81 [67-101] sd 11.1 | 19 [6-33] sd 9.8 |
+
+The lane's own figure, the median of 3, for the 12-turn turn peak was 78, 76 and 91 with the default
+arenas and 49, 50, 44, 49 and 43 with one. Not every row got steadier: the 96-turn turn peak is wider
+(sd 22.5 against 18.8), the 12-turn reopen peaks sit at 6, 13, 18.5, 25 and 30 to 33 MiB, and the
+96-turn ones at 24 and 45. The limits are the worst median of 3 over the 15 repeats plus 10 % and
+8 MiB. Single repeats still land above four of them (80.8 against 63, 342 against 335, 258 against
+246, twice), on different nodes and CPUs and for a reason not found; a bootstrap over the 15 repeats
+gives about 1 % per lane for each of those rows, which the lane's retry covers.
+
+What this choice costs, said plainly:
+
+- It is a measurement choice, not a product change: the Desktop and CLI servers still use the
+  default arenas. A regression that costs memory through arenas (more allocating threads, a pool
+  sized by the CPU count, fragmentation across arenas) is invisible to this guard; the memory rows
+  describe a server with one arena, not the one users run.
+- The one-arena server used more CPU on the heaviest phase: 96-turn turn median 3.27 s [2.67-3.80]
+  against 2.81 s [2.52-3.39] (12-turn turn and 96-turn attach: no difference), on a server pinned
+  to one CPU where lock contention is smallest. The 2x memory gap above (12-turn turn held 184
+  against 102, 96-turn attach 325 against 139) is a pinned-CI figure; whether `mallopt(M_ARENA_MAX)`
+  is worth it in the product is HAR-1759's call and needs a multi-core measurement.
+- Reports record the setting (`server_env`), and `update` and `lower` skip the memory and CPU rows of
+  a report made with another one (or with none recorded), with a note; `update` keeps the existing
+  limit of a row no report could set.
+
+The memory rows (attach, turn and reopen peaks and every held row) were set again for this
+configuration and are all lower (12-turn attach 166 to 74, 12-turn turn peak 94 to 63, 96-turn
+attach 534 to 172, 96-turn turn held 562 to 246), and so are the two turn CPU rows (2.3 to 2.0,
+7.5 to 5.8). No limit went up: the one-arena lane medians never crossed an old CPU limit
+(`t96_attach_cpu_s` lane medians 0.91 to 1.24 against 1.4; the 1.43 and 1.53 of the issue came from
+the default arenas), so those rows are left as they were.
 
 #### What the limits resolve
 
@@ -538,6 +700,17 @@ Limits only go down in a PR that removes memory, and only up in a PR that adds i
    CPU rows alone, because the median of 3 of a quiet pod is 20 % under the typical one and a limit
    set from it would fail the unrelated PRs that follow; `update` keeps the CPU and work rows it
    cannot set.
+   When the meter itself changed (what a row measures), the old limits mean nothing: meter the
+   rows again with `shared_budget update --only target_memory:_attach_peak_mib --only
+   target_memory:_turn_peak_mib --only target_memory:_reopen_peak_mib <reports>` (name the three
+   absolute phases: `_peak_mib` alone would also re-seed the quiet phases' rise rows). Reports
+   carry `peak_meter` (2 since this meter); a report without it or with another value, such as
+   the artifacts of builds before it, sets no `*_peak_mib` row in `update`, `update --only` or
+   `lower`, and the command says how many it skipped. The first build with it is the one that
+   merges the meter. It replaces just those rows of that scenario, up or down, from the pooled reports and
+   leaves every other row as it is; it refuses a report of other shapes, a suffix that matches no
+   row, and any command but `update`;
+   say in the PR which rows were metered again and why.
 4. Commit `shared_budgets.toml` and put the printed lines in the PR description.
 
 A new phase or shape is a new row: add the phase to `PHASES` in `shared_target_memory.py`, or the
@@ -551,8 +724,17 @@ history length, isolation between sessions and the process count. The `sessions.
 describes each scenario; the report gives p50 and p95 latencies, CPU, memory and processes by
 kind for every step.
 
+Two scenarios measure sessions working at once, and answer different questions:
+
+- `busy` is a stress test: every round starts its K turns in the same instant, right after the
+  last round ended. It shows the worst case, when K sessions ask for a model request together.
+- `paced` models real use: the K sessions start at random moments, pause 2 to 10 s between turns
+  (`--pause`), and every turn is agent-like (the model thinks 1 s before each answer, and the turn
+  calls a shell). It shows what a user sees, and reports how many sessions really worked at once.
+
 ```bash
-uv run python -m scripts.perf sessions run .                       # idle, busy, isolation, churn (~6 min)
+uv run python -m scripts.perf sessions run .                       # idle, busy, paced, isolation, churn (~12 min)
+uv run python -m scripts.perf sessions run . --scenarios busy,paced --history 200   # stress against real use
 uv run python -m scripts.perf sessions run . --scenarios busy --history 200 --tools --mcp-servers 3
 uv run python -m scripts.perf sessions run . --scenarios busy --processes 3   # Desktop's pool shape
 uv run python -m scripts.perf sessions run . --transport shared-socket        # the shared CLI server

@@ -44,6 +44,27 @@ async def test_a_pin_whose_write_failed_is_written_when_set_again(
 
 
 @pytest.mark.asyncio
+async def test_an_instructions_agent_whose_write_failed_is_written_when_set_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare
+    (tmp_path / "target").mkdir()
+    pins = TargetSessionPins(tmp_path, dict.fromkeys(SessionPin))
+    _failing_once(monkeypatch)
+    with pytest.raises(OSError):
+        await pins.persist_instructions_agent("default")
+
+    # Do
+    await pins.persist_instructions_agent("default")
+    _target_session_pins.evict_target_pins_cache(tmp_path)
+    reopened = await TargetSessionPins.load(tmp_path, create=False)
+
+    # Assert
+    assert pins.instructions_agent == "default"
+    assert reopened.instructions_agent == "default"
+
+
+@pytest.mark.asyncio
 async def test_a_start_pin_whose_first_write_failed_is_written_when_set_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,46 +1,75 @@
-//! The working tip: one blank row under the transcript's document, shown only in rows the document leaves free.
+//! The working tip fills only rows the transcript leaves free, one blank row below the document.
 
 use ratatui::layout::Rect;
-use ratatui::text::Line;
 use ratatui::Frame;
 
 use super::{jump_to_bottom, transcript, user_hint, MIN_TRANSCRIPT_ROWS};
 use crate::app::App;
-use crate::user_hints::Kind;
+use crate::selection::{Fold, Folds};
 
-/// Rows the working tip adds under the transcript's document (its row and the blank one), with its line.
-pub(crate) fn line(app: &App, chat: Rect, screen_height: u16) -> (u16, Option<Line<'static>>) {
-    const ROWS: u16 = 2;
+/// The requested transcript tail, including the separator, and the tip rows it holds.
+pub(crate) fn layout(app: &App, chat: Rect, screen_height: u16) -> (u16, user_hint::TipLines) {
     let width = chat.width.saturating_sub(transcript::GUTTER);
-    match user_hint::line(app, Kind::Working, width, screen_height) {
-        Some(line) if chat.height >= ROWS + MIN_TRANSCRIPT_ROWS => (ROWS, Some(line)),
-        _ => (0, None),
+    if let Some(lines) = user_hint::lines(app, width, screen_height) {
+        let tail = 1 + lines.len() as u16;
+        if tail + MIN_TRANSCRIPT_ROWS <= chat.height {
+            return (tail, lines);
+        }
     }
+    (0, Vec::new())
 }
 
-/// Paint the tip one blank row under the document `end` when its rows were laid out, then the jump chip over it; return the tip's area.
+/// Paint and register the whole tip only if the transcript reserved its tail.
 pub(crate) fn draw(
     app: &mut App,
     f: &mut Frame,
     chat: Rect,
     end: Option<i32>,
-    line: Option<Line<'static>>,
+    lines: user_hint::TipLines,
 ) -> Rect {
+    let height = lines.len() as u16;
     let y = end.map(|end| (end + 1).max(i32::from(chat.y)));
-    let line = line.filter(|_| y.is_some_and(|y| y < i32::from(chat.bottom())));
-    let area = match (&line, y) {
-        (Some(_), Some(y)) => Rect {
-            y: y as u16,
-            height: 1,
-            width: chat.width.saturating_sub(transcript::GUTTER),
-            ..chat
-        },
+    let area = match y {
+        Some(y)
+            if height > 0
+                && y + i32::from(height) <= i32::from(chat.bottom())
+                && app.user_hints.mark_rendered() =>
+        {
+            Rect {
+                y: y as u16,
+                height,
+                width: chat.width.saturating_sub(transcript::GUTTER),
+                ..chat
+            }
+        }
         _ => Rect::default(),
     };
-    // Registered before overlays such as the code preview, which then take the pointer over it.
-    crate::mouse::register_region(app, area, crate::mouse::MouseTarget::Loading);
-    if let Some(line) = line {
-        user_hint::draw(app, f, area, line);
+    if area.is_empty() {
+        if app.user_hints.active().is_some_and(|tip| !tip.rendered) {
+            app.user_hints.dismiss_active();
+        }
+    } else {
+        // Overlays registered later take the pointer over the tip.
+        crate::mouse::register_region(app, area, crate::mouse::MouseTarget::Loading);
+        let mut folds = Folds {
+            x: area.x,
+            rows: Vec::new(),
+        };
+        for (index, (line, gap)) in lines.into_iter().enumerate() {
+            let y = area.y + index as u16;
+            f.render_widget(
+                line,
+                Rect {
+                    y,
+                    height: 1,
+                    ..area
+                },
+            );
+            if let Some(fold) = Fold::hung(gap, 0) {
+                folds.rows.push((y, fold));
+            }
+        }
+        app.view.loading_selection_folds = folds;
     }
     jump_to_bottom::draw(app, f, chat);
     area

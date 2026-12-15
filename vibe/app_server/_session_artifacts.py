@@ -24,12 +24,18 @@ from uuid import NAMESPACE_URL, uuid5
 from giturlparse import parse as parse_git_url
 from uuid_utils import uuid7
 
-from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import (
+    DispatchResult,
+    RequestFailure,
+    method_not_found,
+    validate_params,
+)
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._pull_request_cache import (
     CachedPullRequest,
     PullRequestDetails,
     pull_request_cache,
+    read_recently,
 )
 from vibe.app_server._session_data_store import SessionDataStore
 from vibe.app_server.protocol import (
@@ -46,6 +52,7 @@ from vibe.app_server.protocol import (
     PublicSessionArtifact,
     PublicWorktreeArtifact,
 )
+from vibe.core.git.errors import GitError
 from vibe.core.git.forge_sync import (
     ChecksWireStatus,
     ForgeSyncError,
@@ -55,9 +62,9 @@ from vibe.core.git.forge_sync import (
     derive_pr_status,
 )
 from vibe.core.git.remote import parse_github_url
+from vibe.core.git.repo import GitRepo
 from vibe.core.git.worktree.repository import WorktreeRepository
 from vibe.core.session.artifact_detector import (
-    CheckedOutPullRequest,
     DetectedPullRequest,
     cli_binary_source,
     extract_checked_out_prs,
@@ -71,6 +78,7 @@ from vibe.core.session.artifact_detector import (
     pr_creation_tool_provider,
     resolve_checked_out_pr,
     resolve_gitlab_repo_id,
+    resolve_own_branch_pr,
 )
 from vibe.core.session.artifacts import (
     ChecksSummary,
@@ -110,7 +118,15 @@ _DetectionStage = Literal[
     "persist",
 ]
 _DetectionProvider = Literal["github", "gitlab", "unknown"]
-_ArtifactSource = Literal["detected", "checked_out", "continued", "attached"]
+_AttachSource = Literal["attached", "agent_attached"]
+_ArtifactSource = Literal[
+    "detected",
+    "checked_out",
+    "continued",
+    "opened_in_worktree",
+    "attached",
+    "agent_attached",
+]
 OpenedBySession = Literal["created", "continued"]
 
 
@@ -582,7 +598,11 @@ class SessionArtifactService:
         return artifact
 
     async def attach_github_pull_request(
-        self, ref: GitHubPullRequestRef, *, attach_missing: bool = True
+        self,
+        ref: GitHubPullRequestRef,
+        *,
+        attach_missing: bool = True,
+        source: _AttachSource = "attached",
     ) -> tuple[SessionArtifact, bool]:
         """The session's artifact for a github.com pull request, and whether it
         was attached by this call. One GitHub cannot read is not attached, and
@@ -597,6 +617,13 @@ class SessionArtifactService:
             number=ref.number,
         )
         held = self._find_duplicate_key(detected)
+        if (
+            held is not None
+            and attach_missing
+            and source == "agent_attached"
+            and held in self._dismissed
+        ):
+            return await self._restore_dismissed(held, detected.url, source)
         if held is not None:
             return self._held_for_attach(held, detected.url), False
         if not attach_missing:
@@ -616,7 +643,7 @@ class SessionArtifactService:
             raise PullRequestAttachError(f"Could not read {detected.url}{reason}")
         # The read above is in the cache, so recording does not read again.
         artifact = await self._record_new_artifact(
-            detected, message_id=None, source="attached", read=False
+            detected, message_id=None, source=source, read=False
         )
         if artifact is not None:
             return artifact, True
@@ -625,6 +652,54 @@ class SessionArtifactService:
         if held is None:
             raise PullRequestAttachError(f"Could not attach {detected.url}")
         return self._held_for_attach(held, detected.url), False
+
+    async def _restore_dismissed(
+        self, key: str, url: str, source: _AttachSource
+    ) -> tuple[SessionArtifact, bool]:
+        async with self._acquire_metadata_lock():
+            artifact = self._dismissed.pop(key, None)
+            if artifact is None:
+                held = self._artifacts.get(key)
+                if held is None:
+                    raise PullRequestAttachError(f"Could not attach {url}")
+                return held, False
+            self._artifacts[key] = artifact
+            self._dirty = True
+            try:
+                await self._persist_unlocked()
+            except Exception:
+                del self._artifacts[key]
+                self._dismissed[key] = artifact
+                if self._on_artifacts_changed is not None:
+                    self._on_artifacts_changed(
+                        self.list_artifacts(),
+                        self.list_dismissed(),
+                        self.list_worktrees(),
+                    )
+                raise
+        self._record_created(artifact, message_id=None, source=source)
+        return await self._read_new_artifact(artifact), True
+
+    def find_github_pull_requests(
+        self, number: int, *, owner: str | None = None, repo: str | None = None
+    ) -> list[SessionArtifact]:
+        return [
+            artifact
+            for artifact in self.list_artifacts()
+            if isinstance(details := artifact.details, GitHubPullRequestDetails)
+            and details.repo_host.lower() == "github.com"
+            and details.pull_request_number == number
+            and (owner is None or details.repo_owner.lower() == owner.lower())
+            and (repo is None or details.repo_name.lower() == repo.lower())
+        ]
+
+    def find_gitlab_merge_requests(self, iid: int) -> list[SessionArtifact]:
+        return [
+            artifact
+            for artifact in self.list_artifacts()
+            if isinstance(details := artifact.details, GitLabMergeRequestDetails)
+            and details.merge_request_iid == iid
+        ]
 
     def _held_for_attach(self, key: str, url: str) -> SessionArtifact:
         artifact = self._artifacts.get(key)
@@ -806,30 +881,80 @@ class SessionArtifactService:
         ]
         return [detected for detected in resolved if detected is not None]
 
-    async def on_branch_continued(self, branch: str, cwd: str) -> list[SessionArtifact]:
-        """Record the PR/MR of *branch*, which the session continues in *cwd*.
+    async def on_branch_continued(
+        self,
+        branch: str,
+        cwd: str,
+        *,
+        source: Literal["continued", "opened_in_worktree"] = "continued",
+    ) -> list[SessionArtifact]:
+        """Record the PR/MR of *branch*, checked out in the linked worktree *cwd*.
 
-        *cwd* is a worktree the session created for that branch and holds
-        alone, so no other session can claim the branch: its PR/MR is the
-        session's, as if it had checked it out.
+        A branch the session ``continued`` (``enter_worktree(branch=…)``) is
+        the session's, as if it had checked it out; one it only opened in or
+        moved to (``opened_in_worktree``) is listed, without the automation
+        defaults. A fork's PR/MR of the same branch name does not count: on
+        GitHub the PR's branch must live in the repository *cwd* pushes it to,
+        on GitLab in the MR's own project. On open or move, a branch of this
+        repository is not looked up again while the session lists an open
+        PR/MR of it, as read from its provider within the refresh interval.
         """
         remote_url = await self._remote_url(cwd)
         provider = _remote_provider(remote_url) if remote_url else None
-        if provider is None:
+        if remote_url is None or provider is None:
             return []
-        detected = await resolve_checked_out_pr(
-            CheckedOutPullRequest(provider=provider, ref=branch), cwd
-        )
+        if source == "opened_in_worktree" and self._lists_open_pull_request_of(
+            branch, _remote_repository(remote_url)
+        ):
+            return []
+        detected = await resolve_own_branch_pr(provider, branch, cwd)
         if detected is None:
+            return []
+        if detected.provider == "github" and not await self._pushes_to(
+            cwd, branch, f"{detected.owner}/{detected.repo}"
+        ):
             return []
         if detected.provider == "gitlab" and detected.project_path is not None:
             repo_id = await resolve_gitlab_repo_id(detected.host, detected.project_path)
             if repo_id is not None:
                 detected = dataclasses.replace(detected, repo_id=repo_id)
         artifact = await self._record_new_artifact(
-            detected, message_id=None, source="continued"
+            detected, message_id=None, source=source
         )
         return [] if artifact is None else [artifact]
+
+    def _lists_open_pull_request_of(self, branch: str, repository: str | None) -> bool:
+        if repository is None:
+            return False
+        for artifact in self._artifacts.values():
+            cached = pull_request_cache().get(artifact.external_key)
+            if (
+                cached is None
+                or not read_recently(cached)
+                or _artifact_repository(artifact) != repository
+            ):
+                continue
+            head_repository = cached.snapshot.source_repository
+            if head_repository is not None and head_repository.lower() != repository:
+                continue
+            details = _with_read(artifact, cached).details
+            if (
+                details is not None
+                and details.source_branch == branch
+                and details.state in {"draft", "open"}
+            ):
+                return True
+        return False
+
+    async def _pushes_to(self, cwd: str, branch: str, repository: str) -> bool:
+        def read() -> bool:
+            try:
+                with GitRepo.open(Path(cwd)) as repo:
+                    return repo.pushes_to(branch, repository)
+            except GitError:
+                return False
+
+        return await asyncio.to_thread(read)
 
     async def _remote_url(self, cwd: str) -> str | None:
         def read() -> str | None:
@@ -1160,6 +1285,25 @@ def _has_complete_coordinates(detected: DetectedPullRequest) -> bool:
     return detected.project_path is not None and detected.iid is not None
 
 
+def _remote_repository(remote_url: str) -> str | None:
+    github = parse_github_url(remote_url)
+    if github is not None:
+        return f"{github[0]}/{github[1]}".lower()
+    parsed = parse_git_url(remote_url)
+    if not parsed.valid or not parsed.owner or not parsed.name:
+        return None
+    return "/".join([parsed.owner, *parsed.groups, parsed.name]).lower()
+
+
+def _artifact_repository(artifact: SessionArtifact) -> str | None:
+    details = artifact.details
+    if isinstance(details, GitHubPullRequestDetails):
+        return f"{details.repo_owner}/{details.repo_name}".lower()
+    if isinstance(details, GitLabMergeRequestDetails):
+        return details.project_path.lower()
+    return None
+
+
 def _remote_provider(remote_url: str) -> Literal["github", "gitlab"] | None:
     if parse_github_url(remote_url) is not None:
         return "github"
@@ -1333,7 +1477,7 @@ class ArtifactRequestHandler:
     async def dispatch(self, method: str, raw_params: dict[str, Any]) -> DispatchResult:
         match method:
             case "artifacts/list":
-                params = validate_wire(ArtifactsListParams, raw_params)
+                params = validate_params(ArtifactsListParams, raw_params)
                 self._require_session(params.session_id)
                 artifacts = (
                     self._artifact_service.list_artifacts()
@@ -1350,7 +1494,7 @@ class ArtifactRequestHandler:
                     worktrees=[to_public_worktree(w) for w in worktrees],
                 )
             case "artifacts/markViewed":
-                params = validate_wire(ArtifactsMarkViewedParams, raw_params)
+                params = validate_params(ArtifactsMarkViewedParams, raw_params)
                 self._require_session(params.session_id)
                 marked = (
                     await self._artifact_service.mark_viewed(params.artifact_ids)

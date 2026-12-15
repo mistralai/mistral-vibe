@@ -117,3 +117,38 @@ async def test_a_command_runs_without_the_null_device(
     # Assert
     assert stdout == b"done\n"
     assert process.returncode == 0
+
+
+def test_manual_shell_command_environment_matches_host_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.utils.platform import WindowsShell, WindowsShellKind
+
+    monkeypatch.setattr(shell, "is_windows", lambda: False)
+    assert shell.manual_shell_command_environment() == "unix"
+
+    monkeypatch.setattr(shell, "is_windows", lambda: True)
+    monkeypatch.setattr(
+        shell,
+        "resolve_windows_shell",
+        lambda: WindowsShell(
+            kind=WindowsShellKind.BASH, executable=r"C:\Program Files\Git\bin\bash.exe"
+        ),
+    )
+    assert shell.manual_shell_command_environment() == "git_bash"
+
+    monkeypatch.setattr(
+        shell,
+        "resolve_windows_shell",
+        lambda: WindowsShell(
+            kind=WindowsShellKind.CMD, executable=r"C:\Windows\System32\cmd.exe"
+        ),
+    )
+    assert shell.manual_shell_command_environment() == "cmd"
+
+    monkeypatch.setattr(
+        shell,
+        "resolve_windows_shell",
+        lambda: WindowsShell(kind=WindowsShellKind.BASH, executable=None),
+    )
+    assert shell.manual_shell_command_environment() == "cmd"

@@ -4,6 +4,7 @@ mod descriptor;
 mod execution;
 mod model;
 mod prompt;
+mod round_deadline;
 mod settings;
 mod state;
 mod time_budget;
@@ -18,6 +19,8 @@ pub(crate) use execution::{
     interrupted_program_content, running_program_calls,
 };
 pub(crate) use prompt::{Prompts, direct_tools_prompt, tool_group_inventory_prompt};
+pub(crate) use round_deadline::ApplyClock;
+use round_deadline::RoundDeadline;
 pub(crate) use settings::Settings;
 pub(crate) use state::{
     PendingProgramOperation, ProgramCapture, ProgramExecution, ProgramFunctionRecord,

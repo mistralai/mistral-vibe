@@ -240,3 +240,39 @@ def test_unreadable_path_entry_is_skipped(
     monkeypatch.setattr(Path, "is_file", fake_is_file)
 
     assert resolve_git_executable(cwd=project) == str(trusted_git.resolve())
+
+
+@pytest.mark.skipif(is_windows(), reason="symlinks need privileges on Windows")
+def test_git_works_after_a_package_upgrade_deletes_the_pinned_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    system_git = resolve_git_executable(cwd=tmp_path)
+    assert system_git is not None
+    project = tmp_path / "project"
+    subprocess.run([system_git, "init", "-q", str(project)], check=True)
+    cellar = (tmp_path / "Cellar" / "git").resolve()
+    old_git = cellar / "2.55.0" / "bin" / "git"
+    new_git = cellar / "2.56.0" / "bin" / "git"
+    for version in (old_git, new_git):
+        version.parent.mkdir(parents=True)
+        version.write_text(f'#!/bin/sh\nexec "{system_git}" "$@"\n')
+        version.chmod(0o755)
+    link = tmp_path / "bin" / "git"
+    link.parent.mkdir()
+    link.symlink_to(old_git)
+    monkeypatch.setenv("PATH", str(link.parent))
+    monkeypatch.setattr(
+        git_module.Git,
+        "GIT_PYTHON_GIT_EXECUTABLE",
+        git_module.Git.GIT_PYTHON_GIT_EXECUTABLE,
+    )
+    repo_module.GitRepo.open(project)
+    assert git_module.Git.GIT_PYTHON_GIT_EXECUTABLE == str(old_git)
+
+    # What `brew upgrade` does: repoint the link, then delete the old version.
+    link.unlink()
+    link.symlink_to(new_git)
+    old_git.unlink()
+
+    repo_module.GitRepo.open(project)
+    assert git_module.Git(str(project)).rev_parse("--git-dir") == ".git"

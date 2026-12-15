@@ -136,9 +136,11 @@ class ProviderCredentialService:
         # keys are read: model calls run outside that client's requests.
         # Defaults to the one in effect where the service is made.
         self._environment = environment or current_session_environment()
-        # Which provider a resolution targets. Defaults to the session's active
-        # provider; a caller can bind a second service to a different provider
-        # (e.g. the Mistral utility provider for background title generation).
+        # Which provider a resolution targets. A route (a model's endpoint)
+        # always names its provider: a model picked mid-turn becomes the active
+        # one while the turn still runs on the route it was derived with. Only
+        # a caller that holds no route, such as a test, lets it default to the
+        # session's active provider.
         self._select_provider = select_provider or _active_provider
         # The service caches no material of its own — ``resolve_api_key`` and
         # ``VertexCredentials`` already own whatever caching exists. All it

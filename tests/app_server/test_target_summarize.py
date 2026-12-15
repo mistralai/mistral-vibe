@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any, Literal, Self
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 from mistralai.vibe.harness.app_server.session.models.content import TextContentBlock
 from mistralai.vibe.harness.app_server.session.models.history import (
@@ -372,6 +372,103 @@ async def test_summarize_refuses_empty_conflicts_and_collects_model_context() ->
 
 
 @pytest.mark.asyncio
+async def test_up_to_here_leaves_the_agent_instructions_to_the_app_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The app server gives the ``vibe.agent`` instructions again after a
+    summary, under their key: a summary up to a message copies the other notes,
+    not that one.
+    """
+    # Prepare
+    entries, turns, seed_messages = _two_turns()
+    rule = '<Instructions key="product.rule">\nkeep rule\n</Instructions>'
+    agent = '<Instructions key="vibe.agent">\nReview the code.\n</Instructions>'
+    notes = [
+        _seed("user", rule, source="injection", context=True),
+        _seed("user", agent, source="injection", context=True),
+        _seed(
+            "user",
+            "Instructions `vibe.agent` no longer apply.",
+            source="injection",
+            context=True,
+        ),
+    ]
+    execution, _ = _make_execution(
+        entries=entries, turns=turns, seed_messages=[*notes, *seed_messages]
+    )
+    created, _ = _patch_core(monkeypatch)
+
+    # Do
+    await summarize(
+        execution,
+        "u2",
+        scope="up_to_here",
+        summary="Head",
+        message="Head msg",
+        expected_last_entry_id="a2",
+    )
+
+    # Assert
+    new_seed = core_protocol.ConversationSeed.model_validate_json(created[0])
+    assert [_first_text(m) for m in new_seed.messages[:3]] == [
+        rule,
+        "Head msg",
+        "second",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["from_here", "up_to_here"])
+async def test_a_summary_keeps_no_agent_instructions_on_either_side_of_the_cut(
+    monkeypatch: pytest.MonkeyPatch, scope: Literal["from_here", "up_to_here"]
+) -> None:
+    """The rebuilt Core holds no key: the ``vibe.agent`` notes before and after
+    the cut go, so none outlives the instructions the app server gives again.
+    """
+    # Prepare
+    entries, turns, seed_messages = _two_turns()
+    agent = '<Instructions key="vibe.agent">\nReview the code.\n</Instructions>'
+    rule = '<Instructions key="product.rule">\nkeep rule\n</Instructions>'
+
+    def note(text: str) -> core_protocol.ConversationMessage:
+        return _seed("user", text, source="injection", context=True)
+
+    execution, _ = _make_execution(
+        entries=entries,
+        turns=turns,
+        seed_messages=[
+            note(rule),
+            note(agent),
+            *seed_messages[:2],
+            note(agent),
+            *seed_messages[2:],
+            note(agent),
+        ],
+    )
+    created, _ = _patch_core(monkeypatch)
+
+    # Do
+    await summarize(
+        execution,
+        "u2",
+        scope=scope,
+        summary="Summary",
+        message="Summary msg",
+        expected_last_entry_id="a2",
+    )
+
+    # Assert
+    new_seed = core_protocol.ConversationSeed.model_validate_json(created[0])
+    texts = [
+        _first_text(m)
+        for m in new_seed.messages
+        if isinstance(m.message, core_protocol.UserMessage)
+    ]
+    assert rule in texts
+    assert agent not in texts
+
+
+@pytest.mark.asyncio
 async def test_instruction_notes_prior_summary_and_using_execution_refusal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -541,3 +638,115 @@ async def test_instruction_notes_prior_summary_and_using_execution_refusal(
         await task
     assert saved
     assert cancel_exec._runtime._transaction._core is not old_core
+
+
+@pytest.mark.asyncio
+async def test_summarize_checks_rewindable_before_taking_the_input_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Runtime that, like the real one, counts a held input lock as work: `rewindable`
+    is false while the lock is held.
+    *Do*: Summarize from the second message of two Turns.
+    *Assert*: The summary is made: the check does not run under the lock it would count.
+    """
+    # Prepare
+    entries, turns, seed_messages = _two_turns()
+    execution, _ = _make_execution(
+        entries=entries, turns=turns, seed_messages=seed_messages
+    )
+    _patch_core(monkeypatch)
+    runtime = execution._runtime
+    monkeypatch.setattr(
+        type(runtime),
+        "rewindable",
+        PropertyMock(side_effect=lambda: not runtime._input_lock.locked()),
+        raising=False,
+    )
+
+    # Do
+    await summarize(
+        execution,
+        "u2",
+        scope="from_here",
+        summary="Tail",
+        message="Tail msg",
+        expected_last_entry_id="a2",
+    )
+
+    # Assert
+    kept = execution.record.state.history.items
+    assert [e.id for e in kept[:2]] == ["u1", "a1"]
+    assert isinstance(kept[2], CheckpointHistoryEntry)
+    assert kept[2].annotations[CHECKPOINT_KIND] == "summary"
+
+
+@pytest.mark.asyncio
+async def test_summarize_refuses_a_session_that_is_not_rewindable_and_changes_nothing() -> (
+    None
+):
+    """*Prepare*: A Runtime that is not rewindable.
+    *Do*: Summarize.
+    *Assert*: The summary is refused as a conversation that changed, and nothing was saved.
+    """
+    # Prepare
+    entries, turns, seed_messages = _two_turns()
+    execution, _ = _make_execution(
+        entries=entries, turns=turns, seed_messages=seed_messages
+    )
+    execution._runtime.rewindable = False
+
+    # Do
+    with pytest.raises(SessionBackendError) as error:
+        await summarize(
+            execution,
+            "u2",
+            scope="from_here",
+            summary="Tail",
+            message="Tail msg",
+            expected_last_entry_id="a2",
+        )
+
+    # Assert
+    assert error.value.code == ProtocolErrorCode.CONFLICT
+    execution.record.save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_summarize_checks_the_session_again_once_it_holds_the_input_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Runtime whose input lock is held by other work when the summary starts.
+    *Do*: Start the summary, let model input arrive while it waits for the lock, release the lock.
+    *Assert*: The summary is refused as work in progress, and nothing was saved.
+    """
+    # Prepare
+    entries, turns, seed_messages = _two_turns()
+    execution, _ = _make_execution(
+        entries=entries, turns=turns, seed_messages=seed_messages
+    )
+    _patch_core(monkeypatch)
+    runtime = execution._runtime
+    await runtime._input_lock.acquire()
+    task = asyncio.create_task(
+        summarize(
+            execution,
+            "u2",
+            scope="from_here",
+            summary="Tail",
+            message="Tail msg",
+            expected_last_entry_id="a2",
+        )
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not task.done()
+
+    # Do
+    runtime.has_pending_model_input = True
+    runtime._input_lock.release()
+    with pytest.raises(SessionBackendError) as error:
+        await task
+
+    # Assert
+    assert error.value.code == ProtocolErrorCode.CONFLICT
+    execution.record.save.assert_not_awaited()

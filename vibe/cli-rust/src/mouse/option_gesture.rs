@@ -57,6 +57,7 @@ pub fn option_gesture<R: ClickRule>(
     }
 }
 
+/// Whether the pointer left its press cell by more than a click's drift.
 fn drifted(app: &App, at: (u16, u16)) -> bool {
     app.selection
         .press

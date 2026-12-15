@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from vibe.core.config.fingerprint import create_dict_fingerprint
 from vibe.core.config.layer import ConfigLayer, RawConfig
 from vibe.core.config.layers._base import _internal_toml_document
+from vibe.core.config.layers.managed import LocalManagedConfigLayer, local_managed_layer
 from vibe.core.config.types import LayerConfigSnapshot
 
 if TYPE_CHECKING:
@@ -63,23 +64,29 @@ def admin_layer(orchestrator: ConfigOrchestrator[Any]) -> AdminConfigLayer | Non
     return layer if isinstance(layer, AdminConfigLayer) else None
 
 
+ENFORCED_LAYERS: frozenset[str] = frozenset({
+    LocalManagedConfigLayer.NAME,
+    AdminConfigLayer.NAME,
+})
+
+
 def enforced_keys(orchestrator: ConfigOrchestrator[Any]) -> list[str]:
-    """The keys the org config currently enforces; empty without an admin layer."""
+    """The keys the cloud org config currently enforces; empty without an admin layer."""
     layer = admin_layer(orchestrator)
     return layer.enforced_keys if layer is not None else []
 
 
 def defines_provider(orchestrator: ConfigOrchestrator[Any], name: str) -> bool:
-    """Whether the org config defines provider ``name``, which then replaces any
+    """Whether an enforced config layer defines provider ``name``, which replaces any
     other layer's provider of that name.
     """
-    layer = admin_layer(orchestrator)
-    if layer is None:
-        return False
-    providers = layer.snapshot().get("providers")
-    if not isinstance(providers, list):
-        return False
-    return any(
-        isinstance(provider, dict) and provider.get("name") == name
-        for provider in providers
-    )
+    for layer in (admin_layer(orchestrator), local_managed_layer(orchestrator)):
+        if layer is None:
+            continue
+        providers = layer.snapshot().get("providers")
+        if isinstance(providers, list) and any(
+            isinstance(provider, dict) and provider.get("name") == name
+            for provider in providers
+        ):
+            return True
+    return False

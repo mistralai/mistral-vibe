@@ -1114,6 +1114,12 @@ def test_a_shared_parent_passes_only_when_no_one_else_may_change_it(
         (_directory(_allow(_USER), is_reparse_point=True), "link or a junction"),
         (_directory(_allow(_USER), is_directory=False), "not a directory"),
         (_directory(_allow(_USER), owner=_OTHER), f"belongs to {_OTHER}"),
+        # What an elevated Vibe made: the refusal says how to get out of it.
+        (
+            _directory(_allow(_USER), owner=_ADMINISTRATORS),
+            rf"belongs to Administrators \({_ADMINISTRATORS}\), as when an "
+            "elevated Vibe made it: close every Vibe, then delete that folder$",
+        ),
         (_directory(_allow(_USER), _allow(_EVERYONE)), f"lets {_EVERYONE} write"),
     ],
 )

@@ -32,24 +32,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run(tmp_path: Path, curl: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    tmp_path: Path, curl: str, *, yum: str = "", extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     for name, body in (
         ("curl", curl),
         ("sleep", ""),
         ("uv", ""),
-        ("yum", ""),
+        ("yum", yum),
         ("uname", "echo x86_64"),
     ):
         (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
         (bin_dir / name).chmod(0o755)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", **(extra_env or {})}
     return subprocess.run(
-        [str(BASH), str(SCRIPT)],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        timeout=60,
+        [str(BASH), str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60
     )
 
 
@@ -80,3 +79,30 @@ def test_a_download_that_succeeds_on_a_retry_still_goes_through_the_checksum(
     assert "failed after" not in proc.stderr
     assert "computed checksum did NOT match" in proc.stderr
     assert proc.returncode != 0
+
+
+def test_prebuilt_inputs_skip_compiler_yum_install(tmp_path: Path) -> None:
+    yum_log = tmp_path / "yum.log"
+    proc = _run(
+        tmp_path,
+        "exit 22",
+        yum=f'echo "yum $*" >> "{yum_log}"',
+        extra_env={
+            "VIBE_PREBUILT_HARNESS_WHEEL": "/tmp/harness.whl",
+            "VIBE_PREBUILT_RUST_TUI": "/tmp/vibe-rs",
+        },
+    )
+
+    assert proc.returncode != 0  # stopped at curl (patchelf download)
+    assert not yum_log.exists()
+
+
+def test_from_source_build_runs_compiler_yum_install(tmp_path: Path) -> None:
+    yum_log = tmp_path / "yum.log"
+    proc = _run(tmp_path, "exit 22", yum=f'echo "yum $*" >> "{yum_log}"')
+
+    assert proc.returncode != 0
+    assert (
+        yum_log.read_text().strip()
+        == "yum install -y clang cmake gcc gcc-c++ make perl zip"
+    )

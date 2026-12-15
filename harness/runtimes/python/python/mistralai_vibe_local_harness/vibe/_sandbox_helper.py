@@ -388,7 +388,7 @@ def write_file(
     )
     content = _from_lf(_to_lf(content), newline)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(path, content, "utf-8")
+    _atomic_write_text(path, content, "utf-8", new_file_mode=0o666)
     result = {
         "path": str(path),
         "bytes_written": len(content.encode("utf-8")),
@@ -442,7 +442,7 @@ def edit(
     if updated == decoded:
         warnings.append("the edit leaves the file unchanged")
     else:
-        _atomic_write_text(path, updated, encoding)
+        _atomic_write_text(path, updated, encoding, new_file_mode=0o666)
 
     result = {"file": str(path), "lines_changed": lines_changed, "warnings": warnings}
     # Carried text is exact only when re-encoding it as UTF-8 reproduces the
@@ -1313,21 +1313,26 @@ def _looks_binary(text: str, raw: bytes, encoding: str) -> bool:
     )
 
 
-def _atomic_write_text(path: Path, content: str, encoding: str) -> None:
+def _atomic_write_text(
+    path: Path, content: str, encoding: str, *, new_file_mode: int
+) -> None:
     temporary_path: Path | None = None
     try:
         mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding=encoding,
-            errors="strict",
-            newline="",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
+        candidate = path.parent / f".{path.name}.{secrets.token_hex(4)}.tmp"
+        # A new file gets ``new_file_mode`` less the umask; 0o666 matches a
+        # file the shell creates. A replaced file starts from its own
+        # mode, so the temporary file is never more open than the target, and
+        # the chmod below restores any bits the umask dropped.
+        descriptor = os.open(
+            candidate,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            new_file_mode if mode is None else mode,
+        )
+        temporary_path = candidate
+        with open(
+            descriptor, "w", encoding=encoding, errors="strict", newline=""
         ) as handle:
-            temporary_path = Path(handle.name)
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1377,7 +1382,7 @@ def save_tool_result(request: Mapping[str, Any]) -> dict[str, Any]:
     _make_private_directory(directory)
     _make_private_directory(results)
     path = Path(results) / name
-    _atomic_write_text(path, content, "utf-8")
+    _atomic_write_text(path, content, "utf-8", new_file_mode=0o600)
     return {"path": str(path)}
 
 

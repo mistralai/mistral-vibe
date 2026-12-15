@@ -17,8 +17,13 @@ from mistralai.vibe.harness.runtime.capabilities.plugins.mcp import (
 )
 import pytest
 
+from mistralai_vibe_local_harness.vibe._mcp_before_call import (
+    BeforeCallStep,
+    before_call_note,
+)
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationRequiredSignal,
+    MCPHTTPStatusFailure,
     MCPRouteSnapshot,
     MCPRuntimeFailure,
     MCPSourceState,
@@ -281,15 +286,28 @@ async def test_on_runtime_event_forwards_auth_required_signal() -> None:
 
 
 @pytest.mark.parametrize(
-    ("code", "exc_type"),
+    ("spec", "step", "exc_type", "no_retry"),
     [
-        ("mcp_authorization_required", McpOAuthRequiredError),
-        ("mcp_runtime_closed", McpSourceUnavailableError),
-        ("mcp_unknown_route", McpSourceUnavailableError),
+        pytest.param(
+            "mcp_authorization_required", None, McpOAuthRequiredError, False, id="auth"
+        ),
+        pytest.param(
+            "mcp_runtime_closed", None, McpSourceUnavailableError, False, id="closed"
+        ),
+        pytest.param(
+            "mcp_unknown_route", None, McpSourceUnavailableError, False, id="unknown"
+        ),
+        pytest.param(503, "tools/list", McpSourceUnavailableError, False, id="503-pre"),
+        pytest.param(403, "initialize", McpSourceUnavailableError, True, id="403-pre"),
+        pytest.param(404, "initialize", McpSourceUnavailableError, True, id="404-pre"),
+        pytest.param(503, None, McpSourceUnavailableError, False, id="503-in-call"),
     ],
 )
 async def test_call_tool_translates_runtime_failure(
-    code: str, exc_type: type[Exception]
+    spec: str | int,
+    step: BeforeCallStep | None,
+    exc_type: type[Exception],
+    no_retry: bool,
 ) -> None:
     tool = MCPToolDescriptor(
         server_name="demo",
@@ -313,11 +331,18 @@ async def test_call_tool_translates_runtime_failure(
         MCPSourceState(name="demo", status="connected"),
         routes={("mcp_demo", "ping"): route},
     )
-    cast(AsyncMock, mcp._runtime.execute).side_effect = MCPRuntimeFailure(
-        code, "failed"
+    failure = (
+        MCPHTTPStatusFailure(spec, "failed")
+        if isinstance(spec, int)
+        else MCPRuntimeFailure(spec, "failed")
     )
-    with pytest.raises(exc_type, match="failed"):
+    failure.before_call_step = step
+    cast(AsyncMock, mcp._runtime.execute).side_effect = failure
+    with pytest.raises(exc_type) as exc_info:
         await mcp.call_tool(_call_request(_host_source("demo"), tool="ping"))
+    note = before_call_note(step, retry_cannot_help=no_retry) if step else None
+    assert type(exc_info.value) is exc_type
+    assert str(exc_info.value) == (f"failed. {note}" if note else "failed")
 
 
 async def test_pre_subscribe_auth_required_signals_are_buffered_until_subscribe() -> (

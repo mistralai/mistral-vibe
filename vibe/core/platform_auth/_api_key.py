@@ -14,7 +14,11 @@ from vibe.core.platform_auth._credentials_port import (
     TelemetryAuthMechanismSource,
     TelemetryCredentialSource,
 )
-from vibe.utils.api_keys import ApiKeySource, resolve_api_key_with_origin
+from vibe.utils.api_keys import (
+    ApiKeySource,
+    keyring_read_problem,
+    resolve_api_key_with_origin,
+)
 
 
 class ApiKeyPlatformCredentialProvider:
@@ -103,6 +107,23 @@ class ApiKeyPlatformCredentialProvider:
 
     def has_credential(self) -> bool:
         return self._resolve_snapshot() is not None
+
+    def credential_presence(self) -> bool | None:
+        if self._resolve_snapshot() is not None:
+            return True
+        if self._fixed_api_key is not None:
+            return False
+        # A look reads the keyring when its cache holds no answer (not read
+        # yet, a failure expired, a save emptied it): on the loop it only
+        # starts that read. So "no key" stands only once a look found none
+        # and no read is pending or failed after it; then the reads a look
+        # started have filled the cache, and one more look answers from it.
+        for _ in range(2):
+            if keyring_read_problem(self._env_var):
+                return None
+            if self._resolve_snapshot() is not None:
+                return True
+        return None if keyring_read_problem(self._env_var) else False
 
     def current_api_key(self) -> str | None:
         if self._fixed_api_key is not None:

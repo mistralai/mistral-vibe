@@ -50,6 +50,7 @@ fn selected_owner(
         RegionId::Preview => &mut app.sessions_page.preview.view.selection,
         RegionId::SessionsTitle => &mut app.sessions_page.title_selection,
         RegionId::PreviewHeader => &mut app.sessions_page.header_selection,
+        RegionId::Screen => &mut app.view.screen_selection_region,
     };
     region.area = chat;
     region.end_exclusive = end_exclusive;
@@ -122,6 +123,16 @@ fn frame_regions_select_without_chrome_gaps() {
         false,
     );
     assert_eq!(goal, vec![(0, 2, 13)]);
+    // A screen selection stops before the cell under the pointer, so it ends one cell past "model".
+    let screen = selected_owner(
+        "── model[high] ─",
+        3,
+        8,
+        Granularity::Char,
+        RegionId::Screen,
+        false,
+    );
+    assert_eq!(screen, vec![(0, 3, 7)]);
 }
 
 #[test]

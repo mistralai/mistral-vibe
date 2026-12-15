@@ -16,4 +16,5 @@ pub(crate) enum HookToolTarget {
     Provided,
     Skill,
     Subagent,
+    Session,
 }

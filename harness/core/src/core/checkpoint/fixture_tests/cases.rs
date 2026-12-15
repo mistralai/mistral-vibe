@@ -370,6 +370,7 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
         pending_context: Vec::new(),
         model_input_ready: false,
         output_limit_retries: 0,
+        text_tool_call_retries: 0,
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,
@@ -433,6 +434,7 @@ fn pre_agent_hook_state(
         pending_context: Vec::new(),
         model_input_ready: false,
         output_limit_retries: 0,
+        text_tool_call_retries: 0,
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,
@@ -492,6 +494,7 @@ fn committed_turn(turn_id: &str, delivered_steering: u32) -> ActiveTurn {
         pending_context: Vec::new(),
         model_input_ready: false,
         output_limit_retries: 0,
+        text_tool_call_retries: 0,
         output_type: None,
         delivered_steering,
         input_reduced: false,
@@ -504,6 +507,9 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
     let completion_action_id = crate::core::action_id::completion("checkpoint-fixture-task", 2, 3);
     let action_id = hook_action_id(&completion_action_id, point);
     let hook_binding_ids = vec![format!("hook-{point:?}")];
+    let candidate = completion_candidate();
+    let context = crate::core::features::compaction::reply_context_usage(&state, &candidate)
+        .expect("the fixture context measures");
     let pending = match point {
         HookPoint::PreLlmCall => PendingLifecycleHook::PreLlmCall {
             action_id,
@@ -514,13 +520,15 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
             action_id,
             hook_binding_ids,
             completion_action_id,
-            candidate: completion_candidate(),
+            candidate: candidate.clone(),
+            context: context.clone(),
         },
         HookPoint::PostAgentTurn => PendingLifecycleHook::PostAgentTurn {
             action_id,
             hook_binding_ids,
             completion_action_id,
-            candidate: completion_candidate(),
+            candidate: candidate.clone(),
+            context: context.clone(),
         },
         point => panic!("unsupported completion-hook fixture point: {point:?}"),
     };
@@ -531,6 +539,7 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
         pending_context: Vec::new(),
         model_input_ready: false,
         output_limit_retries: 0,
+        text_tool_call_retries: 0,
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,
@@ -582,6 +591,7 @@ fn tool_batch_state() -> HarnessState {
         pending_context: Vec::new(),
         model_input_ready: false,
         output_limit_retries: 0,
+        text_tool_call_retries: 0,
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,
@@ -652,6 +662,7 @@ fn skill_read_state() -> HarnessState {
         pending_context: Vec::new(),
         model_input_ready: false,
         output_limit_retries: 0,
+        text_tool_call_retries: 0,
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,

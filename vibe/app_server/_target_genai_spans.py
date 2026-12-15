@@ -46,6 +46,7 @@ from mistralai.vibe.harness.runtime.genai import (
 
 from vibe import __version__
 from vibe.core.config import OtelRedactionMode, OtelSpanExporterConfig
+from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.core.tracing import (
     VIBE_AGENT_NAME,
     build_otel_span_exporter_config,
@@ -366,7 +367,11 @@ _PROCESS = _ProcessSpans()
 
 
 def _enabled(config: VibeConfigSchema) -> bool:
-    return config.enable_telemetry and config.enable_otel
+    return (
+        not is_external_monitoring_disabled()
+        and config.enable_telemetry
+        and config.enable_otel
+    )
 
 
 def _session_of(event: ObservabilityEvent) -> str | None:

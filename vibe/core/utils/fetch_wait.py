@@ -40,6 +40,12 @@ class FetchWait:
     def done(self) -> bool:
         return self._done.is_set()
 
+    async def until_fetched(self) -> None:
+        """Until the fetch itself ends, however long: the cap bounds ``wait``,
+        not this.
+        """
+        await asyncio.wait({self._task})
+
     async def wait(self) -> None:
         await self._done.wait()
         # Logged only when the cap cut a wait short: a fetch nothing waits for

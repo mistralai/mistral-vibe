@@ -7,12 +7,12 @@ import os
 from pathlib import Path
 from typing import Any
 
-from vibe.app_server._dispatch import RequestFailure, method_not_found
+from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
 from vibe.app_server._local_projects import (
     LocalProjectStore,
     LocalProjectStoreUnreadable,
 )
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server.protocol import (
     ProjectLinksDirectoryGit,
     ProjectLinksInspectedDirectory,
@@ -127,13 +127,13 @@ class ProjectLinksController:
     async def dispatch(self, method: str, raw_params: dict[str, Any]) -> ProtocolModel:
         match method:
             case "projectLinks/resolveRoot":
-                params = validate_wire(ProjectLinksResolveRootParams, raw_params)
+                params = validate_params(ProjectLinksResolveRootParams, raw_params)
                 return await self.resolve_root(params.root_path)
             case "projectLinks/inspectRoot":
-                params = validate_wire(ProjectLinksInspectRootParams, raw_params)
+                params = validate_params(ProjectLinksInspectRootParams, raw_params)
                 return await self.inspect_root(params.root_path)
             case "projectLinks/unlink":
-                params = validate_wire(ProjectLinksUnlinkParams, raw_params)
+                params = validate_params(ProjectLinksUnlinkParams, raw_params)
                 try:
                     return await self.unlink(params.root_path)
                 except LocalProjectStoreUnreadable as exc:

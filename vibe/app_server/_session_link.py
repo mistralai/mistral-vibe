@@ -111,9 +111,9 @@ class SessionLink:  # noqa: PLR0904 - forwards AppServer session services
         return await self.server.read_peer_session(params)
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
-        return await self.server.send_to_peer_session(params)
+        return await self.server.send_to_peer_session(params, opening=opening)
 
     async def report_bot_approval(self, params: SessionBotApprovalParams) -> None:
         await self.server.report_bot_approval(params)

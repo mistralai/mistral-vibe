@@ -21,6 +21,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import shutil
 import sys
 from types import MappingProxyType
 
@@ -39,6 +40,21 @@ PROCESS_WIDE_SETTINGS = frozenset({
     "CLIENT_KEY_PASSPHRASE",
     "LOG_LEVEL",
 })
+
+
+def environ_snapshot() -> dict[str, str]:
+    """Copy ``os.environ`` while another thread may delete a variable.
+
+    ``dict(os.environ)`` and ``os.environ.items()`` list the names, then read each
+    one, so a variable deleted in between raises ``KeyError``. On Windows GitPython
+    sets and deletes ``NoDefaultCurrentDirectoryInExePath`` around every git process
+    it starts, on whichever thread runs git; this omits such a variable instead.
+    """
+    return {
+        name: value
+        for name in list(os.environ)
+        if (value := os.environ.get(name)) is not None
+    }
 
 
 def is_private_variable(name: str) -> bool:
@@ -78,6 +94,17 @@ class _WindowsVariables(Mapping[str, str]):
         return isinstance(name, str) and name.upper() in self._values
 
 
+def _client_folder(cwd: str | Path) -> Path:
+    """``cwd`` resolved, or as the client sent it when it cannot be: a
+    symlink loop, or a folder the server may not read. A client that cannot
+    have its folder resolved still connects.
+    """
+    try:
+        return Path(cwd).resolve()
+    except (OSError, RuntimeError):
+        return Path(cwd)
+
+
 @dataclass(frozen=True, slots=True)
 class SessionEnvironment:
     """A client's environment and the folder it was started in.
@@ -107,7 +134,9 @@ class SessionEnvironment:
         # Resolved once here, so every reader of ``fallback_cwd()`` sees the
         # same folder: one spelled through a symlink or ``..`` is not a
         # second project to the trust store, the project layer or worktrees.
-        return cls(vars=held, cwd=None if cwd is None else Path(cwd).resolve())
+        # Resolving reads the file system: a server's loop calls this off
+        # itself (``asyncio.to_thread``).
+        return cls(vars=held, cwd=None if cwd is None else _client_folder(cwd))
 
     def settings_variables(self) -> dict[str, str]:
         """What the ``VIBE_*`` settings layer reads for this session: its own
@@ -121,7 +150,7 @@ class SessionEnvironment:
             },
             **{
                 name: value
-                for name, value in os.environ.items()
+                for name, value in environ_snapshot().items()
                 if is_process_wide_setting(name)
             },
         }
@@ -181,6 +210,60 @@ def base_environ_for(
     return child_process_environ
 
 
+def session_search_path() -> str | None:
+    """Where a program the session running here starts is looked up: the
+    absolute folders of its client's ``PATH``, or of the OS default
+    (``os.defpath``) when it sent none. ``None`` without a session
+    environment: the process's ``PATH``.
+
+    For ``shutil.which(name, path=...)``. ``subprocess`` with ``env=`` already
+    searches the child's ``PATH`` on POSIX, but an explicit lookup searches
+    the process's, and so does Windows' ``CreateProcess``: on a shared server,
+    the first terminal's, which may hold another binary or version. A
+    relative folder is dropped: here it would name one under the server's
+    working folder, not the client's (Windows' ``os.defpath`` starts with
+    ``.``).
+    """
+    environment = current_session_environment()
+    if environment is None:
+        return None
+    # Windows allows a quoted folder; ``shutil.which`` would keep the quotes.
+    folders = (
+        entry.strip('"')
+        for entry in environment.vars.get("PATH", os.defpath).split(os.pathsep)
+    )
+    # ``Path``'s test, not ``os.path.isabs``: on Windows a folder with a root
+    # but no drive (``\Tools``) is on this process's current drive.
+    return os.pathsep.join(folder for folder in folders if Path(folder).is_absolute())
+
+
+def session_which(name: str) -> str | None:
+    """``shutil.which(name)`` for the session running here: on its
+    ``session_search_path()``, else the process's ``PATH``.
+    """
+    return which_on(name, session_search_path())
+
+
+def which_on(name: str, search_path: str | None) -> str | None:
+    """``shutil.which(name)`` on ``search_path`` alone; ``None``, the
+    process's ``PATH``.
+
+    Each folder is searched by its own path: given a bare name and ``path=``,
+    ``shutil.which`` on Windows looks in this process's working folder first
+    (``NeedCurrentDirectoryForExePath``), on a shared server another
+    terminal's folder. A relative folder is skipped for the same reason.
+    """
+    if search_path is None:
+        return shutil.which(name)
+    for folder in search_path.split(os.pathsep):
+        folder = folder.strip('"')
+        if Path(folder).is_absolute() and (
+            found := shutil.which(os.path.join(folder, name))
+        ):
+            return found
+    return None
+
+
 def session_variables() -> Mapping[str, str]:
     """The variables set for the session running here: its client's, else the
     process's own ``os.environ``.
@@ -228,11 +311,13 @@ __all__ = [
     "base_environ_for",
     "credential_variables",
     "current_session_environment",
+    "environ_snapshot",
     "fallback_cwd",
     "is_private_variable",
     "is_process_wide_setting",
     "session_environ",
     "session_getenv",
+    "session_search_path",
     "session_variables",
     "using_session_environment",
 ]

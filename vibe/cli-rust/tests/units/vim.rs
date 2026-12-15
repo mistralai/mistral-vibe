@@ -276,6 +276,21 @@ async fn escape_cancels_a_pending_operator() {
     assert_eq!(normal.vim.pending, None);
     assert_eq!(type_keys(&mut normal, "d⏎x").0, "llo");
     assert_eq!(normal.vim.pending, None);
+
+    let mut shortcut = app(Mode::Normal, "hello", 3);
+    type_keys(&mut shortcut, "d");
+    send_key(
+        &mut shortcut,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+    );
+    assert_eq!(shortcut.vim.pending, None);
+    assert_eq!(
+        (
+            shortcut.chat_input.input.as_str(),
+            shortcut.chat_input.cursor
+        ),
+        ("hello", 3)
+    );
 }
 
 #[test]

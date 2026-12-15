@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from vibe.app_server._context_turn import ContextTurnStartParams
+from vibe.app_server._session_follower import EndedTurn
 from vibe.app_server._untyped_prompts import SUBSCRIPTION_EVENT_DISPLAY_BLOCK
 from vibe.app_server._wake_entry import WakeEntry
 from vibe.app_server.models import TextContentBlock
@@ -361,3 +362,87 @@ async def test_a_turn_reads_at_most_forty_thousand_characters() -> None:
 
     # Assert
     assert source.delivered_batches == [["a" * 30_000]]
+
+
+def _stopped(turn_id: str) -> EndedTurn:
+    return EndedTurn(turn_id=turn_id, turn=None, stopped_by_user=True)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_the_user_stopped_counts_until_they_write() -> None:
+    # Arrange
+    session = _FakeSession()
+    session.user_turn()
+    entry = _entry(session)
+    entry.turn_ended(_stopped("user-0"))
+
+    # Act
+    while_stopped = await entry.stopped_since_user()
+    session.user_turn()
+    after_writing = await entry.stopped_since_user()
+
+    # Assert
+    assert (while_stopped, after_writing) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_wake_turn_counts_as_stopped() -> None:
+    # Arrange
+    session = _FakeSession()
+    session.user_turn()
+    entry = _entry(session)
+    await entry.notify(_FakeSource("check failed"), "pr-1", "wake")
+
+    # Act
+    entry.turn_ended(_stopped("wake-1"))
+
+    # Assert
+    assert await entry.stopped_since_user() is True
+
+
+@pytest.mark.asyncio
+async def test_the_entry_leaves_the_stop_rule_to_its_sources() -> None:
+    # Arrange
+    session = _FakeSession()
+    session.user_turn()
+    entry = _entry(session)
+    entry.turn_ended(_stopped("user-0"))
+
+    # Act
+    await entry.notify(_FakeSource("check failed"), "pr-1", "wake")
+
+    # Assert
+    assert _texts(session.turns) == ["check failed"]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_stopped_before_the_user_last_wrote_holds_nothing() -> None:
+    # Arrange
+    session = _FakeSession()
+    session.user_turn()
+    entry = _entry(session)
+    entry.turn_ended(_stopped("user-0"))
+    session.user_turn()
+
+    # Act
+    stopped = await entry.stopped_since_user()
+    await entry.notify(_FakeSource("check failed"), "pr-1", "wake")
+
+    # Assert
+    assert stopped is False
+    assert _texts(session.turns) == ["check failed"]
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_the_user_did_not_ask_for_holds_nothing() -> None:
+    # Arrange
+    session = _FakeSession()
+    session.user_turn()
+    entry = _entry(session)
+    entry.turn_ended(EndedTurn(turn_id="user-0", turn=None))
+
+    # Act
+    await entry.notify(_FakeSource("check failed"), "pr-1", "wake")
+
+    # Assert
+    assert _texts(session.turns) == ["check failed"]

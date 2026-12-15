@@ -82,6 +82,7 @@ pub mod subagent_list;
 pub mod tab_cells;
 pub mod task_output;
 pub mod tasks_window;
+pub mod tenant_picker;
 pub mod theme;
 pub mod theme_picker;
 pub mod thinking_picker;
@@ -109,9 +110,21 @@ use crate::focus::Focus;
 /// Lay out the screen and draw every component.
 pub fn draw(app: &mut App, f: &mut Frame) {
     app.chat_input.sync_mentions();
+    app.view.loading_selection_folds.rows.clear();
     code_preview::reset(app);
     let area = f.area();
+    app.view.screen_selection_region = selection::frame_region(area);
     draw_active_screen(app, f, area);
+    crate::selection::screen::keep_pane(app);
+    app.view.screen_selection_chrome.clear();
+    crate::selection::structure::collect_chrome(
+        f.buffer_mut(),
+        area,
+        &mut app.view.screen_selection_chrome,
+        |_, _| None,
+    );
+    // A selection over the whole frame paints last, over every surface it crosses.
+    selection::overlay_region(app, f, crate::selection::RegionId::Screen);
     list_hover::paint(app, f);
 }
 
@@ -216,8 +229,8 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     // Paint the theme background on every cell first, since widgets set only fg.
     f.buffer_mut().set_style(area, theme::screen_style());
 
-    // `#loading-area`: 1 row by default, expanding for wrapping, failures or a notice above the rail.
-    let loading_height = loading_height(app, area.width, area.height);
+    // `#loading-area`: a blank row over 1 row by default, expanding for wrapping, failures or a notice above the rail.
+    let loading_height = loading_height(app, area.width);
     // The shared slash-command/file popup sits above the input box.
     completion_popup::reconcile_scroll(app, area.width);
     let popup_height = completion_popup::popup_height(app, area.width);
@@ -250,9 +263,9 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
             swapped = true;
         }
     }
-    let (tail, tip_line) = working_tip::line(app, chunks[0], area.height);
+    let (tail, tip_lines) = working_tip::layout(app, chunks[0], area.height);
     let end = transcript::draw(app, f, chunks[0], tail);
-    let tip_area = working_tip::draw(app, f, chunks[0], end, tip_line);
+    let tip_area = working_tip::draw(app, f, chunks[0], end, tip_lines);
     // The tip copies with the loading row: the transcript's selection, set by its draw, stops above it.
     if !tip_area.is_empty() {
         let selection = &mut app.view.selection_region.area;
@@ -302,6 +315,6 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     bottom_bar::draw(app, f, chunks[6]);
     selection::overlay(app, f);
     code_preview::draw(app, f, chunks[0]);
-    draw_loading_area(app, f, chunks[1], area.height);
+    draw_loading_area(app, f, chunks[1]);
     selection::loading_region(app, f, chunks[1], tip_area);
 }

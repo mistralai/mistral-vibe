@@ -49,6 +49,9 @@ _HELD_FILES_LOCK = Lock()
 class WorktreeRecordError(Exception): ...
 
 
+class WorktreeRemovalRunningError(WorktreeRecordError): ...
+
+
 class WorktreeRecord(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -418,7 +421,7 @@ class WorktreeClaim:
             if require_record and self.read() is None:
                 raise WorktreeRecordError("Worktree claim is no longer available.")
             if self._live_holders_locked(include={REMOVING_HOLDER}):
-                raise WorktreeRecordError("Worktree is being removed.")
+                raise WorktreeRemovalRunningError("Worktree is being removed.")
             self._acquire_holder_locked(holder, reference_counted=reference_counted)
 
     def _acquire_holder_locked(self, holder: Path, *, reference_counted: bool) -> None:

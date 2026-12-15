@@ -1740,7 +1740,11 @@ class _Attachable:
         ]
 
     async def attach_github_pull_request(
-        self, ref: GitHubPullRequestRef, *, attach_missing: bool = True
+        self,
+        ref: GitHubPullRequestRef,
+        *,
+        attach_missing: bool = True,
+        source: str = "attached",
     ) -> tuple[Any, bool]:
         number = ref.number
         self.asked.append(ref)

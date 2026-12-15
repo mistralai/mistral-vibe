@@ -48,6 +48,8 @@ from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 if TYPE_CHECKING:
     from mcp.shared.auth import AuthorizationCodeResult
 
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo
+
 
 type RemoteMCPServer = MCPHttp | MCPStreamableHttp
 type AuthURLSink = Callable[[str], Awaitable[None]]
@@ -608,6 +610,7 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
         on_url: AuthURLSink,
         owner: object | None = None,
         principal_scope: str | None = None,
+        desktop_client_info: MCPClientInfo | None = None,
     ) -> str:
         self._drain_dirty_scopes()
         scope = self._resolve_scope(principal_scope, owner=owner)
@@ -630,7 +633,12 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
                         name, principal_scope=scope, server_fingerprint=fingerprint
                     )
                 headers = self._declared_headers(name, owner, scope)
-                await perform_oauth_login(server, on_url=on_url, headers=headers)
+                await perform_oauth_login(
+                    server,
+                    on_url=on_url,
+                    headers=headers,
+                    desktop_client_info=desktop_client_info,
+                )
             self._drain_dirty_scopes()
             if not self._login_binding_is_current(
                 name, owner, scope, fingerprint, epoch

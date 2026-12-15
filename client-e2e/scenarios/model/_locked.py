@@ -1,4 +1,4 @@
-"""A catalog where the plan locks Mistral Large 4, and the same catalog once the plan includes it."""
+"""A catalog where the plan locks Mistral Large 4, the same catalog once the plan includes it, and the account's plan offers."""
 
 from __future__ import annotations
 
@@ -23,25 +23,45 @@ _DEFAULT = _model("zai-glm-5-3-flash", "GLM 5.3 Flash")
 _LARGE = "Mistral Large 4"
 
 
-def config(*, locked: bool = True) -> dict[str, Any]:
+PLANS_URL = "https://admin.mistral.ai/subscriptions/upgrade/plans"
+
+
+def config(*, locked: bool = True, pinned: bool = False) -> dict[str, Any]:
     requires = {"requires": {"kind": "higher_plan"}} if locked else {}
+    large = _model("mistral-large-4", _LARGE, **requires)
     return {
-        "activeModel": _DEFAULT,
-        "activeModelPinned": False,
+        "activeModel": large if pinned else _DEFAULT,
+        "activeModelPinned": pinned,
         "defaultModelAlias": _DEFAULT["alias"],
-        "models": [
-            _DEFAULT,
-            _model("mistral-large-4", _LARGE, **requires),
-            _model("mistral-medium-3.5", "Mistral Medium 3.5"),
-        ],
+        "models": [_DEFAULT, large, _model("mistral-medium-3.5", "Mistral Medium 3.5")],
     }
 
 
-def handshake(**pinned: Any) -> dict[str, Any]:
+def account(offer_kind: str) -> dict[str, Any]:
+    """An `account/read` answer whose plan offer is `offer_kind`."""
     return {
-        "config/read": {"config": config()},
-        "runtime/read": {"runtime": {"config": config()}},
-        **pinned,
+        "account": {
+            "status": "ready",
+            "plan": {"kind": "chat", "name": "FREE", "title": "Free"},
+            "planOffer": {"kind": offer_kind, "url": PLANS_URL},
+            "rateLimitAction": None,
+        }
+    }
+
+
+def handshake(
+    answers: dict[str, Any] | None = None,
+    *,
+    offer: str | None = None,
+    pinned: bool = False,
+) -> dict[str, Any]:
+    """The locked catalog, the account offering `offer` if set, and the other `answers` by method."""
+    shape = config(pinned=pinned)
+    return {
+        "config/read": {"config": shape},
+        "runtime/read": {"runtime": {"config": shape}},
+        **({"account/read": account(offer)} if offer else {}),
+        **(answers or {}),
     }
 
 
@@ -53,3 +73,5 @@ def unlocked() -> AppServerEvent:
 
 
 LARGE = _LARGE
+# /model, then down past Default, GLM 5.3 Flash and Mistral Medium 3.5 to Mistral Large 4 (the heading takes no highlight).
+ON_LARGE = ["/model", "\r", "\x1b[B", "\x1b[B", "\x1b[B"]

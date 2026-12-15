@@ -143,7 +143,14 @@ fn notice_text(notice: &NoticeEntry, local: bool) -> Option<String> {
             }
             Some("goal") if !local => {
                 let (_, _, parts) = crate::goal::format::notice_parts(detail, &notice.message);
-                return Some(parts.join(" · "));
+                let reason = crate::goal::format::notice_reason(detail, &notice.message);
+                return Some(
+                    parts
+                        .into_iter()
+                        .chain(reason)
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                );
             }
             _ => {}
         }

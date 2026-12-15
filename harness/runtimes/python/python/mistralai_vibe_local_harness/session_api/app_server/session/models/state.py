@@ -149,7 +149,13 @@ class Session(SessionModel):
     root_session_id: SessionId
     parent_session_id: SessionId | None = None
     title: str | None = None
-    preview: str = ""
+    preview: str = Field(
+        default="",
+        description=(
+            "The text of the first user prompt that holds text, on one line and cut to"
+            " 200 characters; empty until there is one."
+        ),
+    )
     status: SessionStatus | UnknownValue
     termination: Termination | None = None
     created_at: UnixMs

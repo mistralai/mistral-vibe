@@ -9,14 +9,14 @@ route's only steer how images reach it.
 The catalogue is asked once per process and endpoint, from the derivation's
 worker thread; a derivation on the event loop only reads what is cached, so it
 never waits on the network. A session saves the agent model's catalogue
-answer, so a reopen reuses it instead of asking again.
+answer, so a reopen reuses it; only its image limit is read again from the card.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import inspect
 import json
 import ssl
@@ -570,18 +570,18 @@ def compile_session_model_facts(
 
     ``saved`` is the answer a reopened session saved: it stands in for the
     catalogue when it is for the agent model at this provider's endpoint, so the
-    reopen neither asks again nor warns. Raises ``ModelFactsError`` for settings
-    no profile can hold, such as a context window too small to compact in.
+    reopen keeps its facts and does not warn. The image limit is the exception:
+    the reopen reads it from the card again, as a session start does. Raises
+    ``ModelFactsError`` for settings no profile can hold, such as a context
+    window too small to compact in.
     """
-    reused = _saved_lookup(provider, agent, saved, credentials=credentials)
-    # Each route's model once, less the agent's when its saved answer stands in.
-    models = tuple(
-        model
-        for model in dict.fromkeys((agent.name, compaction.name))
-        if reused is None or model != agent.name
-    )
+    # Each route's model once.
+    models = tuple(dict.fromkeys((agent.name, compaction.name)))
     catalogue = _catalogue_lookups(
         provider, models, fetch=True, credentials=credentials
+    )
+    reused = _saved_lookup(
+        provider, agent, saved, catalogue.get(agent.name), credentials=credentials
     )
     if reused is not None:
         catalogue = {**catalogue, agent.name: reused}
@@ -621,17 +621,29 @@ def _saved_lookup(
     provider: ProviderConfig,
     agent: ModelConfig,
     saved: CatalogueSnapshot | None,
+    current: CatalogueLookup | None,
     *,
     credentials: PlatformCredentialFactory | None = None,
 ) -> CatalogueLookup | None:
-    """``saved`` as a lookup, when it is for ``agent`` at this provider."""
+    """``saved`` as a lookup, when it is for ``agent`` at this provider, with the
+    image limit of ``current``, the card's answer now.
+
+    A limit the server lowered after the session saved its answer would refuse
+    every turn; with no answer now, the limit falls to the next layer, as at a
+    session start.
+    """
     if saved is None or saved.model != agent.name:
         return None
     if catalogue_fetcher_factory is None:
         return None
     if saved.endpoint != _catalogue_endpoint(provider, credentials=credentials):
         return None
-    return CatalogueLookup(saved.endpoint, saved.model, saved.entry)
+    max_images = None
+    if current is not None and current.entry is not None:
+        max_images = current.entry.max_images
+    return CatalogueLookup(
+        saved.endpoint, saved.model, replace(saved.entry, max_images=max_images)
+    )
 
 
 @dataclass(frozen=True, slots=True)

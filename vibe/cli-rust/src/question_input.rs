@@ -83,14 +83,17 @@ pub fn handle_paste(app: &mut App, text: String) {
     paste_other(app, &text);
 }
 
-/// A press on a tab opens its question. A drag selects the box text (Textual
+/// A click on a tab opens its question. A drag selects the box text (Textual
 /// widgets are selectable); a click answers an option like Enter, ticking it in
 /// multi-select. The free-text row is Python's Input, which owns its mouse: no
 /// screen selection starts there, a click on its text moves the caret, and a
 /// click on its prefix toggles it in multi-select.
 pub fn handle_mouse(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
-    if let Some(question_idx) = tab_bar::pressed(&app.question_app.tab_areas, &event) {
-        if question_idx != app.question_app.current_question_idx
+    if let Some(question_idx) = tab_bar::at(&app.question_app.tab_areas, &event) {
+        let click = event.kind == MouseEventKind::Up(MouseButton::Left)
+            && crate::mouse::clicked(app, (event.column, event.row));
+        if click
+            && question_idx != app.question_app.current_question_idx
             && question_idx < app.question_app.questions.len()
         {
             switch_question(app, question_idx);

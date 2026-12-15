@@ -347,8 +347,9 @@ impl SharedAppServerFlag {
 
 /// Whether this launch asks for the shared app server. The organization's
 /// cached value wins; otherwise [`SHARED_APP_SERVER_ENV`], when it reads as
-/// a boolean; otherwise the user's cached value; otherwise off. The cache
-/// lags a config change by one launch.
+/// a boolean; otherwise the cached value of the user's config or, when it
+/// sets none, of GrowthBook; otherwise off. The cache lags a config or
+/// GrowthBook change by one launch.
 pub fn shared_app_server_requested(
     env: &dyn EnvSource,
     cached: Option<SharedAppServerFlag>,

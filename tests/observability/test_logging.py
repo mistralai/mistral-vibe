@@ -324,6 +324,106 @@ class TestInitFileLogging:
         assert isinstance(handler, RotatingFileHandler)
         assert handler.maxBytes == 5242880
 
+    def test_log_file_rotates_to_one_backup_past_max_bytes(
+        self, log_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LOG_MAX_BYTES", "1000")
+        monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+        test_logger = logging.getLogger("test_rotation")
+        init_file_logging(log_file, target_logger=test_logger)
+        handler = test_logger.handlers[-1]
+        try:
+            for index in range(100):
+                test_logger.info("entry %d %s", index, "x" * 50)
+
+            backups = sorted(path.name for path in log_file.parent.iterdir())
+            assert backups == ["vibe.log", "vibe.log.1"]
+            assert log_file.stat().st_size <= 1000
+            assert "entry 99 " in log_file.read_text()
+        finally:
+            test_logger.removeHandler(handler)
+            handler.close()
+
+    def test_rotation_the_os_refuses_keeps_appending_and_the_backup(
+        self, log_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Windows will not rename a vibe.log another process holds open.
+        def refuse(source: str, dest: str) -> None:
+            raise PermissionError(source)
+
+        backup = log_file.with_name("vibe.log.1")
+        backup.write_text("older entries\n")
+        monkeypatch.setattr(os, "replace", refuse)
+        handler = _VibeFileHandler(log_file, maxBytes=100, encoding="utf-8")
+        test_logger = logging.getLogger("test_refused_rotation")
+        test_logger.addHandler(handler)
+        try:
+            for index in range(10):
+                test_logger.warning("entry %d %s", index, "x" * 20)
+
+            assert "entry 9 " in log_file.read_text()
+            assert backup.read_text() == "older entries\n"
+        finally:
+            test_logger.removeHandler(handler)
+            handler.close()
+
+    def test_a_reopen_that_fails_once_recovers_on_the_next_record(
+        self, log_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handler = _VibeFileHandler(log_file, maxBytes=100, encoding="utf-8")
+        handler.handleError = lambda record: None  # quiet the expected error
+        original_open = handler._open
+        failures = iter([OSError("disk full")])
+
+        def open_once_failing() -> object:
+            for error in failures:
+                raise error
+            return original_open()
+
+        monkeypatch.setattr(handler, "_open", open_once_failing)
+        test_logger = logging.getLogger("test_failed_reopen")
+        test_logger.addHandler(handler)
+        try:
+            for index in range(10):
+                test_logger.warning("entry %d %s", index, "x" * 20)
+
+            assert "entry 9 " in log_file.read_text()
+        finally:
+            test_logger.removeHandler(handler)
+            handler.close()
+
+    # Windows refuses the rename while another handle is open (covered above).
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX rename of an open file")
+    def test_processes_sharing_the_log_keep_their_records_across_rotation(
+        self, log_file: Path
+    ) -> None:
+        # Two handlers on one path behave like two processes appending to it.
+        writers = [
+            _VibeFileHandler(log_file, maxBytes=1000, encoding="utf-8")
+            for _ in range(2)
+        ]
+        for writer in writers:
+            writer.setFormatter(logging.Formatter("%(message)s"))
+        try:
+            for index in range(60):
+                for name, writer in zip("ab", writers, strict=True):
+                    writer.handle(
+                        logging.makeLogRecord({"msg": f"{name}{index:02d} " + "x" * 20})
+                    )
+
+            current = log_file.read_text().splitlines()
+            backup = log_file.with_name("vibe.log.1").read_text().splitlines()
+            written = [line[:3] for line in backup + current]
+            expected = [f"{name}{index:02d}" for index in range(60) for name in "ab"]
+            # Both rotate on one file, so the kept records are the newest ones,
+            # in order and with none dropped, and the backup is a full file.
+            assert written == expected[-len(written) :]
+            assert len(backup) >= 1000 // 30
+            assert log_file.stat().st_size <= 1000
+        finally:
+            for writer in writers:
+                writer.close()
+
     def test_unopenable_log_file_leaves_file_logging_off(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

@@ -348,6 +348,35 @@ fn apply_event_folds_device_flow_and_completion_rebinds_client_mechanism() {
         event.properties.get("api_key_removal"),
         Some(&json!("removed"))
     );
+    assert!(!event.properties.contains_key("error_type"));
+    assert!(!event.properties.contains_key("error_reason"));
+}
+
+#[test]
+fn failed_poll_deserializes_error_classification_and_emits_on_outcome() {
+    use vibe_rs::setup::auth::oidc::{OidcPoll, OidcStatus};
+
+    let poll: OidcPoll = serde_json::from_value(json!({
+        "status": "failed",
+        "authorizationUrl": null,
+        "detail": "OIDC sign-in failed",
+        "errorType": "storage_error",
+        "errorReason": "storage_error",
+    }))
+    .unwrap();
+    assert_eq!(poll.status, OidcStatus::Failed);
+    assert_eq!(poll.error_type.as_deref(), Some("storage_error"));
+    assert_eq!(poll.error_reason.as_deref(), Some("storage_error"));
+
+    // Older servers that omit errorType/errorReason still deserialize cleanly.
+    let legacy_poll: OidcPoll = serde_json::from_value(json!({
+        "status": "failed",
+        "authorizationUrl": null,
+        "detail": "Sign-in failed.",
+    }))
+    .unwrap();
+    assert_eq!(legacy_poll.error_type, None);
+    assert_eq!(legacy_poll.error_reason, None);
 }
 
 #[test]
@@ -560,4 +589,130 @@ fn account_is_payg_and_prompt_copy_distinguishes_chat_vs_payg() {
         payg_text.contains("Sign in with your Mistral account so we can deliver remote control"),
         "{payg_text}"
     );
+}
+
+#[test]
+fn migration_select_tenant_phase_transitions_filters_pastes_and_surfaces_errors() {
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::Terminal;
+    use vibe_rs::setup::auth::oidc::{OidcTenantOption, OidcTenantRef};
+
+    let client = Arc::new(Client::stub());
+    let mut app = App::default();
+    app.oidc_migration.open = true;
+    app.oidc_migration.generation = 7;
+    app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+
+    let tenants = vec![
+        OidcTenantOption {
+            organization_id: "org-1".into(),
+            organization_name: "Acme".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "Default".into(),
+        },
+        OidcTenantOption {
+            organization_id: "org-2".into(),
+            organization_name: "Beta".into(),
+            workspace_id: "ws-2a".into(),
+            workspace_name: "Prod".into(),
+        },
+        OidcTenantOption {
+            organization_id: "org-2".into(),
+            organization_name: "Beta".into(),
+            workspace_id: "ws-2b".into(),
+            workspace_name: "Staging".into(),
+        },
+    ];
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 7,
+            event: SignInEvent::OidcTenantSelectionRequired {
+                attempt_id: "attempt-7".into(),
+                tenants,
+                current: Some(OidcTenantRef {
+                    organization_id: Some("org-1".into()),
+                    workspace_id: Some("ws-1".into()),
+                }),
+                // Suggested org wins over current so multi-workspace paid org is pre-highlighted!
+                suggested: Some(OidcTenantRef {
+                    organization_id: Some("org-2".into()),
+                    workspace_id: None,
+                }),
+            },
+        },
+    );
+    assert!(matches!(app.oidc_migration.phase, Phase::SelectTenant(_)));
+    assert_eq!(app.oidc_migration.active_list().selected(), 1);
+
+    let (w, h) = (100u16, 16u16);
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal
+        .draw(|f| vibe_rs::ui::oidc_migration::draw(&mut app, f, Rect::new(0, 0, w, h)))
+        .unwrap();
+    let frame: String = (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(frame.contains("Choose organization & workspace"), "{frame}");
+    assert!(frame.contains("Organizations"), "{frame}");
+    assert!(frame.contains("Workspaces"), "{frame}");
+    assert!(frame.contains('│'), "{frame}");
+    assert!(frame.contains("Acme"), "{frame}");
+    assert!(frame.contains("Beta (2)"), "{frame}");
+    assert!(frame.contains("Staging"), "{frame}");
+    assert!(frame.contains("Prod"), "{frame}");
+    assert!(frame.contains("↑↓ navigate"), "{frame}");
+    assert!(frame.contains("→/Enter workspaces"), "{frame}");
+    assert!(frame.contains("Esc skip"), "{frame}");
+
+    // Wheel scrolling wraps selection during Phase::SelectTenant.
+    oidc_migration::wheel(&mut app, true);
+    assert_eq!(app.oidc_migration.active_list().selected(), 0);
+    oidc_migration::wheel(&mut app, false);
+    assert_eq!(app.oidc_migration.active_list().selected(), 1);
+
+    // Paste into filter works during Phase::SelectTenant and strips control chars.
+    assert!(oidc_migration::paste(&mut app, "a\tc\n"));
+    assert_eq!(app.oidc_migration.active_list().selected(), 0);
+    if let Phase::SelectTenant(view) = &app.oidc_migration.phase {
+        assert_eq!(view.picker.org_filter, "ac");
+        assert_eq!(view.picker.org_rows().len(), 1);
+    } else {
+        panic!("expected Phase::SelectTenant");
+    }
+    oidc_migration::handle_key(&mut app, &client, key(KeyCode::Esc));
+    if let Phase::SelectTenant(view) = &app.oidc_migration.phase {
+        assert!(view.picker.org_filter.is_empty());
+    } else {
+        panic!("expected Phase::SelectTenant");
+    }
+
+    // RPC error surfaces inline on Phase::SelectTenant instead of faking completion.
+    if let Phase::SelectTenant(view) = &mut app.oidc_migration.phase {
+        view.submitting = true;
+    }
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 7,
+            event: SignInEvent::OidcTenantSelectionFailed {
+                message: "network error".into(),
+            },
+        },
+    );
+    assert!(app.oidc_migration.open);
+    if let Phase::SelectTenant(view) = &app.oidc_migration.phase {
+        assert!(!view.submitting);
+        assert_eq!(view.picker.error.as_deref(), Some("network error"));
+    } else {
+        panic!("expected Phase::SelectTenant");
+    }
 }

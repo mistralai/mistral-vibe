@@ -153,7 +153,7 @@ class ConnectorRuntimeFailure(Exception):
         self.code = code
         self.retryable = retryable
         self.retry_after_s = retry_after_s
-        self.before_call_step = before_call_step
+        self.before_call_step: BeforeCallStep | None = before_call_step
         super().__init__(message)
 
 

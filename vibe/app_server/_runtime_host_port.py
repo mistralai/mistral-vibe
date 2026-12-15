@@ -48,11 +48,7 @@ type ClosedContext = Callable[[str], Awaitable[UnifiedSessionContext]]
 change to a Session no open holds. Per call, as one host serves every channel.
 """
 
-type LocalOnlyOperation = Literal[
-    "Moving a Session to another folder",
-    "Switching agents",
-    "Changing an open Session's turn limit (max_turns)",
-]
+type LocalOnlyOperation = Literal["Moving a Session to another folder",]
 """Operations that do Vibe work before the runtime call; refuse them first."""
 
 
@@ -231,6 +227,10 @@ class RuntimeHost(Protocol):
         replaces it. None when it has none, or when the runtime keeps it in the
         Session's context, which a replacement reuses.
         """
+        ...
+
+    def set_turn_limit(self, session_id: str, turn_limit: int | None) -> None:
+        """Update the turn limit of an open Session; None lifts it."""
         ...
 
     async def rewrite_session_plugins(self, session_id: str, requested: Any) -> Any: ...

@@ -2,14 +2,14 @@
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseEventKind};
 
-use super::handle;
+use super::{handle, Pending};
 use crate::app::App;
 
-/// Send a composer `key` through vim mode when it owns it, handing back the `pending` operator; else to `composer`.
+/// Send a composer `key` through vim mode when it owns it, handing back the `pending` command; else to `composer`.
 pub fn route(
     app: &mut App,
     key: KeyEvent,
-    pending: Option<char>,
+    pending: Option<Pending>,
     mut composer: impl FnMut(&mut App, KeyEvent) -> bool,
 ) -> bool {
     if !owns(app, &key) {
@@ -32,8 +32,8 @@ pub fn owns(app: &App, key: &KeyEvent) -> bool {
         && !crate::goal::is_prompt_key(app, key)
 }
 
-/// Take the pending operator when `event` ends it: a key press, a click or a paste, not a mouse move.
-pub fn take_pending(app: &mut App, event: &Event) -> Option<char> {
+/// Take the pending command when `event` ends it: a key press, a click or a paste, not a mouse move.
+pub fn take_pending(app: &mut App, event: &Event) -> Option<Pending> {
     let ends = match event {
         Event::Key(key) => key.kind == KeyEventKind::Press,
         Event::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),

@@ -67,6 +67,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         KeyCode::Char('n') => actions::new(app, client),
         KeyCode::Char('a') => actions::archive(app, client),
         KeyCode::Char('r') => super::rename::start(app),
+        KeyCode::Char('u') => actions::toggle_unread(app, client),
         KeyCode::Char(' ') => fold(app),
         KeyCode::Char('?') => app.sessions_page.help ^= true,
         KeyCode::Char('.') => toggle(app, "archived_view", |page| page.archived ^= true),

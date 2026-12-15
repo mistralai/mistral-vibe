@@ -1379,14 +1379,15 @@ def test_the_vibebot_local_tools_are_exposed_only_by_the_users_own_config(
         ("agent-profile", False),
         ("overrides", False),
         ("environment", False),
-        ("growthbook", False),
+        ("growthbook", True),
     ],
 )
-def test_only_the_users_or_the_orgs_config_sets_the_shared_app_server(
+def test_only_the_users_or_the_orgs_config_or_growthbook_sets_the_shared_app_server(
     layer: str, kept: bool
 ) -> None:
     """Which process serves every CLI cannot follow a folder, a session or
-    one launch's environment.
+    one launch's environment. GrowthBook's rollout is per account, like the
+    user's config, and sits below it.
     """
     layers = VibeConfigSchema.prepare_layers([
         (layer, {"experimental_shared_app_server": True, "theme": "ansi-dark"})
@@ -1677,18 +1678,18 @@ async def test_a_rebuild_that_drops_the_active_models_provider_falls_back() -> N
     from vibe.core.config.layers.default import DefaultConfigLayer
     from vibe.core.config.layers.overrides import OverridesLayer
 
-    model = '[[models]]\nalias = "opus"\nname = "azure_ai/opus"\nprovider = "gw"\n'
+    model = '[[models]]\nalias = "glm-5.3"\nname = "glm-5.3"\nprovider = "gw"\n'
     admin = AdminConfigLayer()
     admin.load_managed_toml(
         f'[[providers]]\nname = "gw"\napi_base = "https://gw.example.com"\n{model}'
     )
-    overrides = OverridesLayer(data={"active_model": "opus"})
+    overrides = OverridesLayer(data={"active_model": "glm-5.3"})
     orchestrator = await ConfigOrchestrator.create(
         schema=VibeConfigSchema,
         layers=[DefaultConfigLayer(schema=VibeConfigSchema), overrides, admin],
         default_layer_resolver=lambda: overrides,
     )
-    assert orchestrator.config.get_active_model().alias == "opus"
+    assert orchestrator.config.get_active_model().alias == "glm-5.3"
 
     # The refreshed admin config no longer defines the provider.
     admin.load_managed_toml(model)
@@ -1696,8 +1697,8 @@ async def test_a_rebuild_that_drops_the_active_models_provider_falls_back() -> N
 
     assert orchestrator.config.get_active_model().alias == "mistral-large-4-0"
     assert orchestrator.config.missing_model_warnings == (
-        "Model 'opus' left out: provider 'gw' is not configured",
-        "Model 'opus' is not available: provider 'gw' is not configured — "
+        "Model 'glm-5.3' left out: provider 'gw' is not configured",
+        "Model 'glm-5.3' is not available: provider 'gw' is not configured — "
         "running 'Mistral Large 4'. Pick another model to stop this notice.",
     )
 

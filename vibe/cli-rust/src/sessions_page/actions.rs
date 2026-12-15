@@ -1,4 +1,4 @@
-//! What the keys do to the highlighted session: open, new, rename, archive.
+//! What the keys do to the highlighted session: open, new, rename, archive, mark unread.
 
 use std::sync::Arc;
 
@@ -12,6 +12,8 @@ use crate::trust_gate::{Outcome, TrustNext};
 
 const BUSY: &str = "Wait for the current turn to finish before switching sessions.";
 const CANCELLED: &str = "Cancelled: the folder is not trusted.";
+const CURRENT_UNREAD: &str = "The current session can't be marked unread.";
+const LEGACY_UNREAD: &str = "This session was saved by an older Vibe and can't be marked unread.";
 
 pub use super::answers::{apply_event, Event};
 
@@ -226,6 +228,32 @@ pub fn archive(app: &mut App, client: &Arc<Client>) {
     let archived = !app.sessions_page.browse.archived;
     record(app, if archived { "archive" } else { "restore" });
     requests::archive(app, client, id, archived);
+}
+
+/// `u`: mark unread, or read again. Another `u` on a session the server has
+/// not answered for yet is ignored, so the same call never goes out twice.
+pub fn toggle_unread(app: &mut App, client: &Arc<Client>) {
+    let Some(session) = super::selected(app) else {
+        return;
+    };
+    let (id, unseen) = (session.id.clone(), !session.is_unseen);
+    let legacy = session.harness.as_deref() == Some("legacy");
+    if app.session.session_id.as_deref() == Some(id.as_str()) {
+        return notice(app, Severity::Warning, CURRENT_UNREAD);
+    }
+    if let Some(message) = held_message(app, &id) {
+        return notice(app, Severity::Warning, &message);
+    }
+    if unseen && legacy {
+        return notice(app, Severity::Warning, LEGACY_UNREAD);
+    }
+    if app.sessions_page.marking.contains(&id) {
+        return;
+    }
+    record(app, if unseen { "mark_unread" } else { "mark_read" });
+    if requests::mark(app, client, id.clone(), unseen) {
+        app.sessions_page.marking.insert(id);
+    }
 }
 
 /// Enter on the rename field: save a non-empty title.

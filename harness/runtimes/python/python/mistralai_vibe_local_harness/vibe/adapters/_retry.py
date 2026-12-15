@@ -41,6 +41,29 @@ from mistralai_vibe_local_harness.vibe.adapters._provider_failure import (
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import should_retry_stall
 
+
+# Twin: mistralai.vibe.harness.runtime.completion.sleep._sleep_clock_ids picks the same pair.
+def _sleep_clock_ids() -> tuple[int, int] | None:
+    """The clock that counts the time asleep and the one that does not, of the pairs `time` has:
+    Linux's, then macOS's; `None` without either.
+
+    They come from `time` and not from `sys.platform`, which a host's tests may set to another
+    platform's name.
+    """
+    for counts_sleep, stops_asleep in (
+        ("CLOCK_BOOTTIME", "CLOCK_MONOTONIC"),
+        ("CLOCK_MONOTONIC_RAW", "CLOCK_UPTIME_RAW"),
+    ):
+        if hasattr(time, counts_sleep) and hasattr(time, stops_asleep):
+            return getattr(time, counts_sleep), getattr(time, stops_asleep)
+    return None
+
+
+_SLEEP_CLOCK_IDS = _sleep_clock_ids()
+# Bound here, not read from `time` at each call: tests stand a fake in for this module's `time`.
+# Windows has no `clock_gettime`.
+_clock_gettime: Callable[[int], float] | None = getattr(time, "clock_gettime", None)
+
 logger = logging.getLogger(__name__)
 
 
@@ -64,6 +87,7 @@ async def call_with_retries[T](
     attempt: Callable[[ProviderAttempt], Awaitable[T]],
     *,
     max_elapsed_time_s: float,
+    max_time_with_sleep_s: float,
     notices: RetryNotices,
     completion_budget: SharedCompletionBudget | None = None,
     pricing: CompletionPricing | None = None,
@@ -75,6 +99,16 @@ async def call_with_retries[T](
     is the one the provider asked for, before the delay cap shortens it, since
     an attempt the provider said would fail is not worth making early. A budget
     of zero disables retries.
+
+    The budget counts awake time from the first failure after the machine last
+    slept. A laptop asleep with its lid closed still wakes for a minute now and
+    then, often with no network: an attempt made then fails, and the next one
+    the machine sleeps through dies with its connection. Those attempts would
+    spend the budget hours before the user is back, so a sleep restarts it,
+    with the backoff and the stall retry, until an attempt runs on a machine
+    that stays awake. Sleeps stop restarting it once the call is
+    ``max_time_with_sleep_s`` old, asleep time included, so a laptop closed for
+    days does not keep paying for attempts each sleep cuts.
 
     A stall gets one retry of its own (``should_retry_stall``), and a nonzero
     budget does not bound it: a stall is noticed only after a limit of the stream
@@ -89,9 +123,9 @@ async def call_with_retries[T](
     attempt the provider accepted adds the usage it reported; one that reported
     none adds nothing and is logged.
     """
-    started = time.monotonic()
+    since_wake = _SinceWake(max_time_with_sleep_s)
+    # Numbers the retries the user sees; ``since_wake.retries`` drives the backoff.
     retry_attempt = 0
-    stall_retries = 0
     unusable_tool_call_retries = 0
     empty_response_retries = 0
     while True:
@@ -107,7 +141,12 @@ async def call_with_retries[T](
                 await _record_failed_attempt(
                     provider_attempt, completion_budget, pricing
                 )
-            stalls_spent = failure.stalled and not should_retry_stall(stall_retries)
+            if not failure.retryable:
+                raise
+            since_wake.restart_if_the_machine_slept()
+            stalls_spent = failure.stalled and not should_retry_stall(
+                since_wake.stall_retries
+            )
             unusable_spent = (
                 failure.unusable_tool_calls
                 and unusable_tool_call_retries >= _MAX_UNUSABLE_TOOL_CALL_RETRIES
@@ -116,26 +155,27 @@ async def call_with_retries[T](
                 failure.empty_response
                 and empty_response_retries >= _MAX_EMPTY_RESPONSE_RETRIES
             )
-            if stalls_spent or unusable_spent or empty_spent or not failure.retryable:
+            if stalls_spent or unusable_spent or empty_spent:
                 raise
             wait_s = _requested_wait_s(
                 failure,
-                retry_attempt + 1,
+                since_wake.retries + 1,
                 now=datetime.now(UTC),
                 jitter_s=random.uniform(0, _MAX_RETRY_JITTER_S),
             )
-            budget_spent = time.monotonic() - started + wait_s > max_elapsed_time_s
+            budget_spent = since_wake.elapsed_s() + wait_s > max_elapsed_time_s
             stall_exempt = failure.stalled and max_elapsed_time_s > 0
             if budget_spent and not stall_exempt:
                 raise
             delay_s = min(wait_s, _MAX_RETRY_DELAY_S)
             if failure.stalled:
-                stall_retries += 1
+                since_wake.stall_retries += 1
             if failure.unusable_tool_calls:
                 unusable_tool_call_retries += 1
             if failure.empty_response:
                 empty_response_retries += 1
             retry_attempt += 1
+            since_wake.retries += 1
             logger.warning(
                 "Retrying model completion (attempt %d, delay %.2fs): %r",
                 retry_attempt,
@@ -151,6 +191,48 @@ async def call_with_retries[T](
                 )
             )
             await asyncio.sleep(delay_s)
+
+
+class _SinceWake:
+    """The retry state a sleep of the machine restarts: budget, backoff, stall."""
+
+    def __init__(self, max_time_with_sleep_s: float) -> None:
+        self._started = time.monotonic()
+        self._asleep_s = _seconds_asleep()
+        self._restarts_until_s = self._started + self._asleep_s + max_time_with_sleep_s
+        self.retries = 0
+        self.stall_retries = 0
+
+    def elapsed_s(self) -> float:
+        return time.monotonic() - self._started
+
+    def restart_if_the_machine_slept(self) -> None:
+        asleep_before_s, self._asleep_s = self._asleep_s, _seconds_asleep()
+        slept_s = self._asleep_s - asleep_before_s
+        now = time.monotonic()
+        if slept_s < _MIN_SLEEP_S or now + self._asleep_s >= self._restarts_until_s:
+            return
+        logger.warning(
+            "Restarting the model retry budget: the machine slept %.0fs", slept_s
+        )
+        self._started = now
+        self.retries = 0
+        self.stall_retries = 0
+
+
+def _seconds_asleep() -> float:
+    """How long the machine has slept since it booted, or 0 where it cannot tell.
+
+    ``time.monotonic`` stops while macOS or Linux sleeps (see
+    ``_credential_wait``). Each pair in ``_sleep_clock_ids`` reads one clock
+    that stops with it and one that does not, from the same source, so they drift apart only
+    while the machine sleeps. On Windows the monotonic clock counts sleep, so
+    a sleep there spends the budget as it always has.
+    """
+    if _SLEEP_CLOCK_IDS is None or _clock_gettime is None:
+        return 0.0
+    counts_sleep, stops_asleep = _SLEEP_CLOCK_IDS
+    return _clock_gettime(counts_sleep) - _clock_gettime(stops_asleep)
 
 
 async def _record_failed_attempt(
@@ -200,6 +282,8 @@ _INITIAL_RETRY_DELAY_S = 0.5
 _RETRY_BACKOFF = 1.5
 _MAX_RETRY_DELAY_S = 30.0
 _MAX_RETRY_JITTER_S = 1.0
+# Above the jitter between two reads of a pair of clocks, below any real sleep.
+_MIN_SLEEP_S = 1.0
 _MAX_UNUSABLE_TOOL_CALL_RETRIES = 1
 # Matches the target runtime's default stream_retries for an empty reply.
 _MAX_EMPTY_RESPONSE_RETRIES = 2

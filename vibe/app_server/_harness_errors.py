@@ -124,6 +124,7 @@ def raise_session_backend_error(exc: HarnessSessionError) -> Never:
         "fork_active_turn": ProtocolErrorCode.CONFLICT,
         "fork_entry_not_found": ProtocolErrorCode.INVALID_PARAMS,
         "fork_entry_required": ProtocolErrorCode.CONFLICT,
+        "plugin_restore_failed": ProtocolErrorCode.CONFLICT,
         "plugin_rewrite_busy": ProtocolErrorCode.CONFLICT,
         "session_busy": ProtocolErrorCode.CONFLICT,
         "session_exists": ProtocolErrorCode.CONFLICT,

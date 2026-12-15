@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -84,7 +85,48 @@ class OwnerOnlyRotatingFileHandler(RotatingFileHandler):
 
 
 class _VibeFileHandler(OwnerOnlyRotatingFileHandler):
-    pass
+    """Keeps one backup, vibe.log.1, whatever ``backupCount`` says."""
+
+    # Several processes append to vibe.log. Another process's rotation leaves
+    # this stream on vibe.log.1: reopen vibe.log rather than rotate it again.
+    def _reopen_if_rotated(self) -> bool:
+        if self.stream is None:
+            return False
+        opened = os.fstat(self.stream.fileno())
+        try:
+            current = os.stat(self.baseFilename)
+        except OSError:
+            current = None
+        if current is None or (current.st_dev, current.st_ino) != (
+            opened.st_dev,
+            opened.st_ino,
+        ):
+            self.stream.close()
+            self.stream = None  # pyright: ignore[reportAttributeAccessIssue]
+            self.stream = self._open()
+            return True
+        return False
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:
+        self._reopen_if_rotated()
+        return bool(super().shouldRollover(record))
+
+    def doRollover(self) -> None:
+        # Narrows the race with a process that rotated since shouldRollover;
+        # only a cross-process lock would close it.
+        if self._reopen_if_rotated():
+            return
+        if self.stream:
+            self.stream.close()
+            # Cleared so a failed _open below retries on the next record (emit
+            # reopens a None stream) instead of writing to a closed file.
+            self.stream = None  # pyright: ignore[reportAttributeAccessIssue]
+        # os.replace keeps vibe.log.1 until the rename succeeds. Windows refuses
+        # it while another process holds vibe.log open: keep appending then, and
+        # the next record past the limit retries.
+        with contextlib.suppress(OSError):
+            os.replace(self.baseFilename, f"{self.baseFilename}.1")
+        self.stream = self._open()
 
 
 def init_file_logging(
@@ -111,10 +153,7 @@ def init_file_logging(
                     parents=True, mode=PRIVATE_DIRECTORY_MODE, exist_ok=True
                 )
                 shared_handler = _VibeFileHandler(
-                    resolved_log_file,
-                    maxBytes=max_bytes,
-                    backupCount=0,
-                    encoding="utf-8",
+                    resolved_log_file, maxBytes=max_bytes, encoding="utf-8"
                 )
             except OSError as error:
                 # A log file the user cannot write, or one another program

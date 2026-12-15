@@ -9,7 +9,9 @@ mod gesture;
 mod preview;
 pub mod region;
 mod row_ranges;
+pub mod screen;
 mod snap;
+pub mod structure;
 mod table;
 
 pub use bottom_bar::BottomBarSelection;
@@ -63,6 +65,7 @@ fn press_with_padding(
 ) {
     app.selection.bottom_bar = None;
     app.selection.press = Some(at);
+    app.selection.press_owner = Some(owner);
     app.selection.dragged = false;
     app.selection.granularity = app.selection.chain.press(at, crate::clock::now());
     if include_composer {

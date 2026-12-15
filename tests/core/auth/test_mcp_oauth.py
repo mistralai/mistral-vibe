@@ -2596,16 +2596,21 @@ class TestPerformOAuthLogin:
         assert await Fingerprint.load("demo") is None
 
     @pytest.mark.asyncio
-    async def test_the_challenge_names_vibe_as_every_session_does(
-        self, memory_keyring: _MemoryKeyring
+    @pytest.mark.parametrize("desktop", [False, True])
+    async def test_the_challenge_names_the_calling_product(
+        self, memory_keyring: _MemoryKeyring, desktop: bool
     ) -> None:
         """*Prepare*: A server that cannot be reached past the first request.
         *Do*: Log in to it.
-        *Assert*: The `initialize` that draws the challenge names `mistral-vibe`
-            and the Vibe version, as every later MCP session does, so a server
-            keying on the client sees one client.
+        *Assert*: The `initialize` that draws the challenge matches the calling
+            product, so a server sees the same client as on later tool requests.
         """
+        from mistralai_vibe_local_harness.vibe import MCPClientInfo
+
         # Prepare
+        identity = (
+            MCPClientInfo(name="vibe_desktop", version="1.8.0") if desktop else None
+        )
         server_url = "https://mcp.example.com/mcp"
         srv = _oauth_server(name="demo", url=server_url, scopes=["read"])
 
@@ -2620,14 +2625,18 @@ class TestPerformOAuthLogin:
                 )
             )
             with pytest.raises(MCPOAuthLoginFailed):
-                await perform_oauth_login(srv, on_url=on_url)
+                await perform_oauth_login(
+                    srv, on_url=on_url, desktop_client_info=identity
+                )
 
         # Assert
         request = post_route.calls.last.request
         assert json.loads(request.content)["params"]["clientInfo"] == {
-            "name": "mistral-vibe",
-            "version": __version__,
+            "name": "vibe_desktop" if desktop else "mistral-vibe",
+            "version": "1.8.0" if desktop else __version__,
         }
+        if desktop:
+            assert request.headers["User-Agent"] == "MistralAI-VibeDesktop/1.8.0"
 
     @pytest.mark.asyncio
     async def test_the_challenge_carries_the_headers_the_server_was_declared_with(

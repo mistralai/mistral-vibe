@@ -16,8 +16,8 @@ import os
 from pathlib import Path
 from typing import Any, Concatenate, Literal
 
-from vibe.app_server._dispatch import method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._workspace import WorkspaceTrustError
 from vibe.app_server.protocol import (
     TrustFolderCandidate,
@@ -55,20 +55,20 @@ async def dispatch_trust_folders(
     """Answer one ``TRUST_FOLDER_METHODS`` request off the event loop."""
     match method:
         case "workspace/trust/folders/list":
-            validate_wire(WorkspaceTrustFoldersListParams, raw_params)
+            validate_params(WorkspaceTrustFoldersListParams, raw_params)
             return await asyncio.to_thread(_in_file, read_trusted_folders)
         case "workspace/trust/folders/update":
-            update = validate_wire(WorkspaceTrustFoldersUpdateParams, raw_params)
+            update = validate_params(WorkspaceTrustFoldersUpdateParams, raw_params)
             return await asyncio.to_thread(
                 _in_file, update_trusted_folder, update.path, update.state
             )
         case "workspace/trust/folders/inspect":
-            inspect = validate_wire(WorkspaceTrustFoldersInspectParams, raw_params)
+            inspect = validate_params(WorkspaceTrustFoldersInspectParams, raw_params)
             return await asyncio.to_thread(
                 _in_file, inspect_trust_folder, inspect.path, cwd(inspect.cwd)
             )
         case "workspace/trust/folders/add":
-            add = validate_wire(WorkspaceTrustFoldersAddParams, raw_params)
+            add = validate_params(WorkspaceTrustFoldersAddParams, raw_params)
             return await asyncio.to_thread(
                 _in_file, add_trusted_folder, add.path, cwd(add.cwd)
             )

@@ -19,11 +19,13 @@ use crate::core::features::programmatic_tool_calling::time_budget::{
     BUDGET_EXCEEDED, ProgramClock, budget_exceeded_error,
 };
 use crate::core::features::programmatic_tool_calling::{
-    CompletedProgramResult, ProgramContext, ProgramOutcome, ProgrammaticName, TypeScriptTool,
+    CompletedProgramResult, ProgramContext, ProgramOutcome, ProgrammaticName, RoundDeadline,
+    TypeScriptTool,
 };
 use crate::core::features::repeated_tool_failure::{
     self, ProgramCall, ProgramCalls, ProgramFailure,
 };
+use crate::core::helpers::json_len;
 use crate::core::hooks::{
     HookResult, PreToolCallOutput, hook_failure_tool_result, skipped_tool_result,
 };
@@ -214,17 +216,14 @@ fn evaluate_program_round(
     let used_ms = clock.used_at(now_unix_ms);
     let budget_used = used_ms >= budget_ms;
     let execution_id = typescript_execution_id(context.message_count(), &call.id, round);
-    match code_mode::evaluate(EvaluationRequest {
-        partial_evaluation: &partial_evaluation,
-        tools: context.descriptors(),
-        agent_types: context.agent_types(),
-        execution_id: &execution_id,
+    match code_mode::evaluate(evaluation_request(
+        context,
+        &partial_evaluation,
+        &execution_id,
         round,
         determinism,
-        max_program_effects: context.settings().max_effects,
-        max_program_operations: context.settings().max_operations,
-        budget_error: budget_used.then(|| budget_exceeded_error(budget_ms, used_ms)),
-    })
+        budget_used.then(|| budget_exceeded_error(budget_ms, used_ms)),
+    ))
     .map_err(CoreError::invariant)?
     {
         EvaluationOutcome::PartialEvaluation {
@@ -835,19 +834,41 @@ fn printed_output(
     determinism: DeterminismContext,
 ) -> ProgramLogs {
     let execution_id = typescript_execution_id(context.message_count(), call_id, execution.round());
-    match code_mode::evaluate(EvaluationRequest {
-        partial_evaluation: execution.partial_evaluation(),
-        tools: context.descriptors(),
-        agent_types: context.agent_types(),
-        execution_id: &execution_id,
-        round: execution.round(),
+    match code_mode::evaluate(evaluation_request(
+        context,
+        execution.partial_evaluation(),
+        &execution_id,
+        execution.round(),
         determinism,
-        max_program_effects: context.settings().max_effects,
-        max_program_operations: context.settings().max_operations,
-        budget_error: None,
-    }) {
+        None,
+    )) {
         Ok(EvaluationOutcome::PartialEvaluation { logs, .. }) => logs,
         _ => ProgramLogs::default(),
+    }
+}
+
+/// The evaluation of one program round under the session's settings. Its
+/// deadline is shared with every other evaluation of the current `apply`.
+fn evaluation_request<'a>(
+    context: ProgramContext<'a>,
+    partial_evaluation: &'a PartialEvaluation,
+    execution_id: &'a str,
+    round: u32,
+    determinism: DeterminismContext,
+    budget_error: Option<Value>,
+) -> EvaluationRequest<'a> {
+    let settings = context.settings();
+    EvaluationRequest {
+        partial_evaluation,
+        tools: context.descriptors(),
+        agent_types: context.agent_types(),
+        execution_id,
+        round,
+        determinism,
+        max_program_effects: settings.max_effects,
+        max_program_operations: settings.max_operations,
+        budget_error,
+        deadline: RoundDeadline::for_current_apply(settings.round_deadline()),
     }
 }
 
@@ -1480,19 +1501,7 @@ fn result_too_large(code: &str, message: String, limit_bytes: usize) -> ToolResu
 }
 
 pub(super) fn serialized_len(value: &impl serde::Serialize) -> usize {
-    struct ByteCounter(usize);
-    impl std::io::Write for ByteCounter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value).expect("program state serializes");
-    counter.0
+    json_len(value).expect("program state serializes")
 }
 
 /// A replay-stable identity for one TypeScript evaluation.
@@ -1797,14 +1806,15 @@ Do not repeat done calls; continue with the rest."
             ),
         );
         let action_id = awaiting_action_id(&first.state);
+        let mut state = first.state;
+        // A short deadline, so the spinning program does not hold the
+        // process's isolate for 2 s while other tests wait for it.
+        edit_config(&mut state, |config| {
+            config.settings.tools.programmatic.max_round_ms = Some(300);
+        });
 
         // Do
-        let step = advance_tool(
-            first.state,
-            action_id.clone(),
-            json!({"content": "hello"}),
-            None,
-        );
+        let step = advance_tool(state, action_id.clone(), json!({"content": "hello"}), None);
 
         // Assert
         assert!(matches!(step.effect, Some(Action::Completion { .. })));
@@ -1821,6 +1831,72 @@ Do not repeat done calls; continue with the rest."
             step.accepted_tool_result.map(|accepted| accepted.action_id),
             Some(action_id)
         );
+    }
+
+    /// *Prepare*: A session whose round deadline is 300 ms, and a completion
+    /// with two sibling `run_typescript` calls: the first spins forever, the
+    /// second reads a file.
+    /// *Do*: Apply the completion.
+    /// *Assert*: Both calls end with the 0.3 s execution-limit error and the
+    /// second never runs: the spinning sibling used the deadline they share,
+    /// so no file read starts. With a deadline for each call, the second would
+    /// start its read and the one apply would run for twice the limit.
+    #[test]
+    fn sibling_programs_in_one_apply_share_one_round_deadline() {
+        // Prepare
+        let mut state = started();
+        edit_config(&mut state, |config| {
+            config.settings.tools.programmatic.max_round_ms = Some(300);
+        });
+        let message = assistant_tools(vec![
+            (
+                "spinning",
+                "run_typescript",
+                json!({"code": "async function main() { while (true) {} }"}),
+            ),
+            (
+                "reading",
+                "run_typescript",
+                json!({
+                    "code": "async function main() { return tools.file_system.read_file({ path: 'a.txt' }); }"
+                }),
+            ),
+        ]);
+
+        // Do
+        let step = advance_llm(state, message);
+
+        // Assert
+        assert!(
+            step.effects
+                .iter()
+                .all(|effect| !matches!(effect, Action::RuntimeBuiltinTool { .. })),
+            "{:?}",
+            step.effects
+        );
+        assert!(matches!(step.effect, Some(Action::Completion { .. })));
+        let results = step
+            .state
+            .context
+            .messages()
+            .iter()
+            .filter_map(|stored| match &stored.message {
+                Message::Tool { tool_call_id, .. } => {
+                    Some((tool_call_id.clone(), message_text(stored)))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["spinning", "reading"]
+        );
+        for (id, text) in &results {
+            assert!(text.contains("its 0.3 s execution limit"), "{id}: {text}");
+        }
     }
 
     #[test]

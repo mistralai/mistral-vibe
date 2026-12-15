@@ -12,7 +12,7 @@ the one it gets outside any project: when a project's plugin declares the same
 server, a Code session in that project names both apart and this one differs.
 
 Stdio servers run on the process's shared stdio pool, so a server a Code
-session also runs is the same process; HTTP servers are connected again for
+session also runs is the same process if the clients have the same MCP identity; HTTP servers are connected again for
 each app server connection. Both share the descriptor cache.
 
 There is no session, so no Session API procedure to go through (ADR 0020):
@@ -33,18 +33,19 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from pydantic import Field, JsonValue, ValidationError
 
-from vibe.app_server._dispatch import RequestFailure, method_not_found
+from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
 from vibe.app_server._mcp_results import (
     StructuredContentNotObjectError,
     mcp_app_tool_result,
 )
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server.protocol import McpAppToolResult, ProtocolErrorCode
 from vibe.core.tools.base import BaseToolConfig
 from vibe.core.tools.models import ToolPermission
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import (
+        MCPClientInfo,
         MCPHTTPTransportPolicy,
         MCPRouteSnapshot,
         MCPToolFilter,
@@ -165,6 +166,7 @@ class LocalMCPDependencies:
     authentication: MCPAuthenticationService
     principal_scope: Callable[[], str]
     user_agent: Callable[[], str]
+    client_info: Callable[[], MCPClientInfo | None]
     stdio_pool: MCPStdioPoolService
     discovery: MCPDiscoveryService
     http_pool: SharedHttpTransportPool
@@ -223,11 +225,11 @@ class LocalMCPTools:
     async def dispatch(self, method: str, raw_params: dict[str, Any]) -> ProtocolModel:
         match method:
             case "mcp_local/tools/list":
-                validate_wire(LocalMCPToolsListParams, raw_params)
+                validate_params(LocalMCPToolsListParams, raw_params)
                 return await self.list_tools()
             case "mcp_local/tools/call":
                 return await self.call_tool(
-                    validate_wire(LocalMCPToolsCallParams, raw_params)
+                    validate_params(LocalMCPToolsCallParams, raw_params)
                 )
             case _:
                 raise method_not_found(method)
@@ -448,6 +450,7 @@ class LocalMCPTools:
                     config.tls_client_certificate()
                 ),
                 user_agent=dependencies.user_agent(),
+                client_info=dependencies.client_info(),
                 http_transport_pool=dependencies.http_pool.local,
             ),
             principal_scope=dependencies.principal_scope(),
@@ -476,6 +479,7 @@ class LocalMCPTools:
             authorization_provider=authorization,
             http_transport_policy=settings.http,
             stdio_pool=dependencies.stdio_pool.pool(),
+            stdio_client_info=settings.http.client_info,
             principal_scope=settings.principal_scope,
             discovery_flights=dependencies.discovery.flights(),
         )

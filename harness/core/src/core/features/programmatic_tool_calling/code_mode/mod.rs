@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::core::features::programmatic_tool_calling::RoundDeadline;
 use crate::core::features::programmatic_tool_calling::TypeScriptTool;
 use crate::core::features::programmatic_tool_calling::model::PartialEvaluation;
 use crate::core::features::programmatic_tool_calling::model::ToolState;
@@ -32,6 +33,10 @@ pub(crate) struct EvaluationRequest<'a> {
     /// Set once the program used its time budget. A program that then runs
     /// a fresh step instead of a tool call stops with this error.
     pub(crate) budget_error: Option<Value>,
+    /// When the evaluator stops the program. All the evaluations of one
+    /// `apply` share it: sibling programs, settled rounds, validation
+    /// replays and the wait for an evaluator all count toward it.
+    pub(crate) deadline: RoundDeadline,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

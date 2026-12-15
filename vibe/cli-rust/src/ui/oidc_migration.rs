@@ -1,10 +1,12 @@
-//! Bottom-app renderer for the Phase 1 OIDC soft-migration prompt and sign-in progress.
+//! Bottom-app renderer for the Phase 1 OIDC soft-migration prompt, sign-in progress, and tenant picker.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
-use super::{bottom_app, hint_line, list_cursor, popup_box, theme};
+use super::tenant_picker::PANE_HEADER_HEIGHT;
+use super::{bottom_app, hint_line, list_cursor, popup_box, tenant_picker, theme};
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
 use crate::mouse::{self, MouseTarget};
@@ -24,6 +26,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     match &app.oidc_migration.phase {
         Phase::Prompt => draw_prompt(app, f, area),
         Phase::SigningIn(_) => draw_signing_in(app, f, area),
+        Phase::SelectTenant(_) => draw_select_tenant(app, f, area),
     }
 }
 
@@ -36,7 +39,6 @@ fn draw_prompt(app: &mut App, f: &mut Frame, area: Rect) {
     };
     let note_lines = wrap_hard(note, inner);
     let extra = hint_line::extra(&PROMPT_HINTS, area.width);
-    // Borders (2) + title (1) + blank (1) + note + blank (1) + 1 option + blank (1) + footer (1).
     let height = (7 + note_lines.len() + OPTIONS.len()) as u16 + extra;
     bottom_app::draw(
         app,
@@ -75,7 +77,7 @@ fn draw_prompt(app: &mut App, f: &mut Frame, area: Rect) {
                 let (text_style, dim_style) =
                     list_cursor::styles_on(highlighted, theme::background());
                 let label_text = format!(" {label}");
-                let label_cols = label_text.chars().count() as u16;
+                let label_cols = label_text.width() as u16;
                 f.buffer_mut().set_stringn(
                     row.x,
                     row.y,
@@ -83,14 +85,13 @@ fn draw_prompt(app: &mut App, f: &mut Frame, area: Rect) {
                     row.width as usize,
                     text_style,
                 );
-                let sep = " — ";
                 let detail_x = row.x.saturating_add(label_cols);
                 if detail_x < row.right() {
                     let remaining = row.right().saturating_sub(detail_x) as usize;
                     f.buffer_mut().set_stringn(
                         detail_x,
                         row.y,
-                        format!("{sep}{detail}"),
+                        format!(" — {detail}"),
                         remaining,
                         dim_style,
                     );
@@ -113,7 +114,6 @@ fn draw_signing_in(app: &mut App, f: &mut Frame, area: Rect) {
     let body = signing_in_lines(view, inner);
     let hints = signing_in_hints(view);
     let extra = hint_line::extra(&hints, area.width);
-    // Borders (2) + title (1) + blank (1) + body + blank (1) + footer (1).
     let height = (6 + body.len()) as u16 + extra;
     bottom_app::draw(
         app,
@@ -132,6 +132,89 @@ fn draw_signing_in(app: &mut App, f: &mut Frame, area: Rect) {
             let max_y = box_area.bottom().saturating_sub(2 + extra);
             for (y, (line, style)) in (box_area.y + 3..max_y).zip(&body) {
                 f.buffer_mut().set_stringn(x, y, line, width, *style);
+            }
+            hint_line::draw_footer(f, box_area, &hints);
+        },
+    );
+}
+
+fn draw_select_tenant(app: &mut App, f: &mut Frame, area: Rect) {
+    let inner = area.width.saturating_sub(4).max(1) as usize;
+    let (title, visible_count, hints, filter_prompt, submitting, error_lines) =
+        match &app.oidc_migration.phase {
+            Phase::SelectTenant(view) => {
+                let error_lines = view
+                    .picker
+                    .error
+                    .as_deref()
+                    .map(|msg| wrap_hard(msg, inner))
+                    .unwrap_or_default();
+                (
+                    view.picker.title(),
+                    view.picker.visible_rows(),
+                    view.picker.hints(),
+                    view.picker.filter_prompt(),
+                    view.submitting,
+                    error_lines,
+                )
+            }
+            _ => return,
+        };
+    let extra = hint_line::extra(&hints, area.width);
+    let panes_wanted = PANE_HEADER_HEIGHT as usize + visible_count;
+    let error_h = if error_lines.is_empty() {
+        0
+    } else {
+        1 + error_lines.len()
+    };
+    let height = (8 + panes_wanted + error_h) as u16 + extra;
+    bottom_app::draw(
+        app,
+        f,
+        area,
+        height,
+        bottom_app::Kind::OidcMigration,
+        |app, f, box_area| {
+            if box_area.height < 6 || box_area.width < 8 {
+                return;
+            }
+            popup_box::frame(f, box_area, theme::on_bg::border());
+            popup_box::title(f, box_area, title);
+            let x = box_area.x + 2;
+            let width = box_area.width.saturating_sub(4);
+            let max_y = box_area.bottom().saturating_sub(2 + extra);
+            let y = box_area.y + 3;
+            if y < max_y {
+                let (text, style) = if submitting {
+                    ("Saving selection...".to_owned(), theme::on_bg::muted())
+                } else if filter_prompt.1 {
+                    (filter_prompt.0.clone(), theme::on_bg::muted())
+                } else {
+                    (
+                        filter_prompt.0.clone(),
+                        theme::on_bg::plain().fg(theme::foreground()),
+                    )
+                };
+                f.buffer_mut()
+                    .set_stringn(x, y, &text, width as usize, style);
+            }
+            let panes_y = y + 2;
+            let avail = max_y.saturating_sub(panes_y).saturating_sub(error_h as u16);
+            let panes_h = avail.min(panes_wanted as u16);
+            let panes_area = Rect::new(x, panes_y, width, panes_h);
+            if let Phase::SelectTenant(view) = &mut app.oidc_migration.phase {
+                tenant_picker::draw_panes(&mut view.picker, f, panes_area);
+            }
+            if panes_h > 0 {
+                mouse::register_region(app, panes_area, MouseTarget::OidcMigration);
+            }
+            if !error_lines.is_empty() {
+                let err_start = panes_y.saturating_add(panes_h).saturating_add(1);
+                let err_style = theme::on_bg::plain().fg(theme::error());
+                for (err_y, line) in (err_start..max_y).zip(&error_lines) {
+                    f.buffer_mut()
+                        .set_stringn(x, err_y, line, width as usize, err_style);
+                }
             }
             hint_line::draw_footer(f, box_area, &hints);
         },

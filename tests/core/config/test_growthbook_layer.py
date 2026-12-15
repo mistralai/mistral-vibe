@@ -379,17 +379,34 @@ async def test_ignores_registry_skills_off_variant() -> None:
     assert data.model_dump() == {}
 
 
-@pytest.mark.parametrize(("variant", "expected"), [(True, True), ("off", None)])
+@pytest.mark.parametrize(
+    ("variant", "expected"), [(True, True), ("on", True), (False, None), ("off", None)]
+)
 @pytest.mark.asyncio
-async def test_maps_the_bash_descriptions_experiment_to_its_config_field(
+async def test_maps_the_wake_on_process_end_experiment_to_its_config_field(
     variant: object, expected: bool | None
 ) -> None:
     layer = GrowthbookLayer()
-    layer.set_variants({ExperimentName.BASH_DESCRIPTIONS.value: variant})
+    layer.set_variants({ExperimentName.WAKE_ON_PROCESS_END.value: variant})
 
     data = await layer.load()
 
-    assert data.model_dump().get("experimental_enable_bash_descriptions") == expected
+    assert data.model_dump().get("wake_on_process_end") == expected
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected"), [(True, True), ("on", True), (False, None), ("off", None)]
+)
+@pytest.mark.asyncio
+async def test_maps_the_shared_app_server_experiment_to_its_config_field(
+    variant: object, expected: bool | None
+) -> None:
+    layer = GrowthbookLayer()
+    layer.set_variants({ExperimentName.SHARED_APP_SERVER.value: variant})
+
+    data = await layer.load()
+
+    assert data.model_dump().get("experimental_shared_app_server") == expected
 
 
 @pytest.mark.parametrize(

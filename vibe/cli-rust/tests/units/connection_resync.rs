@@ -1526,6 +1526,49 @@ async fn a_set_aside_read_adopted_after_failed_reads_drops_what_it_covers() {
     ));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn paging_tries_again_once_a_set_aside_read_is_adopted_after_failed_reads() {
+    let mut cli = Harness::new(Status::Ready);
+    let paged: vibe_rs::server::PublicSessionState = serde_json::from_value(
+        json!({"eventId": 1, "session": {"id": SESSION}, "history": [message("m1", "user", "one")],
+            "historyBeforeCursor": "c0"}),
+    )
+    .unwrap();
+    cli.app.view.transcript.load_snapshot(&paged);
+    cli.app.view.at_top = true;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let first = cli.request("session/read").await;
+    // The page asked for while the read is in flight is refused.
+    vibe_rs::older_history::load_older_history_page(&mut cli.app, &cli.client);
+    let page = cli.request("session/history/list").await;
+    let refusal = json!({"code": "stale_cursor", "message": "stale",
+        "data": {"reason": "cursor_stale", "anchorCursor": null}});
+    cli.send(json!({"jsonrpc": "2.0", "id": page["id"], "error": refusal}))
+        .await;
+    cli.pump().await;
+    assert!(!vibe_rs::older_history::pending(&cli.app));
+    // The read is lossy, fails twice, and its set-aside answer, with the refused cursor, is adopted.
+    let events = vibe_rs::resync::MAX_HELD as u64 + 1;
+    burst(&mut cli, 1, events, "tick").await;
+    let mut answer = state(events, vec![message("m1", "user", "one")]);
+    answer["state"]["historyBeforeCursor"] = json!("c0");
+    cli.answer(&first, answer).await;
+    cli.pump().await;
+    let second = cli.request("session/read").await;
+    cli.fail(&second).await;
+    cli.pump().await;
+    let third = cli.request("session/read").await;
+    cli.fail(&third).await;
+    cli.pump().await;
+
+    assert!(matches!(
+        cli.app.session.resync,
+        vibe_rs::resync::Gate::Caught { .. }
+    ));
+    assert!(vibe_rs::older_history::pending(&cli.app));
+}
+
 // The guard is held across awaits on purpose: the runtime's config writes the startup cache under
 // `VIBE_HOME`, which must stay the isolated home until the test ends; this current-thread test
 // has no other task that could take the lock.

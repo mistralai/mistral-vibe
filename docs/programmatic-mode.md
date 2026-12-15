@@ -146,13 +146,20 @@ or saving a large output there.
 
 As on the host, when the model reads a file, the `AGENTS.md` files in the
 directories between it and the workspace are added to what it reads, once per
-session. Looking for them costs a `sandbox/readFile` request per directory, so
-a session looks in each directory once. When Vibe's own `write_file` or
-`search_replace` writes an `AGENTS.md`, its directory is looked in again on the
-next read below it; a `bash` command whose text names `AGENTS.md` makes every
-directory be looked in again. An `AGENTS.md` that appears any other way, for
-example from a script or `git checkout`, in a directory already looked in is
-not seen for the rest of the session.
+session, sharing 1 MiB as on the host. Looking for them costs one
+`sandbox/execute` request per read below a directory not yet looked in, in the
+32 directories nearest the file, so a session looks in each directory once.
+Unlike the host, a sandbox reads an `AGENTS.md` that is a symbolic link only
+when the file it links to is in the same open folder. When Vibe's own
+`write_file` or `search_replace` writes an `AGENTS.md`, its directory is looked
+in again on the next read below it; a `bash` command whose text names
+`AGENTS.md` makes every directory be looked in again. An `AGENTS.md` that appears any other way in a
+directory already looked in, for example from a script, `git checkout`, or a
+link whose target is written later, is not seen for the rest of the session.
+A lookup that fails, whether it times out, the sandbox is gone, or it exits
+with an error, such as in a sandbox without `base64`, is logged as a warning
+and tried again on the next read. After three failed lookups, of any kind, the
+session stops looking and logs it as an error.
 
 File tools follow symlinks in the sandbox, as on the host. Approvals, though,
 match a path as written, since this host cannot see the sandbox's links. So

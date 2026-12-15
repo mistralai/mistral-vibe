@@ -11,7 +11,10 @@ uv python install "${python_version}"
 # The combined package builds two Rust targets. The manylinux images include a
 # compiler toolchain, while the old-glibc AlmaLinux coverage image does not.
 # Keep the requirements explicit so both images can compile and link them.
-yum install -y clang cmake gcc gcc-c++ make perl zip
+# When both native artifacts are prebuilt, nothing is compiled here.
+if [[ -z "${VIBE_PREBUILT_HARNESS_WHEEL:-}" || -z "${VIBE_PREBUILT_RUST_TUI:-}" ]]; then
+  yum install -y clang cmake gcc gcc-c++ make perl zip
+fi
 
 arch="$(uname -m)"
 

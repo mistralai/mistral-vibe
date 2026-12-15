@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Literal
 
 from vibe.app_server._session_backend_port import SessionBackendTurnWork
 from vibe.app_server._shared_server import telemetry_value_allows
+from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
@@ -178,7 +179,7 @@ class SharedExitTelemetry:
         """Start sending ``report``, unless a source turns telemetry off;
         :meth:`flush` waits for it. Never raises.
         """
-        if not allowed_at_start:
+        if not allowed_at_start or is_external_monitoring_disabled():
             return
         try:
             async with asyncio.timeout(_SEND_S):
@@ -206,9 +207,12 @@ class SharedExitTelemetry:
 
 async def _telemetry_client(services: ProcessServices) -> TelemetryClient | None:
     """With the user's own config and the organization's held one, as a host
-    read applies them: a server serves no project. None when any of their
-    layers turns telemetry off, even one a higher layer turns on again.
+    read applies them: a server serves no project. None when external
+    monitoring is disabled by the host or any layer turns telemetry off, even
+    one a higher layer turns on again.
     """
+    if is_external_monitoring_disabled():
+        return None
     from vibe.app_server._cached_layers import apply_cached_layers
     from vibe.core.config.default_orchestrator import build_default_orchestrator
     from vibe.core.config.harness_files import HarnessFilesManager

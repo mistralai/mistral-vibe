@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 
 from vibe.observability.logging import logger
 from vibe.utils.session_id import shorten_session_id
 
 SCRATCHPAD_PREFIX = "vibe-scratchpad-"
+# Past this many entries a scratchpad is taken to hold a link.
+_MAX_LINK_FREE_ENTRIES = 20_000
 
 
 def init_scratchpad(session_id: str) -> Path | None:
@@ -44,6 +48,41 @@ def is_scratchpad_path(path_str: str, *, scratchpad_dir: Path | None) -> bool:
         resolved = Path(path_str).expanduser().resolve()
         return _is_subpath(resolved, scratchpad_dir.resolve())
     except (ValueError, OSError):
+        return False
+
+
+def is_link_free_scratchpad_path(path_str: str, *, scratchpad_dir: Path) -> bool:
+    """Whether ``path_str`` is in ``scratchpad_dir`` and no link can take it
+    elsewhere: ``scratchpad_dir`` is a real directory holding no symlink and no
+    file with another hard link, and the path is a directory or a file in it,
+    or a new name in one of its directories. Unlike ``is_scratchpad_path``,
+    nothing is resolved, so the answer does not depend on where links point.
+    """
+    path = Path(path_str).expanduser()
+    try:
+        if (
+            ".." in path.parts
+            or not _is_subpath(path, scratchpad_dir)
+            or os.path.realpath(scratchpad_dir) != str(scratchpad_dir)
+        ):
+            return False
+        pending, seen = [str(scratchpad_dir)], 0
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > _MAX_LINK_FREE_ENTRIES or entry.is_symlink():
+                        return False
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif entry.stat(follow_symlinks=False).st_nlink > 1:
+                        return False
+        try:
+            found = path.lstat()
+        except FileNotFoundError:
+            return path.parent.is_dir()
+        return stat.S_ISDIR(found.st_mode) or stat.S_ISREG(found.st_mode)
+    except (OSError, ValueError):
         return False
 
 

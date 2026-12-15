@@ -165,7 +165,11 @@ class WindowsTerminalBackend:
         if self.command_environment == "git_bash":
             if resolved := _find_git_bash(env):
                 return resolved
-            raise TerminalBackendError("no Git Bash shell found")
+            raise TerminalBackendError(
+                "no Git Bash shell found on PATH, next to git.exe or in the standard"
+                " Git for Windows install folders; install Git for Windows or set"
+                " `shell` under `[tools.git_bash]` in config.toml"
+            )
         for candidate in _POWERSHELL_SHELLS:
             if resolved := shutil.which(
                 candidate, path=_windows_env(env, "PATH") or ""
@@ -285,13 +289,15 @@ def _resolve_executable(candidate: str, env: dict[str, str]) -> str | None:
 
 def _find_git_bash(env: dict[str, str]) -> str | None:
     search_path = _windows_env(env, "PATH") or ""
-    if candidate := shutil.which("bash.exe", path=search_path):
-        normalized = candidate.replace("\\", "/").lower()
-        if (
-            "/system32/bash.exe" not in normalized
-            and "/windowsapps/bash.exe" not in normalized
-        ):
-            return candidate
+    # Scan each entry: the WSL launcher often comes first, and a Git Bash after it must win.
+    for entry in search_path.split(os.pathsep):
+        if candidate := shutil.which("bash.exe", path=entry):
+            normalized = candidate.replace("\\", "/").lower()
+            if (
+                "/system32/bash.exe" not in normalized
+                and "/windowsapps/bash.exe" not in normalized
+            ):
+                return candidate
     git = shutil.which("git.exe", path=search_path)
     if git is not None:
         git_root = Path(git).parent.parent

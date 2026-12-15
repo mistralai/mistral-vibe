@@ -1528,11 +1528,12 @@ class _LocalActionState:
             )
         try:
             context = self._hook_context(agent=agent, turn_id=action.turn_id)
-            # Each hook reviews the model's original completion, not a prior hook's
-            # replacement: a candidate carries assistant parts while a replacement is
-            # content blocks, so it cannot be fed back into the next hook's input without a
-            # lossy, protocol-undefined conversion.
-            hook_input = RustCompletionHookInput(candidate=action.input.candidate)
+            # Each hook reviews the model's original completion, and the context reading
+            # Core measured with it, not a prior hook's replacement: a candidate carries
+            # assistant parts while a replacement is content blocks, so it cannot be fed
+            # back into the next hook's input without a lossy, protocol-undefined
+            # conversion.
+            hook_input = action.input
 
             async def review(
                 handler: PostAgentTurnHookHandler,

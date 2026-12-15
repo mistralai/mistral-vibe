@@ -64,6 +64,7 @@ from vibe.core.tools.builtins.web_fetch import (
     suspicious_query_warning,
 )
 from vibe.observability.sentry import capture_cli_exception
+from vibe.permissions import PermissionScope
 from vibe.utils.tool_presentation import EffectCallDisplay, EffectResultDisplay
 
 logger = logging.getLogger(__name__)
@@ -272,7 +273,20 @@ def _with_output_text(value: object) -> object:
     return {**value, "state": {**state, "outputText": effect_output_text(state)}}
 
 
-def approval_call_display(tool_name: str) -> EffectCallDisplay:
+def _browser_approval_origin(required_permissions: Sequence[Any]) -> str | None:
+    for permission in required_permissions:
+        if getattr(permission, "scope", None) is PermissionScope.URL_PATTERN:
+            pattern = getattr(permission, "invocation_pattern", None)
+            if isinstance(pattern, str) and (
+                pattern.startswith("http://") or pattern.startswith("https://")
+            ):
+                return pattern
+    return None
+
+
+def approval_call_display(
+    tool_name: str, *, browser_origin: str | None = None
+) -> EffectCallDisplay:
     """How Vibe asks to run a tool, whatever wording the Runtime sent.
 
     A tool with a projection of its own replaces this with its own wording;
@@ -289,6 +303,22 @@ def approval_call_display(tool_name: str) -> EffectCallDisplay:
             settled_verb="Ran",
             settled_message=tool_name,
             status_text="Waiting for approval to start an interactive process",
+        )
+    if tool_name.startswith("browser."):
+        summary = (
+            f"Use Browser on {browser_origin}" if browser_origin else "Use Browser"
+        )
+        return EffectCallDisplay(
+            summary=summary,
+            verb="Use Browser",
+            message=summary,
+            settled_verb="Used Browser",
+            settled_message=summary,
+            status_text=(
+                f"Waiting for approval to use Browser on {browser_origin}"
+                if browser_origin
+                else "Waiting for approval to use Browser"
+            ),
         )
     return EffectCallDisplay(
         summary=tool_name,
@@ -358,7 +388,12 @@ def with_approval_display[HistoryEntryT: PublicHistoryEntry](
     effect = entry.detail.effect
     if not isinstance(effect, GenericEffectDetail):
         return entry
-    display = approval_call_display(effect.tool_name)
+    browser_origin = (
+        _browser_approval_origin(entry.detail.required_permissions)
+        if effect.tool_name.startswith("browser.")
+        else None
+    )
+    display = approval_call_display(effect.tool_name, browser_origin=browser_origin)
     choices = (
         [choice for choice in entry.detail.choices if choice in _ONE_CALL_CHOICES]
         if effect.tool_name in _NEVER_REMEMBERED

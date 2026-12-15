@@ -497,7 +497,15 @@ def _sessions_spec(args: argparse.Namespace) -> sessions.SessionsSpec:
         mcp_servers=args.mcp_servers,
         processes=args.processes,
         transport=args.transport,
+        pause_s=parse_pause(args.pause),
     )
+
+
+def parse_pause(text: str) -> tuple[float, float]:
+    low, sep, high = text.partition(",")
+    if not sep or "," in high:
+        raise ValueError(f"--pause takes MIN,MAX in seconds, not {text!r}")
+    return float(low), float(high)
 
 
 async def cmd_sessions(bench: Bench, args: argparse.Namespace) -> None:
@@ -715,7 +723,7 @@ def _add_sessions_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--scenarios",
         default=",".join(sessions.SCENARIOS),
-        help="comma list from idle,busy,isolation,churn (default: all)",
+        help="comma list from idle,busy,paced,isolation,churn (default: all)",
     )
     p.add_argument(
         "--sessions", type=int, default=30, help="open sessions in busy (default: 30)"
@@ -723,7 +731,7 @@ def _add_sessions_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--busy-counts",
         default="1,5,10,20,30",
-        help="sessions turning at once in busy (default: 1,5,10,20,30)",
+        help="sessions turning at once in busy and paced (default: 1,5,10,20,30)",
     )
     p.add_argument(
         "--idle-counts",
@@ -739,7 +747,10 @@ def _add_sessions_args(p: argparse.ArgumentParser) -> None:
         "--history",
         type=int,
         default=0,
-        help="untimed turns per busy session and isolation peer before measuring (default: 0)",
+        help=(
+            "untimed turns per busy or paced session and isolation peer before measuring "
+            "(default: 0)"
+        ),
     )
     p.add_argument(
         "--stream",
@@ -758,8 +769,8 @@ def _add_sessions_args(p: argparse.ArgumentParser) -> None:
         type=int,
         default=3,
         help=(
-            "rounds of K sessions turning at once per busy step, at least "
-            f"{sessions.N_MIN} turns in all (default: 3)"
+            "rounds of K sessions turning at once per busy step, and turns per session per "
+            f"paced step, at least {sessions.N_MIN} turns in all (default: 3)"
         ),
     )
     p.add_argument(
@@ -790,6 +801,11 @@ def _add_sessions_args(p: argparse.ArgumentParser) -> None:
         type=int,
         default=1,
         help="app-server processes the sessions are spread over (default: 1)",
+    )
+    p.add_argument(
+        "--pause",
+        default="2,10",
+        help="MIN,MAX seconds between two turns of a session in paced (default: 2,10)",
     )
     p.add_argument(
         "--transport",

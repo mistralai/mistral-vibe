@@ -3,15 +3,32 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
-import os
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import Field
 
 from vibe.app_server._connection_protocol import CliAuthMechanism
-from vibe.app_server._dispatch import RequestFailure, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
+from vibe.app_server._setup_oidc_migration import (
+    CleanedUpMigration,
+    MigrationAttemptState,
+    OidcListTenantsResponse,
+    OidcSelectTenantParams,
+    OidcSelectTenantResponse,
+    OidcTenantOptionView,
+    OidcTenantRef,
+    StoredApiKeyRemoval,
+    cleanup_migrated_api_key,
+    clear_mismatched_oidc_session,
+    list_oidc_tenants_response,
+    persist_selected_oidc_tenant,
+    restore_auth_mechanism_after_mismatch,
+    shell_api_key_preserved,
+    stored_keys_match_process_env,
+    validate_select_tenant_params,
+)
 from vibe.app_server.protocol import ClientInfo, ProtocolErrorCode
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.observability.logging import logger
@@ -23,16 +40,31 @@ from vibe.setup.auth._auth_mechanism import (
 )
 from vibe.setup.auth._oidc_config import (
     OidcError,
+    OidcErrorReason,
+    OidcErrorType,
     OidcFlowPreference,
     require_oidc_enabled,
 )
 
 if TYPE_CHECKING:
+    from vibe.setup.auth._oidc_credentials import OidcTokens
     from vibe.setup.auth._oidc_migration import OidcMigrationEligibility
     from vibe.setup.auth._oidc_service import OidcAttempt, OidcService
 
-type StoredApiKeyRemoval = Literal[
-    "removed", "account_mismatch", "unverified", "failed", "skipped"
+__all__ = [
+    "OidcAttemptParams",
+    "OidcCancelResponse",
+    "OidcListTenantsResponse",
+    "OidcPollResponse",
+    "OidcProbeResponse",
+    "OidcSelectTenantParams",
+    "OidcSelectTenantResponse",
+    "OidcStartParams",
+    "OidcStartResponse",
+    "OidcTenantOptionView",
+    "OidcTenantRef",
+    "SetupOidcHandler",
+    "StoredApiKeyRemoval",
 ]
 
 
@@ -42,6 +74,9 @@ class OidcStartParams(ProtocolModel):
     )
     delegated: bool = Field(default=False, exclude_if=lambda value: not value)
     remove_stored_api_key: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
+    defer_api_key_cleanup: bool = Field(
         default=False, exclude_if=lambda value: not value
     )
 
@@ -62,7 +97,12 @@ class OidcPollResponse(ProtocolModel):
     status: Literal["waiting", "exchanging", "completed", "failed"]
     authorization_url: str | None = None
     detail: str | None = None
-    # Device authorization flow fields (RFC 8628); omitted for browser attempts.
+    error_type: OidcErrorType | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    error_reason: OidcErrorReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     verification_uri: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -71,27 +111,18 @@ class OidcPollResponse(ProtocolModel):
     )
     user_code: str | None = Field(default=None, exclude_if=lambda value: value is None)
     expires_in: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    # The connection's bound CLI auth mechanism when this poll completed and
-    # rebound a CLI connection; omitted otherwise.
     cli_auth_mechanism: CliAuthMechanism | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    # Outcome of local stored API key removal when migration cleanup was armed;
-    # omitted otherwise (ADR 0014 compatible).
     stored_api_key_removal: StoredApiKeyRemoval | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    # True when OIDC sign-in persisted ignore_shell_api_key=True while an
-    # explicit shell MISTRAL_API_KEY was set in the client's environment,
-    # leaving it untouched for other tools; omitted when False.
     shell_api_key_preserved: bool = Field(
         default=False, exclude_if=lambda value: not value
     )
 
 
 class OidcCancelResponse(ProtocolModel):
-    # Present only when the attempt had already completed and rebound a CLI
-    # connection before cancellation arrived; omitted otherwise (serializes as {}).
     cli_auth_mechanism: CliAuthMechanism | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -113,6 +144,8 @@ _MAX_DEFERRED_ATTEMPTS = 5
 
 class SetupOidcHandler:
     """Connection-owned OIDC setup and best-effort onboarding analytics."""
+
+    _stored_keys_match_process_env = staticmethod(stored_keys_match_process_env)
 
     def __init__(
         self,
@@ -138,41 +171,27 @@ class SetupOidcHandler:
         self._fetch_oidc_customer_id = fetch_oidc_customer_id
         self._telemetry: TelemetryClient | None = None
         self._buffered_start: dict[str, Any] | None = None
-        # Bounded buffer of failed/cancelled attempts that happened before any
-        # OIDC session was stored on this handler; flushed if a retry succeeds.
         self._deferred_attempts: deque[tuple[tuple[str, dict[str, Any]], ...]] = deque(
             maxlen=_MAX_DEFERRED_ATTEMPTS
         )
         self._rebound_attempt_id: str | None = None
         self._rebound_mechanism: AuthMechanism | None = None
-        self._cleanup_api_key_attempt_id: str | None = None
-        self._disarmed_migration_attempt_id: str | None = None
-        self._expected_migration_customer_id: str | None = None
-        self._migration_is_process_env: bool = False
-        self._cleaned_up_attempt_id: str | None = None
-        self._cleaned_up_removal_result: StoredApiKeyRemoval | None = None
-        self._cleaned_up_shell_api_key_preserved: bool = False
-        self._attempt_shell_api_key_attempt_id: str | None = None
-        self._attempt_had_shell_api_key: bool = False
-        self._attempt_shell_api_key_environ: Mapping[str, str] | None = None
+        self._migration: MigrationAttemptState | None = None
+        self._cleaned_up: CleanedUpMigration | None = None
+        self._latest_attempt_id: str | None = None
+        self._completed_attempt_tokens: tuple[str, OidcTokens] | None = None
         self._starting_migration_attempt: bool = False
         self._migration_attempt_ids: set[str] = set()
 
     async def cancel_in_flight(self) -> None:
-        """Cancel any in-flight OIDC attempt (e.g. when the user explicitly
-        switches to API-key setup on the same connection).
-        """
+        """Cancel any in-flight OIDC attempt (e.g. switching to API-key setup)."""
         if self._service is not None:
             await self._service.cancel()
         self._rebound_attempt_id = None
         self._rebound_mechanism = None
-        self._cleanup_api_key_attempt_id = None
-        self._disarmed_migration_attempt_id = None
-        self._expected_migration_customer_id = None
-        self._migration_is_process_env = False
-        self._attempt_shell_api_key_attempt_id = None
-        self._attempt_had_shell_api_key = False
-        self._attempt_shell_api_key_environ = None
+        self._migration = None
+        self._latest_attempt_id = None
+        self._completed_attempt_tokens = None
 
     async def clear_for_logout(self) -> bool:
         """Cancel any in-flight OIDC sign-in and clear/revoke stored CLI OIDC tokens."""
@@ -196,13 +215,10 @@ class SetupOidcHandler:
             self._telemetry = None
             self._buffered_start = None
             self._deferred_attempts.clear()
-            self._cleanup_api_key_attempt_id = None
-            self._disarmed_migration_attempt_id = None
-            self._expected_migration_customer_id = None
-            self._migration_is_process_env = False
-            self._attempt_shell_api_key_attempt_id = None
-            self._attempt_had_shell_api_key = False
-            self._attempt_shell_api_key_environ = None
+            self._migration = None
+            self._cleaned_up = None
+            self._latest_attempt_id = None
+            self._completed_attempt_tokens = None
             self._migration_attempt_ids.clear()
 
     async def _configure_service_hooks(self, client_info: ClientInfo | None) -> None:
@@ -222,7 +238,6 @@ class SetupOidcHandler:
             service.on_attempt_started = self._attempt_started
             service.on_attempt_done = self._attempt_done
         except Exception:
-            # Missing configuration or analytics must not prevent sign-in.
             pass
 
     def _properties(self, attempt: OidcAttempt) -> dict[str, Any]:
@@ -234,7 +249,6 @@ class SetupOidcHandler:
             "started_timestamp": attempt.started_timestamp,
             "call_source": "vibe_code",
             "is_main_call": False,
-            # Sign-in is not a model call; omit call_type until it has a DS mapping.
             "metadata": {},
         }
         if attempt.attempt_id in self._migration_attempt_ids:
@@ -244,12 +258,7 @@ class SetupOidcHandler:
     def _attempt_started(self, attempt: OidcAttempt) -> None:
         if self._starting_migration_attempt:
             self._migration_attempt_ids.add(attempt.attempt_id)
-        properties = self._properties(attempt)
-        # Always buffer the start event until the OIDC attempt finishes so an
-        # in-progress sign-in never fires telemetry using an ambient API key
-        # before the OIDC session is stored, and so ``started`` is flushed
-        # right before ``done`` under the OIDC credential.
-        self._buffered_start = properties
+        self._buffered_start = self._properties(attempt)
 
     def _rebind_for_attempt(self, attempt_id: str) -> AuthMechanism | None:
         if self._on_auth_mechanism_selected is None:
@@ -261,11 +270,34 @@ class SetupOidcHandler:
             )
         return self._rebound_mechanism
 
+    def _record_completed_attempt_tokens(
+        self, attempt: OidcAttempt, *, allow_cache_fallback: bool
+    ) -> bool:
+        if (
+            self._completed_attempt_tokens is not None
+            and self._completed_attempt_tokens[0] == attempt.attempt_id
+        ):
+            return True
+        tokens = getattr(attempt, "completed_tokens", None)
+        if tokens is None and allow_cache_fallback:
+            store = getattr(self._service, "store", None)
+            peek = getattr(store, "peek_cached", None)
+            if callable(peek):
+                tokens = peek()
+        if tokens is not None:
+            self._completed_attempt_tokens = (
+                attempt.attempt_id,
+                cast("OidcTokens", tokens),
+            )
+            return True
+        return False
+
     def _attempt_done(
         self, attempt: OidcAttempt, status: Literal["success", "error", "cancelled"]
     ) -> None:
         if status == "success":
             self._rebind_for_attempt(attempt.attempt_id)
+            self._record_completed_attempt_tokens(attempt, allow_cache_fallback=True)
         buffered = self._buffered_start
         self._buffered_start = None
         if self._telemetry is None:
@@ -290,32 +322,31 @@ class SetupOidcHandler:
             )
         events.append(("vibe.onboarding_sign_in.done", properties))
         current_auth = self._telemetry.current_auth_telemetry()
-        if current_auth is None or current_auth.auth_mechanism != "oidc":
-            # Never emit OIDC onboarding events over an ambient API key (even
-            # if auth_mechanism.json could not be persisted on a read-only home).
-            # Defer non-success attempts so a subsequent retry flushes them once
-            # an OIDC session is active, preserving the connection's prior
-            # auth_mechanism/auth_mechanism_source (e.g. an API-key user trying OIDC).
+        can_emit = current_auth is not None and (
+            status != "success" or current_auth.auth_mechanism == "oidc"
+        )
+        if not can_emit:
             if status != "success":
-                prior_auth: dict[str, Any] = {}
-                if current_auth is not None:
-                    prior_auth["auth_mechanism"] = current_auth.auth_mechanism
-                    if current_auth.auth_mechanism_source is not None:
-                        prior_auth["auth_mechanism_source"] = (
-                            current_auth.auth_mechanism_source
-                        )
-                self._deferred_attempts.append(
-                    tuple(
-                        (event_name, prior_auth | event_properties)
-                        for event_name, event_properties in events
-                    )
-                )
+                self._deferred_attempts.append(tuple(events))
             return
-        while self._deferred_attempts:
-            for event_name, event_properties in self._deferred_attempts.popleft():
-                self._telemetry.send_telemetry_event(event_name, event_properties)
+        self._flush_deferred_attempts_with_telemetry(self._telemetry)
         for event_name, event_properties in events:
             self._telemetry.send_telemetry_event(event_name, event_properties)
+
+    def flush_deferred_attempts(self) -> None:
+        """Flush buffered pre-auth OIDC failures once any auth mechanism is active."""
+        if self._telemetry is None or not self._deferred_attempts:
+            return
+        if self._telemetry.current_auth_telemetry() is None:
+            return
+        self._flush_deferred_attempts_with_telemetry(self._telemetry)
+
+    def _flush_deferred_attempts_with_telemetry(
+        self, telemetry: TelemetryClient
+    ) -> None:
+        while self._deferred_attempts:
+            for event_name, event_properties in self._deferred_attempts.popleft():
+                telemetry.send_telemetry_event(event_name, event_properties)
 
     def replaced_principals(self, tenants: Any) -> set[str]:
         if self._service is None:
@@ -333,7 +364,6 @@ class SetupOidcHandler:
     def _ensure_service(self, *, allow_flag_off: bool) -> OidcService:
         if self._service is not None:
             return self._service
-        # Keep Authlib and JOSE out of the unflagged startup/import path.
         from vibe.setup.auth._oidc_service import OidcService
 
         if allow_flag_off:
@@ -348,248 +378,114 @@ class SetupOidcHandler:
         self._service = service
         return service
 
-    async def _verify_migration_account_ownership(
-        self, expected_customer_id: str | None
-    ) -> Literal["match", "account_mismatch", "unverified"]:
-        expected = (expected_customer_id or "").strip()
-        if not expected or self._fetch_oidc_customer_id is None:
-            logger.warning(
-                "Skipping local MISTRAL_API_KEY removal after OIDC migration: "
-                "account ownership could not be verified"
-            )
-            return "unverified"
-        try:
-            actual_raw = await self._fetch_oidc_customer_id()
-        except Exception as exc:
-            logger.warning(
-                "Skipping local MISTRAL_API_KEY removal after OIDC migration: "
-                "failed to verify OIDC account (%s)",
-                type(exc).__name__,
-            )
-            return "unverified"
-        actual = (actual_raw or "").strip()
-        if not actual:
-            logger.warning(
-                "Skipping local MISTRAL_API_KEY removal after OIDC migration: "
-                "OIDC account-context returned no customer_id"
-            )
-            return "unverified"
-        if actual != expected:
-            logger.warning(
-                "Skipping local MISTRAL_API_KEY removal after OIDC migration: "
-                "signed-in OIDC account does not match API key customer_id"
-            )
-            return "account_mismatch"
-        return "match"
-
-    @staticmethod
-    def _stored_keys_match_process_env(
-        env_var: str, *, environ: Mapping[str, str] | None = None
-    ) -> bool:
-        """Whether at least one local stored key exists and every present stored
-        copy matches the active shell ``env_var`` value.
-
-        Prevents a ``process_env`` migration from deleting an unrelated stored
-        API key belonging to a different account or workspace.
-        """
-        import hmac
-
-        from keyring.errors import KeyringError
-
-        from vibe.utils.api_keys import env_file_value, environment_api_key
-        from vibe.utils.keyring import probe_api_key_from_keyring
-
-        shell_value = (
-            (environ.get(env_var) or None)
-            if environ is not None and environ is not os.environ
-            else environment_api_key(env_var)
-        )
-        if not shell_value:
-            return False
-        env_val = env_file_value(env_var)
-        try:
-            keyring_val = probe_api_key_from_keyring(env_var)
-        except KeyringError:
-            return False
-        present = [value for value in (env_val, keyring_val) if value is not None]
-        if not present:
-            return False
-        shell_bytes = shell_value.encode("utf-8", "surrogateescape")
-        return all(
-            hmac.compare_digest(value.encode("utf-8", "surrogateescape"), shell_bytes)
-            for value in present
-        )
-
-    def _shell_api_key_preserved(self, attempt_id: str) -> bool:
-        if (
-            self._attempt_shell_api_key_attempt_id != attempt_id
-            or not self._attempt_had_shell_api_key
-        ):
-            return False
-        record = read_persisted_auth_mechanism_with_source()
-        return (
-            record is not None
-            and record.mechanism is AuthMechanism.OIDC
-            and record.ignore_shell_api_key
-        )
-
-    async def _cleanup_migrated_api_key(
-        self,
-        *,
-        bound: AuthMechanism | None,
-        expected_customer_id: str | None,
-        is_process_env: bool = False,
-        had_shell_api_key: bool = False,
-        client_environ: Mapping[str, str] | None = None,
-    ) -> tuple[StoredApiKeyRemoval | None, bool]:
-        """Remove the old local stored ``MISTRAL_API_KEY`` after OIDC migration.
-
-        Only runs once OIDC tokens and ``auth_mechanism.json = oidc`` are
-        persisted, this connection is bound to OIDC, and the signed-in OIDC
-        account's ``customer_id`` matches the captured API key ``customer_id``.
-        Account ownership is verified whenever ``expected_customer_id`` is known
-        — even for ``process_env`` migrations with no matching stored copy — so
-        signing into a different org/account surfaces ``"account_mismatch"``
-        or ``"unverified"`` instead of a plain success notice.
-        Never revokes the remote API key and never deletes an explicit shell
-        environment variable. When migrating a ``process_env`` key with no
-        matching local stored copy and matching ownership, skips local removal
-        cleanly (returning ``None`` rather than ``"skipped"`` so ``"skipped"``
-        stays reserved for attempted-but-unremovable local keys).
-        """
-        if bound is not AuthMechanism.OIDC:
-            return None, False
-        persisted = read_persisted_auth_mechanism_with_source()
-        if persisted is None or persisted.mechanism is not AuthMechanism.OIDC:
-            return "failed", False
-        shell_preserved = persisted.ignore_shell_api_key and had_shell_api_key
-
-        from keyring.errors import KeyringError
-
-        from vibe.core.config._defaults import DEFAULT_MISTRAL_API_ENV_KEY
-        from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
-        from vibe.setup.auth.api_key_persistence import (
-            has_unremovable_env_file_api_key,
-            remove_stored_api_key,
-        )
-        from vibe.setup.auth.whoami import clear_all_cached_whoami, clear_cached_whoami
-
-        env_var = DEFAULT_MISTRAL_API_ENV_KEY
-        should_remove = (
-            await asyncio.to_thread(
-                self._stored_keys_match_process_env, env_var, environ=client_environ
-            )
-            if is_process_env
-            else True
-        )
-        if should_remove or bool((expected_customer_id or "").strip()):
-            ownership = await self._verify_migration_account_ownership(
-                expected_customer_id
-            )
-            if ownership != "match":
-                return ownership, shell_preserved
-
-        old_principal: str | None = None
-        try:
-            old_principal = await asyncio.to_thread(
-                ApiKeyPlatformCredentialProvider(
-                    env_var, bypass_oidc=True
-                ).cached_principal
-            )
-        except Exception as exc:
-            logger.warning(
-                "Could not resolve legacy %s principal after OIDC migration (%s)",
-                env_var,
-                type(exc).__name__,
-            )
-        removal: StoredApiKeyRemoval | None = None
-        if should_remove:
-            try:
-                # Never writes the process environment: a key the shell exports
-                # stays, and one loaded from .env at start stops resolving once
-                # the file no longer holds it.
-                removed = await asyncio.to_thread(remove_stored_api_key, env_var)
-            except (KeyringError, OSError, ValueError) as exc:
-                logger.warning(
-                    "Could not remove legacy stored %s after OIDC migration (%s)",
-                    env_var,
-                    type(exc).__name__,
-                )
-                return "failed", shell_preserved
-            env_file_still_has_key = await asyncio.to_thread(
-                has_unremovable_env_file_api_key, env_var
-            )
-            removal = (
-                "removed" if (removed and not env_file_still_has_key) else "skipped"
-            )
-        try:
-            if old_principal is not None:
-                await asyncio.to_thread(clear_cached_whoami, old_principal)
-            else:
-                await asyncio.to_thread(clear_all_cached_whoami)
-        except Exception as exc:
-            logger.warning(
-                "Could not clear cached whoami after OIDC migration (%s)",
-                type(exc).__name__,
-            )
-        if self._on_api_key_migrated is not None:
-            try:
-                self._on_api_key_migrated(old_principal)
-            except Exception:
-                pass
-        return removal, shell_preserved
-
     async def _maybe_cleanup_migrated_api_key(
         self, attempt_id: str, *, bound: AuthMechanism | None
-    ) -> tuple[StoredApiKeyRemoval | None, bool]:
-        if self._cleaned_up_attempt_id == attempt_id:
+    ) -> tuple[StoredApiKeyRemoval | None, bool, AuthMechanism | None]:
+        if self._cleaned_up is not None and self._cleaned_up.attempt_id == attempt_id:
             return (
-                self._cleaned_up_removal_result,
-                self._cleaned_up_shell_api_key_preserved,
+                self._cleaned_up.removal,
+                self._cleaned_up.shell_api_key_preserved,
+                self._cleaned_up.bound,
             )
-        if self._disarmed_migration_attempt_id == attempt_id:
-            self._disarmed_migration_attempt_id = None
+        state = self._migration
+        if state is None or state.attempt_id != attempt_id:
+            return None, False, bound
+        if state.disarmed:
+            preserved = bound is AuthMechanism.OIDC and shell_api_key_preserved(
+                state, attempt_id
+            )
             result: StoredApiKeyRemoval | None = (
                 "skipped" if bound is AuthMechanism.OIDC else None
             )
-            shell_preserved = (
-                bound is AuthMechanism.OIDC
-                and self._shell_api_key_preserved(attempt_id)
+            self._migration = None
+            self._cleaned_up = CleanedUpMigration(attempt_id, result, preserved, bound)
+            return result, preserved, bound
+        if not state.armed:
+            preserved = bound is AuthMechanism.OIDC and shell_api_key_preserved(
+                state, attempt_id
             )
-            self._cleaned_up_attempt_id = attempt_id
-            self._cleaned_up_removal_result = result
-            self._cleaned_up_shell_api_key_preserved = shell_preserved
-            return result, shell_preserved
-        if self._cleanup_api_key_attempt_id != attempt_id:
-            return None, (
-                bound is AuthMechanism.OIDC
-                and self._shell_api_key_preserved(attempt_id)
-            )
-        expected_customer_id = self._expected_migration_customer_id
-        is_process_env = self._migration_is_process_env
-        had_shell_api_key = (
-            self._attempt_shell_api_key_attempt_id == attempt_id
-            and self._attempt_had_shell_api_key
-        )
-        client_environ = (
-            self._attempt_shell_api_key_environ
-            if self._attempt_shell_api_key_attempt_id == attempt_id
-            else None
-        )
-        self._cleanup_api_key_attempt_id = None
-        self._expected_migration_customer_id = None
-        self._migration_is_process_env = False
-        result, shell_preserved = await self._cleanup_migrated_api_key(
+            return None, preserved, bound
+
+        self._migration = None
+        result, shell_preserved = await cleanup_migrated_api_key(
             bound=bound,
-            expected_customer_id=expected_customer_id,
-            is_process_env=is_process_env,
-            had_shell_api_key=had_shell_api_key,
-            client_environ=client_environ,
+            expected_customer_id=state.expected_customer_id,
+            fetch_oidc_customer_id=self._fetch_oidc_customer_id,
+            on_api_key_migrated=self._on_api_key_migrated,
+            is_process_env=state.is_process_env,
+            had_shell_api_key=state.had_shell_api_key,
+            client_environ=state.client_environ,
         )
-        self._cleaned_up_attempt_id = attempt_id
-        self._cleaned_up_removal_result = result
-        self._cleaned_up_shell_api_key_preserved = shell_preserved
-        return result, shell_preserved
+        effective_bound = bound
+        if result == "account_mismatch":
+            await restore_auth_mechanism_after_mismatch(
+                prior_auth_mechanism=state.prior_auth_mechanism,
+                is_process_env=state.is_process_env,
+            )
+            await clear_mismatched_oidc_session(
+                self._service, self._on_credentials_changed
+            )
+            if self._on_auth_mechanism_selected is not None:
+                effective_bound = self._on_auth_mechanism_selected(
+                    AuthMechanism.API_KEY
+                )
+                self._rebound_attempt_id = attempt_id
+                self._rebound_mechanism = effective_bound
+            else:
+                effective_bound = None
+            shell_preserved = False
+        self._cleaned_up = CleanedUpMigration(
+            attempt_id, result, shell_preserved, effective_bound
+        )
+        return result, shell_preserved, effective_bound
+
+    async def _capture_completed_attempt_tokens(
+        self, service: OidcService, attempt: OidcAttempt
+    ) -> None:
+        if self._record_completed_attempt_tokens(attempt, allow_cache_fallback=False):
+            return
+        store = getattr(service, "store", None)
+        if store is None:
+            return
+        try:
+            tokens = await store.reload()
+        except Exception:
+            return
+        if tokens is None:
+            return
+        if (
+            self._latest_attempt_id is not None
+            and self._latest_attempt_id != attempt.attempt_id
+        ):
+            return
+        if (
+            self._completed_attempt_tokens is not None
+            and self._completed_attempt_tokens[0] == attempt.attempt_id
+        ):
+            return
+        self._completed_attempt_tokens = (attempt.attempt_id, tokens)
+
+    def _attempt_completed(self, service: OidcService, attempt_id: str) -> bool:
+        if (
+            self._cleaned_up is not None and self._cleaned_up.attempt_id == attempt_id
+        ) or self._rebound_attempt_id == attempt_id:
+            return True
+        try:
+            return service.poll(attempt_id).status == "completed"
+        except (AttributeError, OidcError):
+            return False
+
+    async def _finalize_pending_deferred_migration(self, service: OidcService) -> None:
+        prev = self._migration
+        if (
+            prev is None
+            or not prev.defer_cleanup
+            or not self._attempt_completed(service, prev.attempt_id)
+        ):
+            return
+        prev.defer_cleanup = False
+        bound = self._rebind_for_attempt(prev.attempt_id)
+        await self._maybe_cleanup_migrated_api_key(prev.attempt_id, bound=bound)
 
     async def _handle_start(
         self,
@@ -602,8 +498,9 @@ class SetupOidcHandler:
         from vibe.core.config._defaults import DEFAULT_MISTRAL_API_ENV_KEY
         from vibe.utils.session_environment import current_session_environment
 
-        params = validate_wire(OidcStartParams, raw_params)
+        params = validate_params(OidcStartParams, raw_params)
         await self._configure_service_hooks(client_info)
+        await self._finalize_pending_deferred_migration(service)
         session_env = current_session_environment()
         client_environ = (
             environ
@@ -617,6 +514,11 @@ class SetupOidcHandler:
             params.remove_stored_api_key
             and client_info is not None
             and client_info.entrypoint == "cli"
+        )
+        prior_auth_mechanism = (
+            read_persisted_auth_mechanism_with_source()
+            if is_migration_request
+            else None
         )
         eligibility: OidcMigrationEligibility | None = None
         if (
@@ -632,6 +534,7 @@ class SetupOidcHandler:
                     "setup/oidc-start (%s)",
                     type(exc).__name__,
                 )
+        self._completed_attempt_tokens = None
         self._starting_migration_attempt = is_migration_request
         try:
             start_kwargs: dict[str, Any] = {}
@@ -642,23 +545,35 @@ class SetupOidcHandler:
             attempt = await service.start(**start_kwargs)
         finally:
             self._starting_migration_attempt = False
-        self._attempt_shell_api_key_attempt_id = attempt.attempt_id
-        self._attempt_had_shell_api_key = had_shell_api_key
-        self._attempt_shell_api_key_environ = client_environ
+        self._latest_attempt_id = attempt.attempt_id
+        if (
+            self._completed_attempt_tokens is not None
+            and self._completed_attempt_tokens[0] != attempt.attempt_id
+        ):
+            self._completed_attempt_tokens = None
         if is_migration_request:
             self._migration_attempt_ids.add(attempt.attempt_id)
         if eligibility is not None and eligibility.eligible:
-            self._cleanup_api_key_attempt_id = attempt.attempt_id
-            self._disarmed_migration_attempt_id = None
-            self._expected_migration_customer_id = eligibility.expected_customer_id
-            self._migration_is_process_env = eligibility.is_process_env
-        else:
-            self._cleanup_api_key_attempt_id = None
-            self._disarmed_migration_attempt_id = (
-                attempt.attempt_id if is_migration_request else None
+            self._migration = MigrationAttemptState(
+                attempt_id=attempt.attempt_id,
+                armed=True,
+                defer_cleanup=params.defer_api_key_cleanup,
+                expected_customer_id=eligibility.expected_customer_id,
+                expected_organization_id=eligibility.expected_organization_id,
+                expected_workspace_id=eligibility.expected_workspace_id,
+                is_process_env=eligibility.is_process_env,
+                prior_auth_mechanism=prior_auth_mechanism,
+                had_shell_api_key=had_shell_api_key,
+                client_environ=client_environ,
             )
-            self._expected_migration_customer_id = None
-            self._migration_is_process_env = False
+        else:
+            self._migration = MigrationAttemptState(
+                attempt_id=attempt.attempt_id,
+                defer_cleanup=is_migration_request and params.defer_api_key_cleanup,
+                disarmed=is_migration_request,
+                had_shell_api_key=had_shell_api_key,
+                client_environ=client_environ,
+            )
         return OidcStartResponse(
             attempt_id=attempt.attempt_id,
             flow="device" if getattr(attempt, "flow", None) == "device" else None,
@@ -667,23 +582,41 @@ class SetupOidcHandler:
     async def _handle_poll(
         self, service: OidcService, raw_params: dict[str, Any]
     ) -> OidcPollResponse:
-        params = validate_wire(OidcAttemptParams, raw_params)
+        params = validate_params(OidcAttemptParams, raw_params)
         attempt = service.poll(params.attempt_id)
+        if attempt.status == "completed":
+            await self._capture_completed_attempt_tokens(service, attempt)
         bound = (
             self._rebind_for_attempt(attempt.attempt_id)
             if attempt.status == "completed"
             else None
         )
-        if attempt.status == "completed":
-            removal, shell_preserved = await self._maybe_cleanup_migrated_api_key(
+        deferred = (
+            self._migration is not None
+            and self._migration.attempt_id == attempt.attempt_id
+            and self._migration.defer_cleanup
+        )
+        if attempt.status == "completed" and not deferred:
+            (
+                removal,
+                shell_preserved,
+                bound,
+            ) = await self._maybe_cleanup_migrated_api_key(
                 attempt.attempt_id, bound=bound
             )
         else:
             removal, shell_preserved = None, False
+        failed = attempt.status == "failed"
+        error_type = getattr(attempt, "error_type", None) if failed else None
+        error_reason = (
+            (getattr(attempt, "error_reason", None) or error_type) if failed else None
+        )
         return OidcPollResponse(
             status=attempt.status,
             authorization_url=attempt.authorization_url,
             detail=attempt.detail,
+            error_type=error_type,
+            error_reason=error_reason,
             verification_uri=getattr(attempt, "verification_uri", None),
             verification_uri_complete=getattr(
                 attempt, "verification_uri_complete", None
@@ -698,7 +631,7 @@ class SetupOidcHandler:
     async def _handle_cancel(
         self, service: OidcService, raw_params: dict[str, Any]
     ) -> OidcCancelResponse:
-        params = validate_wire(OidcAttemptParams, raw_params)
+        params = validate_params(OidcAttemptParams, raw_params)
         already_completed = False
         try:
             already_completed = service.poll(params.attempt_id).status == "completed"
@@ -706,8 +639,17 @@ class SetupOidcHandler:
             pass
         await service.cancel(params.attempt_id)
         if already_completed or self._rebound_attempt_id == params.attempt_id:
+            if (
+                self._migration is not None
+                and self._migration.attempt_id == params.attempt_id
+            ):
+                self._migration.defer_cleanup = False
             bound = self._rebind_for_attempt(params.attempt_id)
-            removal, shell_preserved = await self._maybe_cleanup_migrated_api_key(
+            (
+                removal,
+                shell_preserved,
+                bound,
+            ) = await self._maybe_cleanup_migrated_api_key(
                 params.attempt_id, bound=bound
             )
             return OidcCancelResponse(
@@ -715,17 +657,110 @@ class SetupOidcHandler:
                 stored_api_key_removal=removal,
                 shell_api_key_preserved=shell_preserved,
             )
-        if self._cleanup_api_key_attempt_id == params.attempt_id:
-            self._cleanup_api_key_attempt_id = None
-            self._expected_migration_customer_id = None
-            self._migration_is_process_env = False
-        if self._disarmed_migration_attempt_id == params.attempt_id:
-            self._disarmed_migration_attempt_id = None
-        if self._attempt_shell_api_key_attempt_id == params.attempt_id:
-            self._attempt_shell_api_key_attempt_id = None
-            self._attempt_had_shell_api_key = False
-            self._attempt_shell_api_key_environ = None
+        if (
+            self._migration is not None
+            and self._migration.attempt_id == params.attempt_id
+        ):
+            self._migration = None
         return OidcCancelResponse()
+
+    async def _handle_list_tenants(
+        self, service: OidcService, raw_params: dict[str, Any]
+    ) -> OidcListTenantsResponse:
+        validate_params(ProtocolModel, raw_params)
+        return await list_oidc_tenants_response(service, self._migration)
+
+    async def _handle_select_tenant(
+        self, service: OidcService, raw_params: dict[str, Any]
+    ) -> OidcSelectTenantResponse:
+        params = validate_params(OidcSelectTenantParams, raw_params)
+        org_id, ws_id = validate_select_tenant_params(params)
+        if params.attempt_id is not None:
+            if (
+                self._latest_attempt_id is not None
+                and params.attempt_id != self._latest_attempt_id
+            ):
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS,
+                    "OIDC sign-in attempt is no longer active",
+                )
+            if (
+                self._cleaned_up is not None
+                and self._cleaned_up.attempt_id == params.attempt_id
+                and self._cleaned_up.removal == "account_mismatch"
+            ):
+                return OidcSelectTenantResponse(
+                    organization_id=org_id,
+                    workspace_id=ws_id,
+                    cli_auth_mechanism=self._cleaned_up.bound,
+                    stored_api_key_removal=self._cleaned_up.removal,
+                    shell_api_key_preserved=self._cleaned_up.shell_api_key_preserved,
+                )
+            if not self._attempt_completed(service, params.attempt_id):
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS,
+                    "OIDC sign-in attempt has not completed",
+                )
+            if (
+                self._completed_attempt_tokens is None
+                or self._completed_attempt_tokens[0] != params.attempt_id
+            ):
+                try:
+                    polled = service.poll(params.attempt_id)
+                except (AttributeError, OidcError):
+                    polled = None
+                if polled is not None and polled.status == "completed":
+                    self._record_completed_attempt_tokens(
+                        polled, allow_cache_fallback=False
+                    )
+        expected_tokens = (
+            self._completed_attempt_tokens[1]
+            if (
+                params.attempt_id is not None
+                and self._completed_attempt_tokens is not None
+                and self._completed_attempt_tokens[0] == params.attempt_id
+            )
+            else None
+        )
+        org_id, ws_id = await persist_selected_oidc_tenant(
+            service,
+            params,
+            self._on_credentials_changed,
+            expected_tokens=expected_tokens,
+        )
+        if params.attempt_id is not None:
+            if (
+                self._migration is not None
+                and self._migration.attempt_id == params.attempt_id
+            ):
+                self._migration.defer_cleanup = False
+            bound = self._rebind_for_attempt(params.attempt_id)
+            (
+                removal,
+                shell_preserved,
+                effective_bound,
+            ) = await self._maybe_cleanup_migrated_api_key(
+                params.attempt_id, bound=bound
+            )
+            return OidcSelectTenantResponse(
+                organization_id=org_id,
+                workspace_id=ws_id,
+                cli_auth_mechanism=effective_bound,
+                stored_api_key_removal=removal,
+                shell_api_key_preserved=shell_preserved,
+            )
+        return OidcSelectTenantResponse(organization_id=org_id, workspace_id=ws_id)
+
+    async def _allow_flag_off(self, method: str) -> bool:
+        if method == "setup/oidc-clear":
+            if has_configured_cli_oidc():
+                return True
+            from vibe.setup.auth._oidc_credentials import OidcCredentialStore
+
+            return await asyncio.to_thread(OidcCredentialStore().has_any_stored_session)
+        if method in {"setup/oidc-list-tenants", "setup/oidc-select-tenant"}:
+            return has_configured_cli_oidc()
+        return False
 
     async def dispatch(
         self,
@@ -736,42 +771,52 @@ class SetupOidcHandler:
         environ: Mapping[str, str] | None = None,
     ) -> ProtocolModel:
         try:
-            allow_flag_off = False
-            if method == "setup/oidc-clear":
-                allow_flag_off = has_configured_cli_oidc()
-                if not allow_flag_off:
-                    from vibe.setup.auth._oidc_credentials import OidcCredentialStore
-
-                    allow_flag_off = await asyncio.to_thread(
-                        OidcCredentialStore().has_any_stored_session
-                    )
+            allow_flag_off = await self._allow_flag_off(method)
             if not allow_flag_off:
                 require_oidc_enabled()
             service = self._ensure_service(allow_flag_off=allow_flag_off)
             match method:
                 case "setup/oidc-start":
-                    return await self._handle_start(
+                    result: ProtocolModel = await self._handle_start(
                         service, raw_params, client_info, environ=environ
                     )
                 case "setup/oidc-poll":
-                    return await self._handle_poll(service, raw_params)
+                    result = await self._handle_poll(service, raw_params)
                 case "setup/oidc-cancel":
-                    return await self._handle_cancel(service, raw_params)
+                    result = await self._handle_cancel(service, raw_params)
                 case "setup/oidc-probe":
-                    validate_wire(ProtocolModel, raw_params)
-                    return OidcProbeResponse(**await service.probe())
+                    validate_params(ProtocolModel, raw_params)
+                    result = OidcProbeResponse(**await service.probe())
                 case "setup/oidc-clear":
-                    validate_wire(ProtocolModel, raw_params)
+                    validate_params(ProtocolModel, raw_params)
                     await service.clear()
                     self._deferred_attempts.clear()
-                    return ProtocolModel()
+                    self._rebound_attempt_id = None
+                    self._rebound_mechanism = None
+                    self._migration = None
+                    self._cleaned_up = None
+                    self._latest_attempt_id = None
+                    self._completed_attempt_tokens = None
+                    result = ProtocolModel()
+                case "setup/oidc-list-tenants":
+                    result = await self._handle_list_tenants(service, raw_params)
+                case "setup/oidc-select-tenant":
+                    result = await self._handle_select_tenant(service, raw_params)
                 case _:
                     raise method_not_found(method)
+            return result
         except RequestFailure:
             raise
         except OidcError as exc:
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from None
-        except Exception:
+        except Exception as exc:
+            from vibe.setup.auth._oidc_credentials import OidcStorageError
+
+            # Its fixed messages carry no secrets and may say to sign out again.
+            if isinstance(exc, OidcStorageError):
+                raise RequestFailure(
+                    ProtocolErrorCode.INTERNAL_ERROR, str(exc)
+                ) from None
             # Raw OAuth, validation and keyring errors may contain secrets.
             raise RequestFailure(
                 ProtocolErrorCode.INVALID_PARAMS,

@@ -13,6 +13,7 @@ use crate::terminal_notifier::NotificationContext;
 pub mod edit;
 pub mod format;
 mod keys;
+mod notice;
 pub mod request;
 
 pub use edit::EditForm;
@@ -132,16 +133,17 @@ pub fn track_patch(app: &mut App, params: &Value) {
 
 /// A goal that stopped on its own tells the user, like a finished turn.
 fn notify_transition(app: &mut App, previous: Option<GoalStatus>) {
-    let Some(status) = app.goal.goal.as_ref().map(|goal| goal.status) else {
+    let Some(goal) = app.goal.goal.as_ref() else {
         return;
     };
+    let status = goal.status;
     if previous == Some(status) {
         return;
     }
     let message = match status {
         GoalStatus::Complete => "Goal complete",
         GoalStatus::Blocked => "Goal blocked",
-        GoalStatus::BudgetLimited => "Goal budget reached",
+        GoalStatus::BudgetLimited => format::stop_message(goal.reached_budget),
         GoalStatus::UsageLimited => "Goal stopped: usage limit",
         _ => return,
     };
@@ -244,8 +246,15 @@ fn set_status(app: &mut App, client: &Arc<Client>, status: &'static str) {
 }
 
 fn open_edit(app: &mut App, goal: &PublicGoal, nested: bool) {
-    let form = Box::new(EditForm::new(goal));
+    let form = Box::new(EditForm::new(goal, cost_budget_available(app)));
     app.goal.panel = Some(Panel::Edit { form, nested });
+}
+
+/// Whether the session's model has configured prices, so the server can enforce a cost budget.
+fn cost_budget_available(app: &App) -> bool {
+    let picker = &app.model_picker;
+    let mut models = picker.models.iter();
+    models.any(|model| model.alias == picker.current_model && model.cost_budget_available)
 }
 
 /// Clear at once a goal that is done; otherwise confirm first.

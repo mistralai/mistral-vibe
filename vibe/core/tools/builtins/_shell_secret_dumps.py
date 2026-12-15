@@ -31,6 +31,7 @@ from typing import Literal, NamedTuple
 
 from tree_sitter import Node
 
+from vibe.core.scratchpad import is_link_free_scratchpad_path
 from vibe.core.tools.builtins._shell_command_policy import (
     GIT_INCLUDE_SECTIONS,
     ONLY_READING_COMMANDS_POSIX,
@@ -66,6 +67,7 @@ from vibe.core.tools.builtins._shell_read_allowlist import (
     harmless_redirect,
     line_structure,
     program_words,
+    shell_line_writes_nothing,
 )
 from vibe.core.tools.secret_files import SECRET_FILE_SUFFIXES, suffix_names
 from vibe.core.tools.utils import matches_sensitive_pattern
@@ -108,6 +110,32 @@ _SECRET_CD_SUBTREE = re.compile(
     re.IGNORECASE,
 )
 _VIBE_HOME_PREFIX = re.compile(r"^(?:\$VIBE_HOME\b|\$\{VIBE_HOME\})")
+# A word naming a file in a session's scratchpad, bare or in one pair of
+# quotes, and what it is judged as: a folder that holds only the agent's files.
+_SCRATCHPAD_WORD = re.compile(
+    r"(?<![^\s;&|()<>=])(['\"]?)((?:~/|/)[\w.@%+/-]*/scratchpad(?:/[\w.@%+-]*)*)\1"
+    r"(?![^\s;&|()<>])"
+)
+_SCRATCHPAD_SESSION = re.compile(r"(?P<id>[\w-][\w.-]*)/scratchpad(?P<rest>(?:/.*)?)")
+_SCRATCHPAD_STANDIN = "/session-scratchpad"
+# A word naming an absolute or home path, bare or in one pair of quotes.
+_PATH_WORD = re.compile(
+    r"(?<![^\s;&|()<>=])(['\"]?)((?:~/|/)[\w.@%+/-]*)\1(?![^\s;&|()<>])"
+)
+_TOOL_RESULTS_STANDIN = "/session-tool-results"
+# What may take a line out of a scratchpad: a ``..`` in any spelling, a glob,
+# brace, expansion or escape, or a variable that moves ``~`` or ``cd``.
+_LEAVES_SCRATCHPAD = re.compile(
+    r"\.\.|[*?\[{$`\\]|\b(?:HOME|CDPATH|OLDPWD|VIBE_HOME)\b"
+)
+# What may take a line's words out of a scratchpad they name: a link made
+# with ``ln``, a ``cd``, ``pushd`` or ``popd``, ``xargs`` splitting a word into
+# others, or a second command, which may make a link the first one then reads
+# through (``git clone`` or ``tar x`` into the scratchpad, then a read in it).
+# ``2>&1``, ``&>`` and ``>&`` are one command's redirections.
+_MAY_LEAD_OUT = re.compile(
+    r"(?<![\w.-])(?:ln|cd|pushd|popd|xargs)(?![\w.-])|[;\n\r`|]|\$\(|[<>]\(|(?<!>)&(?!>)"
+)
 _PATH_DELIMITERS = frozenset(" \t\n'\"`()<>|&;=,\\[]")
 _GLOB_FILLER = re.compile(r"[*?]")
 _SOMEWHERE = "/unknown"
@@ -324,13 +352,18 @@ def shell_secret_dump(
     cwd: Path | None,
     home: Path | None = None,
     sensitive_patterns: Sequence[str] = (),
+    tool_results: Path | None = None,
 ) -> str | None:
     """What ``command`` prints or changes that often holds secrets, as a phrase
     for the user; ``None`` when it mentions no covered file or only in the
-    closed-world shapes, and prints no git credentials.
+    closed-world shapes, and prints no git credentials. A line that only
+    reads a file in ``tool_results``, where this session's tool outputs are
+    saved, reads the agent's own file, not Vibe's logs.
     """
     home = home or Path.home()
     sensitive = _Sensitive(tuple(sensitive_patterns), cwd, home, get_vibe_home())
+    command = _without_tool_results_reads(command, tool_results, home)
+    command = _without_scratchpad_words(command, sensitive.vibe_home, home)
     if not _skips_the_scan(command, sensitive, cwd=cwd):
         found = _line_mention(command, sensitive)
         if found is not None:
@@ -344,6 +377,7 @@ def file_read_secret_dump(
     limit: object,
     resolved: Path | None,
     sensitive_patterns: Sequence[str] = (),
+    tool_results: Path | None = None,
 ) -> str | None:
     """What a file read of ``path`` returns whole that often holds secrets."""
     given, opened = path.replace("\\", "/"), (resolved.as_posix() if resolved else None)
@@ -362,6 +396,10 @@ def file_read_secret_dump(
         (given, placed, path),
         *([(opened, str(resolved), f"{path} ({resolved})")] if opened else []),
     ):
+        if standin := _scratchpad_standin(
+            spelling, vibe_home, Path.home()
+        ) or _tool_results_standin(spelling, tool_results, Path.home()):
+            spelling = full = standin
         if (
             _SECRET_FILE.search(spelling)
             or _CREDENTIAL_STORE.search(spelling)
@@ -456,6 +494,109 @@ def _patterns_for(path: str, patterns: Sequence[str]) -> list[str]:
     if (template := _TEMPLATE_SUFFIX.search(path.rstrip("/"))) is None:
         return list(patterns)
     return [p for p in patterns if p.lower().endswith(template.group().lower())]
+
+
+def _scratchpad_standin(path: str, vibe_home: PurePath, home: Path) -> str | None:
+    """``path`` with its session scratchpad
+    (``<VIBE_HOME>/logs/session/unified/<id>/scratchpad``, any session) written
+    as ``_SCRATCHPAD_STANDIN``, when no link can take it elsewhere: the
+    agent's own files, not Vibe's logs. ``None`` otherwise.
+    """
+    if _LEAVES_SCRATCHPAD.search(path) or _DRIVE.match(path):
+        return None
+    full = f"{home.as_posix().rstrip('/')}{path[1:]}" if path.startswith("~/") else path
+    root = f"{vibe_home.as_posix().rstrip('/')}/logs/session/unified/"
+    if not full.startswith(root) or not (
+        match := _SCRATCHPAD_SESSION.fullmatch(full.removeprefix(root))
+    ):
+        return None
+    scratchpad = Path(f"{root}{match['id']}/scratchpad")
+    if not is_link_free_scratchpad_path(full, scratchpad_dir=scratchpad):
+        return None
+    return f"{_SCRATCHPAD_STANDIN}{match['rest']}"
+
+
+def _tool_results_standin(
+    path: str, tool_results: Path | None, home: Path
+) -> str | None:
+    """``path`` written as ``_TOOL_RESULTS_STANDIN`` when it is a file or
+    folder below ``tool_results`` that no link takes elsewhere: a saved
+    output, not Vibe's logs. ``None`` otherwise, also for ``tool_results``
+    itself.
+    """
+    if tool_results is None or _LEAVES_SCRATCHPAD.search(path) or _DRIVE.match(path):
+        return None
+    full = Path(
+        f"{home.as_posix().rstrip('/')}{path[1:]}" if path.startswith("~/") else path
+    )
+    if (
+        not full.is_absolute()
+        or full == tool_results
+        or not full.is_relative_to(tool_results)
+        or not is_link_free_scratchpad_path(str(full), scratchpad_dir=tool_results)
+    ):
+        return None
+    return "/".join((_TOOL_RESULTS_STANDIN, *full.relative_to(tool_results).parts))
+
+
+def _without_tool_results_reads(
+    command: str, tool_results: Path | None, home: Path
+) -> str:
+    """``command`` with each word naming a file in ``tool_results`` written as
+    ``_TOOL_RESULTS_STANDIN``; unchanged unless the whole line is on the
+    read-only allowlist and writes nothing, and is one command that cannot
+    leave the folder.
+    """
+    if (
+        tool_results is None
+        or tool_results.name not in command
+        or any(
+            _MAY_LEAD_OUT.search(form) or _LEAVES_SCRATCHPAD.search(form)
+            for form in _plain_forms(command)
+        )
+        or not shell_line_writes_nothing(command)
+    ):
+        return command
+    pieces: list[str] = []
+    end = 0
+    for match in _PATH_WORD.finditer(command):
+        quote, word = match.groups()
+        standin = (
+            None
+            if quote and word[0] == "~"
+            else _tool_results_standin(word, tool_results, home)
+        )
+        if standin is None:
+            continue
+        pieces += [command[end : match.start()], quote, standin, quote]
+        end = match.end()
+    return "".join(pieces) + command[end:]
+
+
+def _without_scratchpad_words(command: str, vibe_home: PurePath, home: Path) -> str:
+    """``command`` with each word naming a file in a session's scratchpad
+    written as ``_SCRATCHPAD_STANDIN``; unchanged when the line is more than
+    one command or may leave the scratchpad.
+    """
+    if any(
+        _MAY_LEAD_OUT.search(form) or _LEAVES_SCRATCHPAD.search(form)
+        for form in _plain_forms(command)
+    ):
+        return command
+    pieces: list[str] = []
+    end = 0
+    for match in _SCRATCHPAD_WORD.finditer(command):
+        quote, word = match.groups()
+        standin = (
+            None
+            if quote and word[0] == "~"
+            else _scratchpad_standin(word, vibe_home, home)
+        )
+        if standin is None:
+            continue
+        pieces += [command[end : match.start()], quote, standin, quote]
+        end = match.end()
+    return "".join(pieces) + command[end:]
 
 
 def _in_vibe_secrets(path: str, vibe_home: PurePath) -> bool:

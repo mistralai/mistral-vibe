@@ -65,6 +65,14 @@ pub fn named(color: Named) -> Color {
     }
 }
 
+/// Explicit gray keeps bold tip text from brightening the ANSI default foreground.
+pub(crate) fn tip_style() -> Style {
+    if super::is_ansi() {
+        return super::text(Color::Indexed(if super::is_dark() { 245 } else { 240 }));
+    }
+    super::muted_style()
+}
+
 /// The input caret under an ANSI theme: black on the terminal's gray.
 pub fn ansi_caret() -> Style {
     Style::default().fg(Color::Black).bg(Color::Gray)

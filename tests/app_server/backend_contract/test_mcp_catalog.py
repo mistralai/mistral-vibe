@@ -241,6 +241,7 @@ async def test_mcp_catalog_add_login_logout_aliases_and_notification_order(
         on_url,
         owner: object | None = None,
         principal_scope: str | None = None,
+        desktop_client_info: object | None = None,
     ) -> str:
         await on_url("https://auth.example.test/authorize")
         return service.descriptor_revision(name, principal_scope=principal_scope)
@@ -413,6 +414,7 @@ async def test_mcp_login_for_disabled_source_performs_no_runtime_authorization(
         on_url,
         owner: object | None = None,
         principal_scope: str | None = None,
+        desktop_client_info: object | None = None,
     ) -> str:
         del principal_scope
         await on_url("https://auth.example.test/disabled")
@@ -458,6 +460,7 @@ async def test_sessionless_mcp_mutations_do_not_build_a_session_runtime_and_boot
         on_url,
         owner: object | None = None,
         principal_scope: str | None = None,
+        desktop_client_info: object | None = None,
     ) -> str:
         await on_url("https://auth.example.test/sessionless")
         return service.descriptor_revision(name, principal_scope=principal_scope)

@@ -130,7 +130,7 @@ mod plan_offer;
 pub use plan_offer::{plan_offer, PlanOffer, PLAN_OFFER_TITLE};
 
 /// The plan offer of the active model's account read, if it was read.
-fn active_offer(app: &App) -> Option<PlanOffer> {
+pub fn active_offer(app: &App) -> Option<PlanOffer> {
     let reads = app.whoami.hit(crate::usage_gauge::account_model(app))?;
     plan_offer(&reads.account, reads.auth.as_ref())
 }
@@ -214,11 +214,11 @@ pub fn untrusted_warning(response: &Value) -> Option<String> {
     if parsed.dirs.iter().all(|dir| acknowledged.contains(dir)) {
         return None;
     }
-    let mut dirs = acknowledged;
-    dirs.extend(parsed.dirs.iter().cloned());
-    dirs.sort();
-    dirs.dedup();
-    cache_store::write_string_list(UNTRUSTED_WARNING_SECTION, UNTRUSTED_WARNING_KEY, &dirs);
+    cache_store::merge_string_list(
+        UNTRUSTED_WARNING_SECTION,
+        UNTRUSTED_WARNING_KEY,
+        &parsed.dirs,
+    );
     Some(warning_text(&parsed.dirs, &parsed.settings_path))
 }
 

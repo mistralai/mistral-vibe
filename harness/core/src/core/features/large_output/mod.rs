@@ -219,10 +219,7 @@ pub(crate) fn evaluate_result(
     result: ToolResult,
 ) -> Result<Option<EvaluatedResult>, CoreError> {
     let limits = policy.character_limits();
-    let value = parse_top_level_json_string(value_for_serialization(&without_image_data(&result)));
-    let serialized = serde_json::to_string_pretty(&value).map_err(|error| {
-        CoreError::invariant(format!("large-output serialization failed: {error}"))
-    })?;
+    let (value, serialized) = measured(&result)?;
     let serialized_char_count = utf16_len(&serialized);
     match limits {
         Some(limits) if serialized_char_count <= limits.max_output => Ok(Some(EvaluatedResult {
@@ -230,14 +227,15 @@ pub(crate) fn evaluate_result(
             disposition: ResultDisposition::Inline(result),
         })),
         None if serialized_char_count <= HARD_INLINE_CHARACTER_LIMIT => Ok(None),
-        None => {
-            let type_definition = infer_typescript_type(&value);
-            let receipt = build_hard_limit_message(tool_name, &serialized, &type_definition);
-            Ok(Some(EvaluatedResult {
-                serialized_char_count,
-                disposition: ResultDisposition::Inline(replace_result(result, receipt)),
-            }))
-        }
+        None => Ok(Some(EvaluatedResult {
+            serialized_char_count,
+            disposition: ResultDisposition::Inline(hard_limit_receipt(
+                tool_name,
+                result,
+                &value,
+                &serialized,
+            )),
+        })),
         Some(limits) => Ok(Some(EvaluatedResult {
             serialized_char_count,
             disposition: ResultDisposition::Write(PendingWrite {
@@ -253,6 +251,77 @@ pub(crate) fn evaluate_result(
                 type_definition: infer_typescript_type(&value),
             }),
         })),
+    }
+}
+
+/// The value `result` is measured as, and its serialization: the text the
+/// limits count.
+fn measured(result: &ToolResult) -> Result<(Value, String), CoreError> {
+    let value = parse_top_level_json_string(value_for_serialization(&without_image_data(result)));
+    let serialized = serde_json::to_string_pretty(&value).map_err(|error| {
+        CoreError::invariant(format!("large-output serialization failed: {error}"))
+    })?;
+    Ok((value, serialized))
+}
+
+/// `result` replaced by the hard-limit receipt for its measured `value` and
+/// `serialized` text, keeping its success or failure.
+fn hard_limit_receipt(
+    tool_name: &str,
+    result: ToolResult,
+    value: &Value,
+    serialized: &str,
+) -> ToolResult {
+    let receipt = build_hard_limit_message(tool_name, serialized, &infer_typescript_type(value));
+    replace_result(result, receipt)
+}
+
+/// `result` held to the hard inline limit, as Core keeps the result of a model's
+/// call that no file holds: `None` within the limit, else the hard-limit
+/// receipt that replaces it and keeps its success or failure. For a tool call a
+/// Runtime runs outside the Turns, whose result no file write can take. A
+/// failure's error keeps the start of the tool's own message, followed by the
+/// receipt's size notice rather than the whole receipt, which its content
+/// already holds.
+#[cfg(feature = "python-binding")]
+pub(crate) fn hard_limited_tool_result(
+    tool_name: &str,
+    result: ToolResult,
+) -> Result<Option<ToolResult>, CoreError> {
+    let (value, serialized) = measured(&result)?;
+    if utf16_len(&serialized) <= HARD_INLINE_CHARACTER_LIMIT {
+        return Ok(None);
+    }
+    let reason = match &result {
+        ToolResult::Failure { error, .. } => Some(message_start(&error.message)),
+        ToolResult::Success { .. } => None,
+    };
+    let mut limited = hard_limit_receipt(tool_name, result, &value, &serialized);
+    if let (ToolResult::Failure { error, .. }, Some(reason)) = (&mut limited, reason) {
+        error.message = format!("{reason}\n{}", hard_limit_notice(tool_name, &serialized));
+    }
+    Ok(Some(limited))
+}
+
+/// How many characters of a failed tool's own message an error held to the
+/// hard inline limit keeps: enough for a reason, such as an error code and its
+/// sentence.
+#[cfg(feature = "python-binding")]
+const FAILURE_REASON_CHARACTERS: usize = 500;
+
+/// The start of `message`, at most `FAILURE_REASON_CHARACTERS` characters,
+/// marked with `…` when cut.
+#[cfg(feature = "python-binding")]
+fn message_start(message: &str) -> String {
+    let mut characters = message.chars();
+    let start: String = characters
+        .by_ref()
+        .take(FAILURE_REASON_CHARACTERS)
+        .collect();
+    if characters.next().is_some() {
+        format!("{start}…")
+    } else {
+        start
     }
 }
 
@@ -451,8 +520,8 @@ fn build_saved_output_message(
 fn build_hard_limit_message(tool_name: &str, serialized: &str, type_definition: &str) -> String {
     [
         format_system_tag(&format!(
-            "The {tool_name} tool output is unreasonably large ({} characters). To protect the context window, the hard inline safety limit is {HARD_INLINE_CHARACTER_LIMIT} characters.\n{}",
-            utf16_len(serialized),
+            "{}\n{}",
+            hard_limit_notice(tool_name, serialized),
             excerpt_note(HARD_INLINE_CHARACTER_LIMIT),
         )),
         format_truncated_output(serialized, HARD_INLINE_CHARACTER_LIMIT),
@@ -462,6 +531,14 @@ fn build_hard_limit_message(tool_name: &str, serialized: &str, type_definition: 
         ),
     ]
     .join("\n")
+}
+
+/// The opening sentence of the hard-limit receipt: the output's size and the limit.
+fn hard_limit_notice(tool_name: &str, serialized: &str) -> String {
+    format!(
+        "The {tool_name} tool output is unreasonably large ({} characters). To protect the context window, the hard inline safety limit is {HARD_INLINE_CHARACTER_LIMIT} characters.",
+        utf16_len(serialized),
+    )
 }
 
 fn excerpt_note(limit: usize) -> String {

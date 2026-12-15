@@ -191,17 +191,22 @@ async def test_the_model_output_cap_reaches_the_harness(
 async def test_top_p_is_sent_only_with_the_model_temperature(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Mistral rejects greedy sampling unless top_p is 1.
+    # Mistral rejects greedy sampling unless top_p is 1, so a greedy override
+    # sends 1; another override leaves top_p to the provider.
     completion = FakeUtilityCompletion().install(monkeypatch)
     nucleus = _MODEL.model_copy(update={"top_p": 0.9})
 
     await _complete([LLMMessage(role=Role.user, content="hi")], model=nucleus)
     await _complete(
+        [LLMMessage(role=Role.user, content="hi")], model=nucleus, temperature=0.5
+    )
+    await _complete(
         [LLMMessage(role=Role.user, content="hi")], model=nucleus, temperature=None
     )
 
-    greedy_route, own_route = (r.route for r in completion.requests)
-    assert greedy_route.top_p is None
+    greedy_route, sampled_route, own_route = (r.route for r in completion.requests)
+    assert greedy_route.top_p == 1.0
+    assert sampled_route.top_p is None
     assert own_route.top_p == 0.9
 
 

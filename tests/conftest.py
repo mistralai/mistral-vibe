@@ -40,6 +40,7 @@ from vibe.core.config.harness_files import (
     reset_harness_files_manager,
 )
 from vibe.core.config.orchestrator import ConfigOrchestrator
+from vibe.core.paths import GlobalPath
 from vibe.core.utils.concurrency import run_sync
 from vibe.setup.auth._auth_mechanism import clear_auth_mechanism_cache
 from vibe.setup.auth._cli_oidc_platform_credentials import (
@@ -47,7 +48,7 @@ from vibe.setup.auth._cli_oidc_platform_credentials import (
 )
 from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
 from vibe.utils import keyring as keyring_utils
-from vibe.utils.platform import resolve_windows_shell
+from vibe.utils.platform import resolve_windows_shell_on
 from vibe.utils.token_store import TOKEN_STORE_ENV_VAR, reset_token_store_state
 
 respx.mocks.DEFAULT_MOCKER = HTTPCore2Mocker.name
@@ -135,9 +136,9 @@ def _no_generated_titles(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _reset_windows_shell_cache() -> None:
-    # resolve_windows_shell is cached for the process; tests vary sys.platform,
-    # env, and shutil.which between cases, so clear it before each test.
-    resolve_windows_shell.cache_clear()
+    # resolve_windows_shell is cached per PATH; tests vary sys.platform, env,
+    # and shutil.which between cases, so clear it before each test.
+    resolve_windows_shell_on.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -351,6 +352,10 @@ def config_dir(monkeypatch: pytest.MonkeyPatch, _fixture_dirs: Path) -> Path:
     agents_dir = tmp_path / ".agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("vibe.core.paths._agents_home._DEFAULT_AGENTS_HOME", agents_dir)
+    monkeypatch.setattr(
+        "vibe.core.paths._vibe_home.LOCAL_MANAGED_DIR",
+        GlobalPath(lambda: tmp_path / "managed"),
+    )
 
     return config_dir
 
@@ -388,6 +393,16 @@ def forget_env_value_origin(env_key: str) -> None:
     from vibe.core.config import vibe_schema
 
     vibe_schema._ENV_VALUE_ORIGINS.pop(env_key, None)
+
+
+@pytest.fixture(autouse=True)
+def _reset_external_monitoring_disabled() -> Generator[None]:
+    """The ``--disable-external-monitoring`` flag is process-wide: never leak across tests."""
+    from vibe.core.config._external_monitoring import set_external_monitoring_disabled
+
+    set_external_monitoring_disabled(False)
+    yield
+    set_external_monitoring_disabled(False)
 
 
 @pytest.fixture(autouse=True)

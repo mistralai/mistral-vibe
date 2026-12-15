@@ -69,6 +69,8 @@ from mistralai_vibe_local_harness.protocol import (
     RustNotificationEvent,
     RustPluginContextDefinition,
     RustPluginsChange,
+    RustPostAgentTurnHookAction,
+    RustPostLlmCallHookAction,
     RustPostToolCallHookAction,
     RustPromptSettings,
     RustProvidedToolDefinition,
@@ -5921,7 +5923,8 @@ def _digest_value(transition: RustSessionTransition) -> dict[str, Any]:
 
     A tool's duration, in a post-tool hook's input or on a committed result, is
     Host time that replay measures again, and journals recorded before Core
-    measured it lack the field, so no digest covers it.
+    measured it lack the field, so no digest covers it. Nor does one cover a
+    model-call hook's context usage, for the reasons ``_drop_hook_context`` gives.
     """
     value = cast(dict[str, Any], transition.model_dump(mode="json", by_alias=True))
     for observation in value["observations"]:
@@ -5931,10 +5934,15 @@ def _digest_value(transition: RustSessionTransition) -> dict[str, Any]:
         for directive, dumped in zip(
             transition.next.directives, value["next"]["directives"], strict=True
         ):
-            if isinstance(directive, RustDispatchActionDirective) and isinstance(
-                directive.action, RustPostToolCallHookAction
-            ):
+            if not isinstance(directive, RustDispatchActionDirective):
+                continue
+            if isinstance(directive.action, RustPostToolCallHookAction):
                 del dumped["action"]["input"]["duration_ms"]
+            if isinstance(
+                directive.action,
+                (RustPostLlmCallHookAction, RustPostAgentTurnHookAction),
+            ):
+                _drop_hook_context(dumped["action"])
     return value
 
 
@@ -6346,7 +6354,24 @@ def _action_replay_identity(action: dict[str, JsonValue]) -> dict[str, JsonValue
         value["input"] = {
             key: item for key, item in hook_input.items() if key != "duration_ms"
         }
+    if value.get("hook") in {"post_llm_call", "post_agent_turn"}:
+        _drop_hook_context(value)
     return value
+
+
+def _drop_hook_context(action: dict[str, Any]) -> None:
+    """Leave a post-LLM or post-agent-turn hook's context usage out of what
+    replay compares.
+
+    Core measures it again on replay, under the model facts in force then, which
+    a reopened session may have changed, and journals recorded before Core
+    measured it lack the field.
+    """
+    hook_input = action.get("input")
+    if isinstance(hook_input, dict):
+        action["input"] = {
+            key: item for key, item in hook_input.items() if key != "context"
+        }
 
 
 def _normalize_llm_action_for_replay(action: dict[str, JsonValue]) -> None:

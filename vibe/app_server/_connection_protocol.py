@@ -193,6 +193,9 @@ class ClientCapabilities(ProtocolModel):
     # of one of its owner's sessions change.
     session_states: bool = False
     idle_session_release: bool = False
+    # Told ``turn/steered`` when the local direct runtime confirms that a
+    # steered message was delivered to the model.
+    turn_steered: bool = False
 
     def supported_plugin_parts(self) -> frozenset[UnsupportedPart]:
         """The plugin parts this client runs: never reported unsupported to it."""

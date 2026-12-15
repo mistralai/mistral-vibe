@@ -111,7 +111,7 @@ pub fn read_enable_sticky_prompt(result: &Value) -> bool {
     config(result).enable_sticky_prompt
 }
 
-/// Whether user hints show while waiting or after a turn (config `enable_user_hints`).
+/// Whether user hints show while the agent works (config `enable_user_hints`).
 pub fn read_enable_user_hints(result: &Value) -> bool {
     config(result).enable_user_hints
 }

@@ -8,6 +8,7 @@ use crate::core::features::file_system;
 use crate::core::features::programmatic_tool_calling::{
     ProgrammaticName, TypeScriptTool, direct_tools_prompt, tool_group_inventory_prompt,
 };
+use crate::core::features::sessions;
 use crate::core::features::subagents;
 use crate::core::features::tool_discovery::{DiscoveryTool, ToolDiscovery};
 use crate::core::step_protocol::ToolDefinition;
@@ -225,6 +226,18 @@ impl AcceptedProgramGroups {
                     &config.settings.tools.subagents,
                     &config.settings.prompts.agent_tools,
                 ),
+            });
+        }
+        if config.settings.tools.sessions.is_enabled() {
+            callable.push(CallableProgramGroup {
+                namespace: sessions::NAMESPACE.to_string(),
+                prompt: PromptContribution::Listed,
+                search_description: sessions::SEARCH_DESCRIPTION.to_string(),
+                connector_icon_url: None,
+                tools: super::assembly::session_tools()
+                    .into_iter()
+                    .map(ProgramTool::from_tool_binding)
+                    .collect(),
             });
         }
 

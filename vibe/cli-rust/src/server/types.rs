@@ -125,6 +125,7 @@ pub mod method {
     /// Move a session to another folder in place.
     pub const SESSION_RELOCATE: &str = "session/relocate";
     pub const SESSION_MARK_AS_SEEN: &str = "session/markAsSeen";
+    pub const SESSION_MARK_AS_UNSEEN: &str = "session/markAsUnseen";
     pub const PROJECTS_LIST: &str = "projects/list";
     /// Create, replace, edit, pause or resume the session's goal.
     pub const GOAL_SET: &str = "goal/set";
@@ -277,6 +278,7 @@ pub mod notification {
     pub const ARTIFACTS_CREATED: &str = "artifacts/created";
     /// A session artifact changed (markViewed, provider sync).
     pub const ARTIFACTS_UPDATED: &str = "artifacts/updated";
+    pub const ARTIFACTS_DISMISSED: &str = "artifacts/dismissed";
 }
 
 // JSON-RPC envelopes.
@@ -934,8 +936,9 @@ pub struct NoticeEntry {
     pub level: String,
     #[serde(default)]
     pub message: String,
+    // Boxed: notices ride `HistoryEntry`, whose variant sizes clippy bounds.
     #[serde(default)]
-    pub detail: Option<NoticeDetail>,
+    pub detail: Option<Box<NoticeDetail>>,
     #[serde(default, rename = "createdAt")]
     pub created_at: Option<u64>,
 }
@@ -972,6 +975,17 @@ pub struct NoticeDetail {
     pub token_budget: Option<u64>,
     #[serde(default, rename = "timeUsedSeconds")]
     pub time_used_seconds: Option<u64>,
+    // Boxed: notices ride `HistoryEntry`, whose variant sizes clippy bounds.
+    #[serde(default, deserialize_with = "super::proto_goal::lenient_cost")]
+    pub cost: Option<Box<super::proto_goal::GoalCost>>,
+    #[serde(
+        default,
+        rename = "costBudgetUsd",
+        deserialize_with = "super::proto_goal::lenient_usd"
+    )]
+    pub cost_budget_usd: Option<f64>,
+    #[serde(default, rename = "reachedBudget")]
+    pub reached_budget: Option<super::proto_goal::ReachedBudget>,
 }
 
 /// `workspace/git/worktrees/remove` params. `force`, `deleteBranch`, and

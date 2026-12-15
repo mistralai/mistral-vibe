@@ -3,6 +3,7 @@
 mod attach;
 pub mod banners;
 pub mod failure;
+pub mod frame_wait;
 mod initialize;
 mod launch;
 mod reads;

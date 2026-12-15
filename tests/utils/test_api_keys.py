@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
+import contextvars
 import os
 from pathlib import Path
 import subprocess
@@ -321,6 +322,45 @@ def test_a_desktop_session_s_children_never_get_an_ambient_mistral_key(
     assert (by_policy, shell) == ("unset", None)
     assert cli == "cli-key"
     assert os.environ["MISTRAL_API_KEY"] == "cli-key"
+
+
+def test_a_kept_policy_applies_again_where_its_context_is_not_inherited(
+    mistral_key_from_the_shell: None,
+) -> None:
+    """*Prepare*: Keep the policy of a Desktop connection with a client
+        environment.
+    *Do*: Apply it in an empty context, as a process-wide task does.
+    *Assert*: What runs there has the connection's environment, no CLI OIDC
+        and no ambient ``MISTRAL_API_KEY`` for its children.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        current_session_environment,
+    )
+
+    # Prepare
+    environment = SessionEnvironment.from_client({"GH_TOKEN": "a"})
+    with api_keys.connection_api_key_policy(
+        allow_cli_oidc=False,
+        allow_ambient_mistral_api_key=False,
+        environment=environment,
+    ):
+        kept = api_keys.current_api_key_policy()
+
+    def in_task() -> tuple[object, bool, bool]:
+        with api_keys.using_api_key_policy(kept):
+            return (
+                current_session_environment(),
+                api_keys.is_cli_oidc_allowed(),
+                "MISTRAL_API_KEY" in child_process_environ(),
+            )
+
+    # Do
+    seen = contextvars.Context().run(in_task)
+
+    # Assert
+    assert seen == (environment, False, False)
+    assert "MISTRAL_API_KEY" in child_process_environ()
 
 
 def test_the_desktop_drop_matches_the_name_whatever_its_case_on_windows(

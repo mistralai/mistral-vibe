@@ -7,9 +7,10 @@ from typing import Any
 import pytest
 
 from vibe.app_server import _served_session_peers
-from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._dispatch import RequestFailure, SessionOpenFailure
 from vibe.app_server._local_projects import LocalProject
 from vibe.app_server._served_session_peers import PeerHeldElsewhere, ServedSessionPeers
+from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_peers import SessionPeerError
 from vibe.app_server.models import IdleSessionStatus, PublicSession
 from vibe.app_server.protocol import (
@@ -73,6 +74,9 @@ class _HeldElsewhereStore:
         self.attempts.append(method)
         raise _busy()
 
+    async def leave(self, session_id: str, enqueue: dict[str, Any]) -> bool:
+        return False
+
 
 def _busy() -> RequestFailure:
     return RequestFailure(
@@ -100,6 +104,167 @@ async def test_a_request_about_a_session_another_process_holds_answers_busy_soon
     assert [failure.session_id for failure in answer.failed] == [_TARGET]
     assert "open in another app" in answer.failed[0].error
     assert routing.attempts == ["session/archive"] * 2
+
+
+class _NotFoundStore(_HeldElsewhereStore):
+    def __init__(self, data: dict[str, Any] | None) -> None:
+        super().__init__()
+        self._data = data
+
+    async def open_and_request(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        raise RequestFailure(ProtocolErrorCode.NOT_FOUND, "Not found", self._data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [({"harnessCode": "session_not_found"}, "session_not_found"), (None, None)],
+)
+async def test_only_a_refusal_about_the_session_itself_says_it_is_not_found(
+    data: dict[str, Any] | None, reason: str | None
+) -> None:
+    with pytest.raises(SessionPeerError) as refused:
+        await ServedSessionPeers(_NotFoundStore(data)).send(
+            SessionPeerSendParams(
+                target_session_id=_TARGET,
+                text="Go",
+                idempotency_key="k-1",
+                sender=SessionMessageSender(session_id="caller"),
+            )
+        )
+
+    assert refused.value.reason == reason
+
+
+class _FailingStore(_HeldElsewhereStore):
+    def __init__(self, failure: RequestFailure) -> None:
+        super().__init__()
+        self._failure = failure
+        self.kept: list[dict[str, Any]] = []
+
+    async def open_and_request(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        raise self._failure
+
+    async def leave(self, session_id: str, enqueue: dict[str, Any]) -> bool:
+        self.kept.append(enqueue)
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "kept"),
+    [
+        (SessionOpenFailure(ProtocolErrorCode.INVALID_PARAMS, "No worktree"), True),
+        (RequestFailure(ProtocolErrorCode.INVALID_PARAMS, "Refused text"), False),
+        (SessionOpenFailure(ProtocolErrorCode.NOT_FOUND, "No such folder"), True),
+        (
+            SessionOpenFailure(
+                ProtocolErrorCode.NOT_FOUND,
+                "Session not found",
+                {"harnessCode": "session_not_found"},
+            ),
+            False,
+        ),
+        (
+            SessionOpenFailure(
+                ProtocolErrorCode.NOT_IMPLEMENTED,
+                "Saved by a runtime this build cannot open",
+                {"reason": "target_runtime_unsupported"},
+            ),
+            False,
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "flags",
+    [{}, {"reply": True}, {"awaiting_answer": True}],
+    ids=["message", "reply", "question"],
+)
+async def test_only_a_failure_to_open_the_session_keeps_the_message(
+    failure: RequestFailure, kept: bool, flags: dict[str, bool]
+) -> None:
+    routing = _FailingStore(failure)
+    kept = kept and not flags
+    send = ServedSessionPeers(routing).send(
+        SessionPeerSendParams(
+            target_session_id=_TARGET,
+            text="Go",
+            idempotency_key="k-1",
+            sender=SessionMessageSender(session_id="caller"),
+            reply=flags.get("reply", False),
+            awaiting_answer=flags.get("awaiting_answer", False),
+        )
+    )
+
+    if kept:
+        answer = await send
+        assert answer.stored and answer.queued
+        assert answer.open_error == str(failure)
+        assert [m["idempotencyKey"] for m in routing.kept] == ["k-1"]
+    else:
+        with pytest.raises(SessionPeerError):
+            await send
+        assert routing.kept == []
+
+
+class _RefusingLeave(_FailingStore):
+    def __init__(self, refusal: SessionBackendError) -> None:
+        super().__init__(
+            SessionOpenFailure(ProtocolErrorCode.INVALID_PARAMS, "No worktree")
+        )
+        self._refusal = refusal
+
+    async def leave(self, session_id: str, enqueue: dict[str, Any]) -> bool:
+        raise self._refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "message", "reason"),
+    [
+        (
+            SessionBackendError(ProtocolErrorCode.CONFLICT, "The inbox is full."),
+            "inbox is full",
+            None,
+        ),
+        (
+            SessionBackendError(
+                ProtocolErrorCode.CONFLICT,
+                "Another process has the session open.",
+                {"refusal": "busy", "harnessCode": "session_busy"},
+            ),
+            "open in another app",
+            "session_busy",
+        ),
+        (
+            SessionBackendError(
+                ProtocolErrorCode.CONFLICT,
+                "The session is archived.",
+                {"refusal": "archived"},
+            ),
+            "archived",
+            "session_archived",
+        ),
+    ],
+)
+async def test_a_refusal_to_keep_a_message_is_the_one_the_sender_reads(
+    refusal: SessionBackendError, message: str, reason: str | None
+) -> None:
+    with pytest.raises(SessionPeerError, match=message) as refused:
+        await ServedSessionPeers(_RefusingLeave(refusal)).send(
+            SessionPeerSendParams(
+                target_session_id=_TARGET,
+                text="Go",
+                idempotency_key="k-1",
+                sender=SessionMessageSender(session_id="caller"),
+            )
+        )
+
+    assert refused.value.reason == reason
 
 
 @pytest.mark.asyncio
@@ -196,6 +361,152 @@ async def test_a_session_does_not_archive_itself_during_its_own_turn() -> None:
     assert [failure.session_id for failure in answer.failed] == ["caller"]
     assert "once its turn ends" in answer.failed[0].error
     assert routing.archives == []
+
+
+class _NotHeld(_HeldElsewhereStore):
+    """No process holds the target: a message to it opens it, however long
+    ``opened`` makes that take.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.opened = asyncio.Event()
+        self.opening_seen: bool | None = None
+
+    async def open_and_request(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        await self.opened.wait()
+        return {"queueItemId": "q-1", "waits": True}
+
+
+@pytest.mark.asyncio
+async def test_a_message_reports_that_its_target_is_being_opened() -> None:
+    routing = _NotHeld()
+    opening = asyncio.Event()
+    sender = SessionMessageSender(session_id="caller")
+
+    async def opening_seen() -> bool:
+        await opening.wait()
+        return opening.is_set() and not routing.opened.is_set()
+
+    sending = asyncio.ensure_future(
+        ServedSessionPeers(routing).send(
+            SessionPeerSendParams(
+                target_session_id=_TARGET,
+                text="Go",
+                idempotency_key="k-1",
+                sender=sender,
+            ),
+            opening=opening,
+        )
+    )
+
+    assert await asyncio.wait_for(opening_seen(), timeout=5)
+    routing.opened.set()
+    assert (await sending).queued is True
+
+
+@pytest.mark.asyncio
+async def test_a_message_to_an_archived_target_is_refused_without_opening_it() -> None:
+    class Archived(_NotHeld):
+        async def list(self, params: SessionListParams) -> SessionListResponse:
+            page = await super().list(params)
+            return page.model_copy(
+                update={
+                    "items": [
+                        item.model_copy(update={"archived_at": 2})
+                        for item in page.items
+                    ]
+                }
+            )
+
+    routing = Archived()
+    routing.opened.set()
+
+    with pytest.raises(SessionPeerError) as refused:
+        await ServedSessionPeers(routing).send(
+            SessionPeerSendParams(
+                target_session_id=_TARGET,
+                text="Go",
+                idempotency_key="k-1",
+                sender=SessionMessageSender(session_id="caller"),
+            )
+        )
+
+    assert "archived" in str(refused.value)
+    assert routing.attempts == []
+
+
+@pytest.mark.asyncio
+async def test_a_message_to_a_held_target_reports_no_opening() -> None:
+    class Held(_HeldElsewhereStore):
+        async def held(
+            self, session_id: str, method: str, params: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {"queueItemId": "q-1"}
+
+    opening = asyncio.Event()
+
+    sent = await ServedSessionPeers(Held()).send(
+        SessionPeerSendParams(
+            target_session_id=_TARGET,
+            text="Go",
+            idempotency_key="k-1",
+            sender=SessionMessageSender(session_id="caller"),
+        ),
+        opening=opening,
+    )
+
+    assert sent.queued is False
+    assert not opening.is_set()
+
+
+@pytest.mark.asyncio
+async def test_an_open_that_lost_its_target_to_another_app_clears_the_opening_before_the_retry() -> (
+    None
+):
+    class OpenedElsewhere(_HeldElsewhereStore):
+        """No process holds the target at first; its open loses it to another
+        app, which then holds it.
+        """
+
+        def __init__(self, opening: asyncio.Event) -> None:
+            super().__init__()
+            self._opening = opening
+            self.held_calls = 0
+            self.opening_at_the_retry: bool | None = None
+
+        async def held(
+            self, session_id: str, method: str, params: dict[str, Any]
+        ) -> dict[str, Any] | None:
+            self.held_calls += 1
+            if self.held_calls < 2:
+                return None
+            self.opening_at_the_retry = self._opening.is_set()
+            return {"queueItemId": "q-1"}
+
+        async def open_and_request(
+            self, session_id: str, method: str, params: dict[str, Any]
+        ) -> dict[str, Any] | None:
+            await asyncio.sleep(0)
+            raise _busy()
+
+    opening = asyncio.Event()
+    routing = OpenedElsewhere(opening)
+
+    sent = await ServedSessionPeers(routing).send(
+        SessionPeerSendParams(
+            target_session_id=_TARGET,
+            text="Go",
+            idempotency_key="k-1",
+            sender=SessionMessageSender(session_id="caller"),
+        ),
+        opening=opening,
+    )
+
+    assert sent.queued is False
+    assert routing.opening_at_the_retry is False
 
 
 class _Opening(_HeldElsewhereStore):

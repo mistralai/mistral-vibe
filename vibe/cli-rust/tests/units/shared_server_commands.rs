@@ -319,6 +319,57 @@ async fn stop_reports_a_refusal_and_a_server_that_does_not_answer() {
     );
 }
 
+const OVERLOADED: &str = r#"{"vibeHello":1,"ok":false,"error":"overloaded"}"#;
+
+#[tokio::test]
+async fn status_says_a_server_too_busy_to_check_it_is_busy_not_refusing() {
+    let fixture = Fixture::new();
+    let lock = fixture.register("a", 5151, 0);
+    let overloaded: Value = serde_json::from_str(OVERLOADED).unwrap();
+    let mut out = Vec::new();
+
+    let (shown, _) = tokio::join!(
+        status(&fixture.scope, &mut out),
+        answer_each(fixture.listen("a"), vec![overloaded], lock)
+    );
+
+    assert!(shown.unwrap());
+    assert_eq!(
+        printed(out),
+        "Shared app server 3.2.0+r.abc (pid 5151) is too busy to check this CLI right now (too \
+         many connections waiting to be checked). Try again in a moment.\n"
+    );
+}
+
+#[tokio::test]
+async fn stop_says_a_server_too_busy_to_check_it_did_not_stop_and_ends_nothing() {
+    let fixture = Fixture::new();
+    let lock = fixture.register("a", 5151, 0);
+    let overloaded: Value = serde_json::from_str(OVERLOADED).unwrap();
+
+    // It answered: even `--force` leaves it running.
+    let (stopped, out, heard, asked) = run_stop(
+        &fixture,
+        StopOptions {
+            yes: true,
+            force: true,
+        },
+        true,
+        answer_each(fixture.listen("a"), vec![overloaded], lock),
+    )
+    .await;
+
+    assert!(!stopped);
+    assert_eq!(asked, 0);
+    assert_eq!(heard.len(), 1);
+    assert_eq!(
+        out,
+        "Shared app server 3.2.0+r.abc (pid 5151) is too busy to check this CLI right now (too \
+         many connections waiting to be checked), so it did not stop. Run `vibe stop` again in a \
+         moment.\n"
+    );
+}
+
 #[tokio::test]
 async fn stop_asks_again_a_server_that_binds_its_socket_while_waited_for() {
     let fixture = Fixture::new();

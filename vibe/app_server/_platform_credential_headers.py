@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from vibe.app_server._connection_protocol import ClientInfo
 from vibe.app_server._credential_selection import MISTRAL_API_KEY_ENV, uses_cli_oidc
-from vibe.app_server._dispatch import RequestFailure
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import RequestFailure, validate_params
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server.protocol import ProtocolErrorCode
 from vibe.core.platform_auth import (
     UNAUTHORIZED_AFTER_REFRESH_MESSAGE,
@@ -39,7 +39,7 @@ async def platform_credential_headers(
     credentials: PlatformCredentialFactory,
     uses_cli_oidc_connection: bool | None = None,
 ) -> PlatformCredentialHeadersResponse:
-    params = validate_wire(PlatformCredentialHeadersParams, raw_params)
+    params = validate_params(PlatformCredentialHeadersParams, raw_params)
     cli_oidc_active = (
         uses_cli_oidc_connection
         if uses_cli_oidc_connection is not None

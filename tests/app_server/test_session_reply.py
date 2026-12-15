@@ -10,6 +10,7 @@ import contextlib
 from dataclasses import replace
 import json
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -42,15 +43,24 @@ from vibe.app_server import (
     _unified_harness_backend_adapter,
 )
 from vibe.app_server._connection_protocol import ClientCapabilities
+from vibe.app_server._local_projects import LocalProjectStore
 from vibe.app_server._provided_tools import VIBE_TOOL_GROUP
+from vibe.app_server._served_session_peers import ServedSessionPeers
 from vibe.app_server._session_hosts import HostedSendParams
+from vibe.app_server._session_peer_routing import ChannelPeerRouting
 from vibe.app_server._session_peers import SessionPeerError
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
 )
 from vibe.app_server._vibe_bot_session_policy import MAX_BOT_REPLY_CHARS
-from vibe.app_server.models import PublicMessageEntry, TextContentBlock
+from vibe.app_server._worktree_session import WorktreeResolution
+from vibe.app_server.models import (
+    PublicMessageEntry,
+    PublicSessionProject,
+    TextContentBlock,
+)
 from vibe.app_server.protocol import (
+    AgentConfig,
     CallbackResult,
     CallbackResultParams,
     PeerSessionStatus,
@@ -60,11 +70,13 @@ from vibe.app_server.protocol import (
     SessionHistoryClearParams,
     SessionListParams,
     SessionMessageSender,
+    SessionOptions,
     SessionPeerListParams,
     SessionPeerListResponse,
     SessionPeerSendParams,
     SessionPeerSendResponse,
     SessionPeerWaitingParams,
+    SessionProjectStamp,
     SessionReadParams,
     SessionResumeParams,
     SessionStartParams,
@@ -144,7 +156,7 @@ class _Peers:
         )
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
         self.sends.append(params)
         self.order.append(params.text)
@@ -256,11 +268,16 @@ async def _waiting_turn(host: Any) -> Any:
 
 
 def _host(
-    tmp_path: Path, peers: _Peers, *, waits: bool = False, asks: bool = False
+    tmp_path: Path,
+    peers: _Peers,
+    *,
+    waits: bool = False,
+    asks: bool = False,
+    logs: bool = True,
 ) -> Any:
     config = build_test_vibe_config(
         session_logging=SessionLoggingConfig(
-            enabled=True, save_dir=str(tmp_path / "sessions")
+            enabled=logs, save_dir=str(tmp_path / "sessions")
         )
     )
     return cast(
@@ -1533,6 +1550,245 @@ async def test_list_sessions_started_by_me_lists_a_child_before_its_first_turn_s
     await host.shutdown()
 
 
+class _ServedPeers(_Peers):
+    """Lists through the app server's own peers, over the real host."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.host: Any = None
+        self.caller = ""
+
+    async def list_peer_sessions(
+        self, params: SessionPeerListParams
+    ) -> SessionPeerListResponse:
+        async def not_held(*_args: Any) -> None:
+            return None
+
+        async def no_request(*_args: Any) -> dict[str, Any]:
+            raise AssertionError("a listing asks no stored session")
+
+        return await ServedSessionPeers(
+            ChannelPeerRouting(
+                caller_session_id=self.caller,
+                owner=None,
+                list_sessions=self.host.list,
+                held_by_caller=not_held,
+                stored_request=no_request,
+                storage_root=None,
+                open_sessions=None,
+                open_request=None,
+                process_peers=None,
+            )
+        ).list(params)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stamped", "child_stamped"), [(False, False), (True, True), (True, False)]
+)
+async def test_list_sessions_finds_a_child_whose_worktree_is_still_being_set_up(
+    tmp_path: Path, respx_mock: respx.MockRouter, stamped: bool, child_stamped: bool
+) -> None:
+    """*Prepare*: An orchestrator, in a project's folder, stamped with the
+        project or not, started a session there, stamped or not, whose first
+        turn waits for its new worktree, still being set up. A stamped session
+        has already moved out of the project's folder, as its worktree does.
+    *Do*: The orchestrator lists it by id, and lists the sessions it started.
+    *Assert*: Both listings find it.
+    """
+    # Prepare
+    _answers(respx_mock, "Done.")
+    folder = (tmp_path / "app").resolve()
+    folder.mkdir()
+    stamp = SessionProjectStamp(
+        kind="local", id=LocalProjectStore().create(name="App", root_path=folder).id
+    )
+    project = stamp if stamped else None
+    peers = _ServedPeers()
+    host = _host(tmp_path, peers)
+    peers.host = host
+    in_folder = AgentConfig(cwd=str(folder))
+    orchestrator = (
+        await host.start(SessionStartParams(agent_config=in_folder, project=project))
+    ).backend
+    await _send_user_turn(orchestrator, "Start a session")
+    peers.caller = orchestrator.session_id
+    child = (
+        await host.start(
+            SessionStartParams(
+                agent_config=in_folder,
+                project=stamp if child_stamped else None,
+                spawned_by_session_id=orchestrator.session_id,
+            )
+        )
+    ).backend
+    setup = asyncio.Event()
+
+    async def worktree_setup() -> None:
+        await setup.wait()
+
+    child.defer_turns(worktree_setup())
+    turn = await child.start_turn(
+        TurnStartParams(
+            session_id=child.session_id,
+            message=[TextContentBlock(text="Babysit the PR")],
+        )
+    )
+    if turn.after_response is not None:
+        turn.after_response()
+    if child_stamped:
+        harness_session = child._session._session  # under the host's attachment
+        moved = harness_session._session_metadata.relocated_to(str(tmp_path / "wt"))
+        harness_session._session_metadata = moved
+
+    # Do
+    named = await _call_vibe_tool(
+        host,
+        orchestrator,
+        "list_sessions",
+        turn_id="turn-1",
+        session_ids=[child.session_id],
+    )
+    mine = await _call_vibe_tool(
+        host, orchestrator, "list_sessions", turn_id="turn-1", started_by_me=True
+    )
+
+    # Assert
+    for listed in (named, mine):
+        assert isinstance(listed, RustToolSucceededEvent), listed
+        response = SessionPeerListResponse.model_validate(
+            listed.result.structured_content
+        )
+        assert [s.session_id for s in response.sessions] == [child.session_id]
+        assert response.not_found == []
+    setup.set()
+    await _until(lambda: child._session._reserved_turn_id is None)
+    await _settled(child)
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "listed"),
+    [
+        ("no_turn", 0),
+        ("setting_up", 1),
+        ("setup_failed", 0),
+        ("saving", 1),
+        ("saved", 1),
+    ],
+)
+async def test_a_new_worktree_child_is_listed_once_from_its_first_turn_until_saved(
+    tmp_path: Path, respx_mock: respx.MockRouter, stage: str, listed: int
+) -> None:
+    """*Prepare*: An orchestrator, with nothing saved yet, started a session
+        that has not sent a turn yet, or whose first turn waits for its new
+        worktree, still being set up, failed to set up, set up and stored but
+        not handed over yet, or set up and saved.
+    *Do*: List the sessions, by its id and all of them.
+    *Assert*: Each listing has it once while its first turn waits, while it is
+        handed over and once saved, and not at all before a turn or after a
+        failed setup.
+    """
+    # Prepare
+    _answers(respx_mock, "Done.")
+    host = _host(tmp_path, _Peers())
+    orchestrator = (await host.start(SessionStartParams())).backend
+    child = (
+        await host.start(
+            SessionStartParams(spawned_by_session_id=orchestrator.session_id)
+        )
+    ).backend
+    setup = asyncio.Event()
+
+    async def worktree_setup() -> WorktreeResolution:
+        await setup.wait()
+        if stage == "setup_failed":
+            raise RuntimeError("git worktree add failed")
+        return WorktreeResolution(options=SessionOptions(cwd=child._session.cwd))
+
+    stored = threading.Event()
+    hand_over = threading.Event()
+    harness_session = child._session._session  # under the host's attachment
+    promote = harness_session._promote_on_start
+
+    def promote_then_wait(binding: Any) -> Any:
+        runtime = promote(binding)
+        stored.set()
+        hand_over.wait(timeout=30)
+        return runtime
+
+    if stage == "saving":
+        harness_session._promote_on_start = promote_then_wait
+    if stage != "no_turn":
+        child.defer_turns(worktree_setup())
+        turn = await child.start_turn(
+            TurnStartParams(
+                session_id=child.session_id,
+                message=[TextContentBlock(text="Babysit the PR")],
+            )
+        )
+        if turn.after_response is not None:
+            turn.after_response()
+    if stage in {"setup_failed", "saved"}:
+        setup.set()
+        await _until(lambda: child._session._reserved_turn_id is None)
+        await _settled(child)
+    if stage == "saved":
+        assert not child._session.ephemeral
+    if stage == "saving":
+        setup.set()
+        await _until(stored.is_set)
+
+    # Do
+    named = await host.list(SessionListParams(session_ids=[child.session_id]))
+    everyone = await host.list(SessionListParams())
+    hand_over.set()
+
+    # Assert
+    for listing in (named, everyone):
+        assert [s.id for s in listing.items].count(child.session_id) == listed
+    # Let a waiting first turn save before shutdown discards its session.
+    setup.set()
+    await _until(lambda: child._session._reserved_turn_id is None)
+    await _settled(child)
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_saved_session_that_writes_no_sidecar_lists_under_its_open_project(
+    tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    """*Prepare*: With session logs off, so no sidecar is written, a session
+        started in a project, outside its folders, and saved by its first turn.
+    *Do*: List the sessions of the project.
+    *Assert*: The session is listed, under the project.
+    """
+    # Prepare
+    _answers(respx_mock, "Done.")
+    project = LocalProjectStore().create(name="App", root_path=tmp_path / "app")
+    host = _host(tmp_path, _Peers(), logs=False)
+    session = (
+        await host.start(
+            SessionStartParams(project=SessionProjectStamp(kind="local", id=project.id))
+        )
+    ).backend
+    await _send_user_turn(session, "Hello")
+    await _settled(session)
+    assert not session._session.ephemeral
+
+    # Do
+    listed = await host.list(
+        SessionListParams(projects=[PublicSessionProject(kind="local", id=project.id)])
+    )
+
+    # Assert
+    assert [(s.id, s.project) for s in listed.items] == [
+        (session.session_id, PublicSessionProject(kind="local", id=project.id))
+    ]
+    await host.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_an_orchestrator_cleared_while_open_still_lists_the_sessions_it_started(
     tmp_path: Path, respx_mock: respx.MockRouter
@@ -2523,7 +2779,7 @@ class _AnsweringPeers(_Peers):
         self.child: Any = None
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
         if params.awaiting_answer and self.child is not None:
             answer = await self.child.enqueue_turn(
@@ -3596,7 +3852,7 @@ async def test_a_reply_still_owed_after_a_later_turn_reports_its_own_turn(
 
     class _Refusing(_Peers):
         async def send_to_peer_session(
-            self, params: SessionPeerSendParams
+            self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
         ) -> SessionPeerSendResponse:
             raise SessionPeerError("The session is busy. Try again.")
 
@@ -4190,7 +4446,7 @@ async def test_an_approval_whose_close_a_history_reset_hid_settles_after_it(
     monkeypatch.setattr(
         _session_follower.SessionFollower,
         "report_callback_resolved",
-        lambda _self, _raw: None,
+        lambda _self, _raw, *_args, **_kwargs: None,
     )
     child = await _bot_task(host)
     await _until(lambda: bool(peers.bot_approvals))
@@ -4343,7 +4599,7 @@ async def test_an_approval_whose_close_was_missed_is_forgotten_with_its_turn(
     monkeypatch.setattr(
         _session_follower.SessionFollower,
         "report_callback_resolved",
-        lambda _self, _raw: None,
+        lambda _self, _raw, *_args, **_kwargs: None,
     )
 
     # Do

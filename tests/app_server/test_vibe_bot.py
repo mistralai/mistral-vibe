@@ -2190,7 +2190,7 @@ class _Peers:
         return ClientCapabilities(session_peers=True)
 
     async def send_to_peer_session(
-        self, params: SessionPeerSendParams
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
     ) -> SessionPeerSendResponse:
         self.sent.append(params)
         return SessionPeerSendResponse(
@@ -2622,7 +2622,7 @@ async def _send_a_turn_end_through_the_client(
             return ClientCapabilities(session_peers=True)
 
         async def send_to_peer_session(
-            self, params: SessionPeerSendParams
+            self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
         ) -> SessionPeerSendResponse:
             return await sessions.deliver_reply(cast(HostedSendParams, params))
 

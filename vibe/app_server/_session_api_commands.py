@@ -65,6 +65,10 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     CatalogRenameResponse,
     ContextMessage,
     EventsReadParams,
+    InstructionsDeleteParams as ApiInstructionsDeleteParams,
+    InstructionsDeleteResponse as ApiInstructionsDeleteResponse,
+    InstructionsUpsertParams as ApiInstructionsUpsertParams,
+    InstructionsUpsertResponse as ApiInstructionsUpsertResponse,
     MessageSendParams as ApiMessageSendParams,
     SessionCompactParams as ApiCompactParams,
     SessionCompactResponse as ApiCompactResponse,
@@ -118,6 +122,8 @@ from mistralai_vibe_local_harness.vibe._session_api_transport import (
 )
 from vibe.app_server._config_writer import SessionConfigWriter
 from vibe.app_server._context_turn import ContextTurnStartParams
+from vibe.app_server._delivery_receipts import strip_delivery_envelope
+from vibe.app_server._dispatch import validate_params
 from vibe.app_server._runtime_host_port import target_unsupported
 from vibe.app_server._session_api_processes import (
     ProcessRefusals,
@@ -199,6 +205,11 @@ type StreamGapTranslation = Callable[[], AbstractAsyncContextManager[None]]
 ``SessionEventGapError``."""
 
 
+AGENT_INSTRUCTIONS_KEY = "vibe.agent"
+"""The key a target Session holds the running agent's instructions under, while
+it runs another agent than the one its instructions were built for."""
+
+
 type TargetModelWrite = Callable[[AgentConfig], Mapping[str, JsonValue]]
 """The ``AgentConfig`` fields of a model write, for the ``AgentConfig`` the
 Session runs: its completion type names the model settings its own way. No
@@ -252,6 +263,11 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         self._opened = False
         self._open_lock = asyncio.Lock()
         self._starting_turns: set[asyncio.Future[None]] = set()
+        self.runtime_generation_check: Callable[[str | None], None] | None = None
+
+    def _check_runtime_generation(self, expected: str | None) -> None:
+        if self.runtime_generation_check is not None:
+            self.runtime_generation_check(expected)
 
     def _target_image_roots(self) -> Sequence[Path] | None:
         if not self._on_target:
@@ -420,12 +436,18 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
     ) -> CommandResult[StartedTurn]:
         if not self._on_target:
             if content_meta is not None:
+                self._check_runtime_generation(params.expected_runtime_generation)
                 return turn_started(
-                    await self._session.start_turn(params, content_meta=content_meta)
+                    await self._session.start_turn(
+                        strip_delivery_envelope(params), content_meta=content_meta
+                    )
                 )
             if params.user_display_content is not None or params.injected:
                 # The local transport takes no display content.
-                return turn_started(await self._session.start_turn(params))
+                self._check_runtime_generation(params.expected_runtime_generation)
+                return turn_started(
+                    await self._session.start_turn(strip_delivery_envelope(params))
+                )
         if self._on_target and isinstance(params, ContextTurnStartParams):
             return await self._start_context_turn(params)
         message = with_display_content(
@@ -444,6 +466,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
                 await self._session.push_mcp_capabilities()
                 await self._session.push_connector_capabilities()
             async with self.refusals(self._active_turn_id):
+                self._check_runtime_generation(params.expected_runtime_generation)
                 response = await self.transport.request(
                     "app_server/session/turn/start",
                     ApiTurnStartParams(
@@ -462,6 +485,11 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
                 # The Session API's TurnState may omit it, for example while a
                 # runtime's pre-turn Hook is still deciding.
                 started_at=response.turn.started_at or now_ms(),
+                input_entry_id=(
+                    None
+                    if params.injected or not response.turn.history_entry_ids
+                    else response.turn.history_entry_ids[0]
+                ),
             )
         )
 
@@ -484,6 +512,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         await self._session.push_connector_capabilities()
         transport = cast("TargetSessionApiTransport", self.transport)
         async with self.refusals(self._active_turn_id):
+            self._check_runtime_generation(params.expected_runtime_generation)
             response = await transport.send_context_turn(
                 ApiMessageSendParams(
                     idempotency_key=params.idempotency_key,
@@ -507,12 +536,18 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
     ) -> CommandResult[Accepted]:
         if not self._on_target:
             if content_meta is not None:
+                self._check_runtime_generation(params.expected_runtime_generation)
                 return accepted(
-                    await self._session.steer_turn(params, content_meta=content_meta)
+                    await self._session.steer_turn(
+                        strip_delivery_envelope(params), content_meta=content_meta
+                    )
                 )
             if params.user_display_content is not None:
                 # The local transport takes no display content.
-                return accepted(await self._session.steer_turn(params))
+                self._check_runtime_generation(params.expected_runtime_generation)
+                return accepted(
+                    await self._session.steer_turn(strip_delivery_envelope(params))
+                )
         if await self.is_unstarted_on_target():
             # Nothing to steer, and sending it would start the Session.
             raise HarnessStaleTurnError(None)
@@ -525,6 +560,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         context_messages = list(params.context_messages)
         await self.ensure_open()
         async with self.refusals(self._active_turn_id):
+            self._check_runtime_generation(params.expected_runtime_generation)
             await self.transport.request(
                 "app_server/session/turn/steer",
                 ApiTurnSteerParams(
@@ -593,10 +629,14 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         async with self.refusals(self._active_turn_id):
             await self.transport.request(
                 "app_server/session/callback/result",
-                ApiCallbackResultParams.model_validate({
-                    "sessionId": params.session_id,
-                    "result": params.result.model_dump(mode="json", by_alias=True),
-                }),
+                validate_params(
+                    ApiCallbackResultParams,
+                    {
+                        "sessionId": params.session_id,
+                        "result": params.result.model_dump(mode="json", by_alias=True),
+                    },
+                    wire=False,
+                ),
                 ApiCallbackResultResponse,
             )
         return _ACCEPTED
@@ -855,9 +895,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
                 update={
                     "skills": coerced_skills,
                     "skill_catalog_fingerprint": skill_catalog_fingerprint,
-                    "builtins": current.builtins.model_copy(
-                        update={"skills": bool(coerced_skills)}
-                    ),
+                    "builtins": current.builtins.model_copy(update={"skills": True}),
                     "subagents": {
                         k: v
                         if isinstance(v, SubagentConfig)
@@ -874,6 +912,36 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
                 _apply, admission=self._target_admission, force=True
             )
 
+    async def write_agent_instructions(self, content: str | None) -> None:
+        """Hold ``content`` as a target Session's agent instructions, or drop
+        them (None).
+
+        A target Session keeps the instructions it started with, so an agent
+        switch gives the model the running agent's instructions under the
+        ``AGENT_INSTRUCTIONS_KEY`` key: the next Turn reads them, and a
+        compaction keeps them. Dropping them tells the model they no longer
+        apply.
+        """
+        await self.ensure_open()
+        session_id = self._session.session_id
+        async with self.refusals(self._active_turn_id):
+            if content is None:
+                await self.transport.request(
+                    "app_server/session/instructions/delete",
+                    ApiInstructionsDeleteParams(
+                        session_id=session_id, key=AGENT_INSTRUCTIONS_KEY
+                    ),
+                    ApiInstructionsDeleteResponse,
+                )
+                return
+            await self.transport.request(
+                "app_server/session/instructions/upsert",
+                ApiInstructionsUpsertParams(
+                    session_id=session_id, key=AGENT_INSTRUCTIONS_KEY, content=content
+                ),
+                ApiInstructionsUpsertResponse,
+            )
+
     async def move_to(self, workdir: str, config: SessionConfig) -> None:
         """Move the Session to ``workdir``, on the ``config`` built there.
 
@@ -881,14 +949,12 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         runtime. The same write carries the folder's instructions and the
         model ``config`` runs, written as ``write_target_model`` writes it, as
         a local move pushes its whole configuration; the rest, the permission
-        policy included, stays. A Session saved without its folder cannot move.
+        policy included, stays.
         """
         await self.ensure_open()
         target_model = self._target_model
 
         def moved(current: AgentConfig) -> AgentConfig:
-            if current.workdir is None:
-                target_unsupported("Moving a Session saved without its folder")
             if write is not None:
                 current = _with_target_model(current, write=write)
             return current.model_copy(
@@ -903,6 +969,32 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         async with self.refusals(self._active_turn_id):
             write = None if target_model is None else target_model(config)
             await self._config.update(moved, admission=self._target_admission)
+        # The moved instructions are built for the agent the Session runs: the
+        # instructions an agent switch held under a key no longer apply.
+        session = cast("TargetRuntimeSession", self._session)
+        if session.instructions_agent is None:
+            return
+        built_for = None
+        try:
+            await self.write_agent_instructions(None)
+        except Exception:
+            # The move has landed. Saved as built for the agent it runs, the
+            # next Turn boundary, or a reopen, drops the key.
+            agents = session.context.agents
+            built_for = None if agents is None else agents.active_agent.name
+            logger.warning(
+                "Could not drop the agent instructions of moved Session %s",
+                session.session_id,
+                exc_info=True,
+            )
+        try:
+            await session.persist_instructions_agent(built_for)
+        except Exception:
+            logger.warning(
+                "Could not save the agent instructions of moved Session %s",
+                session.session_id,
+                exc_info=True,
+            )
 
     async def enter_folder(self, workdir: str) -> None:
         """Move a target Session to ``workdir`` from one of its Turn's tool calls,
@@ -1106,6 +1198,7 @@ async def _no_active_turn() -> str | None:
 
 
 _SUBAGENTS = TypeAdapter(dict[str, SubagentConfig])
+_SKILLS = TypeAdapter(list[MaterializedSkillDefinition])
 
 
 def _with_target_model(current: AgentConfig, *, write: TargetModelWrite) -> AgentConfig:
@@ -1125,6 +1218,9 @@ def _with_target_model(current: AgentConfig, *, write: TargetModelWrite) -> Agen
     for name, written in fields.items():
         if name == "subagents":
             update[name] = _SUBAGENTS.validate_python(written)
+            continue
+        if name == "skills":
+            update[name] = _SKILLS.validate_python(written)
             continue
         if name not in running:
             update[name] = written

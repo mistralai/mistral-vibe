@@ -23,6 +23,7 @@ fn creation_rejects_both_a_conversation_seed_and_initial_history() {
             turn_index: Some(0),
             turn_id: None,
             source: ConversationSource::History,
+            instructions: None,
         }],
     };
     let initial_history = vec![Message::user_text("plain initial history")];
@@ -51,6 +52,7 @@ fn large_conversation_seed() -> ConversationSeed {
         turn_index: Some(turn_index),
         turn_id: None,
         source: ConversationSource::History,
+        instructions: None,
     };
     ConversationSeed {
         messages: vec![
@@ -113,6 +115,7 @@ fn seed_past_small_model_threshold() -> ConversationSeed {
         turn_index: Some(0),
         turn_id: None,
         source: ConversationSource::History,
+        instructions: None,
     };
     ConversationSeed {
         messages: vec![

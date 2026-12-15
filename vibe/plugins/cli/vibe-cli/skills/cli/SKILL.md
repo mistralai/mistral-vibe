@@ -216,20 +216,19 @@ transcript rows. A prompt a scheduled loop sent pins as its folded title
 scrolls the transcript back to that prompt. Set it to `false` through `/config`,
 or edit `config.toml` and run `/reload`; no restart is needed.
 
-`enable_user_hints` (default `true`) shows occasional one-line tips about Vibe
+`enable_user_hints` (default `true`) shows occasional tips about Vibe
 CLI shortcuts and commands, led by a `?` marker: under the reply, one blank row
-below its last line and scrolling with the transcript, once a turn has been
-running for 30 seconds (it stays there after the turn until you type or the
-next turn starts), and occasionally on the loading row above the composer,
-beside any rail chips, after a completed reply (starting from the third turn,
-spaced by at least three turns, at most twice per session, and skipped when a
-tip already appeared while waiting). Tips are filtered to active features, skip
-commands found in your last 100 prompts, never repeat within a session until
-exhausted, stay selectable for copying, never wrap (a tip too wide for its row
-ends with `…`), hide on cramped terminals or when another overlay is open, and
-dismiss as soon as you start typing. Set `enable_user_hints = false` through
-`/config` or `config.toml` + `/reload` to turn them off live without
-restarting.
+below its last line and scrolling with the transcript, on a random subset of
+turns that last at least 30 seconds. Tips appear only while the agent is
+working and disappear when the turn ends or you start typing. Across all CLI
+sessions using the same `VIBE_HOME`, tips appear at least one hour apart and
+at most three times in any 24-hour period. The CLI prefers less-seen tips and
+stops showing each tip after three views, tracked locally in `cache.toml`.
+Tips are muted, selectable, and filtered to active features and commands not
+used in your last 100 prompts. Tips wrap to fit narrow terminals. They show
+only if the full tip fits in the space below the transcript. Set
+`enable_user_hints = false` through `/config` or `config.toml` + `/reload` to
+turn them off live without restarting.
 
 `collapse_turn_details = true` collapses a turn once its final answer arrives:
 the intermediate assistant messages, reasoning and tool calls move into one
@@ -251,8 +250,8 @@ mode, labelled `INSERT` on its bottom border with a bar caret; `Esc` enters Norm
 mode, unlabelled with a block caret.
 In Normal mode `Esc` interrupts a running turn and `Esc Esc` on an empty prompt
 opens rewind; it never clears the draft. Normal mode supports
-`h l w b e 0 ^ $ gg G j k`, `i a I A o O`, `x X s S D C dd cc`, `d`/`c` with
-`w e b 0 ^ $` (`Esc` or `Enter` cancels a pending `d`/`c`), `u` and `Ctrl+R` (redo, not history search); `/` or `!` on an empty prompt opens that mode, and `←` opens the Sessions page (unless a `d`/`c`/`g` operator is pending).
+`h l w b e 0 ^ $ gg G j k`, `i a I A o O`, `x X r s S D C dd cc`, `d`/`c` with
+`w e b 0 ^ $` (any unbound key cancels a pending `d`/`c`/`g`/`r`), `u` and `Ctrl+R` (redo, not history search); `/` or `!` on an empty prompt opens that mode, and `←` opens the Sessions page (unless a `d`/`c`/`g`/`r` operator is pending).
 In Insert mode `Esc` enters Normal mode, so `Ctrl+C` interrupts a running turn.
 Other shortcuts (`Ctrl+A`, `Ctrl+G`, ...) work in both modes. There is no visual
 mode, yank/paste, count or `:` command.
@@ -268,7 +267,7 @@ on; `/raw` shows the TeX source.
 ### Copy and Text Selection
 
 - **Copy shortcuts**: `Ctrl+Y` and `Ctrl+Shift+C` both copy the current selection to the clipboard. On macOS and Linux, with nothing selected, `Ctrl+Y` yanks (pastes back) the text the last `Ctrl+K`, `Ctrl+Shift+K`, `Ctrl+U`, `Ctrl+W`, `Alt+D` or word delete removed from the input box. Each kill replaces the previous one. When autocopy is enabled (default), releasing the mouse over a selection also copies automatically, as does a drag that ends without a release (the terminal losing focus, or a key other than `Esc`, which aborts the drag without copying). Each successful copy flashes a brief inline "Copied to clipboard" notice, on the row above the status rail while the rail shows.
-- **Multi-click selection**: Double-click selects a word, triple-click selects the current paragraph; dragging extends the selection at the same granularity. Clicking a collapsible transcript entry (tool group, tool call, reasoning) toggles it on every click; drag to select its text. The left outline of an expanded tool group or `Worked for` group folds that group, not the entry beside it, and the pointer turns into a hand over it.
+- **Multi-click selection**: Double-click selects a word, triple-click selects the current paragraph; dragging extends the selection at the same granularity. Clicking a collapsible transcript entry (tool group, tool call, reasoning) toggles it on every click; drag to select its text. Any text on screen can be selected with a drag, links and buttons included (the input box's model and mode, the footer's working directory, rail chips), without clicking them: a button acts on release, only when nothing was selected. While a selection covers a link, a fold or a button, the pointer is the default arrow and the next click on it only clears the selection. The left outline of an expanded tool group or `Worked for` group folds that group, not the entry beside it, and the pointer turns into a hand over it.
 - **Code link preview**: Resting the pointer on a transcript link to a local file (a path, `file://` or editor link such as `vscode://file/...:12`) for 300 ms opens a popup with the file's code around the linked lines, as it is on disk. The wheel and scrollbar scroll it, its code can be selected and copied without line numbers, and moving off the link, `Esc`, any other key or a click outside it closes it.
 - **Terminal-native selection**: `enable_mouse_capture = false` (or `VIBE_ENABLE_MOUSE_CAPTURE=false`) turns mouse capture off, so the terminal's own selection and copy work instead of in-app selection; depending on the terminal, some other mouse interactions such as clicks are disabled too. It applies live from `/config` or `/reload`. Inside a tmux session whose `mouse` option is off (the default before tmux 3.8), Vibe behaves as if this setting were `false`, re-reading the option at startup and when resuming from suspend or an external editor. At startup it also shows a warning explaining that the wheel then scrolls the terminal instead of the conversation (fix with `set -g mouse on` in `~/.tmux.conf`, or scroll with `Shift+Up/Down`); `Ctrl+X` then `h` removes it, with the Shift+Enter warning when both show, and stores the dismissal in `cache.toml` (`[tmux_mouse_hint]`), so it never shows again. The warning also goes away when tmux's `mouse` is found on after a suspend or the external editor, or when `enable_mouse_capture` is turned off. Native selection only covers the visible screen; `Shift+Up/Down` always scrolls the transcript. In some terminals the mouse wheel then sends Up/Down keys, which recall prompt history in the input box.
 - **Warnings**: Config issues, config validation warnings, and the warnings the
@@ -343,8 +342,8 @@ A text run whose agent finishes without an answer says so on stderr.
 ## Built-in Slash Commands
 
 - `/help` - Show help message
-- `/config` - Full-screen settings browser. Fields show their value and origin layer (default / TOML / env / override). Type to filter, arrows to move, Enter to edit; booleans toggle, closed-set fields (theme, models) pick from a list, scalars edit inline, complex fields open a JSON editor. The edit modal shows an inspector of the layers setting the field; a field the organization's admin config sets opens read-only (`↑↓` scrolls a long value) and says the administrator sets it. Edits persist to the user config (`~/.vibe/config.toml`) by default, `Tab` cycles the save target through the project config (`.vibe/config.toml`, when the project layer is active) and the ephemeral session override (until restart), and `Ctrl+R` clears the field one writable layer at a time toward the default. The `tools` field opens a grouped tool list with a per-tool config editor (permission, allow/deny lists, `Ctrl+E` for raw JSON). Enabling/disabling whole MCP servers or connectors stays in `/mcp`.
-- `/model` - Select active model. The picker's `/` focuses a fuzzy search that filters the list live; arrows move, Enter saves to config, `s` keeps the pick for this session only, Esc leaves search, clears the filter, then closes. When your plan locks a model, opening the picker checks for models a plan upgrade unlocked ("· Checking for new models…" next to the title) and adds them to the open list. Models whose provider key is missing are listed last under "Add an API key to use"; picking one asks for the key in a masked field and stores it (system keyring, or `~/.vibe/.env` when there is none) before switching. The footer shows the active model and its thinking level (`Name[level]`) before the context gauge; clicking it opens `/model` and keeps the prompt being typed (also while a turn runs, like the typed command).
+- `/config` - Full-screen settings browser. Fields show their value and origin layer (default / TOML / env / override). Type to filter, arrows to move, Enter to edit; booleans toggle, closed-set fields (theme, models) pick from a list, scalars edit inline, complex fields open a JSON editor. The edit modal shows an inspector of the layers setting the field; a field the organization's admin config or the MDM managed config (`managed_config.toml`) sets opens read-only (`↑↓` scrolls a long value) and says the administrator sets it. Edits persist to the user config (`~/.vibe/config.toml`) by default, `Tab` cycles the save target through the project config (`.vibe/config.toml`, when the project layer is active) and the ephemeral session override (until restart), and `Ctrl+R` clears the field one writable layer at a time toward the default. The `tools` field opens a grouped tool list with a per-tool config editor (permission, allow/deny lists, `Ctrl+E` for raw JSON). Enabling/disabling whole MCP servers or connectors stays in `/mcp`.
+- `/model` - Select active model. The picker's `/` focuses a fuzzy search that filters the list live; arrows move, Enter saves to config, `s` keeps the pick for this session only, Esc leaves search, clears the filter, then closes. When your plan locks a model, opening the picker checks for models a plan upgrade unlocked ("· Checking for new models…" next to the title) and adds them to the open list. While your account offers Vibe Pro, locked models are listed dimmed after the others under "Upgrade to use": Enter on one opens the plans page in the browser and `c` copies its link, without changing the model; when you have Vibe Pro on another API key, the line says to run `vibe --setup` instead. A locked model you pinned is listed there even without the offer. Models whose provider key is missing are listed last under "Add an API key to use"; picking one asks for the key in a masked field and stores it (system keyring, or `~/.vibe/.env` when there is none) before switching. The footer shows the active model and its thinking level (`Name[level]`) before the context gauge; clicking it opens `/model` and keeps the prompt being typed (also while a turn runs, like the typed command).
 - `/thinking`, `/effort` - Select thinking level; `/thinking <level>` (e.g. `/thinking high`) saves a level the model offers without opening the picker
 - `/theme` - Select UI theme; `auto` follows terminal/OS appearance, `mistral-dark` and `mistral-light` use the Mistral brand palette (persisted in config)
 - `/reload` - Reload configuration, agent instructions, agent and subagent profiles, and skills from disk (skills added or edited on disk are also picked up on their own while `file_watcher_for_autocomplete` is on, except in sandboxed sessions)
@@ -453,9 +452,10 @@ A text run whose agent finishes without an answer says so on stderr.
   go to the folders (there `↑↓/jk` pick a folder and `→`/`l`/`Enter` come
   back), `→`/`Enter` open (Vibe moves to the session's folder, asking for trust
   first when it is new), `n` new session in the highlighted folder, `f` fork,
-  `r` rename, `a` archive (or restore; `.` then shows archived sessions), `/`
-  search, `c` this folder only, `s` sort by activity or creation date, `.`
-  archived sessions, `g` gone folders, `?` all keys, `Esc` back to the current
+  `r` rename, `a` archive (or restore; `.` then shows archived sessions), `u`
+  mark unread or read again (not the current session, one open in another Vibe,
+  or one an older Vibe saved), `/` search, `c` this folder only, `s` sort by
+  activity or creation date, `.` archived sessions, `g` gone folders, `?` all keys, `Esc` back to the current
   session. A click picks a folder or a session; a click on the highlighted
   session opens it. The page reopens where it was left (folder, highlight,
   search, sort and toggles), on the session just opened after `→`, and shows
@@ -557,8 +557,10 @@ A text run whose agent finishes without an answer says so on stderr.
   available in programmatic mode (`vibe -p`) or `vibe-acp`.
   - `/goal <objective>` sets the goal (4,000 characters at most; point to a
     file for a longer specification). Bare `/goal` opens a detail panel.
-    `/goal edit` edits the objective and the token budget (e.g. `200k`, or
-    empty for no budget). `/goal pause`, `/goal resume` and `/goal clear` do
+    `/goal edit` edits the objective, the token budget (e.g. `200k`) and the
+    cost budget in USD (e.g. `$5`, `0.50`; it needs a model with prices: on
+    a model without them the field is disabled and says so, unless the goal
+    already has a cost budget to clear); empty means no budget. `/goal pause`, `/goal resume` and `/goal clear` do
     what they say. Replacing or clearing an unfinished goal asks for
     confirmation. All of them work while a turn runs.
   - The status rail on the loading line shows one chip per item, each a count
@@ -597,6 +599,20 @@ A text run whose agent finishes without an answer says so on stderr.
     the whole todo list on the right instead. The
     transcript marks each step: the goal set or changed, each goal turn, and
     why it stopped.
+  - When a model the goal used has prices in its config (`input_price`,
+    `output_price`, `cached_input_price`), the goal shows an estimated cost
+    next to its tokens: in its row, its window, the detail panel and the
+    transcript line that says how it ended, e.g. `12.5K tokens · $1.42 · 4m`
+    (a complete goal shows what it spent, without its budgets). A goal a
+    budget stopped names it: `Goal stopped: cost budget reached`. Costs use
+    the same rates as `/status`. `~$1.42` is partial: a model without prices
+    is left out; the detail panel names it, model by model. A goal that only used unpriced
+    models shows no cost, unless it has a cost budget (`~$0.00`). With a cost budget the cost reads against it,
+    e.g. `$0.42 / $1.00`; the budget does not count unpriced models either,
+    which the detail panel warns about. Models from the Mistral model catalog (Mistral
+    Large 4, Mistral Medium 3.5, GLM 5.3...) come without prices: to see
+    their cost, give them prices with a partial `[[models]]` entry naming
+    their alias in `config.toml` (see the `vibe` skill).
   - While the goal is active and the session is idle, Vibe starts the next
     goal turn by itself, after any queued prompts and due `/loop` prompts.
     These turns show no user message.
@@ -606,11 +622,11 @@ A text run whose agent finishes without an answer says so on stderr.
   - The goal stops when it is complete, and is then cleared: only the
     transcript keeps its summary. It also stops when it is blocked (the model says so,
     3 goal turns in a row make no tool call, 3 in a row have only failed tool
-    calls, or a goal turn fails); when its token budget is reached (soft: the
+    calls, or a goal turn fails); when its token or cost budget is reached (soft: the
     running turn finishes, and no new goal turn starts); when the account runs out of
     credit (HTTP 402); or when the user presses `Esc`, which pauses it.
     `/goal resume` restarts a paused, blocked or credit-limited goal; raise or
-    remove the budget with `/goal edit` to restart a budget-limited one.
+    remove the reached budget with `/goal edit` to restart a budget-limited one.
   - Tokens count the session's billable tokens (input minus cached, plus
     output), subagents included; time excludes waiting on approvals and
     questions.
@@ -651,8 +667,8 @@ A text run whose agent finishes without an answer says so on stderr.
   config it already loaded.
 - `/hooks` - Browse, add, edit and delete the hooks a session in this folder
   runs, grouped by the file that declares them, in the order they run:
-  each heading says where the file sits (Project, User, Project plugin,
-  User plugin) and its path. The highlighted hook's details (event, command,
+  each heading says where the file sits (Managed, Project, User, Project
+  plugin, User plugin) and its path. The highlighted hook's details (event, command,
   match, timeout, strict, description, file) show above the list. `n` adds a
   hook (a form with `Save in`, `Name`, `Event`, `Match`, `Command`,
   `Timeout`, `Strict` and `Description`; `←→` change a choice, `Ctrl+J` or
@@ -661,7 +677,7 @@ A text run whose agent finishes without an answer says so on stderr.
   edits the highlighted one, `x` deletes it after a confirmation, `o` opens its
   file in `$VISUAL`/`$EDITOR`, and `/` searches names, events, commands and
   matches. Only the project's and the user's `hooks.toml` can be edited;
-  plugin hooks are read-only. An edit rewrites only the lines of the keys it
+  managed (MDM) and plugin hooks are read-only. An edit rewrites only the lines of the keys it
   changes and keeps the rest of the file, comments and unknown keys included; a file that cannot be split
   by entry (inline tables) is listed but edited only in an editor, and an
   entry that does not load is named with the reason under its file; `Enter`
@@ -867,13 +883,13 @@ Image attachments:
 
 The bottom row of the CLI reads, left to right:
 
-- The working directory, elided from the start (`…/vibe/cli-rust`) so the project name stays visible. Once shortened, it is followed by `⧉`: clicking it copies the whole path.
+- The working directory, elided from the start (`…/vibe/cli-rust`) so the project name stays visible. Clicking it copies the whole path, even shortened; dragging over it selects the dragged part.
 - On the right, with a Vibe key (chat plan) and a Mistral model, the monthly Vibe Code usage gauge `usage ██▍    40%`: the organization's spend against its allowance, re-read after each turn (at most once a minute), right after a rate limit and when the model changes. Without pay-as-you-go its fill turns yellow from 75% and red from 90% (Vibe Code stops at 100%); with pay-as-you-go it keeps its color and reads `· PAYG`, since usage past the allowance is billed. It is absent for API and Codestral keys, non-Mistral models, members without permission to see the organization's usage, and platforms without the billing API.
 - Then the context gauge `ctx ▍      23k/600k`.
 
-The session's PRs/MRs live on the status rail above the input box, with `enable_pr_monitoring` (on by default): `● PR #123`. The dot's color gives its state like GitHub (green open, red closed, purple merged, yellow in the merge queue, grey draft), and a red `✗` marks a PR that needs action. The `/pr` list uses the same colors and shows an open PR's status after its state (`open · ✗ CI failing`). Several PRs/MRs show their count, `● 2 PRs`, whatever their state, like the list it opens. A bold label means a new PR/MR or a status change not seen yet. Clicking it, or `Ctrl+X` then `p`, opens the `/pr` list and refreshes the statuses, which name the cause when known (`CI failing`, `changes requested`, `conflicts`). PRs/MRs are found when the session starts, after turns (at most once a minute), and when a `gh pr create`/`glab mr create` runs; statuses refresh about every minute.
+The session's PRs/MRs live on the status rail above the input box, with `enable_pr_monitoring` (on by default): `● PR #123`. The dot's color gives its state like GitHub (green open, red closed, purple merged, yellow in the merge queue, grey draft), and a red `✗` marks a PR that needs action. The `/pr` list uses the same colors and shows an open PR's status after its state (`open · ✗ CI failing`). Several PRs/MRs show their count, `● 2 PRs`, whatever their state, like the list it opens. A bold label means a new PR/MR or a status change not seen yet. Clicking it, or `Ctrl+X` then `p`, opens the `/pr` list and refreshes the statuses, which name the cause when known (`CI failing`, `changes requested`, `conflicts`). A session lists the PRs/MRs it or its subagents create (`gh pr create`/`glab mr create`) or check out (`gh pr checkout`/`glab mr checkout`) and, when it starts in, or moves with `/cd` to, a linked git worktree on a branch, that branch's PR/MR. Asked to follow or stop following a GitHub PR, the agent adds or removes it itself (`attach_pull_request`, `detach_pull_request`), and a removed one leaves the rail at once. Statuses refresh about every minute.
 
-On narrow terminals the footer first turns the context then usage gauges into one-cell levels (`ctx ▁ 4%`), then shortens the working directory to its last folder (`…/cli-rust ⧉`), then drops the gauges' numbers. The working directory, its copy icon and the gauges stay.
+On narrow terminals the footer first turns the context then usage gauges into one-cell levels (`ctx ▁ 4%`), then shortens the working directory to its last folder (`…/cli-rust`), then drops the gauges' numbers. The working directory and the gauges stay.
 
 The input box's top border names the active model with its thinking level (`mistral-medium-3.5[medium]`, the level muted) before the mode label, which is colored by the agent's safety; the borders themselves are neutral. Clicking the model opens `/model`, also while a turn runs. On narrow terminals the border drops the thinking level, then elides and hides the model; the mode stays whole.
 

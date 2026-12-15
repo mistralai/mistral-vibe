@@ -1,8 +1,9 @@
 //! Older history pages prepend above the transcript and track the paging cursor.
 
 use serde_json::{json, Value};
-use vibe_rs::older_history::parse_page;
+use vibe_rs::older_history::{is_stale_cursor, parse_page};
 use vibe_rs::server::PublicSessionState;
+use vibe_rs::server::{RequestFailure, RpcError};
 use vibe_rs::transcript::{HistoryCursor, Transcript};
 use vibe_rs::utils::transcript_cache::{EntryGeometry, TranscriptCache};
 
@@ -86,7 +87,7 @@ fn a_stale_answer_is_ignored() {
 }
 
 #[test]
-fn an_empty_or_duplicate_page_ends_paging() {
+fn a_page_that_names_its_own_cursor_ends_paging() {
     let mut transcript = loaded();
     let added = transcript.prepend_history(
         &cursor("message-4"),
@@ -95,6 +96,22 @@ fn an_empty_or_duplicate_page_ends_paging() {
     );
     assert_eq!(added, Some(0));
     assert_eq!(transcript.history_before_cursor(), None);
+    assert_eq!(transcript.entry_count(), 2);
+}
+
+#[test]
+fn a_page_of_entries_already_shown_moves_the_cursor_back() {
+    let mut transcript = loaded();
+    let added = transcript.prepend_history(
+        &cursor("message-4"),
+        vec![message(4)],
+        Some("message-2".into()),
+    );
+    assert_eq!(added, Some(0));
+    assert_eq!(
+        transcript.history_before_cursor(),
+        Some(&cursor("message-2"))
+    );
     assert_eq!(transcript.entry_count(), 2);
 }
 
@@ -200,4 +217,310 @@ fn a_reply_with_items_parses_its_cursor() {
     let page = parse_page(&json!({"items": [], "nextCursor": null})).unwrap();
     assert!(page.items.is_empty());
     assert_eq!(page.next_cursor, None);
+}
+
+#[test]
+fn only_a_stale_cursor_refusal_reads_the_history_again() {
+    let refusal = |code: &str| {
+        anyhow::Error::new(RequestFailure::Rpc(RpcError {
+            code: json!(code),
+            message: String::new(),
+            data: None,
+        }))
+    };
+    assert!(is_stale_cursor(&refusal("stale_cursor")));
+    assert!(!is_stale_cursor(&refusal("conflict")));
+    assert!(!is_stale_cursor(&anyhow::anyhow!("stale_cursor")));
+}
+
+mod stale_cursor_over_a_stream {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::{json, Value};
+    use tokio::io::{
+        AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+    };
+    use tokio::sync::mpsc;
+    use vibe_rs::app::{App, Status};
+    use vibe_rs::commands::CommandEvent;
+    use vibe_rs::server::{Client, Notification, PublicSessionState};
+    use vibe_rs::ui_event::UiEvent;
+
+    struct Harness {
+        app: App,
+        client: Arc<Client>,
+        events: mpsc::Receiver<UiEvent>,
+        _commands: mpsc::Receiver<CommandEvent>,
+        _notifications: mpsc::Receiver<Notification>,
+        requests: Lines<BufReader<ReadHalf<DuplexStream>>>,
+        server: WriteHalf<DuplexStream>,
+    }
+
+    fn state(cursor: &str, id: &str) -> Value {
+        json!({"eventId": 1, "session": {"id": "s"}, "historyBeforeCursor": cursor,
+            "history": [{"id": id, "type": "message", "role": "assistant",
+                "content": [{"type": "text", "text": id}]}]})
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let (ours, theirs) = tokio::io::duplex(1 << 20);
+            let (client, notifications, _crash) = Client::over_stream(ours);
+            let (read, server) = tokio::io::split(theirs);
+            let (events_tx, events) = mpsc::channel(16);
+            let (commands_tx, commands) = mpsc::channel(16);
+            let mut app = App::default();
+            app.session.session_id = Some("s".into());
+            app.session.status = Status::Ready;
+            app.events = Some(events_tx);
+            app.command_tx = Some(commands_tx);
+            let loaded: PublicSessionState =
+                serde_json::from_value(state("c0", "message-5")).unwrap();
+            app.view.transcript.load_snapshot(&loaded);
+            app.view.at_top = true;
+            Self {
+                app,
+                client: Arc::new(client),
+                events,
+                _commands: commands,
+                _notifications: notifications,
+                requests: BufReader::new(read).lines(),
+                server,
+            }
+        }
+
+        /// The next request of `method`; others are answered with `null`.
+        async fn request(&mut self, method: &str) -> Value {
+            loop {
+                let line = tokio::time::timeout(Duration::from_secs(5), self.requests.next_line())
+                    .await
+                    .unwrap_or_else(|_| panic!("no {method} request"))
+                    .unwrap()
+                    .expect("the client is connected");
+                let request: Value = serde_json::from_str(&line).unwrap();
+                if request["method"] == method {
+                    return request;
+                }
+                if let Some(id) = request.get("id") {
+                    self.send(json!({"jsonrpc": "2.0", "id": id, "result": null}))
+                        .await;
+                }
+            }
+        }
+
+        /// Whether a `method` request comes within a moment; other requests are answered `null`.
+        async fn requested_within_a_moment(&mut self, method: &str) -> bool {
+            while let Ok(line) =
+                tokio::time::timeout(Duration::from_millis(300), self.requests.next_line()).await
+            {
+                let request: Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
+                if request["method"] == method {
+                    return true;
+                }
+                if let Some(id) = request.get("id") {
+                    self.send(json!({"jsonrpc": "2.0", "id": id, "result": null}))
+                        .await;
+                }
+            }
+            false
+        }
+
+        async fn send(&mut self, frame: Value) {
+            self.server
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        async fn pump(&mut self) {
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                while let Ok(event) = self.events.try_recv() {
+                    vibe_rs::ui_event::apply(&mut self.app, &self.client, event);
+                }
+            }
+        }
+
+        async fn fail(&mut self, request: &Value) {
+            let error = json!({"code": -32603, "message": "read failed"});
+            self.send(json!({"jsonrpc": "2.0", "id": request["id"], "error": error}))
+                .await;
+        }
+
+        async fn refuse(&mut self, request: &Value) {
+            let error = json!({"code": "stale_cursor", "message": "stale",
+                "data": {"reason": "cursor_stale", "anchorCursor": null}});
+            self.send(json!({"jsonrpc": "2.0", "id": request["id"], "error": error}))
+                .await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_cursor_reads_the_session_again_and_is_not_sent_while_it_is_read() {
+        let mut harness = Harness::new();
+        vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+        let page = harness.request("session/history/list").await;
+        harness.refuse(&page).await;
+        harness.pump().await;
+        let read = harness.request("session/read").await;
+
+        // The next frame, with the read still in flight, must not ask again.
+        assert!(!vibe_rs::older_history::pending(&harness.app));
+        vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+        assert!(
+            !harness
+                .requested_within_a_moment("session/history/list")
+                .await,
+            "the refused cursor was sent again"
+        );
+
+        harness
+            .send(json!({"jsonrpc": "2.0", "id": read["id"], "result": {"state": state("c9", "message-5")}}))
+            .await;
+        harness.pump().await;
+        assert_eq!(
+            harness
+                .app
+                .view
+                .transcript
+                .history_before_cursor()
+                .map(|c| c.before.as_str()),
+            Some("c9")
+        );
+        assert!(vibe_rs::older_history::pending(&harness.app));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refusal_of_a_cursor_the_transcript_moved_past_changes_nothing() {
+        let mut harness = Harness::new();
+        vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+        let page = harness.request("session/history/list").await;
+        // The page the refused cursor asked for was answered by another path meanwhile.
+        let cursor = vibe_rs::transcript::HistoryCursor {
+            session_id: "s".into(),
+            before: "c0".into(),
+        };
+        let older = json!({"id": "message-4", "type": "message", "role": "assistant",
+            "content": [{"type": "text", "text": "message-4"}]});
+        harness
+            .app
+            .view
+            .transcript
+            .prepend_history(&cursor, vec![older], Some("c1".into()));
+
+        harness.refuse(&page).await;
+        harness.pump().await;
+
+        assert!(
+            !harness.requested_within_a_moment("session/read").await,
+            "a cursor already replaced started a session read"
+        );
+        assert!(vibe_rs::older_history::pending(&harness.app));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refusal_while_a_session_read_is_in_flight_does_not_restart_it() {
+        let mut harness = Harness::new();
+        vibe_rs::resync::on_resync(&mut harness.app, &harness.client);
+        let read = harness.request("session/read").await;
+        vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+        let page = harness.request("session/history/list").await;
+
+        harness.refuse(&page).await;
+        harness.pump().await;
+
+        assert!(vibe_rs::resync::reading(&harness.app));
+        assert!(
+            !harness.requested_within_a_moment("session/read").await,
+            "the refusal restarted the read that holds the session events"
+        );
+        harness
+            .send(json!({"jsonrpc": "2.0", "id": read["id"], "result": {"state": state("c9", "message-5")}}))
+            .await;
+        harness.pump().await;
+        assert_eq!(
+            harness
+                .app
+                .view
+                .transcript
+                .history_before_cursor()
+                .map(|c| c.before.as_str()),
+            Some("c9")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resync_lets_paging_try_its_cursor_again_after_a_failed_recovery() {
+        let mut harness = Harness::new();
+        vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+        let page = harness.request("session/history/list").await;
+        harness.refuse(&page).await;
+        harness.pump().await;
+        assert!(!vibe_rs::older_history::pending(&harness.app));
+
+        vibe_rs::resync::on_resync(&mut harness.app, &harness.client);
+
+        assert!(vibe_rs::older_history::pending(&harness.app));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refusal_ends_the_wait_of_a_rewind_for_the_page() {
+        let mut harness = Harness::new();
+        harness.app.rewind.older = true;
+        vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+        let page = harness.request("session/history/list").await;
+
+        harness.refuse(&page).await;
+        harness.pump().await;
+
+        assert!(!harness.app.rewind.older);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn paging_tries_again_once_the_recovery_read_gave_up() {
+        let mut harness = Harness::new();
+        vibe_rs::resync::on_resync(&mut harness.app, &harness.client);
+        let first = harness.request("session/read").await;
+        vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+        let page = harness.request("session/history/list").await;
+        harness.refuse(&page).await;
+        harness.pump().await;
+        assert!(!vibe_rs::older_history::pending(&harness.app));
+
+        harness.fail(&first).await;
+        harness.pump().await;
+        let retry = harness.request("session/read").await;
+        harness.fail(&retry).await;
+        harness.pump().await;
+
+        assert!(!vibe_rs::resync::reading(&harness.app));
+        assert!(vibe_rs::older_history::pending(&harness.app));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn paging_asks_a_cursor_again_after_a_failed_recovery_only_once() {
+        let mut harness = Harness::new();
+        for round in 0..2 {
+            vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+            let page = harness.request("session/history/list").await;
+            harness.refuse(&page).await;
+            harness.pump().await;
+            let first = harness.request("session/read").await;
+            harness.fail(&first).await;
+            harness.pump().await;
+            let retry = harness.request("session/read").await;
+            harness.fail(&retry).await;
+            harness.pump().await;
+            // The first give-up lets paging try again; the second one does not.
+            assert_eq!(vibe_rs::older_history::pending(&harness.app), round == 0);
+        }
+        vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+        assert!(
+            !harness
+                .requested_within_a_moment("session/history/list")
+                .await,
+            "the refused cursor was asked a third time"
+        );
+    }
 }

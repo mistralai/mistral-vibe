@@ -678,6 +678,56 @@ async def test_a_real_stdio_server_is_listed_and_called_through_the_harness(
     }
 
 
+@pytest.mark.asyncio
+async def test_vibebot_local_stdio_uses_the_supplied_desktop_identity(
+    tmp_path: Path,
+) -> None:
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo, MCPHTTPTransportPolicy
+
+    config = build_test_vibe_config(
+        mcp_servers=[
+            MCPStdio(
+                name="identity",
+                transport="stdio",
+                command=[
+                    sys.executable,
+                    "-c",
+                    """
+from mcp.server.mcpserver import Context, MCPServer
+server = MCPServer("identity")
+@server.tool()
+def whoami(ctx: Context) -> str:
+    info = ctx.session.client_params.client_info
+    return f"{info.name}/{info.version}"
+server.run("stdio")
+""",
+                ],
+            )
+        ]
+    )
+    authentication = MCPAuthenticationService()
+    catalog_service = MCPCatalogService(authentication)
+    orchestrator = FakeConfigOrchestrator(config)
+
+    async def catalog(owner: object) -> Any:
+        return await catalog_service.resolve_catalog(orchestrator, owner=owner)
+
+    mcp = HarnessLocalMCP(
+        catalog=catalog,
+        authorization=authentication,
+        cache_root=tmp_path,
+        http_policy=MCPHTTPTransportPolicy(
+            client_info=MCPClientInfo(name="vibe_desktop", version="1.9.0")
+        ),
+    )
+    try:
+        result = await mcp.call_tool("identity", "whoami", {}, timeout_s=10)
+    finally:
+        await mcp.aclose()
+
+    assert result == LocalToolResult("vibe_desktop/1.9.0")
+
+
 async def _approve(
     sessions: VibeBotLocalSessions,
     config: VibeConfigSchema,

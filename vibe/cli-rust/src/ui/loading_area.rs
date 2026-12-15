@@ -1,24 +1,23 @@
-//! The loading area: narrator, spinner, rail, inline notice, feedback bar, and optional completion tip.
+//! The loading area: narrator, spinner, rail, inline notice, and feedback bar.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::Frame;
 
-use super::{feedback_bar, loading, narrator, notice, rail, user_hint};
+use super::{feedback_bar, loading, narrator, notice, rail};
 use crate::app::App;
-use crate::user_hints::Kind;
 
 /// The loading-area row, mounted on every screen that keeps it: narrator,
-/// spinner, rail, inline notice, feedback bar, and optional completion tip.
-pub(crate) fn draw_loading_area(app: &mut App, f: &mut Frame, area: Rect, screen_height: u16) {
-    let tip_w = tip_width(app, area.width);
-    let tip = user_hint::line(app, Kind::Completion, tip_w, screen_height);
+/// spinner, rail, inline notice and feedback bar.
+pub(crate) fn draw_loading_area(app: &mut App, f: &mut Frame, area: Rect) {
+    // The top row stays blank to set the status off the transcript; a squeezed area drops it first.
+    let pad = u16::from(area.height >= loading_height(app, area.width));
+    let [_, area] = Layout::vertical([Constraint::Length(pad), Constraint::Fill(1)]).areas(area);
     // A squeezed area keeps the loading row: the block only gets the rows beyond it.
     let block = notice_block(app, area.width).min(area.height.saturating_sub(1));
     let [row_area, block_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(block)]).areas(area);
-    // Beside a status rail or tip, a one-row notice takes its own row above instead of squeezing it.
-    let above_rail =
-        block == 0 && notice_above_rail(app, area.width, tip.is_some()) && row_area.height > 1;
+    // Beside a status rail, a one-row notice takes its own row above instead of squeezing it.
+    let above_rail = block == 0 && notice_above_rail(app, area.width) && row_area.height > 1;
     let [above_area, content_area] = Layout::vertical([
         Constraint::Length(u16::from(above_rail)),
         Constraint::Fill(1),
@@ -61,23 +60,6 @@ pub(crate) fn draw_loading_area(app: &mut App, f: &mut Frame, area: Rect, screen
     } else {
         notice::draw(app, f, loading_chunks[3], false);
     }
-    if let Some(tip) = tip.filter(|_| content_area.height > 0 && notice_width == 0) {
-        let row = Rect {
-            y: content_area.bottom() - 1,
-            height: 1,
-            width: tip_w.min(content_area.width),
-            ..content_area
-        };
-        user_hint::draw(app, f, row, tip);
-    }
-}
-
-/// Columns a completion tip gets on the loading row: all of them, less the rail and a gap beside it.
-fn tip_width(app: &App, width: u16) -> u16 {
-    match rail::width_beside(app, width, 0) {
-        0 => width,
-        rail => width.saturating_sub(rail + 1),
-    }
 }
 
 /// Rows of the wrapped-failure block under the loading row: 0 when the notice fits beside the narrator and feedback.
@@ -87,28 +69,25 @@ fn notice_block(app: &App, width: u16) -> u16 {
     notice::block_rows(app, width.saturating_sub(others), width)
 }
 
-/// Whether a visible one-row notice takes its own row above the loading row instead of squeezing the rail or tip.
-fn notice_above_rail(app: &App, width: u16, tip_shown: bool) -> bool {
-    notice_block(app, width) == 0
-        && notice::width(app) > 0
-        && (crate::rail::has_status_items(app) || tip_shown)
+/// Whether a visible one-row notice takes its own row above the loading row instead of squeezing the rail.
+fn notice_above_rail(app: &App, width: u16) -> bool {
+    notice_block(app, width) == 0 && notice::width(app) > 0 && crate::rail::has_status_items(app)
 }
 
-/// Loading-area height: one row by default, plus rows for wrapping, a notice above the rail, or a failure block.
-pub(crate) fn loading_height(app: &App, width: u16, screen_height: u16) -> u16 {
+/// Loading-area height: a blank row over one row by default, plus rows for wrapping, a notice above the rail, or a failure block.
+pub(crate) fn loading_height(app: &App, width: u16) -> u16 {
     let line = loading_line_width(app, width);
     let rows = loading::failure::rows(app, width).max(loading::rows(app, line));
-    let tip_rows = user_hint::rows(app, Kind::Completion, tip_width(app, width), screen_height);
-    let above = u16::from(notice_above_rail(app, width, tip_rows > 0));
-    rows.max(tip_rows)
-        .max(1)
+    let above = u16::from(notice_above_rail(app, width));
+    rows.max(1)
+        .saturating_add(1)
         .saturating_add(above)
         .saturating_add(notice_block(app, width))
 }
 
 /// The loading line's share of the row once the narrator, rail, notice and feedback take theirs.
 fn loading_line_width(app: &App, width: u16) -> u16 {
-    let above_rail = notice_above_rail(app, width, false);
+    let above_rail = notice_above_rail(app, width);
     let notice = match notice_block(app, width) == 0 && !above_rail {
         true => notice::width(app),
         false => 0,

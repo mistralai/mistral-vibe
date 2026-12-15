@@ -34,6 +34,7 @@ from vibe.app_server._session_artifacts import SessionArtifactService
 from vibe.app_server._session_backend_port import SessionBackendResult
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
+    _linked_worktree_branch,
 )
 from vibe.app_server._unified_permissions import UnifiedPermissionResolver
 from vibe.app_server._unified_scheduled_loops import ScheduledPrompt
@@ -54,6 +55,7 @@ from vibe.app_server.protocol import (
     ApprovalPolicySwitchParams,
     AutoWorktreeInput,
     ClientCapabilities,
+    ExistingWorktreeInput,
     NewWorktreeInput,
     RuntimeMutationResponse,
     SessionOptions,
@@ -2029,6 +2031,295 @@ async def test_a_session_started_on_an_existing_branch_claims_its_pull_request(
         assert continued == ([("feat/login", cwd)] if claims else [])
     finally:
         await connection.host.close()
+
+
+def _record_opened_worktrees(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, Path, str]]:
+    recorded: list[tuple[str, Path, str]] = []
+
+    async def record(
+        self: SessionArtifactService,
+        branch: str,
+        cwd: str,
+        *,
+        source: str = "continued",
+    ) -> list[object]:
+        recorded.append((branch, Path(cwd), source))
+        return []
+
+    monkeypatch.setattr(SessionArtifactService, "on_branch_continued", record)
+    return recorded
+
+
+async def _settled(recorded: list[tuple[str, Path, str]]) -> None:
+    for _attempt in range(50):
+        if recorded:
+            return
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("layout", "claims"),
+    [("worktree", True), ("main_checkout", False), ("detached_worktree", False)],
+)
+async def test_a_session_opened_in_a_linked_worktree_claims_its_branch_pull_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    layout: str,
+    claims: bool,
+) -> None:
+    main = tmp_path / "main"
+    main.mkdir()
+    repo = _init_repo(main)
+    worktree = tmp_path / "review"
+    match layout:
+        case "worktree":
+            repo.git.worktree("add", "-b", "feat/login", str(worktree))
+            cwd = worktree
+        case "detached_worktree":
+            repo.git.worktree("add", "--detach", str(worktree))
+            cwd = worktree
+        case _:
+            repo.git.checkout("-b", "feat/login")
+            cwd = main
+    recorded = _record_opened_worktrees(monkeypatch)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(cwd=str(cwd), workspace_roots=[str(cwd)]),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        await connection.host.open_session()
+        await _settled(recorded)
+
+        assert recorded == (
+            [("feat/login", worktree, "opened_in_worktree")] if claims else []
+        )
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_session_started_into_an_existing_worktree_claims_its_branch_pull_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    main = tmp_path / "main"
+    main.mkdir()
+    worktree = tmp_path / "review"
+    _init_repo(main).git.worktree("add", "-b", "feat/login", str(worktree))
+    recorded = _record_opened_worktrees(monkeypatch)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(main),
+            workspace_roots=[str(main)],
+            worktree=ExistingWorktreeInput(cwd=str(worktree)),
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.open_session()
+        await _settled_cwd(session, main)
+        await _settled(recorded)
+
+        assert recorded == [("feat/login", worktree, "opened_in_worktree")]
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_warm_up_session_claims_its_worktree_pull_request_once_used(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    main = tmp_path / "main"
+    main.mkdir()
+    worktree = tmp_path / "review"
+    _init_repo(main).git.worktree("add", "-b", "feat/login", str(worktree))
+    recorded = _record_opened_worktrees(monkeypatch)
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("done")
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(worktree), workspace_roots=[str(worktree)]
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.start_session()
+        await asyncio.sleep(0.2)
+        assert recorded == []
+
+        _ = [event async for event in session.act("hello")]
+        await _settled(recorded)
+
+        assert recorded == [("feat/login", worktree, "opened_in_worktree")]
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_session_moved_into_a_linked_worktree_claims_its_branch_pull_request(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    main = tmp_path / "main"
+    main.mkdir()
+    repo = _init_repo(main)
+    worktree = tmp_path / "review"
+    repo.git.worktree("add", "-b", "feat/login", str(worktree))
+    repo.git.checkout("-b", "feat/main-work")
+    recorded = _record_opened_worktrees(monkeypatch)
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("done")
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(cwd=str(main), workspace_roots=[str(main)]),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.open_session()
+        _ = [event async for event in session.act("hello")]
+        await asyncio.sleep(0.2)
+        assert recorded == []
+
+        await session.resources.sessions.relocate(str(worktree))
+        await _settled(recorded)
+        await asyncio.sleep(0.2)
+
+        assert _cwd(session) == worktree
+        assert recorded == [("feat/login", worktree, "opened_in_worktree")]
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_session_started_in_a_worktree_claims_the_one_it_moves_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    main = tmp_path / "main"
+    main.mkdir()
+    repo = _init_repo(main)
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    repo.git.worktree("add", "-b", "feat/first", str(first))
+    repo.git.worktree("add", "-b", "feat/second", str(second))
+    recorded = _record_opened_worktrees(monkeypatch)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(main),
+            workspace_roots=[str(main)],
+            worktree=ExistingWorktreeInput(cwd=str(first)),
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.open_session()
+        await _settled_cwd(session, main)
+        await _settled(recorded)
+
+        await session.resources.sessions.relocate(str(second))
+        for _attempt in range(50):
+            if len(recorded) > 1:
+                break
+            await asyncio.sleep(0.01)
+
+        assert recorded == [
+            ("feat/first", first, "opened_in_worktree"),
+            ("feat/second", second, "opened_in_worktree"),
+        ]
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_new_worktree_started_from_a_linked_worktree_claims_nothing_for_its_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    main = tmp_path / "main"
+    main.mkdir()
+    base = tmp_path / "first"
+    _init_repo(main).git.worktree("add", "-b", "feat/first", str(base))
+    recorded = _record_opened_worktrees(monkeypatch)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(base),
+            workspace_roots=[str(base)],
+            worktree=NewWorktreeInput(name="second", branch="feat/second"),
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.open_session()
+        assert await _settled_cwd(session, base) != base
+        await asyncio.sleep(0.2)
+
+        assert [branch for branch, _cwd, _source in recorded] == []
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_session_moved_out_of_a_worktree_claims_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    main = tmp_path / "main"
+    main.mkdir()
+    repo = _init_repo(main)
+    worktree = tmp_path / "review"
+    repo.git.worktree("add", "-b", "feat/login", str(worktree))
+    repo.git.checkout("-b", "feat/main-work")
+    recorded = _record_opened_worktrees(monkeypatch)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(worktree), workspace_roots=[str(worktree)]
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.open_session()
+        await _settled(recorded)
+        recorded.clear()
+
+        await session.resources.sessions.relocate(str(main))
+        await asyncio.sleep(0.2)
+
+        assert _cwd(session) == main
+        assert recorded == []
+    finally:
+        await connection.host.close()
+
+
+def test_a_linked_worktree_branch_is_read_whatever_session_holds_it(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    with WorktreeRepository.open(tmp_path) as repository:
+        worktree = repository.prepare_auto(suggested_name="held")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.claim.finish_starting()
+    managed.claim.add_holder("session-a")
+    trust = TrustedFoldersManager()
+
+    assert _linked_worktree_branch(worktree.root, trust) == worktree.branch
 
 
 @pytest.mark.both_paths

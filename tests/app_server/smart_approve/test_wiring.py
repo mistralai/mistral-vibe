@@ -15,6 +15,7 @@ from typing import Any, cast
 import pytest
 
 from tests.app_server._runtime_hosts import LOCAL_RUNTIME
+from tests.app_server.backend_contract.conftest import add_models
 from tests.app_server.test_unified_harness_backend_adapter import _RecordingSession
 from tests.stubs.fake_utility_completion import FakeUtilityCompletion
 from vibe.app_server import _runtime as runtime_module
@@ -462,6 +463,53 @@ async def test_a_mid_turn_agent_switch_keeps_the_turns_classifier_route(
     # Assert
     [request] = completion.requests
     assert request.config.max_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_the_classifiers_key_follows_its_route_not_the_model_picked_mid_turn(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A Session under smart approve in the app server, on the
+    Mistral provider, and a model of a second provider with its own key.
+    *Do*: Pick that model for the Session the way a pick during a Turn does,
+    which the running configuration outlives, then resolve the classifier
+    route's credential.
+    *Assert*: It is the key of the provider the route is sent to.
+    """
+    from vibe.app_server._session_model import set_session_active_model_override
+
+    # Prepare
+    monkeypatch.setenv("GATEWAY_KEY", "gateway-key")
+    add_models(
+        config_dir,
+        [{"name": "gateway-model", "provider": "gateway", "alias": "gateway"}],
+        providers=[
+            {
+                "name": "gateway",
+                "api_base": "https://gateway.test/v1",
+                "api_key_env_var": "GATEWAY_KEY",
+                "backend": "generic",
+                "api_style": "openai",
+            }
+        ],
+    )
+    context = await _context(tmp_path, monkeypatch, process_services, switch=True)
+    assert context.agents is not None
+    context.agents.switch_policy("smart-approve")
+    first = context.derive(_settings())
+
+    # Do
+    await set_session_active_model_override(
+        context.config_orchestrator, "gateway", reason="test"
+    )
+    route = cast(Any, first.smart_approve.route)()
+    snapshot = await route.credentials.resolve()
+
+    # Assert
+    assert snapshot.token == "test-key"
 
 
 @pytest.mark.asyncio

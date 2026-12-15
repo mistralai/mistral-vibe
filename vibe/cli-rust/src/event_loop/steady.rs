@@ -31,6 +31,7 @@ impl EventLoop {
         let mut selection_scroll = clock::interval_real(std::time::Duration::from_millis(50));
         let mut redraw_tick = clock::interval_real(REDRAW_INTERVAL);
         let mut state = LoopState::new();
+        state.take_held(&mut self.held_input);
         let mut deferred_notification = None;
 
         loop {
@@ -120,7 +121,7 @@ impl EventLoop {
                         crate::work::idle()
                             && sources.is_drained(deferred_notification.is_some())
                             && !self.app.completion.files.has_update()
-                            && state.deferred_input.is_none()
+                            && state.deferred_input.is_empty()
                             && frame_settled(&self.app, &self.client, animating, mounting)
                     });
                     state.redraw_pending = animating || mounting;
@@ -209,6 +210,9 @@ impl EventLoop {
                     if let crate::startup::StartupEvent::MissingApiKey { provider, env_key } =
                         event
                     {
+                        // Input not handled yet was typed at the chat frame: it waits for the
+                        // loop that resumes after the wizard instead of answering the wizard.
+                        state.hand_back(&mut self.held_input);
                         return Ok(LoopExit::NeedsOnboarding { provider, env_key });
                     }
                     if crate::event_handler::apply_startup_event(
@@ -225,7 +229,7 @@ impl EventLoop {
                         while let Ok(event) = input.try_recv() {
                             crate::replay_fence::observe(&event);
                         }
-                        state.deferred_input = None;
+                        state.drop_deferred();
                         // The drain may have dropped a resize.
                         let _ = crate::terminal::sync_pixel_reports();
                     }
@@ -311,7 +315,7 @@ impl EventLoop {
                         if reset_blink {
                             blink.reset();
                         }
-                        crate::rail::save_use(&mut self.app);
+                        let _ = crate::rail::save_use(&mut self.app);
                     }
                 },
                 changed = self.crash_rx.changed(), if !self.app.server_closed => {

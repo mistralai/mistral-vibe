@@ -46,7 +46,15 @@ fn normalize_schema(value: &mut Value) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(normalize_schema),
         Value::Object(fields) => {
-            fields.values_mut().for_each(normalize_schema);
+            for (keyword, child) in fields.iter_mut() {
+                match (keyword.as_str(), child) {
+                    // Its keys name fields, so a field called `title` is not schema metadata.
+                    ("properties", Value::Object(properties)) => {
+                        properties.values_mut().for_each(normalize_schema);
+                    }
+                    (_, child) => normalize_schema(child),
+                }
+            }
             fields.remove("title");
 
             if fields.remove("x-harness-one-of").is_some()

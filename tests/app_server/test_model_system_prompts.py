@@ -810,6 +810,47 @@ async def test_a_declared_subagent_without_its_own_prompt_runs_the_parents_witho
 
 
 @pytest.mark.asyncio
+async def test_a_declared_subagent_without_its_own_prompt_is_not_told_a_process_end_wakes_it(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
+    from vibe.app_server.protocol import SessionOptions
+
+    monkeypatch.setenv("VIBE_WAKE_ON_PROCESS_END", "true")
+    (tmp_path / "AGENTS.md").write_text("Project rule: keep tabs.\n", encoding="utf-8")
+    agents_dir = config_dir / "agents"
+    agents_dir.mkdir(exist_ok=True)
+    (agents_dir / "helper.toml").write_text(
+        'agent_type = "subagent"\ndescription = "Helper on the session model"\n',
+        encoding="utf-8",
+    )
+
+    process = HarnessProcess(services=process_services)
+    context = await process.build_unified_session_context(
+        SessionOptions(cwd=str(tmp_path), trust_workspace=True),
+        entrypoint="desktop",
+        require_api_key=False,
+    )
+    assert context.plugin_provider is not None
+    parent = context.derive(UnifiedSessionSettings()).core_config.system_instructions
+    profiles = {
+        p.agent_type: p
+        for p in context.plugin_provider._project(context.plugins).agent_profiles
+    }
+
+    wake_line = "So do not call `wait` for a background process"
+    helper_instructions = profiles["helper"].instructions
+    assert wake_line in parent
+    assert helper_instructions is not None
+    assert wake_line not in helper_instructions
+    assert "Project rule: keep tabs." in helper_instructions
+
+
+@pytest.mark.asyncio
 async def test_declared_subagent_instructions_stay_isolated_from_preflight_and_follow_live_growthbook(
     tmp_path: Path,
     config_dir: Path,
@@ -1074,3 +1115,26 @@ async def test_the_final_message_experiment_sets_the_surface_block_through_the_c
 
     assert "**Final message.**" not in off_prompt
     assert on_prompt.count("**Final message.**") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("process_end_wake", [True, False])
+async def test_the_process_end_wake_line_comes_only_with_its_switch(
+    tmp_path: Path, process_end_wake: bool
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    config = await _config_with_growthbook({})
+    harness_files = HarnessFilesManager(sources=()).for_session(tmp_path)
+
+    instructions = runtime_module._build_unified_system_instructions(
+        config,
+        harness_files,
+        cwd=tmp_path,
+        surface="desktop",
+        background_processes=True,
+        process_end_wake=process_end_wake,
+    )
+
+    assert (
+        "So do not call `wait` for a background process" in instructions
+    ) is process_end_wake

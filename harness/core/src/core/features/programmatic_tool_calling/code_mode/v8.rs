@@ -53,7 +53,8 @@ use crate::core::step_protocol::DeterminismContext;
 use crate::core::tools::arguments::{ArgumentsRejection, validate_arguments};
 
 static INITIALIZE_V8: Once = Once::new();
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const DEFAULT_TIMEOUT: Duration = super::super::settings::DEFAULT_ROUND_DEADLINE;
 const INITIAL_HEAP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEAP_BYTES: usize = 16 * 1024 * 1024;
 /// Largest program source that is evaluated, measured in V8's string
@@ -98,7 +99,7 @@ const ARRAY_BUFFER_ALIGNMENT: usize = 16;
 /// an isolate exists.
 ///
 /// Evaluations wait for each other instead of running in parallel. Most finish
-/// in milliseconds; one that runs until `DEFAULT_TIMEOUT` delays the others by
+/// in milliseconds; one that runs until its round deadline delays the others by
 /// at most that long.
 const MAX_LIVE_ISOLATES: usize = 1;
 /// Longest time an evaluation waits for an isolate permit. Each permit is held
@@ -148,8 +149,17 @@ impl IsolatePermits {
         }
     }
 
-    fn acquire(&self) -> Result<IsolatePermit<'_>, String> {
-        let deadline = Instant::now() + self.wait_timeout;
+    /// Waits for a permit until `round_end` or for `wait_timeout`, whichever
+    /// comes first. `None` when the round's deadline passes first: the
+    /// program stops with the round's execution-limit error, as if it had
+    /// run that long.
+    fn acquire_before(&self, round_end: Instant) -> Result<Option<IsolatePermit<'_>>, String> {
+        let now = Instant::now();
+        if now >= round_end {
+            return Ok(None);
+        }
+        let wait_end = now + self.wait_timeout;
+        let deadline = wait_end.min(round_end);
         let mut state = self.state();
         let ticket = state.next_ticket;
         state.next_ticket += 1;
@@ -160,13 +170,16 @@ impl IsolatePermits {
                 state.live += 1;
                 // The next waiter may also fit under the limit.
                 self.released.notify_all();
-                return Ok(IsolatePermit { permits: self });
+                return Ok(Some(IsolatePermit { permits: self }));
             }
             let now = Instant::now();
             if now >= deadline {
                 state.waiting.retain(|waiting| *waiting != ticket);
                 // This waiter may have been first in line.
                 self.released.notify_all();
+                if deadline < wait_end {
+                    return Ok(None);
+                }
                 return Err(format!(
                     "TypeScript execution waited {:?} for an isolate; the process runs at most {} at once",
                     self.wait_timeout, self.limit
@@ -178,6 +191,13 @@ impl IsolatePermits {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+
+    #[cfg(test)]
+    fn acquire(&self) -> Result<IsolatePermit<'_>, String> {
+        let no_round_end = Instant::now() + self.wait_timeout + Duration::from_secs(1);
+        self.acquire_before(no_round_end)
+            .map(|permit| permit.expect("the wait ends before the round"))
     }
 
     #[cfg(test)]
@@ -437,26 +457,20 @@ macro_rules! v8_exception_result {
 }
 
 pub(super) fn evaluate(request: EvaluationRequest<'_>) -> Result<TypeScriptRunResult, String> {
-    run_typescript_with_permits(request, DEFAULT_TIMEOUT, &ISOLATE_PERMITS)
-}
-
-#[cfg(test)]
-fn run_typescript_with_timeout(
-    request: EvaluationRequest<'_>,
-    timeout: Duration,
-) -> Result<TypeScriptRunResult, String> {
-    run_typescript_with_permits(request, timeout, &ISOLATE_PERMITS)
+    run_typescript_with_permits(request, &ISOLATE_PERMITS)
 }
 
 /// Runs a program in fresh isolates, one per validation replay. Each isolate
 /// holds a permit from `permits` from before it is created until it is
-/// disposed. The wait for a permit does not count toward `timeout`, which
-/// bounds only execution.
+/// disposed. `request.deadline` bounds all the replays together, including
+/// the waits for a permit and the time spent building their sources,
+/// creating and disposing their isolates and validating tool arguments: each
+/// isolate runs only for what is left.
 fn run_typescript_with_permits(
     request: EvaluationRequest<'_>,
-    timeout: Duration,
     permits: &IsolatePermits,
 ) -> Result<TypeScriptRunResult, String> {
+    let deadline = request.deadline;
     let transpiled = match transpile(&request.partial_evaluation.code) {
         Ok(code) => code,
         Err(error) => return Ok(error_result("SyntaxError", error)),
@@ -474,7 +488,9 @@ fn run_typescript_with_permits(
         initialize_v8();
         // Declared before the isolate so that it is dropped after the isolate
         // is disposed.
-        let _permit = permits.acquire()?;
+        let Some(_permit) = permits.acquire_before(deadline.at())? else {
+            return Ok(deadline_result(evaluation.tool_state, deadline.limit()));
+        };
         let array_buffer_budget = ArrayBufferBudget::new();
         let params = v8::CreateParams::default()
             .heap_limits(INITIAL_HEAP_BYTES, MAX_HEAP_BYTES)
@@ -487,7 +503,11 @@ fn run_typescript_with_permits(
             isolate_handle: isolate_handle.clone(),
         };
         let mut isolate = HeapLimitedIsolate::new(isolate, &heap_limit_monitor);
-        let _watchdog = ExecutionWatchdog::start(isolate_handle, timeout);
+        let remaining = deadline.time_left();
+        if remaining.is_zero() {
+            return Ok(deadline_result(evaluation.tool_state, deadline.limit()));
+        }
+        let _watchdog = ExecutionWatchdog::start(isolate_handle, remaining);
         let result = execute(isolate.isolate_mut(), &source);
         let stopped = isolate.isolate_mut().remove_slot::<StoppedProgram>();
         let memory_limit_reached = isolate.limit_reached();
@@ -499,7 +519,7 @@ fn run_typescript_with_permits(
         }
         // The process safety deadline is the only error `execute` returns.
         let Ok(result) = result else {
-            return Ok(deadline_result(evaluation.tool_state, timeout));
+            return Ok(deadline_result(evaluation.tool_state, deadline.limit()));
         };
         let TypeScriptRunResult::PartialEvaluation {
             mut partial_evaluation,
@@ -1911,7 +1931,39 @@ const RUNTIME_TEMPLATE: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::features::programmatic_tool_calling::RoundDeadline;
     use crate::core::tools::external::RuntimeBuiltinToolName;
+
+    /// Execution limit for tests whose claim is about memory, not time. Their
+    /// programs allocate up to the memory limit, and the garbage collections
+    /// this takes can pass `DEFAULT_TIMEOUT` on a loaded machine.
+    const MEMORY_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Execution limit of test requests that do not set their own. Tests
+    /// evaluate on concurrent threads and share the process's isolate
+    /// permits, and the wait for one counts toward the limit, so it matches
+    /// the longest permit wait rather than the default round deadline.
+    const TEST_TIMEOUT: Duration = ISOLATE_PERMIT_WAIT;
+
+    /// Isolate permits of the evaluator's own tests. Core's tests evaluate
+    /// programs through the process's permits, and the wait for one counts
+    /// toward a round's deadline, so these tests neither wait behind them nor
+    /// make them wait. The tests still run one isolate at a time.
+    static TEST_ISOLATE_PERMITS: IsolatePermits =
+        IsolatePermits::new(MAX_LIVE_ISOLATES, ISOLATE_PERMIT_WAIT);
+
+    fn evaluate(request: EvaluationRequest<'_>) -> Result<TypeScriptRunResult, String> {
+        run_typescript_with_permits(request, &TEST_ISOLATE_PERMITS)
+    }
+
+    fn run_typescript_with_timeout(
+        request: EvaluationRequest<'_>,
+        timeout: Duration,
+    ) -> Result<TypeScriptRunResult, String> {
+        evaluate(EvaluationRequest {
+            deadline: deadline_from_now(timeout),
+            ..request
+        })
+    }
 
     fn build_request<'a>(
         partial_evaluation: &'a PartialEvaluation,
@@ -1928,7 +1980,12 @@ mod tests {
             max_program_effects: 128,
             max_program_operations: 1024,
             budget_error: None,
+            deadline: deadline_from_now(TEST_TIMEOUT),
         }
+    }
+
+    fn deadline_from_now(limit: Duration) -> RoundDeadline {
+        RoundDeadline::new(Instant::now(), limit)
     }
 
     fn run_typescript(
@@ -4822,6 +4879,172 @@ async function main() {
         );
     }
 
+    /// *Prepare*: A program that never yields, and a request whose deadline is
+    /// shorter than the default.
+    /// *Do*: Evaluate it through the shared isolate permits.
+    /// *Assert*: The request's deadline stops it and the error names that limit.
+    #[test]
+    fn the_request_deadline_bounds_the_round() {
+        // Prepare
+        let program = partial("async function main() { while (true) {} }");
+        let request = EvaluationRequest {
+            deadline: deadline_from_now(Duration::from_millis(100)),
+            ..build_request(&program, &[], "run")
+        };
+
+        // Do
+        let result = evaluate(request).unwrap();
+
+        // Assert
+        let TypeScriptRunResult::CodeResult {
+            result: CodeResult::Error { error },
+            ..
+        } = result
+        else {
+            panic!("expected a code error, got {result:?}");
+        };
+        assert_eq!(error["name"], "ExecutionTimeoutError");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("its 0.1 s execution limit")
+        );
+    }
+
+    /// *Prepare*: A program that works a little, then makes a call with
+    /// invalid arguments, again and again. Each invalid call starts a
+    /// validation replay, which runs the earlier work again, so every isolate
+    /// runs longer than the one before.
+    /// *Do*: Evaluate it with a 200 ms deadline.
+    /// *Assert*: The deadline stops it. With a fresh deadline for each
+    /// isolate, each would end well within 200 ms and the program would
+    /// return.
+    #[test]
+    fn the_request_deadline_bounds_all_validation_replays_together() {
+        // Prepare
+        let search = tool_with_schema(
+            "search",
+            json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            }),
+        );
+        let program = partial(
+            r#"
+async function main() {
+  let sink = 0;
+  for (let call = 0; call < 50; call++) {
+    for (let i = 0; i < 2000000; i++) {
+      sink += i % 7;
+    }
+    try {
+      await tools.test.search({});
+    } catch {}
+  }
+  return sink;
+}
+"#,
+        );
+        let request = EvaluationRequest {
+            deadline: deadline_from_now(Duration::from_millis(200)),
+            ..build_request(&program, std::slice::from_ref(&search), "run")
+        };
+
+        let permits = IsolatePermits::new(1, Duration::from_millis(50));
+
+        // Do
+        let result = run_typescript_with_permits(request, &permits).unwrap();
+
+        // Assert
+        let TypeScriptRunResult::CodeResult {
+            result: CodeResult::Error { error },
+            ..
+        } = result
+        else {
+            panic!("expected a code error, got {result:?}");
+        };
+        assert_eq!(error["name"], "ExecutionTimeoutError");
+    }
+
+    /// *Prepare*: Isolate permits whose only permit another evaluation holds,
+    /// with a wait timeout far past the round deadline.
+    /// *Do*: Evaluate a program with a 100 ms deadline.
+    /// *Assert*: The round deadline ends the wait: the program stops with its
+    /// execution-limit error, not the permit wait error, and never got an
+    /// isolate.
+    #[test]
+    fn the_request_deadline_bounds_the_wait_for_an_isolate() {
+        // Prepare
+        let permits = IsolatePermits::new(1, Duration::from_secs(60));
+        let held = permits.acquire().expect("the first permit is free");
+        let program = partial("async function main() { console.log('ran'); return 42; }");
+        let request = EvaluationRequest {
+            deadline: deadline_from_now(Duration::from_millis(100)),
+            ..build_request(&program, &[], "run")
+        };
+
+        // Do
+        let result = run_typescript_with_permits(request, &permits).unwrap();
+
+        // Assert
+        let TypeScriptRunResult::CodeResult {
+            stdout,
+            result: CodeResult::Error { error },
+            ..
+        } = result
+        else {
+            panic!("expected a code error, got {result:?}");
+        };
+        assert_eq!(error["name"], "ExecutionTimeoutError");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("its 0.1 s execution limit")
+        );
+        assert_eq!(stdout, None);
+        assert_eq!(permits.live(), 1);
+        drop(held);
+        assert_eq!(permits.live(), 0);
+    }
+
+    /// *Prepare*: A request whose deadline has already passed, and free
+    /// isolate permits.
+    /// *Do*: Evaluate a program.
+    /// *Assert*: It stops with its execution-limit error before it runs.
+    #[test]
+    fn a_request_past_its_deadline_does_not_run() {
+        // Prepare
+        let permits = IsolatePermits::new(1, Duration::from_secs(60));
+        let program = partial("async function main() { console.log('ran'); return 42; }");
+        let request = EvaluationRequest {
+            deadline: RoundDeadline::new(
+                Instant::now() - Duration::from_millis(200),
+                Duration::from_millis(100),
+            ),
+            ..build_request(&program, &[], "run")
+        };
+
+        // Do
+        let result = run_typescript_with_permits(request, &permits).unwrap();
+
+        // Assert
+        assert!(
+            matches!(
+                &result,
+                TypeScriptRunResult::CodeResult {
+                    stdout: None,
+                    result: CodeResult::Error { error },
+                    ..
+                } if error["name"] == "ExecutionTimeoutError"
+            ),
+            "{result:?}"
+        );
+        assert_eq!(permits.live(), 0);
+    }
+
     #[test]
     fn large_tool_schemas_do_not_consume_sandbox_heap() {
         // Prepare
@@ -4939,10 +5162,8 @@ async function main() {
         let program = partial(&format!("async function main() {{ {body} }}"));
 
         // Do
-        let result = run_typescript_with_timeout(
-            build_request(&program, &[], "run"),
-            Duration::from_secs(10),
-        );
+        let result =
+            run_typescript_with_timeout(build_request(&program, &[], "run"), MEMORY_TEST_TIMEOUT);
         let subsequent_result = run(
             &partial("async function main() { return 42; }"),
             &[],
@@ -5031,16 +5252,17 @@ async function main() {
         );
 
         // Do
-        let result = run(&program, &[], "run");
+        let result =
+            run_typescript_with_timeout(build_request(&program, &[], "run"), MEMORY_TEST_TIMEOUT);
 
         // Assert
         assert!(
             matches!(
                 &result,
-                TypeScriptRunResult::CodeResult {
+                Ok(TypeScriptRunResult::CodeResult {
                     result: CodeResult::Success { value },
                     ..
-                } if *value == json!(64)
+                }) if *value == json!(64)
             ),
             "expected the program to succeed, got {result:?}"
         );
@@ -5055,16 +5277,19 @@ async function main() {
 
         for attempt in 1..=20 {
             // Do
-            let result = run(&program, &[], "run");
+            let result = run_typescript_with_timeout(
+                build_request(&program, &[], "run"),
+                MEMORY_TEST_TIMEOUT,
+            );
 
             // Assert
             assert!(
                 matches!(
                     &result,
-                    TypeScriptRunResult::CodeResult {
+                    Ok(TypeScriptRunResult::CodeResult {
                         result: CodeResult::Success { value },
                         ..
-                    } if *value == json!(300)
+                    }) if *value == json!(300)
                 ),
                 "expected attempt {attempt} to succeed, got {result:?}"
             );
@@ -5093,11 +5318,7 @@ async function main() {
             let evaluations = (0..6)
                 .map(|_| {
                     scope.spawn(|| {
-                        run_typescript_with_permits(
-                            build_request(&program, &[], "run"),
-                            DEFAULT_TIMEOUT,
-                            &permits,
-                        )
+                        run_typescript_with_permits(build_request(&program, &[], "run"), &permits)
                     })
                 })
                 .collect::<Vec<_>>();
@@ -5126,11 +5347,7 @@ async function main() {
             let handles = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
-                        run_typescript_with_permits(
-                            build_request(&program, &[], "run"),
-                            DEFAULT_TIMEOUT,
-                            &permits,
-                        )
+                        run_typescript_with_permits(build_request(&program, &[], "run"), &permits)
                     })
                 })
                 .collect::<Vec<_>>();
@@ -5161,17 +5378,10 @@ async function main() {
         let program = partial("async function main() { return 42; }");
 
         // Do
-        let result = run_typescript_with_permits(
-            build_request(&program, &[], "run"),
-            DEFAULT_TIMEOUT,
-            &permits,
-        );
+        let result = run_typescript_with_permits(build_request(&program, &[], "run"), &permits);
         drop(held);
-        let after_release = run_typescript_with_permits(
-            build_request(&program, &[], "run"),
-            DEFAULT_TIMEOUT,
-            &permits,
-        );
+        let after_release =
+            run_typescript_with_permits(build_request(&program, &[], "run"), &permits);
 
         // Assert
         assert_eq!(
@@ -5199,7 +5409,11 @@ async function main() {
         let program = partial(source);
 
         // Do
-        let _ = run_typescript_with_permits(build_request(&program, &[], "run"), timeout, &permits);
+        let request = EvaluationRequest {
+            deadline: deadline_from_now(timeout),
+            ..build_request(&program, &[], "run")
+        };
+        let _ = run_typescript_with_permits(request, &permits);
 
         // Assert
         assert_eq!(permits.live(), 0);
@@ -5221,7 +5435,6 @@ async function main() {
                 budget_error: Some(budget_error.clone()),
                 ..build_request(&resolved, &[tool("echo")], "run")
             },
-            DEFAULT_TIMEOUT,
             &permits,
         );
 

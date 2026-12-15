@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 readonly IMAGE='quay.io/pypa/musllinux_1_2_x86_64@sha256:dc96c1f69b8a6241bcc8175a8d89b1caf0dccf959ff111a2272c42747af38350'
-readonly UV_SHA256='1bc4be1be0a000f893b0d1db97906cf392b63fa22fda9a0ecf33d0d4bbb4bc9a'
+readonly UV_SHA256='926d1122d4033fc7ff0d710d65430d98fdb2fad1fd527ee7fb78ad244910a271'
 readonly RUSTUP_SHA256='e6599a1c7be58a2d8eaca66a80e0dc006d87bbcf780a58b7343d6e14c1605cb2'
 output=
 qualification=
@@ -42,7 +42,7 @@ docker run --rm -i --platform linux/amd64 \
   "$IMAGE" bash -s <<'BUILD'
 set -Eeuo pipefail
 tools="$(mktemp -d)"
-curl -fLsS --max-time 180 https://github.com/astral-sh/uv/releases/download/0.11.16/uv-x86_64-unknown-linux-musl.tar.gz -o "$tools/uv.tar.gz"
+curl -fLsS --max-time 180 https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-musl.tar.gz -o "$tools/uv.tar.gz"
 echo "$UV_SHA256  $tools/uv.tar.gz" | sha256sum -c -
 mkdir -p "$tools/bin"
 tar -xzf "$tools/uv.tar.gz" -C "$tools/bin" --strip-components=1

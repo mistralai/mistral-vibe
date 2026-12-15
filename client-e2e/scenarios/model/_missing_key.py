@@ -1,4 +1,4 @@
-"""A catalog where Claude Opus 5.5 (AI Gateway) lacks LITELLM_API_KEY, and the setup/store-credential answers."""
+"""A catalog where GLM 5.3 lacks CUSTOM_API_KEY, and the setup/store-credential answers."""
 
 from __future__ import annotations
 
@@ -17,18 +17,18 @@ def _model(alias: str, display_name: str, **fields: Any) -> dict[str, Any]:
     }
 
 
-OPUS = "Claude Opus 5.5 (AI Gateway)"
-_MISSING = {"provider": "mistral-ai-gateway", "envVar": "LITELLM_API_KEY"}
+CUSTOM = "GLM 5.3"
+_MISSING = {"provider": "custom-provider", "envVar": "CUSTOM_API_KEY"}
 _DEFAULT = _model("mistral-medium-3.5", "Mistral Medium 3.5")
-_OPUS = _model("claude-opus-5-5", OPUS, missingApiKey=_MISSING)
+CUSTOM_MODEL = _model("glm-5.3", CUSTOM, missingApiKey=_MISSING)
 
 
-def config(*, active_opus: bool = False) -> dict[str, Any]:
+def config(*, active_custom: bool = False) -> dict[str, Any]:
     return {
-        "activeModel": _OPUS if active_opus else _DEFAULT,
-        "activeModelPinned": active_opus,
+        "activeModel": CUSTOM_MODEL if active_custom else _DEFAULT,
+        "activeModelPinned": active_custom,
         "defaultModelAlias": _DEFAULT["alias"],
-        "models": [_DEFAULT, _OPUS],
+        "models": [_DEFAULT, CUSTOM_MODEL],
     }
 
 
@@ -42,6 +42,6 @@ def handshake(
     }
 
 
-# /model, then down past Default and Mistral Medium 3.5 to Opus (the heading takes no highlight), then Enter.
-PICK_OPUS = ["/model", "\r", "\x1b[B", "\x1b[B", "\r"]
+# /model, then down past Default and Mistral Medium 3.5 to GLM 5.3 (the heading takes no highlight), then Enter.
+PICK_CUSTOM = ["/model", "\r", "\x1b[B", "\x1b[B", "\r"]
 ESCAPE = "\x1b[27u"

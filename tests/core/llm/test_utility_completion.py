@@ -928,7 +928,7 @@ class TestCallerSettings:
         """*Prepare*: A session whose active model has its own sampling.
         *Do*: Run a utility completion as worktree naming and as a Smart
             Approve classifier call do, with none of the caller settings.
-        *Assert*: It runs on the fast model, greedily, with no top_p, at the
+        *Assert*: It runs on the fast model, greedily, with top_p 1, at the
             model's configured thinking level.
         """
         # Prepare
@@ -951,7 +951,7 @@ class TestCallerSettings:
         [request] = completion.requests
         assert request.route.model == FAST_MODEL_CANDIDATES[0].name
         assert request.route.temperature == 0.0
-        assert request.route.top_p is None
+        assert request.route.top_p == 1.0
         assert request.route.thinking == "off"
         assert request.route.request_thinking is None
 

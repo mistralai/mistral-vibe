@@ -470,10 +470,12 @@ def _child_model_facts(
 
     The session's own facts follow the session's model, whose window, compaction
     threshold and image support may all differ from the child's. A child that
-    keeps the session's compaction model keeps the input that model accepts.
+    keeps the session's compaction model keeps the input and image limit of that
+    model.
     """
     context = config.settings.context
     compaction_modalities = None
+    compaction_max_images = None
     if not compacts_on_route:
         session_compaction = (
             context.compaction_model_input_modalities
@@ -481,10 +483,16 @@ def _child_model_facts(
         )
         if session_compaction != facts.input_modalities:
             compaction_modalities = list(session_compaction)
+        session_max_images = (
+            context.compaction_model_max_images or context.model_facts.max_images
+        )
+        if session_max_images != facts.max_images:
+            compaction_max_images = session_max_images
     context = context.model_copy(
         update={
             "model_facts": facts,
             "compaction_model_input_modalities": compaction_modalities,
+            "compaction_model_max_images": compaction_max_images,
         },
         deep=True,
     )

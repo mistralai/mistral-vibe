@@ -13,8 +13,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from vibe.app_server._dispatch import RequestFailure, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server.protocol import (
     HookEntry,
     HookFileScope,
@@ -26,6 +26,7 @@ from vibe.app_server.protocol import (
     ProtocolErrorCode,
 )
 from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.core.hooks.config import load_hooks_file
 from vibe.core.hooks.edit import (
     HookEditError,
     HookVersionConflict,
@@ -60,14 +61,14 @@ class HooksEditor:
         try:
             match method:
                 case "hooks/list":
-                    params = validate_wire(HooksListParams, raw_params)
+                    params = validate_params(HooksListParams, raw_params)
                     return await self._list(_cwd(params.cwd))
                 case "hooks/save":
-                    save = validate_wire(HooksSaveParams, raw_params)
+                    save = validate_params(HooksSaveParams, raw_params)
                     await asyncio.to_thread(self._save, save)
                     return await self._list_after_write(_cwd(save.cwd))
                 case "hooks/delete":
-                    delete = validate_wire(HooksDeleteParams, raw_params)
+                    delete = validate_params(HooksDeleteParams, raw_params)
                     await asyncio.to_thread(self._delete, delete)
                     return await self._list_after_write(_cwd(delete.cwd))
                 case _:
@@ -112,19 +113,35 @@ class HooksEditor:
         delete_hook(path, params.name, expected_version=params.expected_version)
 
     def _editable(self, cwd: Path, requested: str) -> Path:
-        """*requested* when it is one of the hooks files a session in *cwd* reads."""
+        """*requested* when it is one of the editable hooks files a session in *cwd* reads."""
         wanted = Path(requested).expanduser()
-        for path in self._session_files(cwd).hook_files:
+        files = self._session_files(cwd)
+        editable = [
+            *files.project_hook_files,
+            *([files.user_hook_file] if files.user_hook_file is not None else []),
+        ]
+        for path in editable:
             if _same(path, wanted):
                 return path
+        for path in files.managed_hook_files:
+            if _same(path, wanted):
+                raise HookEditError(f"{requested} is a read-only managed hooks file.")
         raise HookEditError(f"{requested} is not a hooks file this session reads.")
 
     def _refuse_shadowing(self, cwd: Path, path: Path, name: str) -> None:
         """A name another file already declares would be dropped when hooks load."""
-        for other in self._session_files(cwd).hook_files:
+        files = self._session_files(cwd)
+        managed = files.managed_hook_files
+        for other in files.hook_files:
             if _same(other, path):
                 continue
-            if any(hook.name == name for hook in read_hook_file(other).hooks):
+            # A managed file the user cannot read must not block every save.
+            hooks = (
+                load_hooks_file(other).hooks
+                if other in managed
+                else read_hook_file(other).hooks
+            )
+            if any(hook.name == name for hook in hooks):
                 raise HookEditError(
                     f"{other} already declares a hook named {name!r}. Pick another name."
                 )
@@ -133,11 +150,13 @@ class HooksEditor:
 def _list(
     cwd: Path, files: HarnessFilesManager, plugin_views: list[HookFileView]
 ) -> HooksListResponse:
-    """Project files, project plugins, the user file, user plugins: the order hooks run."""
+    """Managed files, project files, project plugins, the user file, user plugins: the order hooks run."""
+    managed_files = files.managed_hook_files
     project_files = files.project_hook_files
     user_files = [files.user_hook_file] if files.user_hook_file is not None else []
     return HooksListResponse(
         files=[
+            *(_managed_file_view(path) for path in managed_files),
             *(_file_view(path, "project") for path in project_files),
             *(v for v in plugin_views if v.scope == "project_plugin"),
             *(_file_view(path, "user") for path in user_files),
@@ -178,6 +197,20 @@ def _untrusted_project_file(cwd: Path, files: HarnessFilesManager) -> str | None
     if any(_same(candidate, path) for path in files.hook_files):
         return None
     return str(candidate)
+
+
+def _managed_file_view(path: Path) -> HookFileView:
+    """Read-only, so loaded as the runtime loads it: editor layout rules do not apply."""
+    result = load_hooks_file(path)
+    return HookFileView(
+        scope="managed",
+        path=str(path),
+        exists=path.is_file(),
+        version="",
+        editable=False,
+        problem="; ".join(issue.message for issue in result.issues) or None,
+        hooks=[_entry(hook) for hook in result.hooks],
+    )
 
 
 def _file_view(path: Path, scope: HookFileScope) -> HookFileView:

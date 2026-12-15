@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from vibe.app_server._goal_cost import GoalSpend, ModelSpend
 from vibe.app_server._goal_engine import (
     STREAK_LIMIT,
     TurnEnd,
@@ -14,9 +15,10 @@ from vibe.app_server._goal_engine import (
     observe_usage,
     settle_abandoned_turns,
     user_action_note,
+    with_running_turns,
 )
 from vibe.app_server._goal_state import create_goal
-from vibe.app_server._goal_store import GoalAccounting
+from vibe.app_server._goal_store import GoalAccounting, GoalTurn
 from vibe.app_server.models import (
     GoalStatus,
     GoalStatusReason,
@@ -136,6 +138,54 @@ def test_reaching_the_budget_mid_turn_stops_the_goal() -> None:
     assert ended.goal is not None
     assert ended.goal.tokens_used == 200
     assert ended.goal.status is GoalStatus.BUDGET_LIMITED
+
+
+def test_reaching_the_cost_budget_mid_turn_stops_the_goal() -> None:
+    # Prepare
+    goal = _goal().model_copy(update={"cost_budget_usd": 0.5})
+    accounting = bind_turn(
+        goal, GoalAccounting(), turn_id="t-1", origin=TurnOrigin.CONTINUATION
+    )
+
+    # Do
+    early = observe_usage(
+        goal,
+        accounting,
+        turn_id="t-1",
+        turn_tokens=100,
+        turn_time_ms=0,
+        turn_spend=_spend("Large", 0.3),
+    )
+    late = observe_usage(
+        early.goal,
+        early.accounting,
+        turn_id="t-1",
+        turn_tokens=200,
+        turn_time_ms=0,
+        turn_spend=_spend("Large", 0.6),
+    )
+    ended = end_turn(late.goal, late.accounting, _end(), now_ms=1)
+
+    # Assert
+    assert early.goal is not None
+    assert early.goal.status is GoalStatus.ACTIVE
+    assert late.goal is not None
+    assert late.goal.status is GoalStatus.BUDGET_LIMITED
+    assert ended.goal is not None
+    assert ended.goal.cost is not None
+    assert ended.goal.cost.amount_usd == pytest.approx(0.6)
+    assert ended.goal.status is GoalStatus.BUDGET_LIMITED
+
+
+def test_the_continuation_message_reports_the_cost_budget() -> None:
+    # Prepare
+    goal = _goal().model_copy(update={"cost_budget_usd": 2.0})
+
+    # Do
+    message = continuation_message(goal)
+
+    # Assert
+    assert "about $0.00 of the $2.00 cost budget spent" in message
 
 
 def test_no_progress_for_three_continuations_blocks_the_goal() -> None:
@@ -354,3 +404,163 @@ def test_short_turns_add_up_to_whole_seconds() -> None:
     assert goal is not None
     assert goal.time_used_seconds == 2
     assert accounting.time_remainder_ms == 400
+
+
+def _spend(model: str, amount: float | None, tokens: int = 1_000) -> GoalSpend:
+    spend = (
+        ModelSpend(unpriced_tokens=tokens)
+        if amount is None
+        else ModelSpend(amount_usd=amount, priced_tokens=tokens)
+    )
+    return GoalSpend(models={model: spend})
+
+
+def _charge(
+    goal: PublicGoal, accounting: GoalAccounting, turn_id: str, spend: GoalSpend
+) -> tuple[PublicGoal, GoalAccounting]:
+    accounting = bind_turn(
+        goal, accounting, turn_id=turn_id, origin=TurnOrigin.CONTINUATION
+    )
+    effects = observe_usage(
+        goal,
+        accounting,
+        turn_id=turn_id,
+        turn_tokens=100,
+        turn_time_ms=0,
+        turn_spend=spend,
+    )
+    effects = end_turn(effects.goal, effects.accounting, _end(turn_id), now_ms=1)
+    assert effects.goal is not None
+    return effects.goal, effects.accounting
+
+
+def test_a_turn_end_charges_its_cost_once() -> None:
+    """*Prepare*: A goal turn that spent $1.50 on a priced model.
+    *Do*: End it, then replay its end.
+    *Assert*: The goal costs $1.50, not $3.
+    """
+    # Prepare
+    goal, accounting = _goal(), GoalAccounting()
+
+    # Do
+    charged, accounting = _charge(goal, accounting, "t-1", _spend("Opus", 1.5))
+    replayed = end_turn(charged, accounting, _end("t-1"), now_ms=2)
+
+    # Assert
+    assert charged.cost is not None
+    assert charged.cost.amount_usd == pytest.approx(1.5)
+    assert replayed.goal == charged
+
+
+def test_unpriced_turns_show_no_cost_until_a_priced_one() -> None:
+    """*Prepare*: A goal whose first turn used an unpriced model.
+    *Do*: Charge it, then a turn on a priced model.
+    *Assert*: No cost after the first; a partial cost naming both after the
+    second.
+    """
+    # Prepare
+    goal, accounting = _goal(), GoalAccounting()
+
+    # Do
+    first, accounting = _charge(goal, accounting, "t-1", _spend("GLM", None))
+    second, accounting = _charge(first, accounting, "t-2", _spend("Opus", 0.75))
+
+    # Assert
+    assert first.cost is None
+    assert second.cost is not None
+    assert second.cost.is_partial
+    assert second.cost.amount_usd == pytest.approx(0.75)
+    assert [model.model for model in second.cost.models] == ["GLM", "Opus"]
+
+
+def test_unpriced_turns_under_a_cost_budget_show_a_partial_zero_cost() -> None:
+    """*Prepare*: A goal with a cost budget whose turns use an unpriced model.
+    *Do*: Observe a running turn, then charge it.
+    *Assert*: Both read a partial $0, not no cost at all.
+    """
+    # Prepare
+    goal = _goal().model_copy(update={"cost_budget_usd": 1.0})
+    accounting = bind_turn(
+        goal, GoalAccounting(), turn_id="t-1", origin=TurnOrigin.CONTINUATION
+    )
+
+    # Do
+    running = observe_usage(
+        goal,
+        accounting,
+        turn_id="t-1",
+        turn_tokens=100,
+        turn_time_ms=0,
+        turn_spend=_spend("GLM", None),
+    )
+    live = with_running_turns(running.goal, running.accounting)
+    charged = end_turn(running.goal, running.accounting, _end("t-1"), now_ms=2).goal
+
+    # Assert
+    for current in (live, charged):
+        assert current is not None
+        assert current.cost is not None
+        assert current.cost.is_partial
+        assert current.cost.amount_usd == 0
+
+
+def test_a_running_turn_s_cost_shows_live_and_never_twice() -> None:
+    """*Prepare*: A goal with $1 charged and a running turn at $0.50.
+    *Do*: Read the live goal, report a lower running spend, end the turn.
+    *Assert*: The live cost is $1.50 throughout and stays so once charged.
+    """
+    # Prepare
+    goal, accounting = _charge(_goal(), GoalAccounting(), "t-1", _spend("Opus", 1.0))
+    accounting = bind_turn(
+        goal, accounting, turn_id="t-2", origin=TurnOrigin.CONTINUATION
+    )
+    running = observe_usage(
+        goal,
+        accounting,
+        turn_id="t-2",
+        turn_tokens=50,
+        turn_time_ms=0,
+        turn_spend=_spend("Opus", 0.5),
+    )
+
+    # Do
+    live = with_running_turns(running.goal, running.accounting)
+    lower = observe_usage(
+        running.goal,
+        running.accounting,
+        turn_id="t-2",
+        turn_tokens=50,
+        turn_time_ms=0,
+        turn_spend=_spend("Opus", 0.1, tokens=10),
+    )
+    ended = end_turn(lower.goal, lower.accounting, _end("t-2"), now_ms=2)
+
+    # Assert
+    assert live is not None and live.cost is not None
+    assert live.cost.amount_usd == pytest.approx(1.5)
+    assert ended.goal is not None and ended.goal.cost is not None
+    assert ended.goal.cost.amount_usd == pytest.approx(1.5)
+
+
+def test_an_abandoned_turn_s_cost_is_charged_on_restore() -> None:
+    # Prepare
+    goal = _goal()
+    accounting = GoalAccounting(
+        turns={
+            "t-1": GoalTurn(
+                goal_id=goal.goal_id,
+                objective_revision=1,
+                tokens=100,
+                spend=_spend("Opus", 2.0),
+            )
+        }
+    )
+
+    # Do
+    settled, accounting = settle_abandoned_turns(goal, accounting)
+
+    # Assert
+    assert settled is not None and settled.cost is not None
+    assert settled.cost.amount_usd == pytest.approx(2.0)
+    assert accounting.spend == _spend("Opus", 2.0)
+    assert not accounting.turns

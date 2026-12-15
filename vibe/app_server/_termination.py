@@ -50,6 +50,10 @@ class InputEndingTransport:
     def end_input(self) -> None:
         self._input_ended.set()
 
+    async def input_ended(self) -> None:
+        """Return once :meth:`end_input` was called."""
+        await self._input_ended.wait()
+
     def on_resync(self, handler: Callable[[], None]) -> None:
         """As the wrapped transport's, when it withholds notifications from a
         client that stops reading (``ResyncingTransport``).

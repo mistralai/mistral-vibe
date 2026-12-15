@@ -56,6 +56,10 @@ agents, prompts, logs, and session data live here.
   skills/              # Additional user-level skills directory
 ```
 
+### Managed Configuration
+
+An MDM-deployed, read-only `managed_config.toml` applies to every session, whatever the folder's trust. It overrides user, project, env and session overrides and sits below the cloud org admin config: `/Library/Application Support/MistralVibe/managed_config.toml` (macOS), `/etc/mistral-vibe/managed_config.toml` (Linux), `%ProgramData%\MistralVibe\managed_config.toml` (Windows). The managed files must be readable by every user (e.g. `644`); one Vibe cannot read or parse is ignored and shown as a config issue.
+
 ### Project-Local Configuration
 
 When in a trusted folder, Vibe also looks for project-local configuration:
@@ -81,7 +85,9 @@ Vibe loads `~/.vibe/AGENTS.md` and every `AGENTS.md` from the project root up
 through the trust chain. `AGENTS.md` files in subdirectories are discovered
 lazily: when `read_file` reads a file below the project root, any `AGENTS.md`
 between the file's parent and the project root is injected into
-context.
+context. The files one read injects share 1 MiB, outermost first: a file past
+that is cut, with a note naming its path so the model can read the rest, and
+comes again, whole if it fits, with the next read below it.
 
 ## Sessions
 
@@ -204,7 +210,7 @@ vim_keybindings = false  # Vim Normal and Insert modes in the prompt input
 autocopy_to_clipboard = true  # Enable automatic copying of selected text to clipboard
 enable_mouse_capture = true  # Capture the mouse for scrolling, clicks and selection; false keeps the terminal's native selection
 enable_sticky_prompt = true  # Pin the prompt of the section at the top of the transcript while scrolling
-enable_user_hints = true  # Show occasional tips about Vibe CLI shortcuts and commands while waiting on a long turn or after a reply
+enable_user_hints = true  # Show occasional Vibe CLI tips while the agent works on a long turn
 collapse_turn_details = false  # Collapse each settled turn's steps into a "Worked for" group above its final answer
 enable_file_autocomplete = true  # Offer @ file completion; off skips the file index entirely
 file_watcher_for_autocomplete = true  # Refresh @ suggestions and pick up skill changes after workspace changes
@@ -221,17 +227,18 @@ outside_workdir = "ask"            # Outside-workdir file/shell access: "ask" pr
 worktree_copy_on_write = true      # macOS/Linux: clone new worktrees of a trusted repo from a template checkout (APFS, Btrfs, XFS reflink); sets extensions.worktreeConfig in the repo
 enable_model_catalog = true        # List the models of Mistral's model catalog (needs a Mistral API key or sign-in); false keeps the built-in models
 enable_builtin_models = true       # Offer Mistral Large 4 when the model catalog lists none; false (e.g. a self-hosted deployment that does not serve it) leaves only your [[models]] entries, and a config left with no model fails with "No models are configured"
-enable_pr_monitoring = true        # Track the PRs/MRs the session or its subagents create or check out with gh/glab, or whose branch it continues in a worktree, and keep their status fresh; ones opened by hand or by a script are not tracked
-pr_auto_fix_new_prs = false        # Vibe Desktop, with PR auto-fix offered: turn auto-fix on for each GitHub PR a session creates, or whose branch (opened by you) it continues, in its own linked git worktree, unless another session already auto-fixes it; applied once per PR, its own switch decides after
+enable_pr_monitoring = true        # Track the PRs/MRs the session or its subagents create or check out with gh/glab, and the one of the branch it continues in a linked git worktree, including one it starts in or moves to (not a fork's PR of the same branch name); keep their status fresh. One opened by hand or by a script is tracked only as the PR of a linked worktree's branch; a main checkout's branch is not looked up. The agent adds one it cannot see (opened by a script, a skill, `gh api` or the browser, or one you ask it to review or follow) with `attach_pull_request` and removes one with `detach_pull_request`, GitHub only, turning on no automation
+pr_auto_fix_new_prs = false        # Vibe Desktop, with PR auto-fix offered: turn auto-fix on for each GitHub PR a session creates, or whose branch (opened by you) it continues, in its own linked git worktree, unless another session already auto-fixes it (not the PR of a worktree it only started in or moved to: that one is listed only); applied once per PR, its own switch decides after
 pr_auto_merge_new_prs = false      # Same PRs and conditions: turn auto-merge on at GitHub, once the PR is ready for review (a draft waits); GitHub still decides, so a repository that does not allow auto-merge keeps it off
 pr_archive_on_merge_new_prs = false # Same PRs and conditions: turn "archive session after merge" on
+wake_on_process_end = false        # Vibe Desktop, experimental: an idle session wakes with the result when one of its own background processes completes or fails (not a subagent's, nor one stopped by hand); pressing Stop holds wake-ups until you write again
 system_prompt_id = "cli"          # System prompt: "cli" or custom .md filename
 enable_telemetry = true
 enable_update_checks = true       # Daily update check (uv or PyPI); prompts on next launch when a newer release exists
 enable_notifications = true
 keep_awake = false                # Prevent idle sleep while a turn runs or waits for an approval/question (caffeinate, systemd-inhibit idle lock, SetThreadExecutionState); display sleep and lid close still apply; applies at once, mid-turn too; Vibe Desktop sessions follow Desktop's own setting
 enable_system_trust_store = true   # Trust OS and bundled certificates for outbound HTTPS and update-time uv; false uses bundled only
-experimental_shared_app_server = false  # Experimental, not active yet, CLI only: the interactive vibe terminals of one install share one app server instead of starting one each. Only ~/.vibe/config.toml (or a ~/.vibe/config.d fragment) or the organization's config sets it (a project config or agent profile is ignored, with a warning); the CLI picks up a change one launch late. VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over config.toml for one launch, never over the organization's config
+experimental_shared_app_server = false  # Experimental, not active yet, CLI only: the interactive vibe terminals of one install share one app server instead of starting one each. Only ~/.vibe/config.toml (or a ~/.vibe/config.d fragment) or the organization's config sets it (a project config or agent profile is ignored, with a warning); when neither does, Mistral may turn it on through a rollout; the CLI picks up a change one launch late. VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over config.toml for one launch, never over the organization's config
 # client_cert = "~/certs/vibe.pem"     # mTLS: PEM client certificate presented to servers that require one (model providers, MCP servers, Mistral services); may also hold the key; env VIBE_CLIENT_CERT
 # client_key = "~/certs/vibe.key"      # PEM private key of client_cert, when client_cert does not hold it; env VIBE_CLIENT_KEY
 # client_key_passphrase = "..."        # Passphrase of an encrypted client_key; prefer env VIBE_CLIENT_KEY_PASSPHRASE; redacted from /config views
@@ -371,13 +378,22 @@ name = "mistral-vibe-cli-latest"
 provider = "mistral"
 alias = "mistral-medium-3.5"
 temperature = 1.0                 # sampling temperature; omit for 1.0
-input_price = 1.5
+input_price = 1.5                 # per million input tokens; with output_price, prices --max-price and a goal's estimated cost. Both 0 (the default) and no cached_input_price: unpriced, and a goal shows no cost
 output_price = 7.5
-cached_input_price = 0.15         # per million cached input tokens; omit to bill at input_price
+cached_input_price = 0.15         # per million cached input tokens; omit to bill at input_price, in /status, --max-price and a goal's estimated cost alike
 thinking = "high"                 # "off", "low", "medium", "high", "xhigh", "max", or a level `thinking_levels` lists; sent to the provider as written. Any other word still loads and is sent, with a config warning; pick another level to fix it. Omitted with a `thinking_levels` other than the default five (off, low, medium, high, max): "high" when it lists it, else its last entry as written. Otherwise: off where the model can stop, else its lowest level
 # thinking_levels = ["off", "high"] # levels /thinking offers, lowest first (plus `thinking` when outside them); any word the provider takes, e.g. ["low", "turbo"], sent as written (on a Mistral provider, the Mistral SDK leaves out a level its own list lacks, such as "turbo", and the config warns). Wins over the provider's catalogue and the known-model table, which still say whether the model takes an effort or a token budget (a budget model has budgets for the standard levels only; another word sends no thinking, with a warning). Omit to offer the model's known levels (else the default five) plus `thinking`, [] for off only. Including "off" claims the model accepts a no-reasoning request (mistral provider)
 # auto_compact_threshold = 200000 # optional; unset: derived from the context window; a value outside the range the window allows is moved into it, with a warning
 supports_images = true            # vision-capable; allows @-mentioned images
+
+# Models from the Mistral model catalog come without prices, so they price
+# neither --max-price nor a goal's estimated cost. A partial entry naming the
+# alias adds prices and keeps the catalog's other values.
+[[models]]
+alias = "mistral-large-4-0"
+input_price = 0.7
+output_price = 2.1
+cached_input_price = 0.07
 
 [[models]]
 # A user-defined local model served by llama.cpp; the built-in list ships
@@ -846,6 +862,8 @@ the admin-managed config:
 vibe_base_url = "https://chat.mistral.ai"
 ```
 
+With any other URL than this default, Vibe never offers the Vibe Pro plan.
+
 When no config layer sets `vibe_base_url` and the Mistral provider's `api_base`
 is `https://api.<domain>/...`, Vibe uses `https://chat.<domain>` instead of
 the default. For example, `api_base = "https://api.example.com/v1"` gives
@@ -890,22 +908,27 @@ is enough.
 Hooks live in `hooks.toml` files (separate from `config.toml`), discovered in
 this order:
 
-1. `<project>/.vibe/hooks.toml` — loaded first, only when the folder is
+1. Local managed hooks (read-only MDM files, always active regardless of folder
+   trust): `/Library/Application Support/MistralVibe/hooks.toml` plus sorted
+   `hooks.d/*.toml` drop-ins on macOS (`/etc/mistral-vibe/` on Linux,
+   `%ProgramData%\MistralVibe\` on Windows).
+2. `<project>/.vibe/hooks.toml` — loaded second, only when the folder is
    trusted.
-2. `~/.vibe/hooks.toml` — loaded second.
+3. `~/.vibe/hooks.toml` — loaded third.
 
 Hooks shipped by native Vibe plugins (`ai.mistral.vibe/hooks.toml`) run too.
-For one event, hooks run in this order: project `hooks.toml`, project plugins,
-`~/.vibe/hooks.toml`, then user plugins. A plugin hook runs in the session's
+For one event, hooks run in this order: managed hooks, project `hooks.toml`,
+project plugins, `~/.vibe/hooks.toml`, then user plugins. A plugin hook runs in the session's
 read-only copy of its plugin with `PLUGIN_ROOT` and `PLUGIN_DATA` set, like the
 plugin's MCP servers; its payload's `cwd` is still the session folder. Hooks imported from Claude Code or Kimi plugins do
 not run yet: Vibe reports them as a config issue.
 
 In the CLI, `/hooks` lists these files and the plugin hooks, and adds, edits
-or deletes the hooks of the two `hooks.toml` files (see `vibe-cli:cli`).
+or deletes the hooks of the project and user `hooks.toml` files (see
+`vibe-cli:cli`); managed files are listed read-only.
 
-A duplicate `name` across the two files is reported as a config issue and the
-project entry wins. Load errors surface in the TUI as warnings: invalid TOML
+A duplicate `name` across these files is reported as a config issue and the
+first file in the order above wins, so a managed hook cannot be shadowed. Load errors surface in the TUI as warnings: invalid TOML
 or an invalid top level (`hooks = "x"`) skips every hook of that file, and a
 hook with a missing or invalid field is skipped alone.
 
@@ -1583,7 +1606,9 @@ of matching user-invocable skills, with the same scope prefix.
   `keyring` (OS keyring only), `file` (`0600` JSON files under `$VIBE_HOME`),
   or `memory` (process-local, discarded on exit). When unset (default), Vibe
   uses the OS keyring when a usable backend is available and falls back to the
-  `file` store on headless hosts.
+  `file` store on headless hosts. On Windows, the keyring holds only a key for
+  OIDC tokens; the tokens themselves are encrypted in
+  `$VIBE_HOME/oidc_tokens.sealed.json`, so each `VIBE_HOME` has its own sign-in.
 - `MISTRAL_API_KEY` - API key for Mistral provider
 - `VIBE_ACTIVE_MODEL` - Override active model
 - `VIBE_*` - Any config field can be overridden with the `VIBE_` prefix

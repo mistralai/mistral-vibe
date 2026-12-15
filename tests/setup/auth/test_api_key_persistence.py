@@ -199,7 +199,7 @@ def test_persist_provider_does_not_pin_the_gateway_tool_result_images(
     gateway = ProviderConfig(
         name="internal-ai-gateway",
         api_base="https://internal-ai-gateway.mistralai.com",
-        api_key_env_var="LITELLM_API_KEY",
+        api_key_env_var="CUSTOM_API_KEY",
         tool_result_images=setting,
     )
 

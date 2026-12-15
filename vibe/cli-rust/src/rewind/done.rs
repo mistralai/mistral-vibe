@@ -84,7 +84,7 @@ pub(super) fn rebuild(
     // history, so no client-owned entry survives the rewind.
     app.view.transcript.clear();
     crate::transcript_search::reset(app);
-    app.user_hints.on_session_reset();
+    app.user_hints.clear_working();
     // Either rewind mode, or a summary from here, leaves the harness session without its todo list.
     if !keeps_todos {
         app.todo_tracker.clear();

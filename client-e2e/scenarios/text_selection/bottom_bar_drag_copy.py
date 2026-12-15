@@ -16,8 +16,9 @@ handshake = {
 # "← sessions · /test/workdir", so "/test/workdir" sits at columns 14-26.
 _ROW = 40
 _PRESS = f"\x1b[<0;14;{_ROW}M"
-_DRAG = f"\x1b[<32;26;{_ROW}M"
-_RELEASE = f"\x1b[<0;26;{_ROW}m"
+# A drag stops before the cell under the pointer, so it ends one cell past the text it selects.
+_DRAG = f"\x1b[<32;27;{_ROW}M"
+_RELEASE = f"\x1b[<0;27;{_ROW}m"
 _COMMAND_C = "\x1b[99;9u"
 
 clipboard_contains = ("/test/workdir",)

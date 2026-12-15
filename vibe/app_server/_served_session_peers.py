@@ -18,19 +18,20 @@ import asyncio
 import base64
 import binascii
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
 import re
 from typing import Any, Final, Protocol
 
-from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._dispatch import RequestFailure, SessionOpenFailure
 from vibe.app_server._local_projects import (
     LocalProject,
     LocalProjectStoreUnreadable,
     stamped_project,
 )
-from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._session_backend_port import SESSION_NOT_FOUND, SessionBackendError
 from vibe.app_server._session_peers import SessionPeerError
 from vibe.app_server.models import (
     ArchivedSessionStatus,
@@ -46,7 +47,9 @@ from vibe.app_server.models import (
     TurnUserInputEntry,
 )
 from vibe.app_server.protocol import (
+    PEER_SESSION_ARCHIVED,
     PEER_SESSION_BUSY,
+    PEER_SESSION_NOT_FOUND,
     LocalProjectCloudOwner,
     PeerPullRequest,
     PeerSessionArchived,
@@ -85,6 +88,7 @@ from vibe.app_server.protocol import (
     TurnEnqueueParams,
     TurnEnqueueResponse,
 )
+from vibe.observability.logging import logger
 
 # A session can change hands while a request looks for it: held, then closed.
 # A message waits longer, for a process still opening its target, which
@@ -100,6 +104,10 @@ _HISTORY_PAGE: Final = 200
 _TOOL_CALL_LINE_CHARS: Final = 200
 _LISTING_LIMIT: Final = 500
 _HELD_ELSEWHERE: Final = "Open in another process"
+_ARCHIVED: Final = (
+    "That session is archived. Restore it with `restore_sessions` first if the "
+    "user wants it back."
+)
 _WHITESPACE: Final = re.compile(r"\s+")
 
 
@@ -161,6 +169,12 @@ class PeerRouting(Protocol):
     ) -> dict[str, Any] | None:
         """Opened on a channel of the process's own, then asked; None where
         the process cannot open sessions itself.
+        """
+        ...
+
+    async def leave(self, session_id: str, enqueue: dict[str, Any]) -> bool:
+        """Kept with a session no process can open, as the enqueue request,
+        queued at its next open; False where the host keeps no such message.
         """
         ...
 
@@ -336,11 +350,15 @@ class ServedSessionPeers:
             ),
         )
 
-    async def send(self, params: SessionPeerSendParams) -> SessionPeerSendResponse:
+    async def send(
+        self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
+    ) -> SessionPeerSendResponse:
         target = params.target_session_id
         session = await self._peer(target)
         if session.id == self._routing.caller_session_id:
             raise SessionPeerError("This is the current session. Do the work here.")
+        if session.archived_at is not None:
+            raise SessionPeerError(_ARCHIVED, reason=PEER_SESSION_ARCHIVED)
         current = session.id
         content: list[SessionContentBlock] = [SessionTextContentBlock(text=params.text)]
         entries: list[TurnInputEntry] = [
@@ -357,17 +375,75 @@ class ServedSessionPeers:
             awaiting_answer=params.awaiting_answer,
             report=params.report,
         )
-        answer = await self._at(
-            current,
-            "session/turn/enqueue",
-            enqueue.model_dump(mode="json", by_alias=True),
-            opens=True,
-        )
+        try:
+            answer = await self._at(
+                current,
+                "session/turn/enqueue",
+                enqueue.model_dump(mode="json", by_alias=True),
+                opens=True,
+                opening=opening,
+            )
+        except SessionPeerError as exc:
+            if not exc.open_failed:
+                raise
+            if not await self._kept_for_next_open(
+                enqueue.model_dump(mode="json", by_alias=True), current, exc
+            ):
+                raise
+            return SessionPeerSendResponse(
+                session_id=current,
+                title=_title(session),
+                queued=True,
+                stored=True,
+                open_error=str(exc),
+            )
         return SessionPeerSendResponse(
             session_id=current,
             title=_title(session),
             queued=TurnEnqueueResponse.model_validate(answer).waits,
         )
+
+    async def _kept_for_next_open(
+        self, enqueue: dict[str, Any], session_id: str, failure: SessionPeerError
+    ) -> bool:
+        """A message is refused only for a session that is archived or gone:
+        one that cannot be opened now keeps it, queued at its next open. A
+        reply, or an answer a session waits for, is not kept: its sender keeps
+        it owed and sends it again until the session opens, and the turn it
+        starts there is the point of it.
+        """
+        if enqueue.get("reply") or enqueue.get("awaitingAnswer"):
+            return False
+        try:
+            kept = await self._routing.leave(session_id, enqueue)
+        except (RequestFailure, SessionBackendError) as exc:
+            if _is_held(exc):
+                raise SessionPeerError(
+                    "That session is open in another app, so it could not be "
+                    "reached. Try again shortly, or tell the user.",
+                    reason=PEER_SESSION_BUSY,
+                ) from exc
+            refusal = _refused(exc)
+            if refusal.reason is None:
+                raise SessionPeerError(
+                    f"{refusal} It could not be opened either: {failure}"
+                ) from exc
+            raise refusal from exc
+        except OSError as exc:
+            logger.warning(
+                "Could not keep a message for session %s", session_id, exc_info=exc
+            )
+            return False
+        if not kept:
+            return False
+        logger.warning(
+            "Kept a message for session %s, which could not be opened: %s",
+            session_id,
+            failure,
+        )
+        with suppress(Exception):
+            await self._routing.changed(session_id)
+        return True
 
     async def archive(
         self, params: SessionPeerArchiveParams
@@ -643,9 +719,11 @@ class ServedSessionPeers:
         params: dict[str, Any],
         *,
         opens: bool = False,
+        opening: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         """``method`` answered where the session is held; with ``opens``, a
-        session no process holds is opened for it.
+        session no process holds is opened for it, and ``opening`` is set
+        first.
         """
         try:
             for attempt in range(_SEND_ROUTE_ATTEMPTS if opens else _ROUTE_ATTEMPTS):
@@ -660,6 +738,8 @@ class ServedSessionPeers:
                         stored = await self._routing.stored(method, params)
                         await self._routing.changed(session_id)
                         return stored
+                    if opening is not None:
+                        opening.set()
                     opened = await self._routing.open_and_request(
                         session_id, method, params
                     )
@@ -667,11 +747,14 @@ class ServedSessionPeers:
                     # Opened meanwhile elsewhere: ask its holder.
                     if not _is_held(exc):
                         raise
+                    if opening is not None:
+                        opening.clear()
                     continue
                 if opened is None:
                     raise SessionPeerError(
                         "That session is not open, and this app cannot open it "
-                        "for the message. Tell the user."
+                        "for the message. Tell the user.",
+                        open_failed=True,
                     )
                 await self._routing.changed(session_id)
                 return opened
@@ -772,16 +855,27 @@ def _refused(exc: RequestFailure | SessionBackendError) -> SessionPeerError:
     """The tool error for a refusal the server decided; any other failure reads
     as it came.
     """
+    # A refusal the session's runtime makes for good (`NOT_IMPLEMENTED`: saved
+    # by a runtime this build cannot open) is not an open that may work later.
+    opening = (
+        isinstance(exc, SessionOpenFailure)
+        and exc.code is not ProtocolErrorCode.NOT_IMPLEMENTED
+    )
     if exc.code is ProtocolErrorCode.NOT_FOUND:
-        return SessionPeerError(str(exc))
+        missing = (
+            isinstance(exc.data, dict)
+            and exc.data.get("harnessCode") == SESSION_NOT_FOUND
+        )
+        return SessionPeerError(
+            str(exc),
+            reason=PEER_SESSION_NOT_FOUND if missing else None,
+            open_failed=opening and not missing,
+        )
     if exc.code is not ProtocolErrorCode.CONFLICT:
-        return SessionPeerError(str(exc))
+        return SessionPeerError(str(exc), open_failed=opening)
     refusal = exc.data.get("refusal") if isinstance(exc.data, dict) else None
     if refusal == "archived":
-        return SessionPeerError(
-            "That session is archived. Restore it with `restore_sessions` first "
-            "if the user wants it back."
-        )
+        return SessionPeerError(_ARCHIVED, reason=PEER_SESSION_ARCHIVED)
     if refusal == "busy":
         return SessionPeerError(
             "That session is working, has queued messages or waits for the user. "
@@ -793,14 +887,16 @@ def _refused(exc: RequestFailure | SessionBackendError) -> SessionPeerError:
             "the user, who can resume it."
         )
     return SessionPeerError(
-        f"That session cannot take it right now ({exc}). Try again shortly."
+        f"That session cannot take it right now ({exc}). Try again shortly.",
+        open_failed=opening,
     )
 
 
 def _not_found(session_id: str) -> SessionPeerError:
     return SessionPeerError(
         f"There is no session {session_id} in this project. Call list_sessions "
-        "to find it."
+        "to find it.",
+        reason=PEER_SESSION_NOT_FOUND,
     )
 
 

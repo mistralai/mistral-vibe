@@ -2,19 +2,21 @@
 
 mod edit;
 pub mod motion;
+mod normal;
 mod operator;
+mod plan;
 mod route;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
 use crate::app::{App, ChatInput};
-use crate::chat_input::Action;
 use crate::utils::input_edit::line_bounds;
 pub use edit::{caret, normal_caret};
-use edit::{delete, move_caret, past_mention, settle};
-use motion::{first_non_blank, last_char, left, next_word_start, prev_word_start, right, word_end};
-use operator::operator;
+use edit::{move_caret, replace, settle};
+use motion::left;
+pub use operator::Pending;
+pub use plan::Plan;
 pub use route::{owns, route, take_pending};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,61 +30,10 @@ pub enum Mode {
 pub struct Vim {
     pub enabled: bool,
     pub mode: Mode,
-    /// The operator (`d`, `c`) or prefix (`g`) waiting for its second key.
-    pub pending: Option<char>,
+    /// The operator (`d`, `c`), prefix (`g`) or character command (`r`) waiting for its next key.
+    pub pending: Option<Pending>,
     /// Normal mode was entered since vim mode turned on; its first entry is recorded once.
     pub used: bool,
-}
-
-/// What the composer does with one key: move, delete, undo or redo, handle `keys` as if pressed, then move.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Plan {
-    pub caret: Option<usize>,
-    /// The byte range deleted as one undoable edit.
-    pub delete: Option<(usize, usize)>,
-    /// `Action::Undo` or `Action::Redo`.
-    pub restore: Option<Action>,
-    pub keys: Vec<KeyEvent>,
-    /// The caret after `keys`.
-    pub after: Option<usize>,
-}
-
-impl Plan {
-    fn keys(keys: Vec<KeyEvent>) -> Self {
-        Self {
-            keys,
-            ..Self::default()
-        }
-    }
-
-    fn caret(at: usize) -> Self {
-        Self {
-            caret: Some(at),
-            ..Self::default()
-        }
-    }
-
-    fn delete(from: usize, to: usize) -> Self {
-        Self {
-            delete: (from != to).then(|| (from.min(to), from.max(to))),
-            ..Self::default()
-        }
-    }
-
-    fn restore(action: Action) -> Self {
-        Self {
-            restore: Some(action),
-            ..Self::default()
-        }
-    }
-}
-
-fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-    KeyEvent::new(code, modifiers)
-}
-
-fn newline() -> KeyEvent {
-    press(KeyCode::Char('j'), KeyModifiers::CONTROL)
 }
 
 /// Handle `key` in vim mode, passing the composer keys it maps to to `run`; true means exit.
@@ -143,8 +94,8 @@ pub fn handle(
     if let Some(to) = plan.caret {
         move_caret(app, to);
     }
-    if let Some(span) = plan.delete {
-        delete(app, span);
+    if let Some(span) = plan.replace {
+        replace(app, span);
     }
     if let Some(action) = plan.restore {
         crate::composer_history::restore(app, &action);
@@ -192,88 +143,7 @@ pub fn plan(vim: &mut Vim, chat: &ChatInput, key: KeyEvent) -> Plan {
             })
         }
         Mode::Insert => Plan::keys(vec![key]),
-        Mode::Normal => normal(vim, chat, key),
-    }
-}
-
-fn normal(vim: &mut Vim, chat: &ChatInput, key: KeyEvent) -> Plan {
-    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('r') {
-        vim.pending = None;
-        return Plan::restore(Action::Redo);
-    }
-    let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
-    let c = match (key.code, plain) {
-        (KeyCode::Char(c), true) => c,
-        // Backspace (Ctrl+H on some terminals) moves left like `h` instead of deleting.
-        (KeyCode::Backspace, true) => 'h',
-        (KeyCode::Char('h'), _) if key.modifiers == KeyModifiers::CONTROL => 'h',
-        _ => {
-            // Enter after an operator is a slip, never a submit.
-            if vim.pending.take().is_some() && matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                return Plan::default();
-            }
-            return Plan::keys(vec![key]);
-        }
-    };
-    if let Some(op) = vim.pending.take() {
-        return operator(vim, op, c, chat);
-    }
-    let (input, cursor) = (chat.input.as_str(), chat.cursor);
-    let (start, end) = line_bounds(input, cursor);
-    match c {
-        'h' if cursor > start => Plan::caret(left(input, cursor)),
-        'l' if cursor < last_char(input, cursor) => Plan::caret(right(input, cursor)),
-        'j' => Plan::keys(vec![press(KeyCode::Down, KeyModifiers::NONE)]),
-        'k' => Plan::keys(vec![press(KeyCode::Up, KeyModifiers::NONE)]),
-        'w' => Plan::caret(past_mention(chat, 'w', next_word_start(input, cursor))),
-        'b' => Plan::caret(prev_word_start(input, cursor)),
-        'e' => Plan::caret(past_mention(chat, 'e', word_end(input, cursor))),
-        '0' => Plan::caret(start),
-        '^' => Plan::caret(first_non_blank(input, cursor)),
-        '$' => Plan::caret(last_char(input, cursor)),
-        'G' => Plan::caret(first_non_blank(input, input.len())),
-        'g' | 'd' | 'c' => {
-            vim.pending = Some(c);
-            Plan::default()
-        }
-        'x' if cursor < end => Plan::delete(cursor, right(input, cursor)),
-        'X' if cursor > start => Plan::delete(cursor, left(input, cursor)),
-        's' if cursor < end => insert(vim, Plan::delete(cursor, right(input, cursor))),
-        's' => insert(vim, Plan::default()),
-        'S' => insert(
-            vim,
-            Plan {
-                caret: Some(start),
-                ..Plan::delete(start, end)
-            },
-        ),
-        'D' => Plan::delete(cursor, end),
-        'C' => insert(vim, Plan::delete(cursor, end)),
-        'u' => Plan::restore(Action::Undo),
-        'i' => insert(vim, Plan::default()),
-        'a' if cursor < end => insert(vim, Plan::caret(right(input, cursor))),
-        'a' => insert(vim, Plan::default()),
-        'I' => insert(vim, Plan::caret(first_non_blank(input, cursor))),
-        'A' => insert(vim, Plan::caret(end)),
-        'o' => insert(
-            vim,
-            Plan {
-                caret: Some(end),
-                keys: vec![newline()],
-                ..Plan::default()
-            },
-        ),
-        'O' => insert(
-            vim,
-            Plan {
-                caret: Some(start),
-                keys: vec![newline(), press(KeyCode::Left, KeyModifiers::NONE)],
-                ..Plan::default()
-            },
-        ),
-        // An empty draft opens slash and shell modes, as in Insert mode.
-        '/' | '!' if input.is_empty() => insert(vim, Plan::keys(vec![key])),
-        _ => Plan::default(),
+        Mode::Normal => normal::normal(vim, chat, key),
     }
 }
 

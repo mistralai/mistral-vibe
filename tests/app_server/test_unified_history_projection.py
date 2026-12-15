@@ -336,3 +336,67 @@ def test_a_live_update_turns_an_unreadable_generating_entry_into_its_entry() -> 
 
     # Assert
     assert updated == effect
+
+
+def test_browser_approval_display_shows_domain_instead_of_raw_tool_name() -> None:
+    from vibe.app_server._unified_history_projection import (
+        approval_call_display,
+        with_approval_display,
+    )
+    from vibe.app_server.models import (
+        ApprovalCallbackDetail,
+        ApprovalDecisionType,
+        GenericEffectDetail,
+        OpenCallbackState,
+        PublicCallbackEntry,
+        PublicEntryGenerationStatus,
+    )
+    from vibe.permissions import PermissionScope, RequiredPermission
+
+    def _entry(perms: list[RequiredPermission]) -> PublicCallbackEntry:
+        return PublicCallbackEntry(
+            id="cb-1",
+            callback_id="cb-1",
+            session_id="session-1",
+            turn_id="turn-1",
+            created_at=1,
+            updated_at=1,
+            generation_status=PublicEntryGenerationStatus.COMPLETED,
+            title="Approval",
+            state=OpenCallbackState(),
+            detail=ApprovalCallbackDetail(
+                effect=GenericEffectDetail(
+                    tool_name="browser.wait_for",
+                    input={"condition": "load"},
+                    display=approval_call_display("browser.wait_for"),
+                ),
+                choices=[
+                    ApprovalDecisionType.APPROVE,
+                    ApprovalDecisionType.APPROVE_FOR_SESSION,
+                    ApprovalDecisionType.APPROVE_PERMANENTLY,
+                    ApprovalDecisionType.DENY,
+                ],
+                required_permissions=perms,
+            ),
+        )
+
+    scoped = with_approval_display(
+        _entry([
+            RequiredPermission(
+                scope=PermissionScope.URL_PATTERN,
+                invocation_pattern="https://en.wikipedia.org",
+                session_pattern="https://en.wikipedia.org",
+                label="using browser on https://en.wikipedia.org",
+                literal=True,
+            )
+        ])
+    )
+    assert isinstance(scoped.detail, ApprovalCallbackDetail)
+    assert (
+        scoped.detail.effect.display.summary
+        == "Use Browser on https://en.wikipedia.org"
+    )
+
+    unscoped = with_approval_display(_entry([]))
+    assert isinstance(unscoped.detail, ApprovalCallbackDetail)
+    assert unscoped.detail.effect.display.summary == "Use Browser"

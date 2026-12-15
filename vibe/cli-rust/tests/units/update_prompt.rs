@@ -3,8 +3,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use vibe_rs::update_notifier::gateway::UpdateSource;
 use vibe_rs::update_prompt::{
-    apply_key, manual_update_command, manual_update_lines, option_span, UpdateChoice,
-    UpdatePromptMode, UpdatePromptResult, UpdatePromptState,
+    apply_key, manual_update_command, manual_update_lines, option_span, reinstall_lines,
+    UpdateChoice, UpdatePromptMode, UpdatePromptResult, UpdatePromptState,
 };
 
 fn dialog(mode: UpdatePromptMode) -> UpdatePromptState {
@@ -45,6 +45,20 @@ fn manual_update_lines_name_the_versions_and_the_install_command() {
     assert!(instructions.contains("from 2.25.6 to 2.99.0"));
     assert!(instructions.contains("close every running Vibe session"));
     assert!(command.contains("uv tool upgrade mistral-vibe"));
+}
+
+#[test]
+fn reinstall_lines_only_when_the_failed_update_removed_vibe() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("vibe-rs");
+    std::fs::write(&kept, "").unwrap();
+    assert_eq!(reinstall_lines(UpdateSource::Uv, &kept), None);
+    let removed = dir.path().join("removed").join("vibe-rs");
+    let [notice, command] = reinstall_lines(UpdateSource::Uv, &removed).unwrap();
+    assert!(notice.contains("The failed update removed Vibe"));
+    assert!(command.contains("tool install --force --python 3.14 mistral-vibe"));
+    let [_, command] = reinstall_lines(UpdateSource::Brew, &removed).unwrap();
+    assert!(command.contains("brew reinstall mistral-vibe"));
 }
 
 #[test]

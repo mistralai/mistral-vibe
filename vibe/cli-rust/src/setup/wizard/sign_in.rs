@@ -67,7 +67,9 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
         SignInEvent::OidcCompleted {
             cli_auth_mechanism, ..
         } => state.finish(Action::CompleteOidc(cli_auth_mechanism)),
-        SignInEvent::Failed { message } => {
+        SignInEvent::OidcTenantSelectionRequired { .. }
+        | SignInEvent::OidcTenantSelectionFailed { .. } => {}
+        SignInEvent::Failed { message, .. } => {
             state.variant = SignInVariant::Error;
             state.message = message;
             state.running = false;

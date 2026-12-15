@@ -522,6 +522,21 @@ async def test_mutate_field_serializes_read_modify_write_with_preflight() -> Non
 
 
 @pytest.mark.asyncio
+async def test_mutate_field_returns_a_rejected_value_as_a_failure() -> None:
+    layer = NormalizingWritableLayer(name="user-toml", data={})
+    orch = await ConfigOrchestrator.create(
+        schema=SimpleSchema, layers=[layer], default_layer_resolver=lambda: layer
+    )
+
+    mutation = await orch.mutate_field("/value", lambda _: {"invalid": "shape"})
+
+    failure = assert_single_failure(mutation.failures, ConfigPatchValidationError)
+    assert str(failure) == "value: Input should be a valid string"
+    assert orch.config.value == "default"
+    assert layer._data == {}
+
+
+@pytest.mark.asyncio
 async def test_apply_patch_publishes_change_event_after_reload() -> None:
     layer = RawWritableLayer(name="user-toml", data={"value": "hello"})
     orch = await ConfigOrchestrator.create(

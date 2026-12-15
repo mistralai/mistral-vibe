@@ -40,8 +40,12 @@ fn left_on_an_empty_composer_works_in_vim_normal_and_insert_unless_an_operator_i
     app.vim.enabled = true;
     app.vim.mode = vibe_rs::vim::Mode::Normal;
     assert!(left_opens(&app, &left(), None));
-    assert!(!left_opens(&app, &left(), Some('d')));
-    app.vim.pending = Some('d');
+    assert!(!left_opens(
+        &app,
+        &left(),
+        Some(vibe_rs::vim::Pending::Operator('d'))
+    ));
+    app.vim.pending = Some(vibe_rs::vim::Pending::Operator('d'));
     assert!(!left_opens(&app, &left(), None));
     app.vim.pending = None;
     app.vim.mode = vibe_rs::vim::Mode::Insert;
@@ -56,7 +60,7 @@ fn route_key_in_vim_normal_mode_blocks_left_after_a_pending_operator_and_opens_o
     app.vim.mode = vibe_rs::vim::Mode::Normal;
 
     route_key(&mut app, &client, KeyEvent::from(KeyCode::Char('d')));
-    assert_eq!(app.vim.pending, Some('d'));
+    assert_eq!(app.vim.pending, Some(vibe_rs::vim::Pending::Operator('d')));
     route_key(&mut app, &client, left());
     assert!(
         !app.sessions_page.open,

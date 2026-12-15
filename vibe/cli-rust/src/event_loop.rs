@@ -108,6 +108,8 @@ pub struct EventLoop {
     pub config_tx: mpsc::Sender<config::Loaded>,
     pub sources: EventSources,
     pub input: mpsc::Receiver<crossterm::event::Event>,
+    /// Input the terminal sent before the loop existed, handled first, oldest first.
+    pub held_input: Vec<crossterm::event::Event>,
     /// Pauses `input` while the external editor owns the terminal.
     pub input_reader: crate::terminal_events::Reader,
     pub crash_rx: watch::Receiver<bool>,
@@ -203,16 +205,15 @@ impl EventLoop {
         // Stop narration so the clip ends with the TUI and `read_aloud.ended` is
         // queued before the session/stop telemetry flush.
         crate::turn_summary::cancel(&mut self.app);
-        // Closing input cancels the stream without joining an OS reader thread.
-        self.input.close();
-        let paused = self.input_reader.pause().await;
-        if let Some(reason) = quit_reason {
-            crate::program_resume::shutdown(&mut self.app, reason);
-        }
-        crate::terminal_notifier::shutdown(&mut self.app.terminal_notifier);
-        crate::terminal_cwd::shutdown(&mut self.app);
-        self.terminal_guard.finish(&paused);
-        crate::terminal::release(self.terminal);
+        let _paused = release_terminal(
+            &mut self.app,
+            &mut self.input,
+            &self.input_reader,
+            self.terminal_guard,
+            self.terminal,
+            quit_reason,
+        )
+        .await;
         // Read the exit summary while the server is still alive, before the
         // session/stop drain; only a clean exit prints the resume block.
         let summary = match &result {
@@ -257,6 +258,30 @@ impl EventLoop {
         crate::observability::memory::log_exit_rss();
         RunOutcome::Finished { result, summary }
     }
+}
+
+/// Give the terminal back on a quit: input closed and the reader paused before the restore, so
+/// no report in flight (a mouse move) is echoed into the shell. Keep the returned pause until the
+/// process stops reading the terminal: dropping it resumes the reader.
+pub async fn release_terminal(
+    app: &mut App,
+    input: &mut mpsc::Receiver<crossterm::event::Event>,
+    input_reader: &crate::terminal_events::Reader,
+    terminal_guard: crate::terminal::TerminalGuard,
+    terminal: crate::terminal::Tui,
+    quit_reason: Option<QuitReason>,
+) -> crate::terminal_events::Paused {
+    // Closing input cancels the stream without joining an OS reader thread.
+    input.close();
+    let paused = input_reader.pause().await;
+    if let Some(reason) = quit_reason {
+        crate::program_resume::shutdown(app, reason);
+    }
+    crate::terminal_notifier::shutdown(&mut app.terminal_notifier);
+    crate::terminal_cwd::shutdown(app);
+    terminal_guard.finish(&paused);
+    crate::terminal::release(terminal);
+    paused
 }
 
 /// Flush queued telemetry, then `session/stop`, so exit-time events such as

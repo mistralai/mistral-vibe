@@ -103,11 +103,13 @@ const SESSION_EVENTS: &[&str] = &[
 const UNSEQUENCED_EVENTS: &[&str] = &[
     notification::ARTIFACTS_CREATED,
     notification::ARTIFACTS_UPDATED,
+    notification::ARTIFACTS_DISMISSED,
 ];
 
 /// The server caught up after dropping notifications: renew the lease watch, read the held
 /// session again.
 pub fn on_resync(app: &mut App, client: &Arc<Client>) {
+    app.older_history.forget_refusal();
     // Lease updates apply before the session exists (the startup picker), so renew it first.
     crate::sessions_page::leases::resubscribe(app, client);
     if matches!(app.session.status, Status::Starting) {
@@ -122,6 +124,11 @@ pub fn on_resync(app: &mut App, client: &Arc<Client>) {
         return;
     }
     catch_up(app, client);
+}
+
+/// Whether a session read is in flight, with the session events it covers held.
+pub fn reading(app: &App) -> bool {
+    matches!(app.session.resync, Gate::Reading { .. })
 }
 
 /// Read the current session again, its events held until the read lands, without
@@ -515,6 +522,9 @@ fn apply_read(
             tracing::warn!(%error, lossy, "session read after connection/resync failed; events apply again");
             // The newest state there is, though older than the events let go behind it. The events
             // kept since replay past its cut-off: those it covers are already in.
+            // The read that would have replaced a refused paging cursor ends: with the newest state
+            // there is or with none, paging may try again.
+            app.older_history.forget_refusal_once();
             if let Some(state) = take_set_aside(app, &session_id) {
                 adopt(app, client, &state);
                 let held = take_held(app);

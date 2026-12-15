@@ -22,7 +22,8 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         Some(Panel::Detail) => detail_key(app, client, key, plain),
         Some(Panel::Edit { form, .. }) => match key.code {
             KeyCode::Esc => back(app, nested),
-            KeyCode::Tab | KeyCode::BackTab => form.switch_field(),
+            KeyCode::Tab => form.switch_field(false),
+            KeyCode::BackTab => form.switch_field(true),
             KeyCode::Enter if key.modifiers.is_empty() => save(app, client),
             _ => form.edit(&key),
         },
@@ -97,15 +98,15 @@ fn save(app: &mut App, client: &Arc<Client>) {
     }
 }
 
-/// Paste into the focused edit field; the budget keeps the first line only.
+/// Paste into the focused edit field; a budget keeps the first line only.
 pub fn paste(app: &mut App, text: &str) {
     let Some(Panel::Edit { form, .. }) = app.goal.panel.as_mut() else {
         return;
     };
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let text = match form.budget_focused {
-        true => text.lines().next().unwrap_or_default().to_owned(),
-        false => text,
+    let text = match form.focus {
+        super::edit::Focus::Objective => text,
+        _ => text.lines().next().unwrap_or_default().to_owned(),
     };
     for c in text.chars() {
         form.apply(Action::Insert(c));

@@ -17,6 +17,7 @@ from vibe.core.config import (
     OtelSpanExporterConfig,
 )
 from vibe.core.config._defaults import PUBLIC_REGIONAL_MISTRAL_API_HOSTS
+from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.utils.api_keys import resolve_api_key, uses_cli_oidc_credential
 from vibe.utils.http import get_server_url_from_api_base
 
@@ -129,7 +130,11 @@ def build_span_exporter(
 
 
 def setup_tracing(config: VibeConfigSchema) -> None:
-    if not config.enable_telemetry or not config.enable_otel:
+    if (
+        is_external_monitoring_disabled()
+        or not config.enable_telemetry
+        or not config.enable_otel
+    ):
         return
 
     exporter_cfg = build_otel_span_exporter_config(

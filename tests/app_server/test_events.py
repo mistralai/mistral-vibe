@@ -42,6 +42,7 @@ from vibe.app_server.models import (
     PublicEffectEntry,
     PublicEntryGenerationStatus,
     PublicError,
+    PublicHistoryEntry,
     PublicMessageEntry,
     PublicQueuedTurn,
     PublicRetryCategory,
@@ -832,6 +833,45 @@ def test_paged_history_rejects_conflicting_duplicate_identity() -> None:
 
     with pytest.raises(ValueError, match="Conflicting paged history entry"):
         projection.prepend_history_page([conflicting])
+
+
+def _paged_message(entry_id: str, text: str) -> PublicMessageEntry:
+    return PublicMessageEntry(
+        id=entry_id,
+        session_id="session-1",
+        role="user",
+        content=[TextContentBlock(text=text)],
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        created_at=1,
+        updated_at=1,
+    )
+
+
+def test_a_page_that_repeats_an_entry_the_projection_holds_adds_the_others() -> None:
+    held = _paged_message("user-2", "held")
+    projection = _projection()
+    projection.prepend_history_page([held])
+
+    projection.prepend_history_page([_paged_message("user-1", "older"), held])
+
+    assert [entry.id for entry in projection.history] == ["user-1", "user-2"]
+
+
+def test_a_page_with_a_conflicting_entry_adds_none_of_its_entries() -> None:
+    held = _paged_message("user-2", "held")
+    projection = _projection()
+    projection.prepend_history_page([held])
+    page: list[PublicHistoryEntry] = [
+        _paged_message("user-1", "older"),
+        _paged_message("user-2", "other"),
+    ]
+
+    with pytest.raises(ValueError, match="Conflicting paged history entry"):
+        projection.prepend_history_page(page)
+
+    assert [entry.id for entry in projection.history] == ["user-2"]
+    projection.prepend_history_page([_paged_message("user-1", "older")])
+    assert [entry.id for entry in projection.history] == ["user-1", "user-2"]
 
 
 def test_preview_and_title_updates_reduce_to_snapshot_metadata() -> None:

@@ -29,13 +29,16 @@ class ExperimentName(StrEnum):
     MISTRAL_MCP_CONNECTOR = "vibe_cli_mistral_mcp_connector"
     MODEL_CATALOG_FILTER = "vibe_cli_model_catalog_filter"
     STORAGE_USAGE = "vibe_storage_usage"
-    BASH_DESCRIPTIONS = "vibe_cli_bash_descriptions"
     PR_AUTO_FIX = "vibe_pr_auto_fix"
     PR_AUTO_FIX_NEW_PRS = "vibe_pr_auto_fix_new_prs"
     TARGET_RUNTIME = "vibe_cli_target_runtime_migration"
     OIDC_MIGRATION = "vibe_cli_oidc_migration"
     OIDC_MIGRATION_INCLUDE_PAYG = "vibe_cli_oidc_migration_include_payg"
     FINAL_MESSAGE_GUIDANCE = "vibe_cli_final_message_guidance"
+    WAKE_ON_PROCESS_END = "vibe_cli_wake_on_process_end"
+    # Turns on experimental_shared_app_server below the user's config: the CLI
+    # caches it and applies it from its next launch (ADR 0023).
+    SHARED_APP_SERVER = "vibe_cli_shared_app_server"
 
 
 DEFAULT_VARIANTS: Final[dict[ExperimentName, object]] = {
@@ -50,13 +53,14 @@ DEFAULT_VARIANTS: Final[dict[ExperimentName, object]] = {
     ExperimentName.MISTRAL_MCP_CONNECTOR: False,
     ExperimentName.MODEL_CATALOG_FILTER: {},
     ExperimentName.STORAGE_USAGE: False,
-    ExperimentName.BASH_DESCRIPTIONS: False,
     ExperimentName.PR_AUTO_FIX: False,
     ExperimentName.PR_AUTO_FIX_NEW_PRS: False,
     ExperimentName.TARGET_RUNTIME: False,
     ExperimentName.OIDC_MIGRATION: False,
     ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG: False,
     ExperimentName.FINAL_MESSAGE_GUIDANCE: False,
+    ExperimentName.WAKE_ON_PROCESS_END: False,
+    ExperimentName.SHARED_APP_SERVER: False,
 }
 
 assert all(name in DEFAULT_VARIANTS for name in ExperimentName), (
@@ -83,8 +87,6 @@ EXPERIMENT_SURFACES: Final[dict[ExperimentName, frozenset[ExperimentSurface]]] =
     ExperimentName.MISTRAL_MCP_CONNECTOR: frozenset(ExperimentSurface),
     ExperimentName.MODEL_CATALOG_FILTER: frozenset(ExperimentSurface),
     ExperimentName.STORAGE_USAGE: frozenset(ExperimentSurface),
-    # Only the Unified Harness Core offers the bash `description`.
-    ExperimentName.BASH_DESCRIPTIONS: frozenset({ExperimentSurface.UNIFIED}),
     # Auto-fix runs in the Unified app server's Desktop sessions only.
     ExperimentName.PR_AUTO_FIX: frozenset({ExperimentSurface.UNIFIED}),
     ExperimentName.PR_AUTO_FIX_NEW_PRS: frozenset({ExperimentSurface.UNIFIED}),
@@ -94,6 +96,9 @@ EXPERIMENT_SURFACES: Final[dict[ExperimentName, frozenset[ExperimentSurface]]] =
     ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG: frozenset(ExperimentSurface),
     # Only the Unified app server appends the client surface block.
     ExperimentName.FINAL_MESSAGE_GUIDANCE: frozenset({ExperimentSurface.UNIFIED}),
+    ExperimentName.WAKE_ON_PROCESS_END: frozenset({ExperimentSurface.UNIFIED}),
+    # Only the Rust CLI, served by the Unified app server, reads it.
+    ExperimentName.SHARED_APP_SERVER: frozenset({ExperimentSurface.UNIFIED}),
 }
 
 assert all(name in EXPERIMENT_SURFACES for name in ExperimentName), (

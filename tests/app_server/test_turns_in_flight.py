@@ -291,7 +291,8 @@ async def test_an_internal_left_turn_channel_does_not_subscribe_to_session_state
 
     def counting_listen(*args: Any, **kwargs: Any) -> Any:
         nonlocal listens
-        listens += 1
+        if not kwargs.get("settled"):
+            listens += 1
         return real_listen(*args, **kwargs)
 
     monkeypatch.setattr(process_services.session_states, "listen", counting_listen)
@@ -845,11 +846,20 @@ async def test_a_process_that_cannot_answer_is_named_with_why(
         timeout: float,
         params: Any = None,
         session_id: str | None = None,
+        settled_changed: bool = False,
     ) -> Any:
         if peer.process_id == 101:
             timeout = 0.3
         return await ask_one(
-            peer, owner, account, method, answer, timeout, params, session_id
+            peer,
+            owner,
+            account,
+            method,
+            answer,
+            timeout,
+            params,
+            session_id,
+            settled_changed,
         )
 
     monkeypatch.setattr(_turns_in_flight_peers, "_ask_one", hung_one_times_out_soon)
@@ -1093,9 +1103,14 @@ async def test_tell_states_changed_contacts_only_listening_peers(
         return SessionStatesChangeHeard()
 
     async def answer_b(
-        _owner: Any, _acct: bool, method: str, _ans: Any, session_id: str | None = None
+        _owner: Any,
+        _acct: bool,
+        method: str,
+        _ans: Any,
+        session_id: str | None = None,
+        settled_changed: bool = False,
     ) -> Any:
-        calls.append(f"{method}:{session_id}")
+        calls.append(f"{method}:{session_id}:{settled_changed}")
         heard.set()
         return SessionStatesChangeHeard()
 
@@ -1137,8 +1152,14 @@ async def test_tell_states_changed_contacts_only_listening_peers(
         assert len(list(tmp_path.glob("*.states"))) == 1
         peer_a.tell_states_changed(owner, "s-1")
         await asyncio.wait_for(heard.wait(), timeout=3)
-        assert calls == ["states_changed:s-1"]
+        assert calls == ["states_changed:s-1:False"]
         assert opened == 1
+
+        # 2b. A change of the settled callbacks reaches the peer as one.
+        heard.clear()
+        peer_a.tell_states_changed(owner, "s-1", settled_changed=True)
+        await asyncio.wait_for(heard.wait(), timeout=3)
+        assert calls[-1] == "states_changed:s-1:True"
 
         # 3. Peer B stops listening: marker unlinked, no further TCP / parses.
         parsed_before = parsed
@@ -1165,8 +1186,10 @@ async def test_tell_states_changed_contacts_only_listening_peers(
 async def test_answer_for_process_forwards_states_changed_without_session_id() -> None:
     """*Prepare*: ``answer_for_process`` wired to a ``states_changed`` callback.
     *Do*: Deliver a ``states_changed`` request with ``session_id=None`` (as an
-    older multiplexed peer sends).
-    *Assert*: The callback is still invoked with ``(owner, None)``.
+    older multiplexed peer sends), then one that says the settled callbacks
+    changed.
+    *Assert*: The callback is invoked with ``(owner, None)``, and hears the
+    settled change.
     """
     from vibe.app_server._left_turns import LeftTurns
     from vibe.app_server._open_sessions import OpenSessions
@@ -1174,17 +1197,22 @@ async def test_answer_for_process_forwards_states_changed_without_session_id() -
     from vibe.app_server._turns_in_flight import answer_for_process
 
     owner = ("desktop", "o", "w", "u")
-    received: list[tuple[Any, str | None]] = []
+    received: list[tuple[Any, str | None, bool]] = []
     answer = answer_for_process(
         OpenSessions(),
         LeftTurns(),
         NO_SESSION_HOSTS,
-        lambda o, sid: received.append((o, sid)),
+        lambda o, sid, settled_changed=False: received.append((
+            o,
+            sid,
+            settled_changed,
+        )),
     )
 
-    await answer(owner, False, "states_changed", None, None)
+    await answer(owner, False, "states_changed", None, None, False)
+    await answer(owner, False, "states_changed", None, "s-1", True)
 
-    assert received == [(owner, None)]
+    assert received == [(owner, None, False), (owner, "s-1", True)]
 
 
 @pytest.mark.asyncio

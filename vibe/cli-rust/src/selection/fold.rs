@@ -137,3 +137,36 @@ pub fn cells(buf: &Buffer, x0: u16, x1: u16, y: u16) -> String {
     }
     row
 }
+
+/// Extract selected spans, joining multiple segments on the same row with spaces and rejoining folded wraps.
+pub(crate) fn extract_joined(
+    buf: &Buffer,
+    spans: &[RowSpan],
+    folds: &crate::selection::Folds,
+) -> String {
+    let mut text = String::new();
+    let mut previous: Option<u16> = None;
+    for &(y, x0, x1) in spans {
+        let fold = folds.at(y);
+        let x0 = fold.map_or(x0, |fold| x0.max(folds.x.saturating_add(fold.hang)));
+        let row = cells(buf, x0, x1, y);
+        let row = row.trim_end();
+        match (previous, fold) {
+            (None, _) => {}
+            (Some(above), _) if above == y => {
+                if !row.is_empty() {
+                    text.push_str("  ");
+                }
+            }
+            (Some(above), Some(fold)) if !fold.breaks && above.checked_add(1) == Some(y) => {
+                if !row.is_empty() {
+                    text.extend(std::iter::repeat_n(' ', usize::from(fold.gap)));
+                }
+            }
+            (Some(_), _) => text.push('\n'),
+        }
+        text.push_str(row);
+        previous = Some(y);
+    }
+    text
+}

@@ -260,6 +260,7 @@ pub(crate) fn test_model_facts() -> ModelFacts {
         compaction_threshold_max: 238_144,
         input_modalities: vec![InputModality::Text, InputModality::Image],
         image_cost: ImageCostRule::Fixed { tokens: 8_192 },
+        max_images: None,
     }
 }
 
@@ -296,6 +297,7 @@ pub(crate) fn config() -> HarnessConfig {
                 model_facts: test_model_facts(),
                 compaction_model_input_modalities: None,
                 compaction_model_window: None,
+                compaction_model_max_images: None,
                 instructions: Default::default(),
                 catalogs: Default::default(),
             },
@@ -309,6 +311,7 @@ pub(crate) fn config() -> HarnessConfig {
                     max_operations: 1024,
                     max_elapsed_ms: 60_000,
                     max_sleep_ms: 30_000,
+                    max_round_ms: None,
                 },
                 large_output: crate::core::features::large_output::Policy::Disabled,
                 subagents: SubagentMode::enabled(),
@@ -323,6 +326,7 @@ pub(crate) fn config() -> HarnessConfig {
                 }),
                 bash: Default::default(),
                 permissions: None,
+                sessions: Default::default(),
             },
             prompts: Default::default(),
         },

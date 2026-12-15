@@ -94,10 +94,11 @@ async def test_read_appends_undiscovered_agents_md(
 
     appended = result.output.tool_result.content[-1]
     assert isinstance(appended, RustTextContentBlock)
-    assert appended.text.startswith(f"<{VIBE_WARNING_TAG}>")
-    assert "Contents of" in appended.text
-    assert "sub/AGENTS.md" in appended.text
-    assert "# Sub instructions" in appended.text
+    assert appended.text == (
+        f"<{VIBE_WARNING_TAG}>\nContents of {sub.resolve()}/AGENTS.md (project "
+        "instructions for this directory):\n\n# Sub instructions\n"
+        f"</{VIBE_WARNING_TAG}>"
+    )
     # The read's own content is preserved ahead of the injected section.
     original = result.output.tool_result.content[0]
     assert isinstance(original, RustTextContentBlock)
@@ -197,6 +198,41 @@ async def test_injection_deduplicates_per_session(
         _context(tmp_path, session_id="session-2"),
     )
     assert len(third.output.tool_result.content) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_doc_already_appended_leaves_the_budget_to_the_next(
+    tmp_path: Path, _trusted_project: Path
+) -> None:
+    """*Prepare*: An AGENTS.md 10 bytes short of the 1 MiB budget, and one of 16
+    bytes below it.
+    *Do*: Read a file beside the first, then one beside the second.
+    *Assert*: The second read appends the second doc whole: the first, already
+        appended, is not read again and takes none of its budget.
+    """
+    # Prepare
+    inner = tmp_path / "pkg" / "mod"
+    inner.mkdir(parents=True)
+    (tmp_path / "pkg" / "AGENTS.md").write_text("a" * 1_048_566, encoding="utf-8")
+    (inner / "AGENTS.md").write_text("0123456789ABCDEF", encoding="utf-8")
+    handler = agents_md_hook(
+        HarnessFilesManager(sources=("user", "project"), cwd=tmp_path)
+    )
+
+    # Do
+    await handler(_hook_input(_read_call("pkg/a.py"), _success()), _context(tmp_path))
+    result = await handler(
+        _hook_input(_read_call("pkg/mod/b.py"), _success()), _context(tmp_path)
+    )
+
+    # Assert
+    appended = result.output.tool_result.content[-1]
+    assert isinstance(appended, RustTextContentBlock)
+    assert appended.text == (
+        f"<{VIBE_WARNING_TAG}>\nContents of {inner.resolve()}/AGENTS.md (project "
+        "instructions for this directory):\n\n0123456789ABCDEF\n"
+        f"</{VIBE_WARNING_TAG}>"
+    )
 
 
 @pytest.mark.asyncio

@@ -275,7 +275,7 @@ pub enum CliCommand {
         #[arg(long)]
         yes: bool,
         /// As --yes, and end a server that does not answer or does not exit (SIGTERM, then
-        /// SIGKILL after 10 s).
+        /// SIGKILL after 10 s; TerminateProcess on Windows).
         #[arg(long)]
         force: bool,
         /// Anything else typed after the command, refused (`session_options_refusal`).

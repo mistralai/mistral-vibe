@@ -188,6 +188,17 @@ async def test_scheduled_loop_mutations_are_atomic_when_persistence_fails(
 
 
 @pytest.mark.asyncio
+async def test_clearing_an_unused_schedule_does_not_create_a_store(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "scheduled-loops.json"
+    loops = UnifiedScheduledLoops(path, persistent=lambda: True)
+
+    assert await loops.clear() == 0
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
 async def test_updating_a_loop_prompt_keeps_its_identity_and_next_run(
     tmp_path: Path,
 ) -> None:

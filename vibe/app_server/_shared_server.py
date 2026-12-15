@@ -14,7 +14,7 @@ terminal. Before the runtime loads, in this order:
 3. it refuses a build id other than its own and a run directory that is not
    its own 0700 directory (``stdio.main`` refused another user's Vibe home
    before it set the home up);
-4. it takes ``<key>.lock`` for its whole life, waiting up to 10 s for a server
+4. it takes ``<key>.lock`` for its whole life, waiting up to 27 s for a server
    still draining; without it, it exits with :data:`EXIT_LOST_ELECTION` and
    touches nothing;
 5. it moves to the empty, read-only ``<run dir>/cwd``;
@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -66,7 +66,12 @@ EXIT_LOST_ELECTION = 75
 # server and shows the reason, the last line of the stderr log.
 EXIT_REFUSED = 78
 
-LOCK_WAIT_S = 10.0
+# Longer than an idle exit can hold the lock once its endpoint is gone: it
+# waits up to 15 s for the hellos still under way (``_shared_serving``), then
+# winds down within the 10 s of ``TERMINATION_DEADLINE_S``, past which it
+# exits at once. A server started meanwhile takes the lock once it is let go,
+# within the 30 s a client waits for the server it started.
+LOCK_WAIT_S = 27.0
 SELF_CHECK_INTERVAL_S = 30.0
 # How long the server stays up once no client is connected and no session
 # runs a turn; a client that connects meanwhile keeps it up.
@@ -369,8 +374,11 @@ def prepare_shared_server(
         )
     except BaseException as e:
         if isinstance(e, SharedServerRefused) and e.exit_code == EXIT_LOST_ELECTION:
-            # Nothing to tell: the exit code says it.
-            log_path.unlink(missing_ok=True)
+            # Nothing to tell: the exit code says it. On Windows the log is
+            # this process's open stderr, which stays until a later server
+            # prunes it: the code must still be 75, never an OSError's 1.
+            with suppress(OSError):
+                log_path.unlink(missing_ok=True)
         else:
             # Its own log, with the reason, stays for the client to show.
             prune_stderr_logs(log_path.parent, keep=log_path)

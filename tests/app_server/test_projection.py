@@ -664,6 +664,43 @@ def test_config_view_reports_the_models_that_require_an_upgrade() -> None:
     }
 
 
+def test_config_view_offers_a_cost_budget_only_on_priced_models() -> None:
+    """*Prepare*: An unpriced active model, a model priced by input and output
+    rates, and one priced by a cached input rate alone.
+    *Do*: Project the config view.
+    *Assert*: Only the priced models offer a cost budget, as ``goal/set``
+    accepts one on them only.
+    """
+    from vibe.core.config import ModelConfig
+
+    config = build_test_vibe_config(
+        models=[
+            ModelConfig(name="local-model", provider="mistral", alias="local"),
+            ModelConfig(
+                name="large-model",
+                provider="mistral",
+                alias="large",
+                input_price=2.0,
+                output_price=6.0,
+            ),
+            ModelConfig(
+                name="cached-model",
+                provider="mistral",
+                alias="cached",
+                cached_input_price=0.2,
+            ),
+        ],
+        active_model="local",
+    )
+
+    serialized = project_config_view(config).model_dump(mode="json", by_alias=True)
+
+    assert serialized["activeModel"]["costBudgetAvailable"] is False
+    assert {
+        model["alias"]: model["costBudgetAvailable"] for model in serialized["models"]
+    } == {"local": False, "large": True, "cached": True}
+
+
 def test_config_view_does_not_advertise_file_delivery_without_runtime_support() -> None:
     from vibe.core.config import ModelConfig
 
@@ -867,3 +904,32 @@ async def test_config_view_says_whether_the_org_enforces_the_shared_app_server(
 
     assert payload["experimentalSharedAppServer"] is expected
     assert payload["experimentalSharedAppServerEnforced"] is enforced
+
+
+@pytest.mark.asyncio
+async def test_config_view_reports_growthbooks_shared_app_server_as_not_enforced(
+    config_dir: Path,
+) -> None:
+    """A GrowthBook rollout is not the organization's: the client's
+    VIBE_EXPERIMENTAL_SHARED_APP_SERVER still wins over it.
+    """
+    from vibe.core.config import build_default_orchestrator
+    from vibe.core.config.layers.growthbook import (
+        GrowthbookLayer,
+        set_variants_and_reload,
+    )
+    from vibe.core.experiments.active import ExperimentName
+
+    orchestrator = await build_default_orchestrator()
+    layer = orchestrator.get_layer(GrowthbookLayer.NAME)
+    assert isinstance(layer, GrowthbookLayer)
+    await set_variants_and_reload(
+        orchestrator, layer, {ExperimentName.SHARED_APP_SERVER.value: True}
+    )
+
+    payload = project_config_view(orchestrator.config).model_dump(
+        mode="json", by_alias=True
+    )
+
+    assert payload["experimentalSharedAppServer"] is True
+    assert payload["experimentalSharedAppServerEnforced"] is False

@@ -581,6 +581,10 @@ fn builtin_switches_cannot_be_reconfigured() {
             json!({"programmatic": {"sleep": "disabled"}}),
             "settings.tools.programmatic.sleep",
         ),
+        (
+            json!({"sessions": {"mode": "enabled"}}),
+            "settings.tools.sessions",
+        ),
     ];
     for (patch, field) in cases {
         let initial = with_tools(config(), json!({"subagents": {"mode": "disabled"}}));

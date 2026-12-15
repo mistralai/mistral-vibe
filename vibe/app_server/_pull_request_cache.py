@@ -21,7 +21,9 @@ not status: it never marks a read ``changed``.
 Owners: an attached session, or a client's subscription to the sessions it
 shows, watches PRs and is told of their reads; a subscription leaves the
 sessions attached in this process to their own announcements. A PR no owner
-watches is not refreshed.
+watches is not refreshed. An owner's PRs are read with the API-key policy of
+the client that registered it: a Desktop client's ``gh`` or ``glab`` never
+gets the ambient ``MISTRAL_API_KEY``.
 
 Quota: a machine-wide file lock covers the choice of the PRs to read, and a
 claim file per PR keeps two processes from reading the same PR; a PR read by
@@ -30,8 +32,10 @@ provider's quota is under ``RESERVE_RATIO`` of its limit; reads a client or
 a turn asked for may use the rest. A rate limit pauses the provider host
 until its reset time.
 
-Accounts: the pause and the quota are kept per client account (its forge
-environment, tokens included), and only while a client owns watches with it:
+Accounts: the pause and the quota are kept per forge account on each host,
+keyed by what decides the account (that forge's tokens and its CLI's config
+folder, not ``PATH``, the proxies or the other forge's tokens), and only
+while a client owns watches with it:
 a departed client's state is forgotten when it leaves, when a read on the
 forge ends (even one its caller gave up on), at each refresh pass, or, for a
 pause still running, when the pause ends. A lookup records nothing.
@@ -46,8 +50,11 @@ import contextvars
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
+import secrets
 import tempfile
 import threading
 import time
@@ -80,10 +87,15 @@ from vibe.core.session.artifacts import (
 )
 from vibe.core.utils.file_lock import acquire_file_lock, release_file_lock
 from vibe.observability.logging import logger
+from vibe.utils.api_keys import (
+    ApiKeyPolicy,
+    current_api_key_policy,
+    using_api_key_policy,
+)
 from vibe.utils.session_environment import (
     SessionEnvironment,
+    base_environ_for,
     current_session_environment,
-    using_session_environment,
 )
 
 __all__ = [
@@ -155,6 +167,12 @@ class Read:
 Listener = Callable[[Read], None]
 
 
+# What reads with no owner use: the process's environment and the defaults.
+_PROCESS_POLICY = ApiKeyPolicy(
+    allow_cli_oidc=True, allow_ambient_mistral_api_key=True, environment=None
+)
+
+
 @dataclass
 class _Owner:
     """Who keeps PRs fresh and is told of their reads: an attached session,
@@ -167,9 +185,15 @@ class _Owner:
     # Attached sessions announce their own PRs; a subscription leaves those
     # sessions to them.
     attached: bool = False
-    # The environment of the client the owner serves, which its PRs are read
-    # with (``gh``/``glab`` and their tokens); ``None``: the process's.
-    environment: SessionEnvironment | None = None
+    # The API-key policy of the client the owner serves, which its PRs are
+    # read with: its environment (``gh``/``glab`` and their tokens; ``None``:
+    # the process's) and whether ``gh``/``glab`` may get the ambient
+    # ``MISTRAL_API_KEY`` (never a Desktop client's).
+    policy: ApiKeyPolicy = _PROCESS_POLICY
+
+    @property
+    def environment(self) -> SessionEnvironment | None:
+        return self.policy.environment
 
 
 # What a ``gh`` or ``glab`` read depends on in its environment: which program
@@ -188,6 +212,9 @@ _FORGE_VARIABLES = frozenset({
     "NO_PROXY",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    # glab's token fallbacks, outside its prefixes.
+    "OAUTH_TOKEN",
+    "CI_JOB_TOKEN",
 })
 _FORGE_PREFIXES = ("GH_", "GITHUB_", "GITLAB_", "GLAB_", "GIT_")
 
@@ -198,6 +225,73 @@ def _is_forge_variable(name: str) -> bool:
 
 
 _EnvironmentKey = tuple[tuple[str, str], ...] | None
+
+# What decides the account a ``gh`` or ``glab`` read uses on a host: a token
+# of that forge, else the login kept in its CLI's config folder. ``PATH``,
+# the proxies and the other forge's variables do not.
+_ACCOUNT_FOLDER_VARIABLES = frozenset({
+    "XDG_CONFIG_HOME",
+    "HOME",
+    "APPDATA",
+    "USERPROFILE",
+})
+# Each forge's own names, and the prefixes of its ``*TOKEN`` variables.
+_FORGE_ACCOUNT_VARIABLES = {
+    "github": (frozenset({"GH_CONFIG_DIR"}), ("GH_", "GITHUB_")),
+    # glab also takes its token from ``OAUTH_TOKEN`` and, in CI, from
+    # ``CI_JOB_TOKEN`` when ``GITLAB_CI`` and ``GLAB_ENABLE_CI_AUTOLOGIN`` say
+    # so; on Windows it keeps its login under ``LOCALAPPDATA``.
+    "gitlab": (
+        frozenset({
+            "GLAB_CONFIG_DIR",
+            "LOCALAPPDATA",
+            "OAUTH_TOKEN",
+            "CI_JOB_TOKEN",
+            "GITLAB_CI",
+            "GLAB_ENABLE_CI_AUTOLOGIN",
+        }),
+        ("GITLAB_", "GLAB_"),
+    ),
+}
+
+
+def _is_account_variable(forge: str, name: str) -> bool:
+    names, token_prefixes = _FORGE_ACCOUNT_VARIABLES[forge]
+    upper = name.upper()
+    return (
+        upper in _ACCOUNT_FOLDER_VARIABLES
+        or upper in names
+        or (upper.startswith(token_prefixes) and upper.endswith("TOKEN"))
+    )
+
+
+# A keyed hash, its key never leaving this process: an account key holds no
+# token, and the same tokens give another key in another process.
+_ACCOUNT_KEY_SECRET = secrets.token_bytes(32)
+_AccountKey = str
+
+
+def _account_key(host_key: str, environment: SessionEnvironment | None) -> _AccountKey:
+    """The account an environment reads the host's forge as, as a keyed hash
+    of the variables that decide it; ``None``: the process's own, as its
+    reads see it (``.env`` as it is now, not as loaded at start).
+    """
+    forge = host_key.partition(":")[0]
+    variables = base_environ_for(environment)()
+    account = sorted(
+        (name.upper(), value)
+        for name, value in variables.items()
+        if _is_account_variable(forge, name)
+    )
+    return hmac.new(
+        _ACCOUNT_KEY_SECRET, json.dumps(account).encode(), hashlib.sha256
+    ).hexdigest()
+
+
+# What separates two owners' reads: their forge environment and whether their
+# ``gh``/``glab`` may get the ambient ``MISTRAL_API_KEY`` (a Desktop client's
+# never shares a read with a CLI's).
+_ReadKey = tuple[_EnvironmentKey, bool]
 
 
 def _forge_environment_key(environment: SessionEnvironment | None) -> _EnvironmentKey:
@@ -214,9 +308,19 @@ def _forge_environment_key(environment: SessionEnvironment | None) -> _Environme
     )
 
 
+def _read_key(policy: ApiKeyPolicy) -> _ReadKey:
+    return (
+        _forge_environment_key(policy.environment),
+        policy.allow_ambient_mistral_api_key,
+    )
+
+
 @dataclass(frozen=True)
 class _FailedIn:
-    """The environment a read failed in."""
+    """The forge environment a read failed in, whatever the policy it ran
+    under: a failure can come from the program or the network path, not only
+    the account.
+    """
 
     key: _EnvironmentKey
 
@@ -242,6 +346,10 @@ def _iso_seconds(value: str) -> float:
         return datetime.fromisoformat(value).timestamp()
     except ValueError:
         return 0.0
+
+
+def read_recently(entry: CachedPullRequest) -> bool:
+    return 0.0 <= time.time() - _iso_seconds(entry.read_at) < REFRESH_SECONDS
 
 
 def _host_key(details: PullRequestDetails) -> str:
@@ -273,10 +381,15 @@ class PullRequestCache:
         # How to read each watched PR/MR.
         self._details: dict[str, PullRequestDetails] = {}
         self._owners: dict[object, _Owner] = {}
-        # A forge host's rate limit and quota, per environment: each reads
-        # with its own account. Kept while an owner reads with it, or until
-        # its pause ends (``_forget_departed``).
-        self._hosts: dict[tuple[str, _EnvironmentKey], _Host] = {}
+        # A forge host's rate limit and quota, per account (``_account_key``):
+        # GitHub and GitLab limit each account, whatever terminal reads with
+        # it. Kept while an owner reads with it, or until its pause ends
+        # (``_forget_departed``).
+        self._hosts: dict[tuple[str, _AccountKey], _Host] = {}
+        # The process's own account on each host, keyed once per pass
+        # (``_account``): keying it reads ``$VIBE_HOME/.env``. ``None``
+        # outside a pass.
+        self._process_accounts: dict[str, _AccountKey] | None = None
         # Reader threads record pauses while the loop forgets entries.
         self._hosts_lock = threading.Lock()
         # Forgets a departed account's pause when it ends.
@@ -314,12 +427,15 @@ class PullRequestCache:
         """Register an owner of watches, told of each read of its PRs.
 
         Its PRs are read with ``environment``, by default the one in effect
-        here: on a shared server, the client's that registers it.
+        here: on a shared server, the client's that registers it. They are
+        read with the API-key policy in effect here too, the registering
+        client's.
         """
+        policy = current_api_key_policy()
         self._owners[owner] = _Owner(
             listener=listener,
             attached=attached,
-            environment=environment or current_session_environment(),
+            policy=replace(policy, environment=environment or policy.environment),
         )
 
     def release(self, owner: object) -> None:
@@ -401,12 +517,12 @@ class PullRequestCache:
 
         Returns the read, or ``None`` when it was skipped or failed.
         """
-        environment = current_session_environment()
-        if time.time() < self._known_host(details, environment).paused_until:
+        policy = current_api_key_policy()
+        if time.time() < self._known_host(details, policy.environment).paused_until:
             return None
         # A failure is the calling client's: other environments' owners keep
         # their own reads.
-        failed_in = _FailedIn(_forge_environment_key(environment))
+        failed_in = _FailedIn(_forge_environment_key(policy.environment))
         read: CachedPullRequest | None = None
         for entry in await self._in_forge_thread(
             self._read_and_write, {external_key: details}, {external_key: "full"}, {}
@@ -462,24 +578,30 @@ class PullRequestCache:
             self._pause(_host_key(details), exc)
             raise
 
-    def _pause(self, host_key: str, exc: RateLimitedSyncError) -> None:
+    def _pause(
+        self,
+        host_key: str,
+        exc: RateLimitedSyncError,
+        account: _AccountKey | None = None,
+    ) -> None:
         """Pause the host for the account that hit the rate limit.
 
-        That is the account in effect: the client's, as a thread copies the
-        context.
+        That is ``account``, the one the read was keyed with, else the
+        account in effect: the client's, as a thread copies the context.
         """
         paused_until = (
             exc.reset_at + 1.0
             if exc.reset_at is not None
             else time.time() + _RATE_LIMIT_PAUSE_SECONDS
         )
+        if account is None:
+            # Keyed outside the lock: the process's account may read ``.env``.
+            account = self._account(host_key, current_session_environment())
+        key = (host_key, account)
         # Under the lock: the loop must not forget the entry between its
         # creation and the pause.
         with self._hosts_lock:
-            host = self._hosts.setdefault(
-                (host_key, _forge_environment_key(current_session_environment())),
-                _Host(),
-            )
+            host = self._hosts.setdefault(key, _Host())
             host.paused_until = paused_until
         logger.warning(
             "Pull request reads paused after a rate limit",
@@ -523,14 +645,29 @@ class PullRequestCache:
         """The account's state on the PR's host; a blank one, not recorded,
         when it has none: asking leaves nothing behind.
         """
-        key = (_host_key(details), _forge_environment_key(environment))
+        host_key = _host_key(details)
+        key = (host_key, self._account(host_key, environment))
         return self._hosts.get(key) or _Host()
 
-    def _host_state(
+    def _account(
         self, host_key: str, environment: SessionEnvironment | None
-    ) -> _Host:
+    ) -> _AccountKey:
+        """``_account_key``; during a pass, the process's own as keyed at its
+        first use in the pass. Outside a pass (passes stop when nothing is
+        watched) it is keyed afresh: a ``.env`` edited meanwhile counts.
+        """
+        kept = self._process_accounts
+        if environment is not None or kept is None:
+            return _account_key(host_key, environment)
+        account = kept.get(host_key)
+        if account is None:
+            account = _account_key(host_key, None)
+            kept[host_key] = account
+        return account
+
+    def _host_state(self, host_key: str, account: _AccountKey) -> _Host:
         """The account's state on the host, recorded for a read to update."""
-        key = (host_key, _forge_environment_key(environment))
+        key = (host_key, account)
         with self._hosts_lock:
             return self._hosts.setdefault(key, _Host())
 
@@ -559,19 +696,26 @@ class PullRequestCache:
     def _forget_departed(self) -> None:
         """Forget the host state of the accounts no owner reads with.
 
-        A departed client's tokens are part of its key: they leave with it.
-        A pause still running stays until its end (the account would hit the
-        limit again at once), when a timer forgets it. The process's own
-        account (``None``) stays.
+        A departed client's account leaves with it, unless another owner
+        reads with the same account. A pause still running stays until its
+        end (the account would hit the limit again at once), when a timer
+        forgets it. The process's own account stays.
         """
-        in_use = {None} | {
-            _forge_environment_key(owner.environment) for owner in self._owners.values()
+        with self._hosts_lock:
+            host_keys = {host_key for host_key, _account in self._hosts}
+        # Keyed outside the lock: the process's account may read ``.env``.
+        environments = [None] + [owner.environment for owner in self._owners.values()]
+        in_use = {
+            (host_key, self._account(host_key, environment))
+            for host_key in host_keys
+            for environment in environments
         }
         now = time.time()
         next_end: float | None = None
         with self._hosts_lock:
             for key, host in list(self._hosts.items()):
-                if key[1] in in_use:
+                # A host first recorded meanwhile waits for the next run.
+                if key in in_use or key[0] not in host_keys:
                     continue
                 if host.paused_until > now:
                     if next_end is None or host.paused_until < next_end:
@@ -604,9 +748,9 @@ class PullRequestCache:
     ) -> list[SessionEnvironment | None]:
         """The environments of the PR's owners whose host is not paused."""
         return [
-            environment
-            for environment in self._environments_of(external_key)
-            if now >= self._known_host(details, environment).paused_until
+            policy.environment
+            for policy in self._policies_of(external_key)
+            if now >= self._known_host(details, policy.environment).paused_until
         ]
 
     def _ensure_running(self) -> None:
@@ -668,6 +812,10 @@ class PullRequestCache:
 
         A failed read in a client's environment (``failed_in``) is that
         client's: only the owners of that environment hear it.
+
+        Each listener runs under its owner's API-key policy, environment
+        included, as the client that registered it: what it starts (an
+        auto-merge's ``gh``) gets what that client's own requests would.
         """
         changed = False
         if isinstance(entry, CachedPullRequest):
@@ -690,7 +838,8 @@ class PullRequestCache:
                 ):
                     continue
                 try:
-                    owner.listener(Read(session_id, entry, changed, local))
+                    with using_api_key_policy(owner.policy):
+                        owner.listener(Read(session_id, entry, changed, local))
                 except Exception:
                     logger.warning("Pull request listener failed", exc_info=True)
 
@@ -708,11 +857,13 @@ class PullRequestCache:
                 await asyncio.wait_for(self._wake.wait(), REFRESH_SECONDS)
 
     async def _pass(self) -> None:
+        self._process_accounts = {}
         try:
             await self._read_due()
         finally:
             # An owner may have left while its PRs were read.
             self._forget_departed()
+            self._process_accounts = None
 
     async def _read_due(self) -> None:
         asked = self._due
@@ -778,11 +929,12 @@ class PullRequestCache:
     ) -> tuple[
         list[tuple[CachedPullRequest | ReadFailure, _FailedIn | None]], list[str]
     ]:
-        """Read the due PRs, each with the environment of an owner watching it
-        (a client's ``gh`` reads as that client), and with the next owner's
-        only when that read fails: a PR's status is the same whoever reads it,
-        and every owner hears it. A failure is dropped when another
-        environment read the PR.
+        """Read the due PRs, each with the environment and API-key policy of an
+        owner watching it (a client's ``gh`` reads as that client, and a
+        Desktop client's gets no ambient ``MISTRAL_API_KEY``), and with the
+        next owner's only when that read fails: a PR's status is the same
+        whoever reads it, and every owner hears it. A failure is dropped when
+        another environment read the PR.
 
         Returns the reads with the environment each failure is in, and the
         PRs another process claimed.
@@ -791,22 +943,24 @@ class PullRequestCache:
         claimed: list[str] = []
         # The PRs read or claimed in an environment: not read in the next.
         settled: set[str] = set()
-        for environment, keys in self._by_environment(due):
+        for policy, keys in self._by_policy(due):
             now = time.time()
             group = {
                 key: due[key]
                 for key in keys
                 if key not in settled
-                and self._may_read(due[key], how[key], environment, now)
+                and self._may_read(due[key], how[key], policy.environment, now)
             }
             if not group:
                 continue
             known = {key: self._entries[key] for key in group if key in self._entries}
-            with using_session_environment(environment):
+            # The task runs in an empty context: the owner's policy is applied
+            # here, for the ``gh``/``glab`` children the read starts.
+            with using_api_key_policy(policy):
                 group_reads, group_claimed = await self._in_forge_thread(
                     self._refresh, group, how, known
                 )
-            failed_in = _FailedIn(_forge_environment_key(environment))
+            failed_in = _FailedIn(_forge_environment_key(policy.environment))
             reads.extend(
                 (entry, None if isinstance(entry, CachedPullRequest) else failed_in)
                 for entry in group_reads
@@ -818,25 +972,32 @@ class PullRequestCache:
                 for entry in group_reads
                 if isinstance(entry, CachedPullRequest)
             )
-        return [
-            (entry, failed_in)
-            for entry, failed_in in reads
-            if failed_in is None or entry.external_key not in settled
-        ], claimed
+        # One failure per PR and environment: groups of one environment that
+        # differ only in policy fail alike.
+        heard: set[tuple[str, _FailedIn]] = set()
+        kept: list[tuple[CachedPullRequest | ReadFailure, _FailedIn | None]] = []
+        for entry, failed_in in reads:
+            if failed_in is not None:
+                if entry.external_key in settled:
+                    continue
+                if (entry.external_key, failed_in) in heard:
+                    continue
+                heard.add((entry.external_key, failed_in))
+            kept.append((entry, failed_in))
+        return kept, claimed
 
-    def _by_environment(
+    def _by_policy(
         self, due: Mapping[str, PullRequestDetails]
-    ) -> list[tuple[SessionEnvironment | None, list[str]]]:
-        """The due PRs grouped by the environment they are read with.
+    ) -> list[tuple[ApiKeyPolicy, list[str]]]:
+        """The due PRs grouped by the environment and policy they are read with.
 
-        A PR watched by owners of different environments is in each group,
-        in the order the owners registered.
+        A PR watched by owners of different environments or policies is in
+        each group, in the order the owners registered.
         """
-        groups: dict[_EnvironmentKey, tuple[SessionEnvironment | None, list[str]]] = {}
+        groups: dict[_ReadKey, tuple[ApiKeyPolicy, list[str]]] = {}
         for external_key in due:
-            for environment in self._environments_of(external_key):
-                key = _forge_environment_key(environment)
-                keys = groups.setdefault(key, (environment, []))[1]
+            for policy in self._policies_of(external_key):
+                keys = groups.setdefault(_read_key(policy), (policy, []))[1]
                 if external_key not in keys:
                     keys.append(external_key)
         return list(groups.values())
@@ -847,13 +1008,13 @@ class PullRequestCache:
                 self._due[external_key] = asked_for
         self._wake.set()
 
-    def _environments_of(self, external_key: str) -> list[SessionEnvironment | None]:
-        """The environments of the PR's owners, in the order they registered."""
+    def _policies_of(self, external_key: str) -> list[ApiKeyPolicy]:
+        """The policies of the PR's owners, in the order they registered."""
         return [
-            owner.environment
+            owner.policy
             for owner in self._owners.values()
             if any(external_key in keys for keys in owner.sessions.values())
-        ] or [None]
+        ] or [_PROCESS_POLICY]
 
     def _may_read(
         self,
@@ -954,15 +1115,17 @@ class PullRequestCache:
         read: list[CachedPullRequest | ReadFailure] = []
         for host_key, prs in by_host.items():
             # Runs in the environment the PRs are read with (a thread copies
-            # the context).
-            host = self._host_state(host_key, current_session_environment())
+            # the context). Keyed once: its quota and a pause go to the same
+            # account even if ``.env`` changes during the read.
+            account = self._account(host_key, current_session_environment())
+            host = self._host_state(host_key, account)
             try:
                 if host_key.startswith("github:"):
                     read.extend(self._read_github(host, prs, how, known))
                 else:
                     read.extend(self._read_gitlab(prs))
             except RateLimitedSyncError as exc:
-                self._pause(host_key, exc)
+                self._pause(host_key, exc, account)
                 read.extend(_failures(prs, exc))
             except ForgeSyncError as exc:
                 logger.info(

@@ -394,7 +394,10 @@ async def test_plugin_login_uses_logged_in_fingerprint_revision_across_workspace
     monkeypatch.setattr(catalog_service, "_runtime", lambda _ctx, _st: None)
 
     await catalog_service._login(
-        MCPLoginParams(session_id="s1", name="figma"), None, AsyncMock()
+        MCPLoginParams(session_id="s1", name="figma"),
+        None,
+        AsyncMock(),
+        client_info=None,
     )
 
     fp1 = _mcp_auth._server_fingerprint(ws1_plugin)

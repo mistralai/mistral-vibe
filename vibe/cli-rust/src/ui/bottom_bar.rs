@@ -1,4 +1,4 @@
-//! Bottom bar: the sessions button and the cwd, which a click copies (with a copy icon once shortened), on the left; usage and context gauges on the right.
+//! Bottom bar: the sessions button and the cwd, which a click copies whole, on the left; usage and context gauges on the right.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -8,7 +8,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::bottom_bar_parts::{link_areas, sessions_hint, spans};
-use super::footer_fit::{self, Tone, COPY_ICON, GAUGE_SEP};
+use super::footer_fit::{self, GAUGE_SEP};
 use super::theme;
 use crate::app::App;
 use crate::rail::nav::{self, Chrome};
@@ -77,7 +77,6 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         width: (area.width as usize).saturating_sub(letters.map(Span::width).sum()),
         cwd: &cwd,
         lead: lead_width,
-        copy_icon: path.is_some(),
         quit: quit.as_ref().map(Line::width),
         tokens: app.session.tokens,
         context_unmeasured: app.session.context_unmeasured
@@ -85,13 +84,13 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         usage: crate::usage_gauge::footer_usage(app),
     });
     let mut left = quit.map_or_else(Vec::new, |line| line.spans);
-    // Each link's span range in `left`, its click action, and whether it ends on the copy icon.
+    // Each link's span range in `left` and its click action.
     let mut links = Vec::new();
     if fitted.lead {
         let start = left.len();
         left.extend(lead_spans);
         // The trailing separator is not part of the button.
-        links.push((start, left.len() - 1, BarLinkAction::OpenSessions, false));
+        links.push((start, left.len() - 1, BarLinkAction::OpenSessions));
     }
     let cwd_start = left.len();
     let mut path_start = cwd_start;
@@ -101,14 +100,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         left.push(Span::styled(fitted.cwd, muted));
     }
     let cwd_end = left.len();
-    if fitted.copy_icon {
-        left.push(Span::raw(" "));
-        left.extend(spans(vec![(COPY_ICON.to_owned(), Tone::Text)]));
-    }
-    // The whole path, with its copy icon, is one button that copies it.
+    // The path, even shortened, is one button that copies it whole.
     if let Some(path) = path.filter(|_| cwd_end > path_start) {
         let action = BarLinkAction::CopyPath(path);
-        links.push((path_start, left.len(), action, fitted.copy_icon));
+        links.push((path_start, cwd_end, action));
     }
     let mut right = Vec::new();
     let gauge = fitted.context.iter().map(|(text, _)| text.width());
@@ -190,11 +185,6 @@ pub fn tokens_at(app: &App, at: (u16, u16)) -> bool {
         && app.view.footer_tokens_area.contains(at.into())
 }
 
-/// Whether a click at `at` acts on the footer (the context gauge or a painted link) instead of selecting text.
-pub fn clickable_at(app: &App, at: (u16, u16)) -> bool {
-    tokens_at(app, at) || link_at(app, at).is_some()
-}
-
 /// The painted link at `at` (the sessions button or the cwd's copy button), unless an overlay drawn over the footer blocks it.
 pub fn link_at(app: &App, at: (u16, u16)) -> Option<&BarLink> {
     use crate::focus::Focus;
@@ -217,8 +207,16 @@ fn paint_selection(app: &mut App, f: &mut Frame, area: Rect) {
     else {
         return;
     };
+    // A press still on its cell is a click so far: nothing to highlight, as in the transcript.
+    if anchor == head && app.selection.granularity == Granularity::Char {
+        return;
+    }
+    let last = area.right().saturating_sub(1);
     let lo = anchor.min(head).max(area.x);
-    let hi = anchor.max(head).min(area.right().saturating_sub(1));
+    // A character drag stops before the cell under the pointer, so a drag to the next cell selects one character.
+    let end = anchor.max(head);
+    let exclusive = app.selection.granularity == Granularity::Char && end < last;
+    let hi = (end - u16::from(exclusive)).min(last);
     if lo > hi {
         app.selection.bottom_bar = None;
         return;
@@ -242,6 +240,7 @@ fn paint_selection(app: &mut App, f: &mut Frame, area: Rect) {
         }
     }
     app.view.copy_light.paint(buf, &[(area.y, x0, x1)]);
+    app.view.selection_spans.push((area.y, x0, x1));
 }
 
 /// Copy a bottom-bar selection whose release armed a deferred copy, using the

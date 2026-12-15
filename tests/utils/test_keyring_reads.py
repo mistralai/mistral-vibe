@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
 import functools
 import threading
 import time
@@ -18,6 +17,7 @@ from mistralai_vibe_local_harness.vibe import (
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from tests.stubs.fake_utility_completion import FakeUtilityCompletion
+from tests.stubs.loop_watch import watching_the_loop
 from tests.stubs.slow_keyring import SlowKeyring
 from vibe.app_server._provider_credentials import ProviderCredentialService
 from vibe.core.config import MissingAPIKeyError, ModelConfig, ProviderConfig
@@ -48,30 +48,6 @@ def slow_keyring(monkeypatch: pytest.MonkeyPatch) -> SlowKeyring:
     return SlowKeyring(_ENV_KEY, _KEY).install(monkeypatch)
 
 
-async def _watching_the_loop[T](action: Awaitable[T]) -> tuple[T, float]:
-    """``action``'s result, and the longest the loop went without running."""
-    longest = 0.0
-    done = asyncio.Event()
-
-    async def tick() -> None:
-        nonlocal longest
-        last = time.monotonic()
-        while not done.is_set():
-            await asyncio.sleep(0.01)
-            now = time.monotonic()
-            longest = max(longest, now - last)
-            last = now
-
-    ticker = asyncio.create_task(tick())
-    await asyncio.sleep(0)
-    try:
-        result = await action
-    finally:
-        done.set()
-        await ticker
-    return result, longest
-
-
 @pytest.mark.asyncio
 async def test_the_first_model_call_after_a_cold_start_waits_for_a_slow_keyring_off_the_loop(
     monkeypatch: pytest.MonkeyPatch, slow_keyring: SlowKeyring
@@ -95,7 +71,7 @@ async def test_the_first_model_call_after_a_cold_start_waits_for_a_slow_keyring_
 
     # Do
     with process_keyring_reads().off_loop(on_read=lambda: None):
-        _reply, longest_stall = await _watching_the_loop(call)
+        _reply, longest_stall = await watching_the_loop(call)
 
     # Assert
     [request] = completion.requests
@@ -119,7 +95,7 @@ async def test_the_first_turn_after_a_cold_start_reads_a_slow_keyring_off_the_lo
 
     # Do
     with process_keyring_reads().off_loop(on_read=lambda: None):
-        resolved, longest_stall = await _watching_the_loop(service.resolve())
+        resolved, longest_stall = await watching_the_loop(service.resolve())
 
     # Assert
     assert isinstance(resolved, ProviderCredentialSnapshot)
@@ -167,7 +143,7 @@ async def test_a_key_needed_to_act_is_awaited_rather_than_taken_for_missing(
 
     # Do
     with process_keyring_reads().off_loop(on_read=lambda: None):
-        key, longest_stall = await _watching_the_loop(after_keyring_reads(key_or_raise))
+        key, longest_stall = await watching_the_loop(after_keyring_reads(key_or_raise))
 
     # Assert
     assert key == _KEY

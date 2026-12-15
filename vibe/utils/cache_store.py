@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+from io import BytesIO
+import os
 from pathlib import Path
-import threading
+import secrets
 import tomllib
 from typing import Any, Protocol
 
 from vibe.observability.logging import logger
+from vibe.utils.file_lock import exclusive_file_lock
+from vibe.utils.io import atomic_write_bytes
 from vibe.utils.toml_writer import dump_toml
 from vibe.utils.vibe_home import get_vibe_home
 
-__all__ = ["CacheStore", "FileSystemCacheStore", "InMemoryCacheStore"]
-
-# Several startup subsystems write different sections of the same cache file
-# concurrently (via asyncio.to_thread). Serialize the whole-file read-modify-write
-# so overlapping writers don't clobber each other's sections.
-_FILE_LOCK = threading.Lock()
+__all__ = [
+    "CacheStore",
+    "FileSystemCacheStore",
+    "InMemoryCacheStore",
+    "read_cache_file",
+]
 
 
 class CacheStore(Protocol):
@@ -43,32 +47,53 @@ class FileSystemCacheStore:
         )
 
     def read_section(self, section: str) -> dict[str, Any]:
-        with _FILE_LOCK:
-            data = self._read_cache().get(section)
+        try:
+            data = read_cache_file(self._cache_path).get(section)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return {}
         if not isinstance(data, dict):
             return {}
         return dict(data)
 
     def write_section(self, section: str, data: dict[str, Any]) -> None:
-        with _FILE_LOCK:
-            existing = self._read_cache()
-            section_data = existing.get(section)
-            if not isinstance(section_data, dict):
-                section_data = {}
-                existing[section] = section_data
-            section_data.update(data)
-            try:
-                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-                with self._cache_path.open("wb") as f:
-                    dump_toml(existing, f)
-            except OSError:
-                logger.debug(
-                    "Failed to write cache file %s", self._cache_path, exc_info=True
-                )
-
-    def _read_cache(self) -> dict[str, Any]:
         try:
-            with self._cache_path.open("rb") as f:
-                return tomllib.load(f)
+            with exclusive_file_lock(self._cache_path):
+                try:
+                    existing = _read_cache(self._cache_path)
+                except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+                    backup = self._cache_path.with_name(
+                        f"{self._cache_path.stem}.corrupt-{secrets.token_hex(8)}"
+                        f"{self._cache_path.suffix}"
+                    )
+                    atomic_write_bytes(
+                        backup, self._cache_path.read_bytes(), mode=0o600
+                    )
+                    existing = {}
+                section_data = existing.get(section)
+                if not isinstance(section_data, dict):
+                    section_data = {}
+                    existing[section] = section_data
+                section_data.update(data)
+                encoded = BytesIO()
+                dump_toml(existing, encoded)
+                atomic_write_bytes(self._cache_path, encoded.getvalue())
         except (OSError, tomllib.TOMLDecodeError):
-            return {}
+            logger.debug(
+                "Failed to update cache file %s", self._cache_path, exc_info=True
+            )
+
+
+def read_cache_file(path: Path) -> dict[str, Any]:
+    # Windows Python readers do not share delete access with atomic replacement.
+    if os.name != "nt":
+        return _read_cache(path)
+    with exclusive_file_lock(path):
+        return _read_cache(path)
+
+
+def _read_cache(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("rb") as f:
+            return tomllib.load(f)
+    except FileNotFoundError:
+        return {}

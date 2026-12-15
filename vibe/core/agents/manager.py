@@ -29,9 +29,10 @@ from vibe.core.config.harness_files import (
     HarnessFilesManager,
     get_harness_files_manager,
 )
-from vibe.core.config.layers.admin import AdminConfigLayer, admin_layer
+from vibe.core.config.layers.admin import ENFORCED_LAYERS, AdminConfigLayer, admin_layer
 from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.growthbook import GrowthbookLayer
+from vibe.core.config.layers.managed import LocalManagedConfigLayer, local_managed_layer
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.utils import name_matches
 from vibe.observability.logging import logger
@@ -151,7 +152,7 @@ class AgentManager:
             if requested is None:
                 if (
                     self.config.origin_of("default_agent")
-                    in {AdminConfigLayer.NAME, GrowthbookLayer.NAME}
+                    in {*ENFORCED_LAYERS, GrowthbookLayer.NAME}
                     and exc.reason is not SelectionRefusal.SUBAGENT
                 ) or org_excluded:
                     fallback = self._fallback_agent(exc)
@@ -423,7 +424,7 @@ class AgentManager:
                 return self._policy_for(default, opt_in=origin != GrowthbookLayer.NAME)
             except AgentSelectionError as exc:
                 if exc.reason is SelectionRefusal.NOT_FOUND or (
-                    origin not in {AdminConfigLayer.NAME, GrowthbookLayer.NAME}
+                    origin not in {*ENFORCED_LAYERS, GrowthbookLayer.NAME}
                     and not self.org_excludes(default)
                     and not self._only_agents_allowlisted()
                     and exc.reason is not SelectionRefusal.AUTO_APPROVE_DISABLED
@@ -614,10 +615,27 @@ def _org_forbids_auto_approve(
 def _org_agent_list(
     orchestrator: ConfigOrchestrator[VibeConfigSchema], key: str
 ) -> list[str]:
-    value = _org_value(orchestrator, key)
-    return [str(item) for item in value] if isinstance(value, list) else []
+    """The cloud admin list, else the managed file's; ``disabled_agents`` joins both."""
+    lists = [
+        value
+        for layer in _org_layers(orchestrator)
+        if isinstance(value := layer.snapshot().get(key), list) and value
+    ]
+    if key != "disabled_agents":
+        lists = lists[:1]
+    return [str(item) for value in lists for item in value]
 
 
 def _org_value(orchestrator: ConfigOrchestrator[VibeConfigSchema], key: str) -> object:
-    layer = admin_layer(orchestrator)
-    return layer.snapshot().get(key) if layer is not None else None
+    """The cloud admin value, else the managed file's."""
+    for layer in _org_layers(orchestrator):
+        if key in (snapshot := layer.snapshot()):
+            return snapshot[key]
+    return None
+
+
+def _org_layers(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+) -> list[AdminConfigLayer | LocalManagedConfigLayer]:
+    layers = (admin_layer(orchestrator), local_managed_layer(orchestrator))
+    return [layer for layer in layers if layer is not None]

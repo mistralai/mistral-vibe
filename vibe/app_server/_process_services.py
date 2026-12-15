@@ -33,19 +33,21 @@ from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._org_config_service import OrgConfigService
 from vibe.app_server._platform_credential_lenders import PlatformCredentialLenders
 from vibe.app_server._pull_request_cache import close_pull_request_cache
+from vibe.app_server._released_session_gc import ReleasedSessionCollector
 from vibe.app_server._remote_value_service import AccountKey
 from vibe.app_server._scheduled_loop_registry import ScheduledLoopRegistry
 from vibe.app_server._session_config_cache import SessionConfigCache
 from vibe.app_server._session_hosts import SessionHosts
 from vibe.app_server._session_lease_poll import SharedSessionLeases
 from vibe.app_server._session_states import SessionStatesWatch
+from vibe.app_server._settled_callbacks import SettledCallbacksStore
 from vibe.app_server._skill_shadows import ShadowWarnings
 from vibe.app_server._skill_store_cleanup import SkillStoreCleanup
 from vibe.app_server._skill_watch import SharedSkillWatch
 from vibe.app_server._storage_usage import StorageUsageService
 from vibe.app_server._subscription_index_rebuild import SubscriptionIndexRebuild
 from vibe.app_server._target_runtime import TargetRuntimeHosts
-from vibe.app_server._turns_in_flight import answer_for_process, holding_owners
+from vibe.app_server._turns_in_flight import holding_owners, peer_answerer
 from vibe.app_server._turns_in_flight_peers import APP_SERVERS, TurnsInFlightPeers
 from vibe.app_server._vibe_bot import (
     VIBE_BOT_CLIENT_ID_FILE,
@@ -138,6 +140,9 @@ class ProcessServices:
     # The state changes of this process's sessions, told to the connections
     # that listen for them.
     session_states: SessionStatesWatch = field(default_factory=SessionStatesWatch)
+    settled_callbacks: SettledCallbacksStore = field(
+        default_factory=SettledCallbacksStore
+    )
     scheduled_loops: ScheduledLoopRegistry = field(
         default_factory=ScheduledLoopRegistry
     )
@@ -147,6 +152,9 @@ class ProcessServices:
     http_pool: SharedHttpTransportPool = field(default_factory=SharedHttpTransportPool)
     workspace_assets: WorkspaceAssetsCache = field(default_factory=WorkspaceAssetsCache)
     plugin_stores: PluginPackageStores = field(default_factory=PluginPackageStores)
+    released_session_gc: ReleasedSessionCollector = field(
+        default_factory=ReleasedSessionCollector
+    )
 
     def invalidate_account(
         self, principal: str | None, *, account: AccountKey | None = None
@@ -180,6 +188,9 @@ class ProcessServices:
         self.left_turns.on_settled(self.session_states.tell_here)
         if self.target_runtimes._http_pool is None:
             self.target_runtimes._http_pool = self.http_pool
+        self.session_states.record_settled_to(
+            self.settled_callbacks, self.session_hosts
+        )
 
     @classmethod
     def create(cls, *, startup_timing: StartupTiming | None = None) -> ProcessServices:
@@ -197,6 +208,7 @@ class ProcessServices:
         left_turns = LeftTurns(slots=slots)
         scheduled_loops = ScheduledLoopRegistry(slots=slots, left_turns=left_turns)
         session_states = SessionStatesWatch()
+        settled_callbacks = SettledCallbacksStore()
         session_hosts = vibe_bot_session_hosts(vibe_bot_sessions)
         http_pool = SharedHttpTransportPool()
         return cls(
@@ -232,9 +244,14 @@ class ProcessServices:
             session_configs=SessionConfigCache(),
             resume_slots=slots,
             session_states=session_states,
+            settled_callbacks=settled_callbacks,
             turns_in_flight_peers=TurnsInFlightPeers(
-                answer_for_process(
-                    open_sessions, left_turns, session_hosts, session_states.tell_here
+                peer_answerer(
+                    open_sessions,
+                    left_turns,
+                    session_hosts,
+                    session_states,
+                    settled_callbacks,
                 ),
                 VIBE_HOME.path / APP_SERVERS,
                 open_sessions.answer_held,
@@ -249,10 +266,12 @@ class ProcessServices:
         )
 
     async def close(self) -> None:
+        self.released_session_gc.close()
         # Off the loop: stopping the request waits for its process to exit.
         await asyncio.to_thread(self.keep_awake.close)
         try:
             await self.turns_in_flight_peers.close()
+            await self.settled_callbacks.close()
             if self.resume_slots is not None:
                 self.resume_slots.close()
             await self.scheduled_loops.close()

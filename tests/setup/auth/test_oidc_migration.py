@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,7 @@ from vibe.setup.auth._oidc_migration import (
     oidc_migration_include_payg_enabled,
     oidc_migration_rollout_enabled,
 )
-from vibe.setup.auth.whoami import WhoAmIResult
+from vibe.setup.auth.whoami import UNKNOWN_API_KEY_SCOPE, WhoAmIResult
 
 _CI_VARS = (
     "CI",
@@ -314,6 +315,205 @@ async def test_excludes_non_chat_or_private_org_or_missing_whoami(
         )
         is False
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_key_scope", "plan_type", "include_payg", "expected"),
+    [
+        # Explicit api_key_scope == "vibe" is always eligible, independent of plan_type.
+        ("vibe", AccountPlanKind.CHAT, False, True),
+        ("vibe", AccountPlanKind.API, False, True),
+        ("vibe", AccountPlanKind.CHAT, True, True),
+        ("vibe", AccountPlanKind.API, True, True),
+        # Explicit api_key_scope == "workspace" is eligible only when include_payg=True.
+        ("workspace", AccountPlanKind.CHAT, False, False),
+        ("workspace", AccountPlanKind.API, False, False),
+        ("workspace", AccountPlanKind.CHAT, True, True),
+        ("workspace", AccountPlanKind.API, True, True),
+        # Non-migratable scopes always fail closed, regardless of plan_type or include_payg.
+        ("codestral", AccountPlanKind.CHAT, False, False),
+        ("codestral", AccountPlanKind.API, False, False),
+        ("codestral", AccountPlanKind.CHAT, True, False),
+        ("codestral", AccountPlanKind.API, True, False),
+        ("admin", AccountPlanKind.CHAT, False, False),
+        ("admin", AccountPlanKind.API, False, False),
+        ("admin", AccountPlanKind.CHAT, True, False),
+        ("admin", AccountPlanKind.API, True, False),
+        # Unknown future scopes fail closed (neither "vibe" nor "workspace").
+        ("future_unknown_scope", AccountPlanKind.CHAT, False, False),
+        ("future_unknown_scope", AccountPlanKind.API, False, False),
+        ("future_unknown_scope", AccountPlanKind.CHAT, True, False),
+        ("future_unknown_scope", AccountPlanKind.API, True, False),
+        # Legacy backend omitting api_key_scope falls back to plan_type (ADR 0014).
+        (None, AccountPlanKind.CHAT, False, True),
+        (None, AccountPlanKind.API, False, False),
+        (None, AccountPlanKind.MISTRAL_CODE, False, False),
+        (None, AccountPlanKind.CHAT, True, True),
+        (None, AccountPlanKind.API, True, True),
+        (None, AccountPlanKind.MISTRAL_CODE, True, False),
+    ],
+)
+async def test_api_key_scope_gating_and_legacy_fallback(
+    clean_migration_env: dict[str, str],
+    api_key_scope: str | None,
+    plan_type: AccountPlanKind,
+    include_payg: bool,
+    expected: bool,
+) -> None:
+    plan_names = {
+        AccountPlanKind.CHAT: "INDIVIDUAL",
+        AccountPlanKind.API: "PAY_AS_YOU_GO",
+        AccountPlanKind.MISTRAL_CODE: "E",
+    }
+    whoami = WhoAmIResult(
+        plan_type=plan_type,
+        plan_name=plan_names[plan_type],
+        organization_kind="I",
+        api_key_scope=api_key_scope,
+    )
+    assert (
+        await evaluate_oidc_migration_eligibility(
+            client_entrypoint="cli",
+            config=build_test_vibe_config(),
+            provider=_default_mistral(),
+            whoami=whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            growthbook_variants={
+                ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: include_payg
+            },
+            environ=clean_migration_env,
+        )
+        is expected
+    )
+
+
+_OMIT = object()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_scope", "include_payg", "expected"),
+    [
+        # Absent / None / blank fall back to plan_type (CHAT -> eligible).
+        (_OMIT, False, True),
+        (None, False, True),
+        ("", False, True),
+        ("   ", False, True),
+        # Present-but-malformed non-string values fail closed even for CHAT/PAYG.
+        (123, False, False),
+        (123, True, False),
+        (True, False, False),
+        (True, True, False),
+        (["vibe"], False, False),
+        (["vibe"], True, False),
+        ({}, False, False),
+        ({}, True, False),
+    ],
+)
+async def test_malformed_non_string_api_key_scope_fails_closed(
+    clean_migration_env: dict[str, str],
+    raw_scope: object,
+    include_payg: bool,
+    expected: bool,
+) -> None:
+    payload: dict[str, object] = {
+        "plan_type": "CHAT",
+        "plan_name": "INDIVIDUAL",
+        "organization_kind": "I",
+    }
+    if raw_scope is not _OMIT:
+        payload["api_key_scope"] = raw_scope
+    whoami = WhoAmIResult.from_whoami(payload)
+    if (
+        raw_scope is _OMIT
+        or raw_scope is None
+        or (isinstance(raw_scope, str) and not raw_scope.strip())
+    ):
+        assert whoami.api_key_scope is None
+    else:
+        assert whoami.api_key_scope == UNKNOWN_API_KEY_SCOPE
+    assert (
+        await evaluate_oidc_migration_eligibility(
+            client_entrypoint="cli",
+            config=build_test_vibe_config(),
+            provider=_default_mistral(),
+            whoami=whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            growthbook_variants={
+                ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: include_payg
+            },
+            environ=clean_migration_env,
+        )
+        is expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "raw_scope",
+        "plan_type",
+        "include_payg",
+        "expected_source",
+        "expected_scope",
+        "expected_eligible",
+    ),
+    [
+        ("vibe", "CHAT", False, "scope", "vibe", True),
+        ("workspace", "API", True, "scope", "workspace", True),
+        ("codestral", "CHAT", True, "scope", "codestral", False),
+        (123, "CHAT", True, "scope", UNKNOWN_API_KEY_SCOPE, False),
+        (None, "CHAT", False, "plan_type_fallback", "None", True),
+        (None, "API", False, "plan_type_fallback", "None", False),
+    ],
+)
+async def test_api_key_eligibility_logs_decision_branch_without_leaking_secrets(
+    clean_migration_env: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+    raw_scope: object,
+    plan_type: str,
+    include_payg: bool,
+    expected_source: str,
+    expected_scope: str,
+    expected_eligible: bool,
+) -> None:
+    secret_key = "sk-vibe-super-secret-key-do-not-log-123456"
+    env = {**clean_migration_env, "MISTRAL_API_KEY": secret_key}
+    whoami = WhoAmIResult.from_whoami({
+        "plan_type": plan_type,
+        "plan_name": "INDIVIDUAL" if plan_type == "CHAT" else "PAY_AS_YOU_GO",
+        "organization_kind": "I",
+        "api_key_scope": raw_scope,
+    })
+
+    with caplog.at_level(logging.DEBUG, logger="vibe"):
+        result = await evaluate_oidc_migration_eligibility(
+            client_entrypoint="cli",
+            config=build_test_vibe_config(),
+            provider=_default_mistral(),
+            whoami=whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            growthbook_variants={
+                ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: include_payg
+            },
+            environ=env,
+        )
+
+    assert result is expected_eligible
+    expected_msg = (
+        "OIDC migration API key eligibility: "
+        f"source={expected_source} "
+        f"scope={expected_scope} "
+        f"plan_type={plan_type.lower()} "
+        f"include_payg={include_payg} "
+        f"eligible={expected_eligible}"
+    )
+    assert expected_msg in caplog.messages
+    assert secret_key not in caplog.text
 
 
 @pytest.mark.asyncio

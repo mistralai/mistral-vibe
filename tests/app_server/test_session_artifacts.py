@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import dataclasses
 from datetime import UTC, datetime
 import json
 import logging
@@ -26,6 +27,8 @@ from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._listed_rows import ListedRows
 from vibe.app_server._mcp_auth import MCPAuthenticationService
 from vibe.app_server._plugin_mcp import PluginMCPCatalog
+from vibe.app_server._pr_attach import AttachPullRequestArgs, DetachPullRequestArgs
+from vibe.app_server._pr_auto_fix import PullRequestToolError
 from vibe.app_server._session_artifacts import (
     ArtifactRequestHandler,
     PullRequestAttachError,
@@ -48,6 +51,7 @@ from vibe.app_server.events import (
 from vibe.app_server.models import IdleSessionStatus, PublicSession, PublicSessionState
 from vibe.app_server.protocol import (
     ArtifactCreatedParams,
+    ArtifactDismissedParams,
     ArtifactsListParams,
     ArtifactsListResponse,
     ArtifactsMarkViewedParams,
@@ -67,6 +71,7 @@ from vibe.app_server.protocol import (
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.experiments.active import ExperimentSurface
 from vibe.core.git.forge_sync import GitHubPullRequestRef
+from vibe.core.git.remote import names_github_repository
 from vibe.core.session.artifact_detector import (
     CheckedOutPullRequest,
     DetectedPullRequest,
@@ -1195,6 +1200,7 @@ def _artifact_adapter(
     cwd: str | None = None,
     services: FakeSessionBackendServices | None = None,
     ephemeral: bool = True,
+    **config: Any,
 ) -> Any:
     """A real UnifiedHarnessBackendAdapter over inert context doubles.
 
@@ -1213,7 +1219,9 @@ def _artifact_adapter(
 
     orchestrator = FakeConfigOrchestrator(
         build_test_vibe_config(
-            enable_pr_monitoring=pr_monitoring, experimental_enable_pr_auto_fix=auto_fix
+            enable_pr_monitoring=pr_monitoring,
+            experimental_enable_pr_auto_fix=auto_fix,
+            **config,
         )
     )
     context = UnifiedSessionContext(
@@ -3967,19 +3975,51 @@ def _patch_checkout_remote(monkeypatch: pytest.MonkeyPatch, remote_url: str) -> 
     )
 
 
+def _patch_branch_resolution(
+    monkeypatch: pytest.MonkeyPatch, resolved: DetectedPullRequest | None
+) -> AsyncMock:
+    resolve = AsyncMock(return_value=resolved)
+    monkeypatch.setattr(
+        "vibe.app_server._session_artifacts.resolve_own_branch_pr", resolve
+    )
+    return resolve
+
+
+def _patch_push_remote(monkeypatch: pytest.MonkeyPatch, push_url: str) -> None:
+    fake_repo = MagicMock()
+    fake_repo.pushes_to = lambda _branch, repository: names_github_repository(
+        push_url, repository
+    )
+    fake_repo.__enter__ = MagicMock(return_value=fake_repo)
+    fake_repo.__exit__ = MagicMock(return_value=False)
+    monkeypatch.setattr(
+        "vibe.app_server._session_artifacts.GitRepo",
+        MagicMock(open=MagicMock(return_value=fake_repo)),
+    )
+
+
+def _patch_continued_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+    resolved: DetectedPullRequest | None,
+    *,
+    remote_url: str = "git@github.com:mistralai/dashboard.git",
+    push_url: str = "git@github.com:mistralai/dashboard.git",
+) -> AsyncMock:
+    _patch_checkout_remote(monkeypatch, remote_url)
+    _patch_push_remote(monkeypatch, push_url)
+    return _patch_branch_resolution(monkeypatch, resolved)
+
+
 class TestContinuedBranch:
     @pytest.mark.asyncio
     async def test_the_branch_is_resolved_in_the_worktree(
         self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
     ):
-        _patch_checkout_remote(monkeypatch, "git@github.com:mistralai/dashboard.git")
-        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+        resolve = _patch_continued_checkout(monkeypatch, _CHECKED_OUT)
 
         [artifact] = await service.on_branch_continued("fix/login", "/worktree")
 
-        resolve.assert_awaited_once_with(
-            CheckedOutPullRequest(provider="github", ref="fix/login"), "/worktree"
-        )
+        resolve.assert_awaited_once_with("github", "fix/login", "/worktree")
         assert artifact.external_key == "github.com/mistralai/dashboard/pull/42"
         assert [a.id for a in service.list_artifacts()] == [artifact.id]
         assert service.opened_by_session(artifact.external_key) == "continued"
@@ -3991,8 +4031,7 @@ class TestContinuedBranch:
         telemetry_events: list[dict[str, Any]],
         monkeypatch: pytest.MonkeyPatch,
     ):
-        _patch_checkout_remote(monkeypatch, "git@github.com:mistralai/dashboard.git")
-        _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+        _patch_continued_checkout(monkeypatch, _CHECKED_OUT)
         service = _telemetry_service(session_dir)
 
         await service.on_branch_continued("fix/login", "/worktree")
@@ -4001,23 +4040,180 @@ class TestContinuedBranch:
         assert created["properties"]["source"] == "checked_out"
 
     @pytest.mark.asyncio
+    async def test_the_branch_of_the_worktree_a_session_opens_in_is_listed_without_automation_defaults(
+        self,
+        session_dir: Path,
+        telemetry_events: list[dict[str, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        _patch_continued_checkout(monkeypatch, _CHECKED_OUT)
+        service = _telemetry_service(session_dir)
+
+        [artifact] = await service.on_branch_continued(
+            "fix/login", "/worktree", source="opened_in_worktree"
+        )
+
+        assert [a.id for a in service.list_artifacts()] == [artifact.id]
+        assert service.opened_by_session(artifact.external_key) is None
+        (created,) = _artifact_events(telemetry_events, "vibe.artifact_created")
+        assert created["properties"]["source"] == "opened_in_worktree"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("source", "remote_url", "state", "head", "fresh", "lookups"),
+        [
+            (
+                "opened_in_worktree",
+                "git@github.com:mistralai/dashboard.git",
+                "open",
+                "mistralai/dashboard",
+                True,
+                1,
+            ),
+            (
+                "opened_in_worktree",
+                "git@github.com:mistralai/dashboard.git",
+                "merged",
+                "mistralai/dashboard",
+                True,
+                2,
+            ),
+            (
+                "opened_in_worktree",
+                "git@github.com:mistralai/dashboard.git",
+                None,
+                "mistralai/dashboard",
+                True,
+                2,
+            ),
+            (
+                "opened_in_worktree",
+                "git@github.com:someone/other.git",
+                "open",
+                "mistralai/dashboard",
+                True,
+                2,
+            ),
+            (
+                "continued",
+                "git@github.com:mistralai/dashboard.git",
+                "open",
+                "mistralai/dashboard",
+                True,
+                2,
+            ),
+            (
+                "opened_in_worktree",
+                "git@github.com:mistralai/dashboard.git",
+                "open",
+                "someone/dashboard",
+                True,
+                2,
+            ),
+            (
+                "opened_in_worktree",
+                "git@github.com:mistralai/dashboard.git",
+                "open",
+                "mistralai/dashboard",
+                False,
+                2,
+            ),
+        ],
+        ids=[
+            "open",
+            "merged",
+            "never-read",
+            "other-repository",
+            "continued",
+            "fork",
+            "stale",
+        ],
+    )
+    async def test_a_worktree_branch_with_an_open_listed_pull_request_is_not_looked_up_again(
+        self,
+        session_dir: Path,
+        github: _GitHub,
+        monkeypatch: pytest.MonkeyPatch,
+        source: Literal["continued", "opened_in_worktree"],
+        remote_url: str,
+        state: str | None,
+        head: str | None,
+        fresh: bool,
+        lookups: int,
+    ):
+        if not fresh:
+            monkeypatch.setattr(
+                "vibe.app_server._session_artifacts.read_recently", lambda _entry: False
+            )
+        github.snapshot = (
+            None
+            if state is None
+            else dataclasses.replace(_snapshot(state=state), source_repository=head)
+        )
+        resolve = _patch_continued_checkout(
+            monkeypatch, _CHECKED_OUT, remote_url=remote_url
+        )
+        try:
+            await SessionArtifactService(
+                session_id=SESSION_ID, session_dir=session_dir
+            ).on_branch_continued("fix/login", "/worktree", source=source)
+            reopened = SessionArtifactService(
+                session_id=SESSION_ID, session_dir=session_dir
+            )
+            reopened.load(SessionLoader.load_metadata(session_dir))
+
+            await reopened.on_branch_continued("fix/login", "/worktree", source=source)
+        finally:
+            await _close_cache()
+
+        assert resolve.await_count == lookups
+
+    @pytest.mark.asyncio
+    async def test_a_pull_request_of_a_repository_the_branch_is_not_pushed_to_is_ignored(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        _patch_continued_checkout(
+            monkeypatch, _CHECKED_OUT, push_url="git@github.com:someone/dashboard.git"
+        )
+
+        assert await service.on_branch_continued("fix/login", "/worktree") == []
+        assert service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    async def test_a_dismissed_pull_request_stays_dismissed(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        _patch_continued_checkout(monkeypatch, _CHECKED_OUT)
+        [artifact] = await service.on_branch_continued("fix/login", "/worktree")
+        await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+
+        assert (
+            await service.on_branch_continued(
+                "fix/login", "/worktree", source="opened_in_worktree"
+            )
+            == []
+        )
+        assert service.list_artifacts() == []
+        assert [a.id for a in service.list_dismissed()] == [artifact.id]
+
+    @pytest.mark.asyncio
     async def test_a_gitlab_remote_resolves_with_glab(
         self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
     ):
-        _patch_checkout_remote(monkeypatch, "https://gitlab.com/g/p.git")
-        resolve = _patch_checkout_resolution(monkeypatch, None)
+        resolve = _patch_continued_checkout(
+            monkeypatch, None, remote_url="https://gitlab.com/g/p.git"
+        )
 
         assert await service.on_branch_continued("fix/login", "/worktree") == []
-        resolve.assert_awaited_once_with(
-            CheckedOutPullRequest(provider="gitlab", ref="fix/login"), "/worktree"
-        )
+        resolve.assert_awaited_once_with("gitlab", "fix/login", "/worktree")
 
     @pytest.mark.asyncio
     async def test_another_forge_resolves_nothing(
         self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
     ):
-        _patch_checkout_remote(monkeypatch, "https://bitbucket.org/o/r.git")
-        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+        resolve = _patch_continued_checkout(
+            monkeypatch, _CHECKED_OUT, remote_url="https://bitbucket.org/o/r.git"
+        )
 
         assert await service.on_branch_continued("fix/login", "/worktree") == []
         resolve.assert_not_awaited()
@@ -4296,6 +4492,32 @@ class TestDismiss:
         assert _stored_automations(tmp_path) == [(False, False)]
 
     @pytest.mark.asyncio
+    async def test_a_stored_session_announces_the_dismissed_pr(
+        self, tmp_path: Path, github: _GitHub
+    ) -> None:
+        artifact = _stored_github_artifact(tmp_path)
+        github.snapshot = _snapshot()
+        host = _stored_dismiss_host(tmp_path)
+        announced: list[tuple[str, Any]] = []
+        unsubscribe = host.subscribe_artifacts(
+            lambda method, params: announced.append((method, params))
+        )
+
+        try:
+            await host.run_artifact_action(_dismiss(artifact))
+            await host.run_artifact_action(_dismiss(artifact))
+        finally:
+            unsubscribe()
+            await _close_cache()
+
+        dismissed = [
+            params for method, params in announced if method == "artifacts/dismissed"
+        ]
+        assert [(params.session_id, params.artifact.id) for params in dismissed] == [
+            (SESSION_ID, artifact.id)
+        ]
+
+    @pytest.mark.asyncio
     async def test_auto_merge_set_on_github_since_the_last_read_is_turned_off_first(
         self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4534,10 +4756,13 @@ class TestDismiss:
         )
         [subscription] = adapter._subscriptions.snapshot()
         assert subscription.archive_on_merge is None
-        method, params = services.notifications[-1]
+        (method, params), (dismissed_method, dismissed) = services.notifications[-2:]
         assert method == "subscriptions/updated"
         assert isinstance(params, SubscriptionsUpdatedParams)
         assert [item.archive_on_merge for item in params.subscriptions] == [False]
+        assert dismissed_method == "artifacts/dismissed"
+        assert isinstance(dismissed, ArtifactDismissedParams)
+        assert dismissed.artifact.id == artifact.id
 
 
 def _dismiss(artifact: SessionArtifact) -> ArtifactsRunActionParams:
@@ -4621,6 +4846,84 @@ class TestAttachGitHubPullRequest:
         assert service.list_artifacts() == []
 
     @pytest.mark.asyncio
+    async def test_the_agent_attaches_a_dismissed_pull_request_again(
+        self, session_dir: Path, github: _GitHub, telemetry_events: list[dict[str, Any]]
+    ) -> None:
+        github.snapshot = _snapshot()
+        service = _telemetry_service(session_dir)
+        artifact, _ = await service.attach_github_pull_request(_REF)
+        await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+
+        restored, attached = await service.attach_github_pull_request(
+            _REF, source="agent_attached"
+        )
+
+        assert attached is True
+        assert restored.id == artifact.id
+        assert service.list_artifacts() == [restored]
+        assert service.list_dismissed() == []
+        metadata = SessionLoader.load_metadata(session_dir)
+        assert [a.id for a in metadata.artifacts] == [artifact.id]
+        assert metadata.dismissed_artifacts == []
+        sources = [
+            event["properties"]["source"]
+            for event in _artifact_events(telemetry_events, "vibe.artifact_created")
+        ]
+        assert sources == ["attached", "agent_attached"]
+
+    @pytest.mark.asyncio
+    async def test_a_lookup_never_restores_a_dismissed_pull_request(
+        self, service: SessionArtifactService, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot()
+        artifact, _ = await service.attach_github_pull_request(_REF)
+        await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+
+        with pytest.raises(PullRequestAttachError, match="was dismissed"):
+            await service.attach_github_pull_request(
+                _REF, attach_missing=False, source="agent_attached"
+            )
+
+        assert service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    async def test_two_attaches_waiting_on_the_lock_restore_a_dismissed_pr_once(
+        self, session_dir: Path, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot()
+        lock = asyncio.Lock()
+        service = SessionArtifactService(
+            session_id=SESSION_ID, session_dir=session_dir, metadata_lock=lock
+        )
+        artifact, _ = await service.attach_github_pull_request(_REF)
+        await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+
+        async with lock:
+            first = asyncio.create_task(
+                service.attach_github_pull_request(_REF, source="agent_attached")
+            )
+            second = asyncio.create_task(
+                service.attach_github_pull_request(_REF, source="agent_attached")
+            )
+            await asyncio.sleep(0)
+        results = await asyncio.gather(first, second)
+
+        assert [attached for _, attached in results] == [True, False]
+        assert {restored.id for restored, _ in results} == {artifact.id}
+
+    @pytest.mark.asyncio
+    async def test_an_agent_attached_pull_request_is_not_opened_by_the_session(
+        self, service: SessionArtifactService, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot()
+
+        artifact, _ = await service.attach_github_pull_request(
+            _REF, source="agent_attached"
+        )
+
+        assert service.opened_by_session(artifact.external_key) is None
+
+    @pytest.mark.asyncio
     async def test_an_attached_pull_request_is_logged_as_attached(
         self, session_dir: Path, github: _GitHub, telemetry_events: list[dict[str, Any]]
     ) -> None:
@@ -4696,6 +4999,331 @@ GH_TOOL_INPUT: dict[str, object] = {
     "title": "Fix login",
     "draft": True,
 }
+
+
+_PR_URL = "https://github.com/mistralai/dashboard/pull/86105"
+
+
+class TestAgentPullRequestList:
+    @pytest.fixture(autouse=True)
+    def readable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "vibe.app_server._session_artifacts.find_cli_binary", lambda name: name
+        )
+
+    @pytest.fixture(autouse=True)
+    def authored(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, bool | None]:
+        author: dict[str, bool | None] = {"mine": True}
+        monkeypatch.setattr(
+            "vibe.app_server._unified_subscriptions.gh_account_authorship",
+            lambda _url, _cwd: author["mine"],
+        )
+        return author
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mine", "turned_off"), [(True, [False]), (None, [False]), (False, [])]
+    )
+    async def test_detaching_leaves_github_auto_merge_on_only_on_someone_elses_pr(
+        self,
+        tmp_path: Path,
+        github: _GitHub,
+        monkeypatch: pytest.MonkeyPatch,
+        authored: dict[str, bool | None],
+        mine: bool | None,
+        turned_off: list[bool],
+    ) -> None:
+        github.snapshot = _snapshot(is_auto_merge_enabled=True)
+        calls: list[bool] = []
+        _patch_set_auto_merge(
+            monkeypatch, lambda gh_path, host, ref, *, enabled: calls.append(enabled)
+        )
+        authored["mine"] = mine
+        adapter, _services = self._adapter(tmp_path)
+
+        try:
+            await adapter.attach_pull_request(
+                AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+            result = await adapter.detach_pull_request(
+                DetachPullRequestArgs(pull_request=_PR_URL)
+            )
+        finally:
+            await _close_cache()
+
+        assert calls == turned_off
+        assert adapter._artifact_service.list_artifacts() == []
+        assert ("you did not open it" in result.message) is (mine is False)
+
+    @staticmethod
+    def _host_of(tmp_path: Path, adapter: Any) -> Any:
+        host = _artifact_host(tmp_path, pr_monitoring=True)
+        host._adapters[SESSION_ID] = adapter
+        return host
+
+    @staticmethod
+    def _adapter(
+        tmp_path: Path, **config: Any
+    ) -> tuple[Any, FakeSessionBackendServices]:
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services, **config)
+        adapter._artifact_service._session_dir.mkdir(parents=True, exist_ok=True)
+        _write_metadata(adapter._artifact_service._session_dir, artifacts=[])
+        return adapter, services
+
+    @pytest.mark.asyncio
+    async def test_the_agent_attaches_a_pull_request_without_its_automations(
+        self, tmp_path: Path, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot(is_auto_merge_enabled=False)
+        adapter, services = self._adapter(
+            tmp_path,
+            auto_fix=True,
+            pr_auto_fix_new_prs=True,
+            pr_auto_merge_new_prs=True,
+            pr_archive_on_merge_new_prs=True,
+        )
+        host = self._host_of(tmp_path, adapter)
+
+        try:
+            result = await host.attach_pull_request(
+                SESSION_ID, AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+            await asyncio.gather(*adapter._subscription_tasks)
+        finally:
+            await _close_cache()
+
+        assert (result.url, result.attached) == (_PR_URL, True)
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            _PR_URL
+        ]
+        assert [method for method, _ in services.notifications] == ["artifacts/created"]
+        assert adapter._subscriptions.snapshot() == []
+
+    @pytest.mark.asyncio
+    async def test_a_subagents_call_attaches_to_the_root(
+        self, tmp_path: Path, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot()
+        adapter, services = self._adapter(tmp_path)
+        await TestSubagentShellEffects._register_then_update(
+            adapter, registered=[], updated=[]
+        )
+        host = self._host_of(tmp_path, adapter)
+
+        try:
+            await host.attach_pull_request(
+                TestSubagentShellEffects.CHILD_ID,
+                AttachPullRequestArgs(pull_request=_PR_URL),
+            )
+        finally:
+            await _close_cache()
+
+        assert [a.session_id for a in adapter._artifact_service.list_artifacts()] == [
+            SESSION_ID
+        ]
+        (_, created) = services.notifications[-1]
+        assert isinstance(created, ArtifactCreatedParams)
+        assert created.session_id == SESSION_ID
+
+    @pytest.mark.asyncio
+    async def test_a_detached_pull_request_stays_gone_until_the_agent_attaches_it(
+        self, tmp_path: Path, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot(is_auto_merge_enabled=False)
+        adapter, services = self._adapter(tmp_path)
+        host = self._host_of(tmp_path, adapter)
+
+        try:
+            await host.attach_pull_request(
+                SESSION_ID, AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+            detached = await host.detach_pull_request(
+                SESSION_ID, DetachPullRequestArgs(pull_request="#86105")
+            )
+            metadata = SessionLoader.load_metadata(
+                adapter._artifact_service._session_dir
+            )
+            again = await host.attach_pull_request(
+                SESSION_ID, AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+        finally:
+            await _close_cache()
+
+        assert detached.url == _PR_URL
+        assert metadata.artifacts == []
+        assert [a.external_url for a in metadata.dismissed_artifacts] == [_PR_URL]
+        assert [
+            method
+            for method, _ in services.notifications
+            if method != "artifacts/updated"
+        ] == ["artifacts/created", "artifacts/dismissed", "artifacts/created"]
+        assert again.attached is True
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            _PR_URL
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_pull_request_the_session_does_not_show_is_not_detached(
+        self, tmp_path: Path
+    ) -> None:
+        adapter, _services = self._adapter(tmp_path)
+
+        with pytest.raises(PullRequestToolError, match="does not show"):
+            await adapter.detach_pull_request(DetachPullRequestArgs(pull_request="7"))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("github_listed", "says"),
+        [(False, "is a GitLab merge request"), (True, "pass the URL")],
+    )
+    async def test_a_bare_number_never_detaches_a_github_pr_for_a_listed_gitlab_mr(
+        self,
+        tmp_path: Path,
+        github: _GitHub,
+        monkeypatch: pytest.MonkeyPatch,
+        github_listed: bool,
+        says: str,
+    ) -> None:
+        github.snapshot = _snapshot()
+        monkeypatch.setattr(
+            "vibe.app_server._session_artifacts.resolve_gitlab_repo_id",
+            AsyncMock(return_value=4242),
+        )
+        adapter, _services = self._adapter(tmp_path)
+        await adapter._artifact_service.on_shell_effect(
+            GLAB_COMMAND, GLAB_STDOUT, "", "completed"
+        )
+
+        try:
+            if github_listed:
+                await adapter.attach_pull_request(
+                    AttachPullRequestArgs(
+                        pull_request="https://github.com/mistralai/dashboard/pull/7"
+                    )
+                )
+            with pytest.raises(PullRequestToolError, match=says):
+                await adapter.detach_pull_request(
+                    DetachPullRequestArgs(pull_request="7")
+                )
+        finally:
+            await _close_cache()
+
+        assert len(adapter._artifact_service.list_artifacts()) == 1 + github_listed
+
+    @pytest.mark.asyncio
+    async def test_a_github_url_never_detaches_an_enterprise_pull_request(
+        self, tmp_path: Path
+    ) -> None:
+        adapter, _services = self._adapter(tmp_path)
+        github_com = _github_artifact()
+        assert github_com.details is not None
+        enterprise = github_com.model_copy(
+            update={
+                "external_key": "ghe.example.com/mistralai/dashboard/pull/86105",
+                "external_url": "https://ghe.example.com/mistralai/dashboard/pull/86105",
+                "details": github_com.details.model_copy(
+                    update={"repo_host": "ghe.example.com"}
+                ),
+            }
+        )
+        adapter._artifact_service._artifacts[enterprise.external_key] = enterprise
+
+        with pytest.raises(PullRequestToolError, match="does not show"):
+            await adapter.detach_pull_request(
+                DetachPullRequestArgs(pull_request=_PR_URL)
+            )
+
+        assert adapter._artifact_service.list_artifacts() == [enterprise]
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_cannot_detach_its_roots_pull_request(
+        self, tmp_path: Path, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot()
+        adapter, _services = self._adapter(tmp_path)
+        await TestSubagentShellEffects._register_then_update(
+            adapter, registered=[], updated=[]
+        )
+        host = self._host_of(tmp_path, adapter)
+
+        try:
+            await host.attach_pull_request(
+                SESSION_ID, AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+            with pytest.raises(PullRequestToolError, match="Only a top-level session"):
+                await host.detach_pull_request(
+                    TestSubagentShellEffects.CHILD_ID,
+                    DetachPullRequestArgs(pull_request=_PR_URL),
+                )
+        finally:
+            await _close_cache()
+
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            _PR_URL
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_subscription_store_failure_is_a_tool_error(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        github.snapshot = _snapshot(is_auto_merge_enabled=False)
+        adapter, _services = self._adapter(tmp_path)
+
+        async def refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise SessionBackendError(
+                ProtocolErrorCode.INTERNAL_ERROR, "Could not save the subscriptions"
+            )
+
+        monkeypatch.setattr(adapter, "dismiss_artifact", refuse)
+
+        try:
+            await adapter.attach_pull_request(
+                AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+            with pytest.raises(PullRequestToolError, match="Could not save"):
+                await adapter.detach_pull_request(
+                    DetachPullRequestArgs(pull_request=_PR_URL)
+                )
+        finally:
+            await _close_cache()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pull_request", "says"),
+        [
+            ("https://gitlab.com/group/project/-/merge_requests/5", "GitLab merge"),
+            ("https://ghe.example.com/o/r/pull/5", "Only github.com"),
+        ],
+    )
+    async def test_only_github_pull_requests_are_attached(
+        self, tmp_path: Path, pull_request: str, says: str
+    ) -> None:
+        adapter, _services = self._adapter(tmp_path)
+
+        with pytest.raises(PullRequestToolError, match=says):
+            await adapter.attach_pull_request(
+                AttachPullRequestArgs(pull_request=pull_request)
+            )
+
+        assert adapter._artifact_service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pr_monitoring", "sandbox", "says"),
+        [(False, None, "PR monitoring is off"), (True, object(), "sandboxed")],
+    )
+    async def test_nothing_is_attached_where_vibe_does_not_read_pull_requests(
+        self, tmp_path: Path, pr_monitoring: bool, sandbox: object, says: str
+    ) -> None:
+        adapter, _services = self._adapter(tmp_path, pr_monitoring=pr_monitoring)
+        if sandbox is not None:
+            adapter._adapter_config = cast(Any, SimpleNamespace(sandbox=sandbox))
+
+        with pytest.raises(PullRequestToolError, match=says):
+            await adapter.attach_pull_request(
+                AttachPullRequestArgs(pull_request=_PR_URL)
+            )
 
 
 def _tool_effect_entry(

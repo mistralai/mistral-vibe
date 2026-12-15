@@ -2,6 +2,7 @@
 //! Design and diagrams: `docs/compaction.html`.
 
 mod context;
+mod context_usage;
 mod execution;
 mod orchestration;
 mod overflow;
@@ -63,6 +64,7 @@ pub(in crate::core) use context::{
     accept_cut_off_summary, accept_summary, fit_latest_user_message_to_budget,
     latest_preserved_user_index, minimum_replacement_fits, prompt_message, validate_prompt,
 };
+pub(in crate::core) use context_usage::reply_context_usage;
 pub(in crate::core) use execution::{
     CompactionAttemptResolution, CompactionRequest, CompactionResolution,
     CompactionStartResolution, CompactionTooLarge, PendingCompaction, fail_compaction_or_fall_back,
@@ -82,7 +84,7 @@ pub(in crate::core) use projection::{
 pub(crate) use prompts::Prompts;
 pub(in crate::core) use request_size::{
     RequestMeasurements, corrected_request_tokens, model_input_reaches_compaction_threshold,
-    record_reply_size,
+    record_reply_size, reported_context_tokens,
 };
 #[cfg(test)]
 pub(in crate::core) use request_size::{
@@ -119,13 +121,13 @@ impl CompactionBudgets {
             request: CompactionBudget {
                 token_threshold: limits
                     .map(|limits| correction.uncorrected_limit(limits.summary_budget)),
-                image_delivery: image_delivery.compaction,
+                image_delivery: image_delivery.compaction.mode,
                 image_cost,
             },
             replacement: CompactionBudget {
                 token_threshold: limits
                     .map(|limits| correction.uncorrected_limit(limits.threshold)),
-                image_delivery: image_delivery.agent,
+                image_delivery: image_delivery.agent.mode,
                 image_cost,
             },
         }

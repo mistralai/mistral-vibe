@@ -55,6 +55,14 @@ impl<'a> ToolContext<'a> {
         self.tools.resolve_direct_call(call)
     }
 
+    /// Names of the tools the model is offered directly.
+    pub(crate) fn model_tool_names(&self) -> impl Iterator<Item = &'a str> {
+        self.tools
+            .top_level_tools()
+            .iter()
+            .map(|tool| tool.name.as_str())
+    }
+
     pub(crate) fn search(&self, request: SearchRequest) -> ToolDiscoveryResult {
         self.tools.search_with_summary(request)
     }

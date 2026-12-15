@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from vibe.app_server._goal_state import budget_name
 from vibe.app_server.models import (
     GoalNoticeDetail,
     GoalNoticeEvent,
@@ -78,7 +79,7 @@ _MESSAGES: dict[GoalNoticeEvent, str] = {
     "continued": "Working on the goal",
     "completed": "Goal complete",
     "blocked": "Goal blocked",
-    "budget_limited": "Goal budget reached",
+    "budget_limited": "Goal stopped: budget reached",
     "usage_limited": "Goal stopped: no credit left",
     "interrupted": "Goal paused: turn interrupted",
 }
@@ -183,6 +184,8 @@ def _notice(
     continuation: int | None = None,
 ) -> GoalNotice:
     message = _MESSAGES[event]
+    if event == "budget_limited":
+        message = f"Goal stopped: {budget_name(goal.reached_budget)} reached"
     if objective:
         message = f"{message}: {goal.objective}"
     level = "warning" if event in {"blocked", "usage_limited"} else "info"
@@ -199,5 +202,8 @@ def _notice(
             tokens_used=goal.tokens_used,
             token_budget=goal.token_budget,
             time_used_seconds=goal.time_used_seconds,
+            cost=goal.cost,
+            cost_budget_usd=goal.cost_budget_usd,
+            reached_budget=goal.reached_budget,
         ),
     )

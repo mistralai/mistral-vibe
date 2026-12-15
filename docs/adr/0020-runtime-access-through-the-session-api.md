@@ -80,7 +80,10 @@ stops new target Sessions without stranding the ones that exist.
 - Read the Session's pinned value, never the switch, after the Session opens.
 - Route an existing Session by its saved `runtime`, never by
   `experimental_target_runtime`; read the flag only when a client creates a
-  Session. Reach a Session's runtime through its `RuntimeHost`
+  Session. One exception: the app server guesses it once at startup
+  (`_target_preload.py`) to decide whether to import the target runtime before
+  its GC freeze; a wrong guess changes cost, never a Session's runtime. Reach a
+  Session's runtime through its `RuntimeHost`
   (`_runtime_host.py`), which refuses what its runtime does not support.
   Branch on `runtime_type` only where a route's own work differs by runtime,
   such as pinning a closed Session the target runtime cannot read.

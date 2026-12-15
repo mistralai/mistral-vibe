@@ -688,6 +688,7 @@ fn is_session_event(event: &Notification) -> bool {
             | notification::CHILD_SESSION_UPDATED
             | notification::ARTIFACTS_CREATED
             | notification::ARTIFACTS_UPDATED
+            | notification::ARTIFACTS_DISMISSED
     )
 }
 
@@ -898,34 +899,13 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             app.session.interrupted_turn = None;
             // The server applies held picks at every turn boundary, an auto-continued one included.
             crate::thinking_picker::turn_ended(app);
-            let taking_back = app.session.taking_back;
             crate::rewind::turn_settled(app, client, turn.id.as_deref(), status);
+            app.user_hints.clear_working();
             if retry::auto_continue_incomplete_stream(app, client, &turn) {
-                let ctx = crate::user_hints::context(app);
-                app.user_hints
-                    .on_turn_completed(turn.id.as_deref(), false, ctx, false);
                 return true;
             }
             settle_turn_end(app, client, &turn);
             app.set_status(Status::Ready);
-            let has_answer = turn
-                .final_answer
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty())
-                || turn
-                    .id
-                    .as_deref()
-                    .is_some_and(|id| app.view.transcript.turn_has_answer(id));
-            let eligible = status == Some("completed")
-                && turn.hook_answer().is_none()
-                && !taking_back
-                && !crate::goal::quiet_turn_end(app)
-                && app.queue.is_empty()
-                && has_answer;
-            let ctx = crate::user_hints::context(app);
-            let calm = crate::ui::user_hint::can_show_initial(app);
-            app.user_hints
-                .on_turn_completed(turn.id.as_deref(), eligible, ctx, calm);
             // A failure feeds the summary its error, unless it auto-retries
             // (`incomplete_stream` with no queued work); an interrupt drops the
             // data entirely; then the summary is requested.
@@ -994,7 +974,9 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             // The `/context` app, when open, re-reads so its estimates follow the new reading.
             crate::context_app::refresh(app, client);
         }
-        notification::ARTIFACTS_CREATED | notification::ARTIFACTS_UPDATED => {
+        notification::ARTIFACTS_CREATED
+        | notification::ARTIFACTS_UPDATED
+        | notification::ARTIFACTS_DISMISSED => {
             if let Some(artifact) = event.params.get("artifact") {
                 if let Ok(artifact) = crate::server::PublicSessionArtifact::deserialize(artifact) {
                     artifacts::on_notification(app, client, &event.method, artifact);

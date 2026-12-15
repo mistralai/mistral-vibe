@@ -50,11 +50,14 @@ impl Transcript {
         // A running compaction blocks its turn, so it is always among the newest rows.
         page.settle_compactions(None);
         let added = page.entries.len();
-        // An empty page cannot move the cursor, so paging ends there.
-        self.history_before_cursor = next.filter(|_| added > 0).map(|before| HistoryCursor {
-            session_id: cursor.session_id.clone(),
-            before,
-        });
+        // A page that holds only entries already shown still moves the cursor back; one that
+        // names the cursor it answers cannot, so paging ends there.
+        self.history_before_cursor = next
+            .filter(|before| *before != cursor.before)
+            .map(|before| HistoryCursor {
+                session_id: cursor.session_id.clone(),
+                before,
+            });
         if added == 0 {
             return Some(0);
         }

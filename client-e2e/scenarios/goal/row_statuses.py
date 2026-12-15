@@ -39,7 +39,9 @@ timeline: Timeline = [
     turn_completed(),
     *_turn("pause", goal("paused", status_reason="user")),
     *_turn("block", goal("blocked", status_reason="no_progress")),
-    *_turn("budget", goal("budget_limited", tokens_used=50_000)),
+    *_turn(
+        "budget", goal("budget_limited", tokens_used=50_000, reached_budget="token")
+    ),
     *_turn("credit", goal("usage_limited")),
     *_turn("finish", goal("complete", tokens_used=40_000, time_used_seconds=4_320)),
     take_snapshot(),

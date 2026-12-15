@@ -30,6 +30,7 @@ mod rewind;
 mod runtime_driver;
 mod source_images;
 mod steering;
+mod text_tool_calls;
 mod token_usage;
 mod tool_argument_validation;
 mod tool_duration;

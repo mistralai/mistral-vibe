@@ -1,5 +1,5 @@
 //! The Windows client's decisions, on every OS: the key, the published name, the server checks,
-//! the launcher walk, the elevated gate and the breakaway fallback. The Win32 calls themselves run
+//! the launcher walk, the elevated gate, the breakaway fallback and what `vibe stop --force` ends. The Win32 calls themselves run
 //! in `tests/shared_server_windows.rs`, on Windows.
 
 use std::collections::HashMap;
@@ -11,10 +11,12 @@ use vibe_rs::shared_server::endpoint::{
 };
 use vibe_rs::shared_server::gates::refuse_elevated;
 use vibe_rs::shared_server::key::{logon_session_hex, rendezvous_key, KeyFields};
+use vibe_rs::shared_server::registry::LockState;
 use vibe_rs::shared_server::run_dir::Rendezvous;
 use vibe_rs::shared_server::spawn::{
     after_suspended_start, spawn_failure_on, still_in_job, SuspendedStart,
 };
+use vibe_rs::shared_server::terminate::{filetime_to_unix_ms, force_check, ForceCheck};
 use vibe_rs::shared_server::{descends_from, FallbackReason, SharedEndpoint};
 
 // Made-up SIDs: never a real account's.
@@ -279,4 +281,92 @@ fn a_server_still_in_a_job_after_its_start_never_runs() {
         panic!("a failed start is spawn_failed");
     };
     assert!(line.contains("break away"), "{line}");
+}
+
+/// Registered at 1 000 000 ms; the process opened for its pid started at `created`.
+const REGISTERED_MS: i64 = 1_000_000;
+
+fn check(user: &str, created: i64, lock: LockState) -> ForceCheck {
+    force_check(USER, Ok(user), Ok(created), Some(REGISTERED_MS), &lock)
+}
+
+#[test]
+fn force_ends_this_users_process_that_started_before_its_held_registration() {
+    assert_eq!(
+        check(USER, REGISTERED_MS - 400, LockState::Held),
+        ForceCheck::End
+    );
+    // Clock rounding: a start within a second after the registration is still the server.
+    assert_eq!(
+        check(USER, REGISTERED_MS + 900, LockState::Held),
+        ForceCheck::End
+    );
+    // A registration without `startedAt` goes by its lock and user.
+    assert_eq!(
+        force_check(USER, Ok(USER), Ok(REGISTERED_MS), None, &LockState::Held),
+        ForceCheck::End
+    );
+}
+
+#[test]
+fn force_ends_nothing_once_the_registration_lock_is_free() {
+    // The server exited: the pid may be another process, whoever runs it.
+    assert_eq!(check(OTHER, 0, LockState::Free), ForceCheck::Exited);
+    assert_eq!(
+        check(USER, REGISTERED_MS, LockState::Free),
+        ForceCheck::Exited
+    );
+}
+
+#[test]
+fn force_refuses_what_it_cannot_vouch_for() {
+    let refused = |result: ForceCheck, says: &str| match result {
+        ForceCheck::Refuse(reason) => assert!(reason.contains(says), "{reason}"),
+        other => panic!("{other:?}"),
+    };
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    refused(
+        check(
+            USER,
+            REGISTERED_MS,
+            LockState::Unknown(std::io::Error::other("busy")),
+        ),
+        "cannot tell whether it still holds its server lock",
+    );
+    refused(check(OTHER, REGISTERED_MS, LockState::Held), "another user");
+    refused(
+        force_check(
+            USER,
+            Err(&denied),
+            Ok(REGISTERED_MS),
+            Some(REGISTERED_MS),
+            &LockState::Held,
+        ),
+        "its user cannot be read",
+    );
+    refused(
+        force_check(
+            USER,
+            Ok(USER),
+            Err(&denied),
+            Some(REGISTERED_MS),
+            &LockState::Held,
+        ),
+        "its start time cannot be read",
+    );
+    // Started well after its pid was registered: a reused pid.
+    refused(
+        check(USER, REGISTERED_MS + 5_000, LockState::Held),
+        "started after its server registered",
+    );
+}
+
+#[test]
+fn a_filetime_counts_from_1601() {
+    // 2026-01-01T00:00:00Z.
+    assert_eq!(
+        filetime_to_unix_ms(134_116_992_000_000_000),
+        1_767_225_600_000
+    );
+    assert_eq!(filetime_to_unix_ms(116_444_736_000_000_000), 0);
 }

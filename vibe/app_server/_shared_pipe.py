@@ -8,17 +8,18 @@ loads, in this order:
    (``_shared_server``); SIGINT and SIGBREAK do nothing. It refuses to run
    elevated (a non-elevated CLI of the same user would run its sessions as
    administrator) and inside a job that ends it when its starter closes,
-   unless only a launcher put it there (:func:`start_refusal`). Then it puts
-   itself in a job object of its own, nested in a launcher's, which allows
-   breakaway only on request: every process its sessions start is in it,
-   unless started with ``CREATE_BREAKAWAY_FROM_JOB``, and the access checks
-   refuse it (``_shared_access``). It refuses to run when it cannot. A
-   launcher's job ends every process in it when the launcher exits, so on
-   Windows a process a session leaves running stops with the server, unlike
-   on POSIX and with a private server;
+   unless only a launcher put it there (:func:`start_refusal`); from such a
+   job it has already started itself again out of it (``_shared_restart``).
+   Then it puts itself in a job object of its own, which allows breakaway
+   only on request: every process its sessions start is in it, unless
+   started with ``CREATE_BREAKAWAY_FROM_JOB``, and the access checks refuse
+   it (``_shared_access``). It refuses to run when it cannot. That job does
+   not end its processes when it closes, so a process a session leaves
+   running outlives the server, as on POSIX; only when the restart failed is
+   it nested in the launcher's job, which ends them when the launcher exits;
 2. it refuses a build id other than its own, and creates or checks
    ``$VIBE_HOME\run`` (owner-only, :mod:`_win_security`);
-3. it takes ``<key>.lock`` for its whole life, waiting up to 10 s for a server
+3. it takes ``<key>.lock`` for its whole life, waiting up to 27 s for a server
    still draining; without it, it exits with 75 and touches nothing;
 4. it moves to the empty, read-only ``run\cwd``;
 5. only then does it create the first instance of a pipe of a new random name,
@@ -73,6 +74,8 @@ from vibe.app_server._run_dir import (
     SharedEndpoint,
     current_rendezvous_key,
 )
+from vibe.app_server._shared_parent_dir import ACTIVE_DIR, make_user_owned_dir
+from vibe.app_server._shared_restart import restart_note
 from vibe.app_server._shared_server import (
     ALLOW_ELEVATED_ENV,
     ConnectionHandler,
@@ -87,6 +90,7 @@ from vibe.app_server._shared_server import (
 )
 from vibe.app_server._socket_transport import MAX_LINE_BYTES
 from vibe.app_server._win_security import (
+    ADMINISTRATORS_SID,
     DirectoryState,
     JobState,
     launcher_job,
@@ -95,7 +99,7 @@ from vibe.app_server._win_security import (
     read_only_dir_sddl,
 )
 
-PUBLISHED_DIR: Final = Path("active") / "shared-app-server"
+PUBLISHED_DIR: Final = ACTIVE_DIR / "shared-app-server"
 _PIPE_RANDOM_BYTES: Final = 16
 _PUBLISH_ATTEMPTS: Final = 20
 _PUBLISH_RETRY_S: Final = 0.05
@@ -247,8 +251,17 @@ def check_shared_parent_dir(
     if not found.is_directory:
         raise RunDirRejected(f"{path} is not a directory")
     problem = shared_parent_problem(found.security, user_sid)
-    if problem is not None:
-        raise RunDirRejected(f"{path}: {problem}")
+    if problem is None:
+        return
+    if found.security.owner == ADMINISTRATORS_SID:
+        # What an elevated Vibe made before every process made it as the
+        # user. It holds only running processes' files, so deleting it once
+        # no Vibe runs is safe; the next one makes it right.
+        raise RunDirRejected(
+            f"{path} belongs to Administrators ({ADMINISTRATORS_SID}), as when "
+            "an elevated Vibe made it: close every Vibe, then delete that folder"
+        )
+    raise RunDirRejected(f"{path}: {problem}")
 
 
 def prepare_owner_only_dir(
@@ -359,6 +372,9 @@ def detach_windows(*, allow_elevated: bool) -> int:
     except OSError as e:
         raise SharedServerRefused(f"Could not read this process's job: {e}") from e
     # In the log, before any reason, which must stay its last line.
+    note = restart_note()
+    if note is not None:
+        print(f"Process {os.getpid()}: {note}", file=sys.stderr, flush=True)
     print(f"Process {os.getpid()}: {describe_job(job)}", file=sys.stderr, flush=True)
     reason = start_refusal(
         elevated=elevated, allow_elevated=allow_elevated, job=job, pid=os.getpid()
@@ -639,11 +655,8 @@ def listen_and_publish(
     try:
         # Shared with other Vibe files, so not owner-only, but checked: a
         # junction, or a user who may delete a child, could swap the
-        # owner-only directory below. Made with the user as its owner (an
-        # elevated token would make Administrators own it) and the DACL it
-        # inherits.
-        with contextlib.suppress(FileExistsError):
-            _windows_create_directory(published.parent.parent, f"O:{user_sid}")
+        # owner-only directory below. Made as every Vibe process makes it.
+        make_user_owned_dir(published.parent.parent, user_sid=user_sid, windows=True)
         check_shared_parent_dir(published.parent.parent, user_sid)
         prepare_owner_only_dir(published.parent, user_sid)
     except (OSError, RunDirRejected) as e:

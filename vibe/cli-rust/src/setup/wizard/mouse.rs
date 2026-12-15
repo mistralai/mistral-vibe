@@ -8,7 +8,8 @@ use crate::mouse::MouseTarget;
 use crate::selection::{self, RegionId, Release};
 
 use super::screens;
-use super::{InputCard, OnboardingState};
+use super::{Action, InputCard, OnboardingState};
+use crate::setup::auth::tenant_picker::PickerOutcome;
 
 /// End a gesture whose release was dropped: motion without a button, a key or a focus loss.
 pub fn end_dropped_gesture(app: &mut App, event: &Event) -> bool {
@@ -30,8 +31,35 @@ pub fn handle_mouse(
     wizard: &mut OnboardingState,
     event: MouseEvent,
     target: MouseTarget,
-) {
+) -> Option<Action> {
     let at = (event.column, event.row);
+    if target == MouseTarget::OnboardingTenantList {
+        if matches!(
+            event.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            selection::clear_region(app, RegionId::BottomApp);
+            wizard
+                .tenant_picker
+                .handle_wheel(event.kind == MouseEventKind::ScrollDown, Some(at));
+            return None;
+        }
+        let outcome = wizard.tenant_picker.handle_mouse(event);
+        if matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) {
+            selection::clear_region(app, RegionId::BottomApp);
+        }
+        if let PickerOutcome::Selected {
+            organization_id,
+            workspace_id,
+        } = outcome
+        {
+            return Some(Action::SelectTenant {
+                organization_id,
+                workspace_id,
+            });
+        }
+        return None;
+    }
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             if target == MouseTarget::OnboardingInputs {
@@ -46,7 +74,7 @@ pub fn handle_mouse(
             let same_cell = app.selection.press.is_none_or(|press| press == at);
             let selected = matches!(selection::release(app), Release::Selected);
             if !same_cell || selected {
-                return;
+                return None;
             }
             match target {
                 MouseTarget::OnboardingThemeList => {
@@ -65,6 +93,7 @@ pub fn handle_mouse(
         }
         _ => {}
     }
+    None
 }
 
 /// The input card under `at`, by paint-time hit target.

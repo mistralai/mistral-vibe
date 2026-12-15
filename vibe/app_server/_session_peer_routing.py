@@ -64,6 +64,9 @@ class ChannelPeerRouting:
     open_request: OpenRequest | None
     process_peers: TurnsInFlightPeers | None
     caller_owner: Owner | None = None
+    # Keeps a message with a session nobody can open; None where the host
+    # cannot.
+    leave_message: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
     # One sweep at a time, shared by the checks a listing runs at once.
     _holders: tuple[float, asyncio.Task[dict[str, int | None]]] | None = field(
         default=None
@@ -132,6 +135,12 @@ class ChannelPeerRouting:
 
     async def stored(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         return await self.stored_request(method, params)
+
+    async def leave(self, session_id: str, enqueue: dict[str, Any]) -> bool:
+        if self.leave_message is None:
+            return False
+        await self.leave_message(session_id, enqueue)
+        return True
 
     async def open_and_request(
         self, session_id: str, method: str, params: dict[str, Any]

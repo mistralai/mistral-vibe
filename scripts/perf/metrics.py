@@ -14,6 +14,8 @@ sessions are all running by then); ``restart`` is phase B; ``quiet`` is phase Q 
 | ``first_send_after_restart_p50_ms`` / ``_p95_ms`` | after the restart, each scripted session's reattach plus its first send to the model request |
 | ``big_view_ms`` / ``big_attach_ms`` / ``big_click_model_ms`` | the big session after the restart: its view (``session/read``), its attach (``session/resume``), and the click on send to the model request, the attach included (a client attaches a session on its first send) |
 | ``footprint_per_held_mb`` | the restarted process's memory (physical footprint where known, else RSS) at the end, per session it holds |
+| ``rss_sum_startup_mb`` / ``_busy_p50_mb`` / ``_peak_mb`` | the phase-A processes' RSS (``ps``, each server process without its child processes) summed: each process's first sample from the catalogue's ready on, however late the process spawned; the median over the busy window; the max from the catalogue's ready to the quit |
+| ``footprint_sum_startup_mb`` / ``_busy_p50_mb`` / ``_peak_mb`` | the same for the probe's ``footprint_mb`` (physical footprint on macOS, anonymous RSS plus swap on Linux); none without the probe, or when the processes with footprint samples are not the ones with RSS samples |
 | ``disk_mb_min`` / ``fsyncs_min`` | bytes the app server wrote to disk and its fsync calls per minute (busy) |
 | ``quiet_cpu_pct`` | the restarted process's CPU in the quiet phase, in % of a core |
 | ``load`` / ``active_mean`` | machine load and mean active sessions in the busy window, to judge comparability |
@@ -21,6 +23,7 @@ sessions are all running by then); ``restart`` is phase B; ``quiet`` is phase Q 
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Iterable
 import json
 from pathlib import Path
@@ -98,6 +101,59 @@ def _active_mean(turns: list[dict[str, Any]], lo: float, hi: float) -> float:
     return covered / steps
 
 
+def _summed(
+    samples: list[tuple[float, int, float]], times: Iterable[float]
+) -> list[float]:
+    """The processes' ``(t, pid, value)`` samples summed at each of ``times``.
+
+    The processes are sampled one after the other (``ps`` every 2 s, the probe every second on
+    each process's own clock), so a process counts with its latest sample, from its first sample to
+    its last: a process not started yet or gone counts for nothing.
+    """
+    by_pid: dict[int, tuple[list[float], list[float]]] = {}
+    for t, pid, value in sorted(samples):
+        ts, vs = by_pid.setdefault(pid, ([], []))
+        ts.append(t)
+        vs.append(value)
+    out = []
+    for t in times:
+        live = [
+            vs[bisect.bisect_right(ts, t) - 1]
+            for ts, vs in by_pid.values()
+            if ts[0] <= t <= ts[-1]
+        ]
+        if live:
+            out.append(sum(live))
+    return out
+
+
+def _pids(
+    samples: list[tuple[float, int, float]], start: float, end: float
+) -> set[int]:
+    return {pid for t, pid, _value in samples if start <= t <= end}
+
+
+def _memory_sums(
+    samples: list[tuple[float, int, float]],
+    start: float,
+    lo: float,
+    hi: float,
+    end: float,
+) -> tuple[float | None, float | None, float | None]:
+    """Summed memory: each process's first sample from ``start`` on, the busy-window median on a
+    1 s grid (so it weighs time, not samples), and the max at every sample time up to ``end``.
+    """
+    run = [s for s in samples if start <= s[0] <= end]
+    if not run:
+        return None, None, None
+    first: dict[int, float] = {}
+    for _t, pid, value in sorted(run):
+        first.setdefault(pid, value)
+    busy = _summed(run, (lo + i for i in range(int(hi - lo) + 1)))
+    peak = _summed(run, sorted({t for t, _pid, _value in run}))
+    return sum(first.values()), pct(busy, 0.5), max(peak)
+
+
 def _probe_metrics(run: Path, tags: Iterable[str]) -> list[dict[str, Any]]:
     out = []
     for tag in tags:
@@ -154,7 +210,8 @@ def compute(run: Path, busy_skip_s: float = BUSY_SKIP_S) -> dict[str, Any]:  # n
         and r.get("phase") in {"A", "setup"}
         and str(r["tag"]).startswith("A")
     })
-    probe = [r for r in _probe_metrics(run, tags_a) if lo <= r["t"] <= hi]
+    probe_a = _probe_metrics(run, tags_a)
+    probe = [r for r in probe_a if lo <= r["t"] <= hi]
     worst_p95, worst_max = None, None
     for tag in tags_a:
         lags = [
@@ -172,6 +229,20 @@ def compute(run: Path, busy_skip_s: float = BUSY_SKIP_S) -> dict[str, Any]:  # n
             worst_max = mx
     m["lag_p95_ms"] = None if worst_p95 is None else round(worst_p95)
     m["lag_max_ms"] = None if worst_max is None else round(worst_max)
+    rss = [(r["t"], r["pid"], r["rss_mb"]) for r in ps_a if r.get("rss_mb")]
+    footprint = [
+        (r["t"], r["pid"], r["process"]["footprint_mb"])
+        for r in probe_a
+        if (r.get("process") or {}).get("footprint_mb")
+    ]
+    # A process without footprint samples (no probe directory, every probe record failed) would
+    # drop out of the footprint sums and make them look smaller than the RSS sums.
+    if _pids(footprint, t_a, t_quit) != _pids(rss, t_a, t_quit):
+        footprint = []
+    for name, samples in (("rss", rss), ("footprint", footprint)):
+        sums = _memory_sums(samples, t_a, lo, hi, t_quit)
+        for point, value in zip(("startup", "busy_p50", "peak"), sums, strict=True):
+            m[f"{name}_sum_{point}_mb"] = _r(value)
 
     model = load(run / "model.jsonl")
     first_request: dict[str, float] = {}

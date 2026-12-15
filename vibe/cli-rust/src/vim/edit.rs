@@ -6,16 +6,18 @@ use crate::app::{App, ChatInput, VerticalColumn};
 use crate::chat_input::clamp_offset;
 use crate::edit_history::Snapshot;
 
-/// Delete `from..to` as one undoable edit.
-pub(super) fn delete(app: &mut App, (from, to): (usize, usize)) {
+/// Replace `from..to` with `with` (or delete it when `None`) as one undoable edit.
+pub(super) fn replace(app: &mut App, (from, to, with): (usize, usize, Option<char>)) {
     let before = Snapshot::capture(&app.chat_input);
     crate::input::reset_history_state(app);
     crate::long_paste::dismiss(app);
     app.chat_input.scroll = None;
     app.chat_input.vertical_column = None;
+    let mut buf = [0u8; 4];
+    let text = with.map_or("", |c| c.encode_utf8(&mut buf));
     app.chat_input
         .edit_atomically(None, |input, cursor, anchor| {
-            input.replace_range(from..to, "");
+            input.replace_range(from..to, text);
             (*cursor, *anchor) = (from, None);
         });
     app.chat_input

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -61,7 +62,11 @@ from tests.constants import MISTRAL_BASE_URL
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_api_session import ApiSessionState
 from vibe.app_server.events import TurnCompleted
-from vibe.app_server.models import PublicHistoryEntry, PublicMessageEntry
+from vibe.app_server.models import (
+    DiscardedGenerationOutcome,
+    PublicHistoryEntry,
+    PublicMessageEntry,
+)
 
 _REVIEW_HOOK = HookDefinition(type="post_agent_turn", name="review")
 _TARGET_MODEL = "mistral-medium-latest"
@@ -266,3 +271,92 @@ async def test_a_draft_a_hook_sent_back_is_never_the_final_answer(
     turns = state.runtime_state().latest_turn
     assert turns is not None
     assert state.final_answer_of(turns.id) == "The final answer."
+
+
+@pytest.mark.asyncio
+async def test_interrupted_target_answer_projects_discarded_outcome(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A target-runtime Session whose model streams a partial answer
+        and waits.
+    *Do*: Interrupt the Turn after the first delta arrives, then read the
+        Session through the target's own ``session/read``.
+    *Assert*: The interrupted assistant message is projected with a discarded
+        interrupt outcome and is not the Turn's final answer.
+    """
+    streamed = asyncio.Event()
+    release = asyncio.Event()
+
+    async def complete(
+        _request: CompletionRequest,
+    ) -> AsyncIterator[CompletionStreamItem]:
+        yield ModelAssistantContentDelta(
+            content=[core_protocol.TextContentBlock(text="Partial answer")]
+        )
+        streamed.set()
+        await release.wait()
+        yield ModelCompletionFinished(finish_reason="stop", usage=CompletionUsage())
+
+    manager = LocalSessionManager(
+        completion_provider_factory=lambda _: CallableCompletionProvider(complete)
+    )
+    client = SessionClient(LocalSessionTransport.attach(manager))
+    config = AgentConfig(
+        completion={
+            "type": "mistral",
+            "model": _TARGET_MODEL,
+            "base_url": MISTRAL_BASE_URL,
+        }
+    )
+    try:
+        with _target_model_facts():
+            await client.start_session(SessionStartParams(agent_config=config))
+            session_id = client.session_id
+            events = client.events()
+            started = await client.start_turn([
+                target_models.TextContentBlock(text="Explain it")
+            ])
+            await asyncio.wait_for(streamed.wait(), timeout=5.0)
+            await client.interrupt_turn(started.turn.id)
+            async for event in events:
+                if isinstance(event.payload, target_models.TurnTerminatedEvent):
+                    break
+            await events.aclose()
+            target_read = await client.request(
+                "app_server/session/read",
+                target_procedures.SessionReadParams(
+                    session_id=session_id,
+                    history=target_models.PageRequest(limit=100),
+                    turns=target_models.PageRequest(limit=1, direction="backward"),
+                ),
+                target_procedures.SessionReadResponse,
+            )
+    finally:
+        release.set()
+        await client.close()
+        await manager.close()
+
+    read = SessionReadResponse.model_validate(
+        target_read.model_dump(mode="json", by_alias=True)
+    )
+    state = ApiSessionState(session_id, (tmp_path,))
+    state.reset(
+        read,
+        VibeSessionReadResponse(
+            session_id=session_id, last_event_id=read.last_event_id, extensions={}
+        ),
+    )
+
+    assistants = [
+        entry
+        for entry in state.history
+        if isinstance(entry, PublicMessageEntry) and entry.role == "assistant"
+    ]
+    assert len(assistants) == 1
+    assert assistants[0].text == "Partial answer"
+    assert assistants[0].outcome == DiscardedGenerationOutcome(
+        type="discarded", cause="interrupt"
+    )
+    turns = state.runtime_state().latest_turn
+    assert turns is not None
+    assert state.final_answer_of(turns.id) is None

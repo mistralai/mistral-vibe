@@ -80,6 +80,18 @@ from vibe.app_server._pr_archive_on_merge import (
     SetPrArchiveOnMergeArgs,
     SetPrArchiveOnMergeResult,
 )
+from vibe.app_server._pr_attach import (
+    ATTACH_PULL_REQUEST_TOOL_DESCRIPTION,
+    ATTACH_PULL_REQUEST_TOOL_NAME,
+    DETACH_PULL_REQUEST_TOOL_DESCRIPTION,
+    DETACH_PULL_REQUEST_TOOL_NAME,
+    AttachPullRequestArgs,
+    AttachPullRequestResult,
+    DetachPullRequestArgs,
+    DetachPullRequestResult,
+    PullRequestAttacher,
+    PullRequestDetacher,
+)
 from vibe.app_server._pr_auto_fix import (
     SET_PR_AUTO_FIX_TOOL_DESCRIPTION,
     SET_PR_AUTO_FIX_TOOL_NAME,
@@ -135,6 +147,7 @@ from vibe.app_server._session_peers import (
     HopsOf,
     ListSessionsArgs,
     MarkSessionsSeenArgs,
+    PaceHops,
     PeerContext,
     PinSessionsArgs,
     ReadSessionArgs,
@@ -268,15 +281,11 @@ VIBE_PROVIDED_TOOL_NAMES = {
         SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
     ),
     f"{VIBE_TOOL_GROUP}.{SET_PR_AUTO_MERGE_TOOL_NAME}": SET_PR_AUTO_MERGE_TOOL_NAME,
+    f"{VIBE_TOOL_GROUP}.{ATTACH_PULL_REQUEST_TOOL_NAME}": ATTACH_PULL_REQUEST_TOOL_NAME,
+    f"{VIBE_TOOL_GROUP}.{DETACH_PULL_REQUEST_TOOL_NAME}": DETACH_PULL_REQUEST_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{WEB_FETCH_TOOL_NAME}": WEB_FETCH_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{WEB_SEARCH_TOOL_NAME}": WEB_SEARCH_TOOL_NAME,
 }
-
-_PULL_REQUEST_TOOL_NAMES = frozenset({
-    SET_PR_AUTO_FIX_TOOL_NAME,
-    SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
-    SET_PR_AUTO_MERGE_TOOL_NAME,
-})
 
 # "ask" routes through Vibe's permission resolver. Cron and web_search default to
 # allowed there, while explicit config and session permission overrides still take
@@ -323,6 +332,8 @@ VIBE_PROVIDED_TOOL_MODES: dict[str, ToolApprovalMode] = {
     # The resolver asks on a pull request someone else opened, every time, and
     # remembers no answer.
     SET_PR_AUTO_MERGE_TOOL_NAME: "ask",
+    ATTACH_PULL_REQUEST_TOOL_NAME: "ask",
+    DETACH_PULL_REQUEST_TOOL_NAME: "ask",
     # Local web_fetch makes outbound requests from the user's machine/network:
     # always gated by Vibe's URL_PATTERN resolver, never by Smart Approve.
     WEB_FETCH_TOOL_NAME: "ask",
@@ -352,6 +363,7 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
     compact_context: bool = False,
     projects: bool = False,
     pull_request_tools: bool = False,
+    pull_request_list_tools: bool = False,
     cron: bool = True,
     web_fetch: bool = False,
     web_search: bool = False,
@@ -446,39 +458,14 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
         tools.extend(
             _project_tools(enabled_tools=enabled_tools, disabled_tools=disabled_tools)
         )
-    if pull_request_tools:
-        tools.extend(
-            RustProvidedToolDefinition(
-                name=name,
-                description=description,
-                input_schema=args.model_json_schema(),
-                output_schema=result.model_json_schema(),
-                exposure="direct",
-            )
-            for name, description, args, result in (
-                (
-                    SET_PR_AUTO_FIX_TOOL_NAME,
-                    SET_PR_AUTO_FIX_TOOL_DESCRIPTION,
-                    SetPrAutoFixArgs,
-                    SetPrAutoFixResult,
-                ),
-                (
-                    SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
-                    SET_PR_ARCHIVE_ON_MERGE_TOOL_DESCRIPTION,
-                    SetPrArchiveOnMergeArgs,
-                    SetPrArchiveOnMergeResult,
-                ),
-                (
-                    SET_PR_AUTO_MERGE_TOOL_NAME,
-                    SET_PR_AUTO_MERGE_TOOL_DESCRIPTION,
-                    SetPrAutoMergeArgs,
-                    SetPrAutoMergeResult,
-                ),
-            )
-            if _passes_tool_filters(
-                name, enabled=enabled_tools, disabled=disabled_tools
-            )
+    tools.extend(
+        _pull_request_tools(
+            automations=pull_request_tools,
+            pull_request_list=pull_request_list_tools,
+            enabled_tools=enabled_tools,
+            disabled_tools=disabled_tools,
         )
+    )
     if session_peers:
         for name, description, args, result in (
             (
@@ -768,6 +755,63 @@ def _web_fetch_tools(
     ]
 
 
+def _pull_request_tools(
+    *,
+    automations: bool,
+    pull_request_list: bool,
+    enabled_tools: Sequence[str],
+    disabled_tools: Sequence[str],
+) -> list[RustProvidedToolDefinition]:
+    offered: list[tuple[str, str, type[BaseModel], type[BaseModel]]] = []
+    if automations:
+        offered += [
+            (
+                SET_PR_AUTO_FIX_TOOL_NAME,
+                SET_PR_AUTO_FIX_TOOL_DESCRIPTION,
+                SetPrAutoFixArgs,
+                SetPrAutoFixResult,
+            ),
+            (
+                SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
+                SET_PR_ARCHIVE_ON_MERGE_TOOL_DESCRIPTION,
+                SetPrArchiveOnMergeArgs,
+                SetPrArchiveOnMergeResult,
+            ),
+            (
+                SET_PR_AUTO_MERGE_TOOL_NAME,
+                SET_PR_AUTO_MERGE_TOOL_DESCRIPTION,
+                SetPrAutoMergeArgs,
+                SetPrAutoMergeResult,
+            ),
+        ]
+    if pull_request_list:
+        offered += [
+            (
+                ATTACH_PULL_REQUEST_TOOL_NAME,
+                ATTACH_PULL_REQUEST_TOOL_DESCRIPTION,
+                AttachPullRequestArgs,
+                AttachPullRequestResult,
+            ),
+            (
+                DETACH_PULL_REQUEST_TOOL_NAME,
+                DETACH_PULL_REQUEST_TOOL_DESCRIPTION,
+                DetachPullRequestArgs,
+                DetachPullRequestResult,
+            ),
+        ]
+    return [
+        RustProvidedToolDefinition(
+            name=name,
+            description=description,
+            input_schema=args.model_json_schema(),
+            output_schema=result.model_json_schema(),
+            exposure="direct",
+        )
+        for name, description, args, result in offered
+        if _passes_tool_filters(name, enabled=enabled_tools, disabled=disabled_tools)
+    ]
+
+
 def _compact_context_tools(
     *, offered: bool, enabled_tools: Sequence[str], disabled_tools: Sequence[str]
 ) -> list[RustProvidedToolDefinition]:
@@ -829,6 +873,7 @@ class VibeProvidedTools:
         session_peers: SessionPeers | None = None,
         session_hosts: SessionHosts,
         hops_of: HopsOf | None = None,
+        pace_hops: PaceHops | None = None,
         goals: Callable[[str], GoalController] | None = None,
         sender_of: SenderOf | None = None,
         starter_of: StarterOf | None = None,
@@ -846,11 +891,25 @@ class VibeProvidedTools:
         set_pr_auto_fix: PrAutoFixSetter | None = None,
         set_pr_archive_on_merge: PrArchiveOnMergeSetter | None = None,
         set_pr_auto_merge: PrAutoMergeSetter | None = None,
+        attach_pull_request: PullRequestAttacher | None = None,
+        detach_pull_request: PullRequestDetacher | None = None,
         web_fetch_config: Callable[[], WebFetchConfig] | None = None,
         web_search: WebSearchExecutor | None = None,
     ) -> ToolRunnerFactory:
         """Build the runner of Vibe's own tools for one Session."""
         root = Path(storage_root).expanduser().resolve()
+        pull_request_tools: dict[
+            str, tuple[_PullRequestHook | None, type[BaseModel]]
+        ] = {
+            SET_PR_AUTO_FIX_TOOL_NAME: (set_pr_auto_fix, SetPrAutoFixArgs),
+            SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME: (
+                set_pr_archive_on_merge,
+                SetPrArchiveOnMergeArgs,
+            ),
+            SET_PR_AUTO_MERGE_TOOL_NAME: (set_pr_auto_merge, SetPrAutoMergeArgs),
+            ATTACH_PULL_REQUEST_TOOL_NAME: (attach_pull_request, AttachPullRequestArgs),
+            DETACH_PULL_REQUEST_TOOL_NAME: (detach_pull_request, DetachPullRequestArgs),
+        }
 
         def build(session_id: str) -> ToolRunner:
             todos = self._todos.setdefault(session_id, [])
@@ -923,14 +982,8 @@ class VibeProvidedTools:
                                 else WebFetchConfig()
                             ),
                         )
-                    elif call.tool in _PULL_REQUEST_TOOL_NAMES:
-                        result = await _run_pull_request_tool(
-                            call,
-                            session_id,
-                            set_pr_auto_fix=set_pr_auto_fix,
-                            set_pr_archive_on_merge=set_pr_archive_on_merge,
-                            set_pr_auto_merge=set_pr_auto_merge,
-                        )
+                    elif hook := pull_request_tools.get(call.tool):
+                        result = await _run_pull_request_tool(call, session_id, *hook)
                     elif call.tool in PROJECT_TOOL_NAMES:
                         result = await _run_project_tool(
                             call,
@@ -949,6 +1002,7 @@ class VibeProvidedTools:
                             session_peers,
                             PeerContext(
                                 hops_of=hops_of,
+                                pace_hops=pace_hops,
                                 hosts=session_hosts,
                                 sender_of=sender_of,
                                 starter_of=starter_of,
@@ -1052,36 +1106,18 @@ async def _run(
     raise ValueError(f"Unsupported {VIBE_TOOL_GROUP} tool: {call.tool}")
 
 
+type _PullRequestHook = Callable[[str, Any], Awaitable[BaseModel]]
+
+
 async def _run_pull_request_tool(
     call: ToolCall,
     session_id: str,
-    *,
-    set_pr_auto_fix: PrAutoFixSetter | None,
-    set_pr_archive_on_merge: PrArchiveOnMergeSetter | None,
-    set_pr_auto_merge: PrAutoMergeSetter | None,
+    hook: _PullRequestHook | None,
+    args: type[BaseModel],
 ) -> BaseModel:
-    if call.tool == SET_PR_AUTO_FIX_TOOL_NAME:
-        return await _set_pull_request_switch(
-            call, session_id, set_pr_auto_fix, SetPrAutoFixArgs
-        )
-    if call.tool == SET_PR_AUTO_MERGE_TOOL_NAME:
-        return await _set_pull_request_switch(
-            call, session_id, set_pr_auto_merge, SetPrAutoMergeArgs
-        )
-    return await _set_pull_request_switch(
-        call, session_id, set_pr_archive_on_merge, SetPrArchiveOnMergeArgs
-    )
-
-
-async def _set_pull_request_switch[ArgsT: BaseModel](
-    call: ToolCall,
-    session_id: str,
-    setter: Callable[[str, ArgsT], Awaitable[BaseModel]] | None,
-    args: type[ArgsT],
-) -> BaseModel:
-    if setter is None:
+    if hook is None:
         raise ValueError(f"{call.tool} is not available for this session")
-    return await setter(session_id, args.model_validate(call.arguments))
+    return await hook(session_id, args.model_validate(call.arguments))
 
 
 async def _run_project_tool(

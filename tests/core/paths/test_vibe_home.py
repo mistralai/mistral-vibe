@@ -3,12 +3,14 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import stat
+import sys
 
 import pytest
 
 from vibe.core.config import harness_files
 from vibe.core.paths import HISTORY_FILE
 from vibe.core.paths._vibe_home import (
+    _query_windows_program_data,
     bootstrap_vibe_home,
     restrict_vibe_home_permissions,
 )
@@ -109,3 +111,9 @@ class TestBootstrapVibeHome:
         monkeypatch.setattr(Path, "write_text", failing_write)
 
         bootstrap_vibe_home()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="checks the non-Windows guard")
+def test_program_data_query_raises_os_error_off_windows() -> None:
+    with pytest.raises(OSError):
+        _query_windows_program_data()

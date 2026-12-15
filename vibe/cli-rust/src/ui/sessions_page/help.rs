@@ -15,6 +15,7 @@ const KEYS: &[Hint] = &[
     ("n", action::NEW),
     ("r", action::RENAME),
     ("a", action::ARCHIVE),
+    ("u", action::READ_UNREAD),
     (key::SPACE, action::FOLD),
     (key::SHIFT_ARROWS, action::SCROLL_PREVIEW),
     ("/", action::SEARCH),

@@ -201,6 +201,68 @@ async def test_sign_out_clears_oidc_from_keyring_and_leftover_file(
 
 
 @pytest.mark.asyncio
+async def test_windows_sign_out_revokes_the_session_but_fails_while_a_keyring_leftover_stays(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
+    leftover_slot = ("ai.mistral.vibe.oidc", "cli-oidc:v1:tokens")
+    keyring_data: dict[tuple[str, str], str] = {}
+    broken: set[tuple[str, str]] = set()
+
+    def _get(service: str, username: str) -> str | None:
+        if (service, username) in broken:
+            raise KeyringError("Credential Manager is unavailable")
+        return keyring_data.get((service, username))
+
+    def _set(service: str, username: str, secret: str) -> None:
+        keyring_data[(service, username)] = secret
+
+    def _delete(service: str, username: str) -> None:
+        if (service, username) in broken:
+            raise KeyringError("Credential Manager is unavailable")
+        if (service, username) not in keyring_data:
+            raise PasswordDeleteError()
+        del keyring_data[(service, username)]
+
+    monkeypatch.setattr("vibe.utils.keyring._should_use_macos_security", lambda: False)
+    monkeypatch.setattr("vibe.utils.token_store.has_keyring_backend", lambda: True)
+    monkeypatch.setattr(
+        "vibe.setup.auth._oidc_credentials.has_keyring_backend", lambda: True
+    )
+    monkeypatch.setattr("vibe.setup.auth._oidc_credentials.is_windows", lambda: True)
+    monkeypatch.setattr(keyring, "get_password", _get)
+    monkeypatch.setattr(keyring, "set_password", _set)
+    monkeypatch.setattr(keyring, "delete_password", _delete)
+    store = OidcCredentialStore()
+    await store.save(_oidc_tokens(refresh_token="rt-signed-in"))
+    leftover = _oidc_tokens(refresh_token="rt-leftover").model_copy(
+        update={"session_id": "sess-2"}
+    )
+    keyring_data[leftover_slot] = leftover.model_dump_json()
+    revoke_route = _mock_oidc_revocation(respx_mock)
+
+    broken.add(leftover_slot)
+    with pytest.raises(CliSignOutError):
+        await sign_out_cli()
+    assert revoke_route.call_count == 1
+    assert b"rt-signed-in" in revoke_route.calls[0].request.content
+
+    broken.clear()
+    clear_oidc_token_cache()
+    result = await sign_out_cli()
+
+    assert result.cleared_oidc is True
+    assert revoke_route.call_count == 2
+    assert b"rt-leftover" in revoke_route.calls[1].request.content
+    assert await store.reload() is None
+
+
+@pytest.mark.asyncio
 async def test_sign_out_clears_stored_api_key_in_env_file_and_preserves_third_party(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

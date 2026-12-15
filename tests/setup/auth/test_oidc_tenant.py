@@ -13,10 +13,12 @@ from vibe.setup.auth._oidc_config import OidcError
 from vibe.setup.auth._oidc_tenant import (
     OidcDiscoveryFailed,
     OidcTenant,
+    OidcTenantOption,
     OidcTenantResolver,
     OidcUnauthorized,
     TenantSelection,
     discover_tenant,
+    list_oidc_tenants,
 )
 
 AUDIENCE = "https://api.mistral.ai"
@@ -330,3 +332,90 @@ async def test_a_refused_token_failure_does_not_answer_for_its_replacement() -> 
     # Assert
     assert tenant == OidcTenant("org-1")
     assert discovery.calls == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_list_oidc_tenants_joins_orgs_and_workspaces_across_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_oidc_tenant, "_PAGE_SIZE", 2)
+    respx.get(
+        f"{AUDIENCE}/v1/users/me/organizations", params={"limit": "2", "offset": "0"}
+    ).respond(
+        200,
+        json={
+            "organizations": [
+                {"id": "org-1", "name": "Acme"},
+                {"id": "org-2", "name": "Beta"},
+            ]
+        },
+    )
+    respx.get(
+        f"{AUDIENCE}/v1/users/me/organizations", params={"limit": "2", "offset": "2"}
+    ).respond(200, json={"organizations": []})
+    respx.get(
+        f"{AUDIENCE}/v1/users/me/workspaces", params={"limit": "2", "offset": "0"}
+    ).respond(
+        200,
+        json={
+            "workspaces": [
+                {"id": "ws-1", "organization_id": "org-1", "name": "Default"},
+                {"id": "ws-2", "organization_id": "org-2", "name": "Prod"},
+            ]
+        },
+    )
+    respx.get(
+        f"{AUDIENCE}/v1/users/me/workspaces", params={"limit": "2", "offset": "2"}
+    ).respond(
+        200,
+        json={
+            "workspaces": [{"id": "ws-3", "organization_id": "org-missing", "name": ""}]
+        },
+    )
+
+    tenants = await list_oidc_tenants(AUDIENCE, "id-token")
+    assert tenants == [
+        OidcTenantOption("org-1", "Acme", "ws-1", "Default"),
+        OidcTenantOption("org-2", "Beta", "ws-2", "Prod"),
+        OidcTenantOption("org-missing", "org-missing", "ws-3", "ws-3"),
+    ]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_list_oidc_tenants_classifies_unauthorized_degrades_orgs_and_handles_null_names() -> (
+    None
+):
+    # 401 on /organizations still raises OidcUnauthorized so refresh works.
+    respx.get(f"{AUDIENCE}/v1/users/me/organizations").respond(401)
+    respx.get(f"{AUDIENCE}/v1/users/me/workspaces").respond(
+        200, json={"workspaces": []}
+    )
+    with pytest.raises(OidcUnauthorized):
+        await list_oidc_tenants(AUDIENCE, "expired-token")
+
+    # Non-401 error on /organizations degrades gracefully (ADR 0014) and tolerates null names.
+    respx.get(f"{AUDIENCE}/v1/users/me/organizations").respond(404)
+    respx.get(f"{AUDIENCE}/v1/users/me/workspaces").respond(
+        200,
+        json={
+            "workspaces": [
+                {"id": "ws-1", "organization_id": "org-1", "name": None},
+                {"id": "ws-2", "organization_id": "org-2", "name": "Prod"},
+            ]
+        },
+    )
+    degraded = await list_oidc_tenants(AUDIENCE, "id-token")
+    assert degraded == [
+        OidcTenantOption("org-1", "org-1", "ws-1", "ws-1"),
+        OidcTenantOption("org-2", "org-2", "ws-2", "Prod"),
+    ]
+
+    # 503 on /workspaces raises OidcDiscoveryFailed.
+    respx.get(f"{AUDIENCE}/v1/users/me/organizations").respond(
+        200, json={"organizations": [{"id": "org-1", "name": None}]}
+    )
+    respx.get(f"{AUDIENCE}/v1/users/me/workspaces").respond(503)
+    with pytest.raises(OidcDiscoveryFailed):
+        await list_oidc_tenants(AUDIENCE, "id-token")

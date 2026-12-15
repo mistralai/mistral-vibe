@@ -18,16 +18,10 @@ from uuid import uuid4
 from mistralai.vibe.harness.app_server.session.transport import SessionTurnActiveError
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    CapabilityContextMessageHistoryEntry,
-    ContentBlock,
     ContentBlockAdapter,
-    EmbeddedResourceContentBlock,
     HistoryEntry,
-    ImageContentBlock,
     InputContextMessageHistoryEntry,
-    MessageHistoryEntry,
     PageRequest,
-    ToolResultHistoryEntry,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
     ContextMessage,
@@ -68,7 +62,7 @@ from vibe.app_server._runtime_host_port import (
 )
 from vibe.app_server._session_api_commands import api_blocks, refuse_images_not_inline
 from vibe.app_server._session_api_projection import ApiHistoryProjection
-from vibe.app_server._session_api_session import ApiSessionState, _compaction_resets
+from vibe.app_server._session_api_session import ApiSessionState
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_commands import CommandResult
 from vibe.app_server._session_message import SessionMessageInjectParams
@@ -90,6 +84,7 @@ if TYPE_CHECKING:
     from mistralai_vibe_local_harness.session_api.app_server.session.models import (
         McpSourceConfiguration as ApiMcpSource,
         MistralConnectorConfiguration as ApiConnectorConfig,
+        NoticeEvent,
     )
     from mistralai_vibe_local_harness.session_protocol import (
         HostEffectRecord,
@@ -187,6 +182,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self.publish_host_notice: Callable[[str, str, str | None], None] | None = None
         """Sends a notice (message, level, code) to the clients as a ``warning``;
         set by the adapter that hosts this Session."""
+        self.reopen_notices: tuple[NoticeEvent, ...] = ()
         self._on_shutdown = on_shutdown
         self._workspace = SessionWorkspace(cwd=Path(cwd))
         self._start_folder: tuple[Path, str] | None = None
@@ -245,7 +241,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
     @property
     def has_active_work(self) -> bool:
-        return self.active_turn_id is not None
+        return self.active_turn_id is not None or self._transport.processes_run
 
     @property
     def has_subagent_turn_work(self) -> bool:
@@ -614,6 +610,17 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     async def persist_pin(self, pin: SessionPin, value: str) -> bool:
         return await self._pins.persist(pin, value)
 
+    @property
+    def instructions_agent(self) -> str | None:
+        """The agent the Session's instructions were built for, saved while it
+        runs another one, whose instructions it holds under a key
+        (``SessionApiCommands.write_agent_instructions``); None otherwise.
+        """
+        return self._pins.instructions_agent
+
+    async def persist_instructions_agent(self, agent: str | None) -> None:
+        await self._pins.persist_instructions_agent(agent)
+
     async def save_pins(self, started_on: SessionConfig) -> None:
         """Save the pins picked before the Session started, and each later one.
 
@@ -979,33 +986,8 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         return CommandResult(response={"entries": [entry]})
 
     async def holds_images(self) -> bool:
-        if not self.started:
-            return False
-        cursor: str | None = None
-        seen_cursors: set[str] = set()
-        while True:
-            listed = await self._transport.request(
-                "app_server/session/history/list",
-                SessionHistoryListParams(
-                    session_id=self.session_id,
-                    page=PageRequest(limit=500, direction="backward", cursor=cursor),
-                ),
-                SessionHistoryListResponse,
-            )
-            for entry in listed.page.items:
-                if _history_entry_holds_images(entry):
-                    return True
-                if _compaction_resets(entry):
-                    return False
-            next_cursor = listed.page.next_cursor
-            if (
-                next_cursor is None
-                or not listed.page.items
-                or next_cursor in seen_cursors
-            ):
-                return False
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
+        # Target Sessions emit image-replacement notices from the runtime itself.
+        return False
 
     def publish_notice(
         self, message: str, *, level: str = "warning", code: str | None = None
@@ -1045,45 +1027,6 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
                 f"Target Session {self.session_id} has no adapter to keep its rows"
             )
         await keep(entry)
-
-
-def _blocks_hold_images(blocks: Sequence[ContentBlock]) -> bool:
-    return any(
-        isinstance(block, ImageContentBlock)
-        or (
-            isinstance(block, EmbeddedResourceContentBlock)
-            and block.blob is not None
-            and (block.media_type or "").startswith("image/")
-        )
-        for block in blocks
-    )
-
-
-def _raw_block_holds_image(item: object) -> bool:
-    if not isinstance(item, Mapping):
-        return False
-    block_type = item.get("type")
-    if block_type == "image":
-        return True
-    if block_type == "embedded_resource" and item.get("blob") is not None:
-        media_type = item.get("mediaType") or item.get("media_type")
-        return isinstance(media_type, str) and media_type.startswith("image/")
-    return False
-
-
-def _history_entry_holds_images(entry: HistoryEntry) -> bool:
-    if isinstance(
-        entry, (InputContextMessageHistoryEntry, CapabilityContextMessageHistoryEntry)
-    ):
-        return _blocks_hold_images(entry.content)
-    if isinstance(entry, MessageHistoryEntry) and entry.role in {"user", "context"}:
-        return _blocks_hold_images(entry.content)
-    if isinstance(entry, ToolResultHistoryEntry):
-        if entry.content is not None and _blocks_hold_images(entry.content):
-            return True
-        if isinstance(entry.result, list):
-            return any(_raw_block_holds_image(item) for item in entry.result)
-    return False
 
 
 def _mcp_apps_unsupported() -> Never:

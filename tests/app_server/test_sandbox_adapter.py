@@ -9,16 +9,19 @@ adapter records.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import replace
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import sys
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+from mistralai.vibe.harness._project_instructions import LookupRequest
 
 from mistralai_vibe_local_harness.protocol import (
     RustHookToolCall,
@@ -29,7 +32,12 @@ from mistralai_vibe_local_harness.protocol import (
     RustTextContentBlock,
     RustToolSuccessResult,
 )
-from mistralai_vibe_local_harness.vibe import HookContext, LocalRuntimeAdapterConfig
+from mistralai_vibe_local_harness.vibe import (
+    HookContext,
+    LocalRuntimeAdapterConfig,
+    SandboxCommandTimeoutError,
+    SandboxExecResult,
+)
 from tests.stubs.local_sandbox import (
     EXECUTE_COMPLETION,
     SANDBOX_ONLY_VARIABLE,
@@ -40,6 +48,7 @@ from tests.stubs.local_sandbox import (
     build_trusted_project,
     run_turn,
 )
+from vibe.app_server import _agents_md_hooks, _sandbox_workspace
 from vibe.app_server._agents_md_hooks import agents_md_hook
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess
@@ -52,6 +61,7 @@ from vibe.app_server.protocol import ClientCapabilities, ClientInfo, SessionOpti
 from vibe.app_server.run_export import HeadlessUsageError
 from vibe.core.agents.models import ApprovalPolicyName
 from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.utils.agents_md import AgentsMdDoc
 
 pytestmark = [
     # Whole sessions with subprocess tools: slower than a unit test under load.
@@ -137,6 +147,22 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return build_trusted_project(tmp_path / "project", monkeypatch)
 
 
+@pytest.fixture()
+def lookups(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The directories each AGENTS.md lookup run in a sandbox looks in."""
+    looked_in: list[list[str]] = []
+    lookup_command = _sandbox_workspace.lookup_command
+
+    def recording(
+        root: str, folders: Sequence[str], names: Sequence[str], budget: int
+    ) -> LookupRequest:
+        looked_in.append(list(folders))
+        return lookup_command(root, folders, names, budget)
+
+    monkeypatch.setattr(_sandbox_workspace, "lookup_command", recording)
+    return looked_in
+
+
 def test_a_sandboxed_session_never_loads_project_files(
     tmp_path: Path, process_services: ProcessServices
 ) -> None:
@@ -157,11 +183,12 @@ def test_a_sandboxed_session_never_loads_project_files(
 
 @pytest.mark.asyncio
 async def test_the_agents_md_hook_reads_subdirectory_docs_through_the_adapter(
-    project: Path,
+    project: Path, lookups: list[list[str]]
 ) -> None:
     """*Prepare*: The AGENTS.md hook on a host session and on a sandboxed one.
     *Do*: Read a file in a subdirectory twice in each session.
-    *Assert*: Both append the same doc once, and the sandboxed one read it through the adapter.
+    *Assert*: Both append the same doc once, and the sandboxed one looked it
+    up through the adapter, in one command.
     """
     # Prepare
     sandbox = RecordingSandbox(project)
@@ -188,7 +215,8 @@ async def test_the_agents_md_hook_reads_subdirectory_docs_through_the_adapter(
     assert sandbox_first == host_first
     assert SUB_DOC in sandbox_first[-1]
     assert host_second == sandbox_second == ["first note"]
-    assert sandbox.reads == [str(project / "sub" / "AGENTS.md")]
+    assert lookups == [[str(project / "sub")]]
+    assert len(sandbox.commands) == 1
 
 
 @pytest.mark.parametrize(
@@ -212,6 +240,7 @@ async def test_the_agents_md_hook_reads_subdirectory_docs_through_the_adapter(
 @pytest.mark.asyncio
 async def test_the_agents_md_hook_looks_in_each_sandbox_directory_once(
     project: Path,
+    lookups: list[list[str]],
     write_tool: RustRuntimeBuiltinToolName,
     write_arguments: dict[str, Any],
 ) -> None:
@@ -219,8 +248,8 @@ async def test_the_agents_md_hook_looks_in_each_sandbox_directory_once(
     *Do*: Read files in it repeatedly, between Vibe's own writes of AGENTS.md
     files and bash commands, one naming AGENTS.md.
     *Assert*: The sandbox is asked for each directory's doc once, and again
-    only after a write of that doc or a command naming one; the docs written
-    are appended.
+    only after a write of that doc or a command naming one, but never for a
+    doc already appended; the docs written are appended.
     """
     # Prepare
     deep = project / "pkg" / "mod"
@@ -233,19 +262,19 @@ async def test_the_agents_md_hook_looks_in_each_sandbox_directory_once(
         cwd=project, roots=(project,), sandbox=sandbox
     )
     context = HookContext(config=config, messages=(), session_id="sandbox")
-    pkg_doc, mod_doc = str(project / "pkg" / "AGENTS.md"), str(deep / "AGENTS.md")
+    pkg, mod = str(project / "pkg"), str(deep)
 
     # Do
     for read in ("pkg/mod/a.py", "pkg/mod/b.py", "pkg/mod/a.py", "pkg/x.py"):
         assert _appended(await hook(_read_input(read), context)) == []
-    first_lookups = list(sandbox.reads)
+    first_lookups = list(lookups)
     (deep / "AGENTS.md").write_text("# Module rules", encoding="utf-8")
     await hook(_call_input(write_tool, write_arguments), context)
     after_write = _appended(await hook(_read_input("pkg/mod/a.py"), context))
-    lookups_after_write = sandbox.reads[len(first_lookups) :]
+    lookups_after_write = lookups[len(first_lookups) :]
     await hook(_call_input("file_system.bash", {"command": "ls pkg"}), context)
     await hook(_read_input("pkg/mod/b.py"), context)
-    lookups_after_other_command = sandbox.reads[
+    lookups_after_other_command = lookups[
         len(first_lookups) + len(lookups_after_write) :
     ]
     (project / "pkg" / "AGENTS.md").write_text("# Package rules", encoding="utf-8")
@@ -255,23 +284,23 @@ async def test_the_agents_md_hook_looks_in_each_sandbox_directory_once(
         ),
         context,
     )
-    seen = len(sandbox.reads)
+    seen = len(lookups)
     after_command = _appended(await hook(_read_input("pkg/mod/b.py"), context))
-    lookups_after_command = sandbox.reads[seen:]
+    lookups_after_command = lookups[seen:]
 
     # Assert
-    assert sorted(first_lookups) == [pkg_doc, mod_doc]
-    assert lookups_after_write == [mod_doc]
+    assert first_lookups == [[pkg, mod]]
+    assert lookups_after_write == [[mod]]
     assert len(after_write) == 1 and "# Module rules" in after_write[0]
     assert lookups_after_other_command == []
-    assert sorted(lookups_after_command) == [pkg_doc, mod_doc]
+    assert lookups_after_command == [[pkg]]
     assert len(after_command) == 1 and "# Package rules" in after_command[0]
     assert "# Module rules" not in after_command[0]
 
 
-class _HeldReadsSandbox(RecordingSandbox):
-    """A Recording Sandbox whose file reads answer only once ``release`` is
-    set, with the file as it was when they were asked.
+class _HeldCommandsSandbox(RecordingSandbox):
+    """A Recording Sandbox whose commands answer only once ``release`` is
+    set, with the output they had when they were run.
     """
 
     def __init__(self, workspace: Path) -> None:
@@ -279,33 +308,39 @@ class _HeldReadsSandbox(RecordingSandbox):
         self.release = asyncio.Event()
         self.waiting = asyncio.Event()
 
-    async def read_file(self, path: str, max_bytes: int) -> bytes | None:
-        content = await super().read_file(path, max_bytes)
+    async def execute(
+        self, command: str, cwd: str, timeout: float | None
+    ) -> SandboxExecResult:
+        result = await super().execute(command, cwd, timeout)
         self.waiting.set()
         await self.release.wait()
-        return content
+        return result
 
 
-class _FailingReadsSandbox(RecordingSandbox):
-    """A Recording Sandbox whose first file read fails."""
+class _FailingCommandsSandbox(RecordingSandbox):
+    """A Recording Sandbox whose first command gets ``failure``, or raises it."""
 
-    def __init__(self, workspace: Path) -> None:
+    def __init__(self, workspace: Path, failure: SandboxExecResult | Exception) -> None:
         super().__init__(workspace)
-        self.failed = False
+        self.failure: SandboxExecResult | Exception | None = failure
 
-    async def read_file(self, path: str, max_bytes: int) -> bytes | None:
-        if not self.failed:
-            self.failed = True
-            raise ConnectionError("sandbox is gone")
-        return await super().read_file(path, max_bytes)
+    async def execute(
+        self, command: str, cwd: str, timeout: float | None
+    ) -> SandboxExecResult:
+        failure, self.failure = self.failure, None
+        if isinstance(failure, Exception):
+            raise failure
+        if failure is not None:
+            return failure
+        return await super().execute(command, cwd, timeout)
 
 
 @pytest.mark.asyncio
 async def test_a_doc_written_while_its_directory_is_read_is_looked_up_again(
-    project: Path,
+    project: Path, lookups: list[list[str]]
 ) -> None:
     """*Prepare*: A sandboxed session over a tree with no AGENTS.md below its
-    root, whose sandbox holds file reads until released.
+    root, whose sandbox holds commands until released.
     *Do*: Read a file; while the hook waits for the directory's doc, write
     that doc with Vibe's own tool; then release the read and read again.
     *Assert*: The first read, which found no doc, appends none; the second
@@ -315,7 +350,7 @@ async def test_a_doc_written_while_its_directory_is_read_is_looked_up_again(
     # Prepare
     (project / "pkg").mkdir()
     (project / "pkg" / "a.py").write_text("x\n", encoding="utf-8")
-    sandbox = _HeldReadsSandbox(project)
+    sandbox = _HeldCommandsSandbox(project)
     hook = agents_md_hook(HarnessFilesManager(sources=("user",)))
     config = LocalRuntimeAdapterConfig.at(
         cwd=project, roots=(project,), sandbox=sandbox
@@ -339,17 +374,26 @@ async def test_a_doc_written_while_its_directory_is_read_is_looked_up_again(
     second_appended = _appended(await hook(_read_input("pkg/a.py"), context))
 
     # Assert
-    assert sandbox.reads == [str(doc), str(doc)]
+    assert lookups == [[str(doc.parent)], [str(doc.parent)]]
     assert first_appended == []
     assert len(second_appended) == 1 and "# Package rules" in second_appended[0]
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ConnectionError("sandbox is gone"),
+        SandboxExecResult(exit_code=-1, stdout="", stderr=""),
+    ],
+    ids=["sandbox-gone", "exited-with-an-error"],
+)
 @pytest.mark.asyncio
 async def test_a_directory_whose_doc_read_failed_is_looked_up_again(
-    project: Path,
+    project: Path, failure: SandboxExecResult | Exception
 ) -> None:
     """*Prepare*: A sandboxed session over a tree with an AGENTS.md below its
-    root, whose sandbox fails the first file read.
+    root, whose sandbox fails the first command, or whose first lookup exits
+    with an error.
     *Do*: Read a file in that directory twice.
     *Assert*: The second read looks the directory up again and appends its
     doc: the failed lookup did not mark it as checked.
@@ -358,7 +402,7 @@ async def test_a_directory_whose_doc_read_failed_is_looked_up_again(
     (project / "pkg").mkdir()
     (project / "pkg" / "a.py").write_text("x\n", encoding="utf-8")
     (project / "pkg" / "AGENTS.md").write_text("# Package rules", encoding="utf-8")
-    sandbox = _FailingReadsSandbox(project)
+    sandbox = _FailingCommandsSandbox(project, failure)
     hook = agents_md_hook(HarnessFilesManager(sources=("user",)))
     config = LocalRuntimeAdapterConfig.at(
         cwd=project, roots=(project,), sandbox=sandbox
@@ -376,8 +420,505 @@ async def test_a_directory_whose_doc_read_failed_is_looked_up_again(
 
 @pytest.mark.parametrize("sandboxed", [False, True], ids=["host", "sandbox"])
 @pytest.mark.asyncio
+async def test_the_docs_one_read_brings_in_share_one_budget(
+    project: Path, sandboxed: bool
+) -> None:
+    """*Prepare*: Three nested AGENTS.md below the root: the outermost 10 bytes
+    short of the 1 MiB budget, the next 18 bytes with CRLF line ends and a
+    character the budget splits, the innermost 6.
+    *Do*: Read a file in the innermost directory, on the host or in a sandbox.
+    *Assert*: The outermost is whole, the next cut at the 10 bytes left, its
+    split character dropped and its line ends LF, with a note, and the
+    innermost not shown, with a note naming its path.
+    """
+    # Prepare
+    deep = project / "pkg" / "mod" / "deep"
+    deep.mkdir(parents=True)
+    (project / "pkg" / "AGENTS.md").write_text("a" * 1_048_566, encoding="utf-8")
+    (project / "pkg" / "mod" / "AGENTS.md").write_bytes("0123\r\n567é9ABCDEF".encode())
+    (deep / "AGENTS.md").write_text("# Deep", encoding="utf-8")
+    sandbox = RecordingSandbox(project) if sandboxed else None
+    hook = agents_md_hook(HarnessFilesManager(sources=("user", "project")))
+    config = LocalRuntimeAdapterConfig.at(
+        cwd=project, roots=(project,), sandbox=sandbox
+    )
+    context = HookContext(config=config, messages=(), session_id="session")
+
+    # Do
+    appended = _appended(await hook(_read_input("pkg/mod/deep/x.py"), context))
+
+    # Assert
+    section = "Contents of {} (project instructions for this directory):\n\n{}"
+    pkg, mod = project / "pkg", project / "pkg" / "mod"
+    assert appended == [
+        "<vibe_warning>\n"
+        + "\n\n".join([
+            section.format(f"{pkg}/AGENTS.md", "a" * 1_048_566),
+            section.format(
+                f"{mod}/AGENTS.md",
+                "0123\n567\n\n"
+                f"[Cut at 10 of 18 bytes: read {mod}/AGENTS.md for the rest.]",
+            ),
+            section.format(
+                f"{deep}/AGENTS.md", f"[Not shown, 6 bytes: read {deep}/AGENTS.md.]"
+            ),
+        ])
+        + "\n</vibe_warning>"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "text"),
+    [
+        (b"# Rules\r\nline two\r\n", "# Rules\nline two"),
+        ("\ufeff# Rules\nline two\n".encode(), "# Rules\nline two"),
+        ("# Rules\nline two\n".encode("utf-16"), "# Rules\nline two"),
+        ("Use café here.\n".encode("cp1252"), "Use café here."),
+    ],
+    ids=["crlf", "utf-8-bom", "utf-16", "cp1252"],
+)
+@pytest.mark.asyncio
+async def test_a_sandbox_doc_is_decoded_as_the_host_decodes_it(
+    project: Path, content: bytes, text: str
+) -> None:
+    """*Prepare*: An AGENTS.md below the root with CRLF line ends, a byte-order
+    mark, in UTF-16 or in a legacy single-byte encoding.
+    *Do*: Read a file below it, on the host and in a sandbox.
+    *Assert*: Both append the same text, with no byte-order mark, LF line
+    ends and the legacy encoding's character.
+    """
+    # Prepare
+    (project / "pkg").mkdir()
+    (project / "pkg" / "AGENTS.md").write_bytes(content)
+    hook = agents_md_hook(HarnessFilesManager(sources=("user", "project")))
+
+    # Do
+    appended = []
+    for sandbox in (None, RecordingSandbox(project)):
+        config = LocalRuntimeAdapterConfig.at(
+            cwd=project, roots=(project,), sandbox=sandbox
+        )
+        context = HookContext(config=config, messages=(), session_id=str(sandbox))
+        appended.append(_appended(await hook(_read_input("pkg/x.py"), context)))
+
+    # Assert
+    host, sandboxed = appended
+    assert (
+        host
+        == sandboxed
+        == [
+            f"<vibe_warning>\nContents of {project}/pkg/AGENTS.md (project instructions"
+            f" for this directory):\n\n{text}\n</vibe_warning>"
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (
+            "rules.md",
+            [
+                "<vibe_warning>\nContents of {pkg}/AGENTS.md (project instructions"
+                " for this directory):\n\n# Linked rules\n</vibe_warning>"
+            ],
+        ),
+        ("../../outside.md", []),
+    ],
+    ids=["inside-the-root", "outside-the-root"],
+)
+@pytest.mark.asyncio
+async def test_a_linked_sandbox_doc_is_read_only_inside_the_root(
+    project: Path, target: str, expected: list[str]
+) -> None:
+    """*Prepare*: An AGENTS.md below a sandbox's root that is a symbolic link,
+    to a file in the root or to one outside it.
+    *Do*: Read a file below it.
+    *Assert*: The file it links to is appended only when it is in the root.
+    """
+    # Prepare
+    pkg = project / "pkg"
+    pkg.mkdir()
+    (pkg / "rules.md").write_text("# Linked rules", encoding="utf-8")
+    (project.parent / "outside.md").write_text("# Linked rules", encoding="utf-8")
+    (pkg / "AGENTS.md").symlink_to(target)
+    hook = agents_md_hook(HarnessFilesManager(sources=("user",)))
+    config = LocalRuntimeAdapterConfig.at(
+        cwd=project, roots=(project,), sandbox=RecordingSandbox(project)
+    )
+    context = HookContext(config=config, messages=(), session_id="sandbox")
+
+    # Do
+    appended = _appended(await hook(_read_input("pkg/x.py"), context))
+
+    # Assert
+    assert appended == [text.format(pkg=pkg) for text in expected]
+
+
+@pytest.mark.parametrize(
+    "blank",
+    [
+        "\ufeff".encode(),
+        "\u00a0\n".encode(),
+        "\u3000\n".encode(),
+        "  \n".encode("utf-16"),
+        "\u00a0 \u00a0\r\n".encode("cp1252"),
+    ],
+    ids=[
+        "utf-8-bom-only",
+        "no-break-space",
+        "ideographic-space",
+        "utf-16-spaces",
+        "cp1252-no-break-spaces",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_doc_of_blank_space_is_left_out_on_the_host_and_in_a_sandbox(
+    project: Path, blank: bytes
+) -> None:
+    """*Prepare*: An AGENTS.md below the root holding nothing but blank space
+    that is not ASCII, or a byte-order mark, and a doc below it.
+    *Do*: Read a file beside the inner doc twice, on the host and in a
+    sandbox, after writing text into the blank doc in between.
+    *Assert*: Both leave the blank doc out of the first read and append its
+    text on the second: it never counted as appended.
+    """
+    # Prepare
+    (project / "pkg" / "mod").mkdir(parents=True)
+    (project / "pkg" / "AGENTS.md").write_bytes(blank)
+    (project / "pkg" / "mod" / "AGENTS.md").write_text("# Module", encoding="utf-8")
+    hook = agents_md_hook(HarnessFilesManager(sources=("user", "project")))
+    write = _call_input(
+        "file_system.write_file", {"path": "pkg/AGENTS.md", "content": "# Package"}
+    )
+
+    # Do
+    appended = []
+    for sandbox in (None, RecordingSandbox(project)):
+        (project / "pkg" / "AGENTS.md").write_bytes(blank)
+        config = LocalRuntimeAdapterConfig.at(
+            cwd=project, roots=(project,), sandbox=sandbox
+        )
+        context = HookContext(config=config, messages=(), session_id=str(sandbox))
+        first = _appended(await hook(_read_input("pkg/mod/x.py"), context))
+        (project / "pkg" / "AGENTS.md").write_text("# Package", encoding="utf-8")
+        await hook(write, context)
+        second = _appended(await hook(_read_input("pkg/mod/x.py"), context))
+        appended.append((first, second))
+
+    # Assert
+    section = "Contents of {} (project instructions for this directory):\n\n{}"
+    assert (
+        appended[0]
+        == appended[1]
+        == (
+            [
+                "<vibe_warning>\n"
+                + section.format(f"{project}/pkg/mod/AGENTS.md", "# Module")
+                + "\n</vibe_warning>"
+            ],
+            [
+                "<vibe_warning>\n"
+                + section.format(f"{project}/pkg/AGENTS.md", "# Package")
+                + "\n</vibe_warning>"
+            ],
+        )
+    )
+
+
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["host", "sandbox"])
+@pytest.mark.asyncio
+async def test_a_doc_the_budget_left_out_comes_with_the_next_read(
+    project: Path, sandboxed: bool
+) -> None:
+    """*Prepare*: An AGENTS.md of the whole 1 MiB budget below the root, and
+    one of 13 bytes below it.
+    *Do*: Read a file beside the inner doc twice, on the host or in a sandbox.
+    *Assert*: The first read appends the outer doc whole and a note for the
+    inner one; the second appends the inner one whole.
+    """
+    # Prepare
+    inner = project / "pkg" / "mod"
+    inner.mkdir(parents=True)
+    (project / "pkg" / "AGENTS.md").write_text("a" * 1_048_576, encoding="utf-8")
+    (inner / "AGENTS.md").write_text("# Inner rules", encoding="utf-8")
+    sandbox = RecordingSandbox(project) if sandboxed else None
+    hook = agents_md_hook(HarnessFilesManager(sources=("user", "project")))
+    config = LocalRuntimeAdapterConfig.at(
+        cwd=project, roots=(project,), sandbox=sandbox
+    )
+    context = HookContext(config=config, messages=(), session_id="session")
+
+    # Do
+    first = _appended(await hook(_read_input("pkg/mod/x.py"), context))
+    second = _appended(await hook(_read_input("pkg/mod/y.py"), context))
+
+    # Assert
+    section = "Contents of {} (project instructions for this directory):\n\n{}"
+    doc = f"{inner}/AGENTS.md"
+    assert first == [
+        "<vibe_warning>\n"
+        + section.format(f"{project}/pkg/AGENTS.md", "a" * 1_048_576)
+        + "\n\n"
+        + section.format(doc, f"[Not shown, 13 bytes: read {doc}.]")
+        + "\n</vibe_warning>"
+    ]
+    assert second == [
+        "<vibe_warning>\n" + section.format(doc, "# Inner rules") + "\n</vibe_warning>"
+    ]
+
+
+class _AlwaysFailingSandbox(RecordingSandbox):
+    """A Recording Sandbox whose commands all get ``failure``, or raise it."""
+
+    def __init__(self, workspace: Path, failure: SandboxExecResult | Exception) -> None:
+        super().__init__(workspace)
+        self.failure = failure
+
+    async def execute(
+        self, command: str, cwd: str, timeout: float | None
+    ) -> SandboxExecResult:
+        self.commands.append(command)
+        if isinstance(self.failure, Exception):
+            raise self.failure
+        return self.failure
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (
+            SandboxExecResult(
+                exit_code=4, stdout=";", stderr="the lookup needs base64 and head\n"
+            ),
+            "The AGENTS.md lookup below {project} exited with 4: the lookup needs "
+            "base64 and head",
+        ),
+        (
+            SandboxCommandTimeoutError("stopped", timeout=30.0),
+            "The AGENTS.md lookup below {project} did not end within 30s",
+        ),
+    ],
+    ids=["no-base64", "timed-out"],
+)
+@pytest.mark.asyncio
+async def test_a_session_stops_looking_after_three_failed_lookups(
+    project: Path,
+    caplog: pytest.LogCaptureFixture,
+    failure: SandboxExecResult | Exception,
+    message: str,
+) -> None:
+    """*Prepare*: A sandboxed session whose every AGENTS.md lookup fails: it
+    exits with 4, as in a sandbox with no ``base64``, or times out.
+    *Do*: Read a file below the root five times, then once in another session.
+    *Assert*: The first session runs three lookups, logs the first failure as
+    a warning and its stop as an error, naming the last failure; the other
+    session still looks; every read passes through.
+    """
+    # Prepare
+    caplog.set_level("WARNING", logger="vibe")
+    (project / "pkg").mkdir()
+    sandbox = _AlwaysFailingSandbox(project, failure)
+    hook = agents_md_hook(HarnessFilesManager(sources=("user",)))
+    config = LocalRuntimeAdapterConfig.at(
+        cwd=project, roots=(project,), sandbox=sandbox
+    )
+
+    # Do
+    appended = []
+    commands = []
+    for session_id in ("first",) * 5 + ("second",):
+        context = HookContext(config=config, messages=(), session_id=session_id)
+        appended.extend(_appended(await hook(_read_input("pkg/a.py"), context)))
+        commands.append(len(sandbox.commands))
+
+    # Assert
+    error = message.format(project=project)
+    assert appended == []
+    assert commands == [1, 2, 3, 3, 3, 4]
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", f"Session first, failure 1 of 3: {error}"),
+        (
+            "ERROR",
+            "Session first stops looking for AGENTS.md files after 3 failures; "
+            f"the last: {error}",
+        ),
+        ("WARNING", f"Session second, failure 1 of 3: {error}"),
+    ]
+
+
+class _GoneSandbox(RecordingSandbox):
+    """A Recording Sandbox that cannot be reached."""
+
+    async def execute(
+        self, command: str, cwd: str, timeout: float | None
+    ) -> SandboxExecResult:
+        self.commands.append(command)
+        raise ConnectionError("sandbox is gone")
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_the_sandbox_fails_is_tried_again_and_logged_once(
+    project: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """*Prepare*: A sandboxed session whose sandbox cannot be reached.
+    *Do*: Read a file below the root twice.
+    *Assert*: Both reads look the docs up and pass through; the session logs
+    one warning.
+    """
+    # Prepare
+    caplog.set_level("WARNING", logger="vibe")
+    (project / "pkg").mkdir()
+    sandbox = _GoneSandbox(project)
+    hook = agents_md_hook(HarnessFilesManager(sources=("user",)))
+    config = LocalRuntimeAdapterConfig.at(
+        cwd=project, roots=(project,), sandbox=sandbox
+    )
+    context = HookContext(config=config, messages=(), session_id="session")
+
+    # Do
+    appended = [
+        *_appended(await hook(_read_input("pkg/a.py"), context)),
+        *_appended(await hook(_read_input("pkg/a.py"), context)),
+    ]
+
+    # Assert
+    assert appended == []
+    assert len(sandbox.commands) == 2
+    assert [record.getMessage() for record in caplog.records] == [
+        "Session session, failure 1 of 3: Sandbox failed to look up AGENTS.md "
+        f"below {project}: sandbox is gone"
+    ]
+
+
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["host", "sandbox"])
+@pytest.mark.asyncio
+async def test_a_read_path_that_cannot_be_resolved_is_not_a_failed_lookup(
+    project: Path, caplog: pytest.LogCaptureFixture, sandboxed: bool
+) -> None:
+    """*Prepare*: An AGENTS.md below the root.
+    *Do*: Read a path in the home of a user that does not exist three times,
+    then a file beside the doc, on the host or in a sandbox.
+    *Assert*: The first three reads pass through without a lookup or a log;
+    the last one appends the doc.
+    """
+    # Prepare
+    caplog.set_level("WARNING", logger="vibe")
+    (project / "pkg").mkdir()
+    (project / "pkg" / "AGENTS.md").write_text("# Package", encoding="utf-8")
+    sandbox = RecordingSandbox(project) if sandboxed else None
+    hook = agents_md_hook(HarnessFilesManager(sources=("user", "project")))
+    config = LocalRuntimeAdapterConfig.at(
+        cwd=project, roots=(project,), sandbox=sandbox
+    )
+    context = HookContext(config=config, messages=(), session_id="session")
+
+    # Do
+    unresolved = [
+        _appended(await hook(_read_input("~nonexistent-user/x"), context))
+        for _ in range(3)
+    ]
+    appended = _appended(await hook(_read_input("pkg/a.py"), context))
+
+    # Assert
+    assert unresolved == [[], [], []]
+    assert appended == [
+        "<vibe_warning>\nContents of "
+        f"{project}/pkg/AGENTS.md (project instructions for this directory):\n\n"
+        "# Package\n</vibe_warning>"
+    ]
+    assert caplog.records == []
+    assert sandbox is None or len(sandbox.commands) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_host_session_keeps_looking_after_failed_reads(
+    project: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An AGENTS.md below the root, on a host whose look for docs
+    fails for files named ``broken.py``.
+    *Do*: Read ``broken.py`` four times, then a file beside the doc.
+    *Assert*: The failed reads pass through and log one warning; the last
+    read appends the doc.
+    """
+    # Prepare
+    caplog.set_level("WARNING", logger="vibe")
+    (project / "pkg").mkdir()
+    (project / "pkg" / "AGENTS.md").write_text("# Package", encoding="utf-8")
+    find = HarnessFilesManager.find_subdirectory_agents_md
+
+    def failing_find(
+        self: HarnessFilesManager, file_path: Path, *, skip: Collection[Path] = ()
+    ) -> list[AgentsMdDoc]:
+        if file_path.name == "broken.py":
+            raise PermissionError("no access")
+        return find(self, file_path, skip=skip)
+
+    monkeypatch.setattr(
+        HarnessFilesManager, "find_subdirectory_agents_md", failing_find
+    )
+    hook = agents_md_hook(HarnessFilesManager(sources=("user", "project")))
+    config = LocalRuntimeAdapterConfig.at(cwd=project, roots=(project,))
+    context = HookContext(config=config, messages=(), session_id="session")
+
+    # Do
+    failed = [
+        _appended(await hook(_read_input("pkg/broken.py"), context)) for _ in range(4)
+    ]
+    appended = _appended(await hook(_read_input("pkg/a.py"), context))
+
+    # Assert
+    assert failed == [[], [], [], []]
+    assert appended == [
+        "<vibe_warning>\nContents of "
+        f"{project}/pkg/AGENTS.md (project instructions for this directory):\n\n"
+        "# Package\n</vibe_warning>"
+    ]
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", "Session session could not read AGENTS.md files: no access")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_write_unchecks_its_directory_whatever_the_hosts_paths_are(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A sandboxed session that has looked in a directory, on a host
+    whose paths are Windows paths, written with backslashes.
+    *Do*: Write that directory's AGENTS.md with Vibe's own tool.
+    *Assert*: The directory is unchecked: its file name is read from the
+    sandbox's POSIX path.
+    """
+    # Prepare
+    monkeypatch.setattr(
+        _agents_md_hooks,
+        "sandbox_path",
+        lambda path, cwd=None: PureWindowsPath(os.path.join(cwd or "", path)),
+    )
+    config = LocalRuntimeAdapterConfig.at(
+        cwd=project, roots=(project,), sandbox=RecordingSandbox(project)
+    )
+    context = HookContext(config=config, messages=(), session_id="session")
+    checked = {cast(Path, PureWindowsPath(project / "pkg"))}
+    write = RustRuntimeBuiltinToolCall(
+        name="file_system.write_file",
+        arguments={"path": "pkg/AGENTS.md", "content": "# Package"},
+    )
+
+    # Do
+    _agents_md_hooks._forget_changed_lookups(checked, write, context)
+
+    # Assert
+    assert checked == set()
+
+
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["host", "sandbox"])
+@pytest.mark.asyncio
 async def test_a_subagent_works_in_its_parents_workspace(
-    project: Path, monkeypatch: pytest.MonkeyPatch, sandboxed: bool
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lookups: list[list[str]],
+    sandboxed: bool,
 ) -> None:
     """*Prepare*: A scripted parent that reads a file, tries a process tool,
     spawns a subagent that reads a file and runs a command, and lists its
@@ -412,7 +953,7 @@ async def test_a_subagent_works_in_its_parents_workspace(
     if sandbox is None:
         return
     operations = sandbox.helper_operations
-    assert str(project / "sub" / "AGENTS.md") in sandbox.reads
+    assert [str(project / "sub")] in lookups
     tool_operations = [
         operation for operation in operations if not operation.startswith("skills-")
     ]

@@ -917,17 +917,6 @@ impl Transcript {
             })
     }
 
-    /// Whether `turn_id` produced a non-empty assistant reply.
-    pub fn turn_has_answer(&self, turn_id: &str) -> bool {
-        self.turn_entries(turn_id)
-            .any(|stored| match &stored.typed {
-                HistoryEntry::Message(msg) => {
-                    msg.role == "assistant" && !msg.text("").trim().is_empty()
-                }
-                _ => false,
-            })
-    }
-
     /// Whether the agent did anything in `turn_id`. Messages count only from
     /// the assistant and notices never do; any other entry, an unknown kind
     /// included, counts as the agent's.

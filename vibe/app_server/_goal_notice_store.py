@@ -261,8 +261,13 @@ def with_goal_notices(
     notices: Sequence[PublicNoticeEntry | PublicEffectEntry | PublicMessageEntry],
     *,
     complete: bool,
+    before_at: int | None = None,
 ) -> list[PublicHistoryEntry]:
     """``history`` with the goal notices that fall within it, in place.
+
+    A page of older history that ends before newer entries (``before_at`` is
+    when the first of them was created) takes no notice without a turn made at
+    or after that time, which the pages after it show.
 
     The rows the app server keeps for a target Session (``HostEffectRows``)
     are placed the same way: an effect of a turn heads its output, as the
@@ -271,7 +276,8 @@ def with_goal_notices(
 
     A window that does not start at the session's first entry takes only the
     notices of the turns it shows, and the notices without a turn recorded
-    since its first entry, so paging never repeats one. Its first entry stays
+    since its first entry. A notice that spans a page edge can show on two
+    pages, which clients keep once by ID. Its first entry stays
     a history entry: it is the cursor to the older page, which shows any
     notice that belongs above it.
     """
@@ -285,7 +291,7 @@ def with_goal_notices(
     known = {entry.id for entry in entries}
     shown_turns = {entry.turn_id for entry in entries if entry.turn_id is not None}
     for notice in notices:
-        if notice.id in known:
+        if notice.id in known or _after_the_page(notice, before_at):
             continue
         if not complete and not _in_window(notice, floor, shown_turns):
             continue
@@ -294,6 +300,21 @@ def with_goal_notices(
             continue
         entries.insert(at, notice)
     return entries
+
+
+def _after_the_page(
+    notice: PublicNoticeEntry | PublicEffectEntry | PublicMessageEntry,
+    before_at: int | None,
+) -> bool:
+    """Whether a notice without a turn, placed by its time, was made at or
+    after ``before_at``. A notice of a turn follows that turn, which may be made
+    before a newer page begins and the notice after it.
+    """
+    return (
+        before_at is not None
+        and notice.turn_id is None
+        and notice.created_at >= before_at
+    )
 
 
 def _in_window(

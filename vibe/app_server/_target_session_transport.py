@@ -37,6 +37,8 @@ from mistralai.vibe.harness.app_server.session.transport import (
 from pydantic import TypeAdapter
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    BackgroundProcess,
+    BackgroundProcessesUpdatedEvent,
     Event,
     EventBatch,
     Page,
@@ -76,6 +78,7 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     VibeExtensionEvent,
     VibeSessionReadResponse,
 )
+from vibe.app_server._dispatch import validate_params
 from vibe.app_server._time import now_ms
 
 logger = logging.getLogger(__name__)
@@ -125,6 +128,9 @@ class TargetSessionApiTransport:
         self._turn_starts = 0
         # Whether a Turn ever started while this transport was open.
         self.turned = False
+        # A read sent before a process update must not overwrite it.
+        self.processes_run = False
+        self._process_updates = 0
         # A replayed batch must not revive a Turn that already ended.
         self._ended_turns: set[str] = set()
         # The Turn each subagent runs, from its reads and events, and how many
@@ -309,6 +315,7 @@ class TargetSessionApiTransport:
             named = self.message_id = params.message_entry_id
         wire = _paged(params).model_dump(mode="json", by_alias=True)
         turn_starts = self._turn_starts
+        process_updates = self._process_updates
         subagent_turn_starts = (
             self._subagent_turn_starts.get(params.session_id)
             if isinstance(params, SessionReadParams)
@@ -330,6 +337,11 @@ class TargetSessionApiTransport:
                     self._set_subagent_turn(subagent, result.state.active_turn_id)
             elif self._turn_starts == turn_starts:
                 self._set_active_turn(result.state.active_turn_id)
+            if (
+                subagent == self._session_id
+                and self._process_updates == process_updates
+            ):
+                self.processes_run = _any_running(result.state.background_processes)
             if isinstance(params, SessionReadParams):
                 result = _without_unasked_pages(result, params)
             if self._start_event_id and result.last_event_id == self._start_event_id:
@@ -376,8 +388,10 @@ class TargetSessionApiTransport:
         chunks = cast(
             AsyncGenerator[target_procedures.BackgroundProcessOutputChunk],
             self._attachment.read_background_process_output(
-                target_procedures.BackgroundProcessOutputParams.model_validate(
-                    params.model_dump(mode="json", by_alias=True)
+                validate_params(
+                    target_procedures.BackgroundProcessOutputParams,
+                    params.model_dump(mode="json", by_alias=True),
+                    wire=False,
                 )
             ),
         )
@@ -593,6 +607,9 @@ class TargetSessionApiTransport:
                 self._ended_turns.add(payload.turn.id)
                 if payload.turn.id == self.active_turn_id:
                     self.active_turn_id = None
+            elif isinstance(payload, BackgroundProcessesUpdatedEvent):
+                self._process_updates += 1
+                self.processes_run = _any_running(payload.processes)
             items.append(event)
         return StreamBatch(events=tuple(items))
 
@@ -693,6 +710,10 @@ def _target_model(model: type[SessionModel]) -> type[Any]:
         return getattr(target_procedures, model.__name__)
     except AttributeError:
         raise TypeError(f"The target runtime has no {model.__name__}") from None
+
+
+def _any_running(processes: Sequence[BackgroundProcess]) -> bool:
+    return any(process.status == "running" for process in processes)
 
 
 def _no_process(process_id: str) -> SessionBackgroundProcessError:

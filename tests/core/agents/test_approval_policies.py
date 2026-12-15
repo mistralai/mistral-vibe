@@ -17,6 +17,7 @@ from vibe.core.config import VibeConfigSchema
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.config.layers.admin import AdminConfigLayer
 from vibe.core.config.layers.growthbook import GrowthbookLayer
+from vibe.core.config.layers.managed import LocalManagedConfigLayer
 from vibe.core.config.layers.overrides import OverridesLayer
 from vibe.core.config.layers.project import ProjectConfigLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator
@@ -441,6 +442,119 @@ class TestSwitching:
         assert agents.active_policy.display_name == "Edits"
         assert "accept-edits" not in {a.name for a in agents.primary_agents()}
         assert agents.config.tools["bash"]["permission"] == "always"
+
+
+async def _managed_orchestrator(
+    tmp_path: Path, *, local: dict[str, Any], managed: str, admin: str = ""
+) -> ConfigOrchestrator[VibeConfigSchema]:
+    managed_file = tmp_path / "managed_config.toml"
+    managed_file.write_text(managed, encoding="utf-8")
+    admin_layer = AdminConfigLayer()
+    admin_layer.load_managed_toml(admin)
+    return await ConfigOrchestrator.create(
+        schema=VibeConfigSchema,
+        layers=[
+            OverridesLayer(data=local),
+            LocalManagedConfigLayer(path=managed_file),
+            admin_layer,
+        ],
+        default_layer_resolver=lambda: admin_layer,
+    )
+
+
+class TestManagedOrgLists:
+    @pytest.mark.asyncio
+    async def test_a_managed_disabled_smart_approve_refuses_the_flag(
+        self, tmp_path: Path
+    ) -> None:
+        orchestrator = await _managed_orchestrator(
+            tmp_path, local={}, managed='disabled_agents = ["smart-approve"]\n'
+        )
+
+        manager = AgentManager(orchestrator, initial_policy="smart-approve")
+
+        assert manager.active_policy.name != "smart-approve"
+        assert "smart-approve" not in manager.get_policy_order()
+
+    @pytest.mark.asyncio
+    async def test_a_managed_allowlist_bounds_the_users_default_policy(
+        self, tmp_path: Path
+    ) -> None:
+        orchestrator = await _managed_orchestrator(
+            tmp_path,
+            local={"default_approval_policy": "smart-approve"},
+            managed='enabled_agents = ["default"]\n',
+        )
+
+        manager = AgentManager(orchestrator)
+
+        assert manager.active_policy.name == ApprovalPolicyName.ASK
+        assert manager.get_policy_order() == ["ask"]
+
+    @pytest.mark.asyncio
+    async def test_an_empty_cloud_allowlist_keeps_the_managed_one(
+        self, tmp_path: Path
+    ) -> None:
+        orchestrator = await _managed_orchestrator(
+            tmp_path,
+            local={"default_approval_policy": "smart-approve"},
+            managed='enabled_agents = ["default"]\n',
+            admin="enabled_agents = []\n",
+        )
+
+        manager = AgentManager(orchestrator)
+
+        assert manager.active_policy.name == ApprovalPolicyName.ASK
+        assert manager.get_policy_order() == ["ask"]
+
+    @pytest.mark.asyncio
+    async def test_a_managed_disabled_default_policy_falls_back_quietly(
+        self, tmp_path: Path
+    ) -> None:
+        orchestrator = await _managed_orchestrator(
+            tmp_path,
+            local={"default_approval_policy": "auto-approve"},
+            managed='disabled_agents = ["auto-approve"]\n',
+        )
+
+        manager = AgentManager(orchestrator)
+
+        assert manager.active_policy.name != "auto-approve"
+        with pytest.raises(ValueError, match="disabled by your organization"):
+            manager.switch_policy("auto-approve")
+
+    @pytest.mark.asyncio
+    async def test_the_cloud_admin_allowlist_wins_over_the_managed_one(
+        self, tmp_path: Path
+    ) -> None:
+        orchestrator = await _managed_orchestrator(
+            tmp_path,
+            local={},
+            managed='enabled_agents = ["default", "auto-approve"]\n',
+            admin='enabled_agents = ["default", "ask"]\n',
+        )
+
+        manager = AgentManager(orchestrator)
+
+        assert manager.get_policy_order() == ["ask"]
+        assert manager.org_excludes("auto-approve")
+
+    @pytest.mark.asyncio
+    async def test_managed_and_cloud_admin_disabled_lists_both_apply(
+        self, tmp_path: Path
+    ) -> None:
+        orchestrator = await _managed_orchestrator(
+            tmp_path,
+            local={},
+            managed='disabled_agents = ["accept-edits"]\n',
+            admin='disabled_agents = ["auto-approve"]\n',
+        )
+
+        manager = AgentManager(orchestrator)
+
+        assert manager.active_policy.name == ApprovalPolicyName.ASK
+        assert manager.org_excludes("accept-edits")
+        assert manager.org_excludes("auto-approve")
 
 
 class TestOrgLists:

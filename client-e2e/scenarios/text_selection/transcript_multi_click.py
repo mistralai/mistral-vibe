@@ -27,7 +27,7 @@ timeline: Timeline = [
     user_msg("tell me a story"),
     assistant_msg(_wide_reply(30)),
     turn_completed(),
-    _clicks(21, 2),
-    _clicks(23, 3),
+    _clicks(20, 2),
+    _clicks(22, 3),
     take_snapshot(),
 ]

@@ -115,8 +115,9 @@ pub struct ConfigView {
     /// GrowthBook `vibe_storage_usage`; absent on an older server: off.
     #[serde(default)]
     pub experimental_enable_storage_usage: bool,
-    /// The user's or the organization's `experimental_shared_app_server`,
-    /// cached for the next launches; absent on an older server: off.
+    /// The organization's or the user's `experimental_shared_app_server`,
+    /// else GrowthBook `vibe_cli_shared_app_server`'s, cached for the next
+    /// launches; absent on an older server: off.
     #[serde(default)]
     pub experimental_shared_app_server: bool,
     /// Whether the organization's config set it, so the CLI's variable
@@ -150,11 +151,14 @@ pub struct ModelView {
     pub supports_images: Option<bool>,
     #[serde(deserialize_with = "crate::utils::json::lenient")]
     pub thinking_levels: Vec<String>,
-    /// What the user's plan lacks to run the model; present only on a model
-    /// the picker could upsell, which this client never offers.
+    /// What the user's plan lacks to run the model; the picker lists such a
+    /// model under "Upgrade to use" and never picks it.
     pub requires: Option<Value>,
     /// The provider key Vibe cannot resolve; absent on an older server (ADR 0014).
     pub missing_api_key: Option<MissingApiKey>,
+    /// The model has configured prices, so a goal can have a cost budget.
+    /// Absent on an older server, which has no cost budget either (ADR 0014).
+    pub cost_budget_available: bool,
 }
 
 /// A model's unresolved provider key: the provider `setup/store-credential` names and its env var.

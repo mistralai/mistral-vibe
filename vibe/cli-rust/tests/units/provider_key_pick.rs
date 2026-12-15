@@ -15,5 +15,5 @@ fn a_saved_key_picks_the_prompted_model_even_if_the_highlight_moved() {
     provider_key::apply_event(&mut app, &stub(), event);
 
     let pick = app.thinking_picker.model_pick.clone().expect("the pick");
-    assert_eq!(pick.target, "opus");
+    assert_eq!(pick.target, "glm-5.3");
 }

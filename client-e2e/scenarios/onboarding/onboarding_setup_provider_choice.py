@@ -1,4 +1,4 @@
-"""`--setup` with a litellm active model offers both the Mistral setup and the litellm-anthropic key."""
+"""`--setup` with a custom-provider active model offers both the Mistral setup and the custom-provider key."""
 
 from __future__ import annotations
 
@@ -17,16 +17,16 @@ _MISTRAL = {
 handshake = {
     "setup/status": {
         "provider": {
-            "name": "litellm-anthropic",
+            "name": "custom-provider",
             "apiBase": "http://localhost:4000/v1",
-            "apiKeyEnvVar": "LITELLM_API_KEY",
+            "apiKeyEnvVar": "CUSTOM_API_KEY",
             "browserAuthBaseUrl": None,
             "browserAuthApiBaseUrl": None,
             "browserAuthAllowOriginRewrite": False,
         },
         "consoleBaseUrl": "https://console.mistral.ai",
         "vibeBaseUrl": "https://chat.mistral.ai",
-        "activeModel": "litellm-gpt",
+        "activeModel": "custom-model",
         "theme": "ansi-dark",
         "supportsBrowserSignIn": False,
         "hasApiKey": False,
@@ -45,8 +45,8 @@ timeline: Timeline = [
     "\x1b",
     take_snapshot(),  # back to the provider choice
     "\x1b[B\r",
-    take_snapshot(),  # Set up litellm-anthropic -> its API key screen
+    take_snapshot(),  # Set up custom-provider -> its API key screen
     "test-key-123",
     take_snapshot(),  # the masked card fills and validates
-    "\r",  # submit: the litellm-anthropic key lands, then exit
+    "\r",  # submit: the custom-provider key lands, then exit
 ]

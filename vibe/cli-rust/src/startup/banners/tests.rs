@@ -192,6 +192,7 @@ fn plan_offer_needs_a_url_and_defaults_to_upgrade() {
     )
     .unwrap();
     assert!(!offer.switch_key);
+    assert_eq!(offer.url, "u");
     assert_eq!(
         offer.text,
         "Unlock more with Vibe - [Upgrade to Vibe Pro](u)"

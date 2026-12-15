@@ -94,8 +94,9 @@ until the connection ends, so its pid names it all along
   ``_peer_process.windows_in_job``). At start, the server creates an unnamed
   job and puts itself in it (``_shared_pipe``), so every process it starts,
   and every process those start, is in it, even once the process between
-  them exited. A job the server was already in (a launcher's) gets this one
-  nested in it. The job allows breakaway on request
+  them exited. The server restarts out of a launcher's job first
+  (``_shared_restart``); when it cannot, this job is nested in the
+  launcher's. The job allows breakaway on request
   (``JOB_OBJECT_LIMIT_BREAKAWAY_OK``, not the silent kind): without it,
   ``CREATE_BREAKAWAY_FROM_JOB`` fails with access denied, which breaks the
   commands, MCP servers, hooks and tools that ask for it. A peer the server cannot ask
@@ -112,6 +113,9 @@ Not covered on Windows either (VIBE-6440):
 - a process the server started that leaves its job on purpose: started with
   ``CREATE_BREAKAWAY_FROM_JOB``, or by a process outside the job through a
   service, a scheduled task or ``WMI`` (``Win32_Process.Create``);
+- a process a session left running when its server exited (it outlives the
+  server, ``_shared_restart``): it is in that server's job, not in a later
+  server's, so the later server's check 2 accepts it;
 - a client's pid reused before the server handled its connection: the
   creation time check (``_shared_pipe.open_client``) compares with the time
   the event loop handled the connection, not the client's connect, so a

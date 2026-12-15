@@ -6,11 +6,12 @@ use crate::core::features::compaction::{
     CompactionTrigger, PartialSummary, PendingCompaction, Prompts as CompactionPrompts,
 };
 use crate::core::features::repeated_tool_failure::ProgramCalls;
-use crate::core::hooks::{HookContextMessage, HookPoint, hook_action_id};
+use crate::core::hooks::{HookContextMessage, HookContextUsage, HookPoint, hook_action_id};
 use crate::core::model_context::{ModelContext, normalize_images};
 use crate::core::state::{ActivePhase, ActiveTurn, TurnState};
 use crate::core::step_protocol::ToolDefinition;
 use crate::core::turn::{PendingLifecycleHook, TurnOutcome};
+use crate::core::wire::completion::CompletionCandidate;
 use crate::core::wire::completion::validate_token_usage;
 use crate::core::wire::content::{ContentBlock, validate_non_empty_content};
 use crate::core::wire::message::StoredMessage;
@@ -30,6 +31,11 @@ pub(super) struct CompactionRestore<'a> {
     pub budget: CompactionBudget,
     pub prompts: &'a CompactionPrompts,
 }
+
+/// Measures what a pending `post_llm_call` or `post_agent_turn` hook reads of the restored
+/// context, which the checkpoint does not keep, from the hook's candidate.
+pub(super) type MeasureReplyContext<'a> =
+    &'a dyn Fn(&CompletionCandidate) -> Result<HookContextUsage, String>;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(transparent)]
@@ -139,6 +145,7 @@ impl CheckpointTurnState {
         self,
         context: &ModelContext,
         compaction: CompactionRestore<'_>,
+        measure_reply: MeasureReplyContext<'_>,
     ) -> Result<TurnState, String> {
         match self.0 {
             CheckpointTurnStateRepr::Idle => Ok(TurnState::Idle),
@@ -177,7 +184,8 @@ impl CheckpointTurnState {
                 if turn_id.trim().is_empty() {
                     return Err("active checkpoint turn ID must not be empty".to_string());
                 }
-                let phase = phase.restore(&turn_id, iterations, context, compaction)?;
+                let phase =
+                    phase.restore(&turn_id, iterations, context, compaction, measure_reply)?;
                 Ok(TurnState::Active(ActiveTurn {
                     turn_id,
                     iterations,
@@ -185,6 +193,8 @@ impl CheckpointTurnState {
                     pending_context: restore_pending_context(pending_context)?,
                     model_input_ready,
                     output_limit_retries,
+                    // Not saved: a restored turn starts the count again.
+                    text_tool_call_retries: 0,
                     output_type,
                     delivered_steering,
                     input_reduced,
@@ -441,6 +451,7 @@ impl CheckpointActivePhase {
         iterations: u32,
         context: &ModelContext,
         compaction: CompactionRestore<'_>,
+        measure_reply: MeasureReplyContext<'_>,
     ) -> Result<ActivePhase, String> {
         match self {
             Self::AwaitingCompletion { action_id } => {
@@ -461,7 +472,7 @@ impl CheckpointActivePhase {
                 batch: batch.restore(super::tool_batch_calls_from_context(context)?)?,
             }),
             Self::AwaitingHook { pending } => Ok(ActivePhase::AwaitingHook {
-                pending: pending.restore(turn_id)?,
+                pending: pending.restore(turn_id, measure_reply)?,
             }),
         }
     }
@@ -633,6 +644,7 @@ impl CheckpointPendingLifecycleHook {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
+                context: _,
             } => {
                 validate_derived_hook_action_id(
                     action_id,
@@ -650,6 +662,7 @@ impl CheckpointPendingLifecycleHook {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
+                context: _,
             } => {
                 validate_derived_hook_action_id(
                     action_id,
@@ -665,7 +678,11 @@ impl CheckpointPendingLifecycleHook {
         }
     }
 
-    fn restore(self, active_turn_id: &str) -> Result<PendingLifecycleHook, String> {
+    fn restore(
+        self,
+        active_turn_id: &str,
+        measure_reply: MeasureReplyContext<'_>,
+    ) -> Result<PendingLifecycleHook, String> {
         match self {
             Self::PreAgentTurn {
                 hook_binding_ids,
@@ -704,22 +721,30 @@ impl CheckpointPendingLifecycleHook {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
-            } => Ok(PendingLifecycleHook::PostLlmCall {
-                action_id: hook_action_id(&completion_action_id, HookPoint::PostLlmCall),
-                hook_binding_ids,
-                completion_action_id,
-                candidate: candidate.restore()?,
-            }),
+            } => {
+                let candidate = candidate.restore()?;
+                Ok(PendingLifecycleHook::PostLlmCall {
+                    action_id: hook_action_id(&completion_action_id, HookPoint::PostLlmCall),
+                    hook_binding_ids,
+                    completion_action_id,
+                    context: measure_reply(&candidate)?,
+                    candidate,
+                })
+            }
             Self::PostAgentTurn {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
-            } => Ok(PendingLifecycleHook::PostAgentTurn {
-                action_id: hook_action_id(&completion_action_id, HookPoint::PostAgentTurn),
-                hook_binding_ids,
-                completion_action_id,
-                candidate: candidate.restore()?,
-            }),
+            } => {
+                let candidate = candidate.restore()?;
+                Ok(PendingLifecycleHook::PostAgentTurn {
+                    action_id: hook_action_id(&completion_action_id, HookPoint::PostAgentTurn),
+                    hook_binding_ids,
+                    completion_action_id,
+                    context: measure_reply(&candidate)?,
+                    candidate,
+                })
+            }
         }
     }
 }

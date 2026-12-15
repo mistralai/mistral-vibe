@@ -27,6 +27,7 @@ from vibe.core.config.layer import (
 from vibe.core.config.layers.admin import AdminConfigLayer
 from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.fragments import UserConfigFragmentsLayer
+from vibe.core.config.layers.managed import LocalManagedConfigLayer
 from vibe.core.config.layers.model_catalog import ModelCatalogLayer
 from vibe.core.config.layers.project import ProjectConfigLayer
 from vibe.core.config.layers.user import UserConfigLayer
@@ -113,6 +114,7 @@ _SPARSE_OVERRIDE_LAYER_TYPES = (
     UserConfigLayer,
     ProjectConfigLayer,
     ModelCatalogLayer,
+    LocalManagedConfigLayer,
     AdminConfigLayer,
 )
 
@@ -358,7 +360,11 @@ class ConfigOrchestrator[S: ConfigSchema]:  # noqa: PLR0904 - the one entry poin
         target_layer: str | None = None,
         preflight: Callable[[S], Awaitable[None]] | None = None,
     ) -> FieldMutation:
-        """Read, transform, and persist one field; an unchanged value writes nothing."""
+        """Read, transform, and persist one field; an unchanged value writes nothing.
+
+        A patch the config rejects comes back in ``failures``, where
+        ``apply_patch`` and ``upsert_field`` raise ``ConfigPatchValidationError``.
+        """
         mutation = await self.mutate_fields(
             {path: mutate},
             reason,
@@ -405,13 +411,16 @@ class ConfigOrchestrator[S: ConfigSchema]:  # noqa: PLR0904 - the one entry poin
                 await self._reload_locked(preflight=preflight)
                 self._publish_changes(before, reason)
                 return []
-            self._validate_patch_shape(operations)
-            outcome = await self._apply_patch_locked(
-                operations,
-                reason,
-                on_conflict=ConflictStrategy.CANCEL,
-                preflight=preflight,
-            )
+            try:
+                self._validate_patch_shape(operations)
+                outcome = await self._apply_patch_locked(
+                    operations,
+                    reason,
+                    on_conflict=ConflictStrategy.CANCEL,
+                    preflight=preflight,
+                )
+            except ConfigPatchValidationError as exc:
+                return [exc]
             return outcome.failures
 
         async with self._mutation_lock:
@@ -435,7 +444,8 @@ class ConfigOrchestrator[S: ConfigSchema]:  # noqa: PLR0904 - the one entry poin
         *key_field* identifies an entry within that list (e.g. ``name``).
         When an entry with the same key already exists it is replaced in
         place, otherwise the value is appended (or the section is created
-        when empty).
+        when empty). A value the config rejects raises
+        ``ConfigPatchValidationError``.
         """
 
         async def write() -> list[BaseException]:

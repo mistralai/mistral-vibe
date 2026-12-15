@@ -10,7 +10,7 @@ them.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -18,12 +18,20 @@ import secrets
 import shlex
 from typing import TYPE_CHECKING
 
+from mistralai.vibe.harness._project_instructions import (
+    FoundFile,
+    folders_to_read,
+    lookup_command,
+    shown_in_full,
+)
+
 from mistralai_vibe_local_harness.vibe import (
     SANDBOX_FAILURES,
+    SandboxCommandTimeoutError,
     SandboxUnavailableError,
     sandbox_path,
 )
-from vibe.core.paths.conventions import AGENTS_MD_FILENAME
+from vibe.core.paths.conventions import AGENTS_MD_FILENAME, AGENTS_MD_MAX_BYTES
 from vibe.core.system_prompt import (
     GIT_TIMEOUT_MESSAGE,
     GIT_UNAVAILABLE_MESSAGE,
@@ -32,14 +40,17 @@ from vibe.core.system_prompt import (
     render_project_context,
 )
 from vibe.observability.logging import logger
+from vibe.utils.agents_md import AgentsMdDoc, AgentsMdLookupError, agents_md_text
 from vibe.utils.io import decode_safe
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import SandboxAdapter
     from vibe.core.config import ProjectContextConfig
 
-AGENTS_MD_MAX_BYTES = 1024 * 1024
 _SANDBOX_GIT_TIMEOUT_SECONDS = 10.0
+# One lookup brings up to AGENTS_MD_MAX_BYTES back, in base64.
+_AGENTS_MD_LOOKUP_TIMEOUT_SECONDS = 30.0
+_INSTRUCTION_FILES = (AGENTS_MD_FILENAME,)
 _GIT_COMMANDS = 3
 # Where a trusted workspace keeps the project sources the host loads: config,
 # agents, skills, tools, hooks, plugins and prompts. Only its skills are read
@@ -141,47 +152,104 @@ async def find_sandbox_subdirectory_agents_md(
     roots: Sequence[Path],
     *,
     checked: set[Path] | None = None,
-) -> list[tuple[Path, str]]:
+    skip: Collection[Path] = (),
+) -> list[AgentsMdDoc]:
     """AGENTS.md docs between a read file's directory and its open root.
 
     The root itself is excluded: its doc is already in the system
-    instructions. Ordered outermost first, like the host's lookup.
+    instructions. Ordered outermost first, like the host's lookup, read in one
+    sandbox command from the 32 directories nearest the file, and sharing
+    ``AGENTS_MD_MAX_BYTES``: a doc past it is cut, with a note. A doc that is
+    blank space only is left out.
 
-    ``checked`` holds the directories already looked up: they are not read
-    again. The directories read here are added before the reads start, so a
-    write that removes one while they are in flight is not undone, and taken
-    out again if a read fails.
+    ``checked`` holds the directories already looked up, and ``skip`` those
+    whose doc the session already has: neither is read again. The directories
+    read here are added to ``checked`` before the command runs, so a write
+    that removes one while it is in flight is not undone. They are taken out
+    again if the lookup fails in any way or is cancelled, for the next read to
+    look again, and so is that of a doc the budget did not let be shown in
+    full, for a later read to show it.
+
+    The sandbox's paths are POSIX paths, given to the lookup as such whatever
+    the host's own paths are like.
     """
     path = sandbox_path(file_path)
-    skip = checked if checked is not None else set[Path]()
     for root in roots:
         root = sandbox_path(root)
         if path == root or not path.is_relative_to(root):
             continue
-        directories: list[Path] = []
-        current = path.parent
-        while current != root and current.is_relative_to(root):
-            if current not in skip:
-                directories.append(current)
-            current = current.parent
+        directories = [
+            directory
+            for directory in map(
+                type(root),
+                folders_to_read(
+                    root.as_posix(), path.parent.as_posix(), include_root=False
+                ),
+            )
+            if directory not in skip and (checked is None or directory not in checked)
+        ]
+        if not directories:
+            return []
         if checked is not None:
             checked.update(directories)
         try:
-            docs = await asyncio.gather(
-                *(_read_agents_md(sandbox, directory) for directory in directories)
-            )
+            files = await _look_up_agents_md(sandbox, root, directories)
         except BaseException:
             if checked is not None:
                 checked.difference_update(directories)
             raise
-        return [
-            (directory, content)
-            for directory, content in reversed(
-                list(zip(directories, docs, strict=True))
-            )
-            if content
+        docs = [
+            AgentsMdDoc(type(root)(file.directory), text, file)
+            for file in files
+            if (text := agents_md_text(file))
         ]
+        if checked is not None:
+            checked.difference_update(
+                doc.directory
+                for doc in docs
+                if not shown_in_full(doc.file, AGENTS_MD_MAX_BYTES)
+            )
+        return docs
     return []
+
+
+async def _look_up_agents_md(
+    sandbox: SandboxAdapter, root: Path, directories: Sequence[Path]
+) -> list[FoundFile]:
+    lookup = lookup_command(
+        root.as_posix(),
+        [directory.as_posix() for directory in directories],
+        _INSTRUCTION_FILES,
+        AGENTS_MD_MAX_BYTES,
+    )
+    # The lookup names every path in full: run from "/", it does not fail
+    # while the workspace is gone, for example as it is being recreated.
+    try:
+        result = await sandbox.execute(
+            lookup.command, "/", _AGENTS_MD_LOOKUP_TIMEOUT_SECONDS
+        )
+    except SandboxCommandTimeoutError as exc:
+        limit = exc.timeout or _AGENTS_MD_LOOKUP_TIMEOUT_SECONDS
+        raise TimeoutError(
+            f"The AGENTS.md lookup below {root} did not end within {limit:g}s"
+        ) from exc
+    except SANDBOX_FAILURES as exc:
+        raise SandboxUnavailableError(
+            f"Sandbox failed to look up AGENTS.md below {root}: "
+            f"{str(exc) or type(exc).__name__}"
+        ) from exc
+    if result.exit_code != 0:
+        stderr = result.stderr.strip()[:500]
+        raise AgentsMdLookupError(
+            f"The AGENTS.md lookup below {root} exited with {result.exit_code}"
+            + (f": {stderr}" if stderr else "")
+        )
+    try:
+        return lookup.parse(result.stdout).files
+    except ValueError as exc:
+        raise AgentsMdLookupError(
+            f"The AGENTS.md lookup below {root} printed what it could not read: {exc}"
+        ) from exc
 
 
 async def find_ignored_project_sources(

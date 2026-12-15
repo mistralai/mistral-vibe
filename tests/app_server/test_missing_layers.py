@@ -4,7 +4,8 @@ The new-session picker reads models through ``config/read`` and modes through
 ``agents/list``, both without a session. With nothing cached for the API key
 (first launch, a key change, an expired entry), the read fetches the org
 config, the GrowthBook eval and the model catalog, waits for them within each
-fetch's limit, and answers with what they returned.
+fetch's limit, and answers with what they returned. ``skills/list`` is the
+exception: the slash menu waits on it, so it answers from what is cached.
 """
 
 from __future__ import annotations
@@ -48,6 +49,8 @@ from vibe.app_server.protocol import (
     EmptyResponse,
     SessionHistoryListParams,
     SessionOptions,
+    SkillsListParams,
+    SkillsListResponse,
 )
 from vibe.app_server.server import AppServer
 from vibe.app_server.transport import memory_transport_pair
@@ -557,6 +560,47 @@ async def test_hanging_endpoints_answer_local_defaults_within_each_limit(
     assert second_duration < 1.5
     assert remote.calls == {"org": 1, "eval": 1, "catalog": 1}
     assert second.default_approval_policy == first.default_approval_policy
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("remote_config_enabled")
+async def test_skill_list_answers_without_waiting_for_remote_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    org_server: FakeOrgConfigServer,
+) -> None:
+    """The slash menu waits on this list: it answers from what is cached."""
+    remote = _Remote(monkeypatch, org_server, hang=True)
+    skill = tmp_path / ".vibe" / "skills" / "code-review" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        "---\nname: code-review\ndescription: Review a diff.\n---\n\nReview.\n",
+        encoding="utf-8",
+    )
+    handler = HostRequestHandler(
+        HarnessFilesManager(sources=("user", "project")),
+        org_config=process_services.org_config,
+        worktrees=process_services.worktrees,
+        experiments=process_services.experiments,
+        model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
+    )
+
+    result = await handler.dispatch(
+        "skills/list",
+        SkillsListParams(cwd=str(tmp_path), trust_workspace=True).model_dump(
+            mode="json", by_alias=True
+        ),
+        client_info=_CLIENT,
+    )
+    # Let a fetch started as a background task run before counting calls.
+    await asyncio.sleep(0)
+    remote.release.set()
+
+    skills = cast(SkillsListResponse, result.response).skills
+    assert "code-review" in {skill.name for skill in skills}
+    assert remote.calls == {"org": 0, "eval": 0, "catalog": 0}
 
 
 @pytest.mark.asyncio

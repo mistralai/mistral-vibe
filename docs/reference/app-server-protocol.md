@@ -68,7 +68,9 @@ client's on a shared server, else the parent's) exports the very key it stored
 skips its "set in your shell environment" exit warning. `setup/load-credential`
 stores nothing: it makes a key another process already stored usable in this one.
 Each model in a config view carries `missingApiKey` (`provider`, `envVar`) when its
-provider's key cannot be found.
+provider's key cannot be found, and `costBudgetAvailable`: whether the model has
+configured rates, so a goal on it can take a cost budget (`goal/set` refuses one
+otherwise). Older servers omit it and have no cost budget: read absent as `false`.
 Opening a session transfers the connection to `AppServerSession`.
 
 The `initialize` response's `shellCommandSyntax` names how the shell running
@@ -163,6 +165,63 @@ A session has at most one active turn:
 Expected turn IDs reject stale control requests. If enqueue finds an idle,
 unpaused session, exactly one item is promoted after the enqueue response.
 This handles busy-submit races without changing `turn/start` semantics.
+
+### Runtime generation fencing and delivery receipts
+
+Each time a live session runtime attaches (`session/start`, `session/resume`,
+`session/continue`, or `session/fork` with `attach: true`), the server generates
+a fresh opaque, non-empty string token `runtimeGeneration` in memory for that
+attachment. Every stop/reopen, reattach, or process restart produces a new
+token. Live responses to `session/start`, `session/resume`, `session/continue`,
+attached `session/fork`, `session/read` (for an attached root session; omitted
+for closed or child reads), `turn/start`, and `turn/steer` include
+`runtimeGeneration`.
+
+- `turn/start` and `turn/steer` accept optional `expectedRuntimeGeneration`
+  (non-empty string). When provided and mismatched against the attached
+  session's active runtime generation (or when nothing is attached, the backend
+  has no active generation, or attachment teardown is in progress), the server
+  fails closed with wire string error code `"stale_runtime_generation"` and
+  `data: {sessionId, expectedRuntimeGeneration, activeRuntimeGeneration}`
+  (where `activeRuntimeGeneration` is `null` when no live generation is active)
+  without starting or steering a turn. This error is not retryable as-is:
+  clients must call `session/read` or `session/resume` to obtain the new
+  `runtimeGeneration`. Only `turn/start` and `turn/steer` accept
+  `expectedRuntimeGeneration`; `session/turn/enqueue`, `turn/retry`,
+  `turn/interrupt`, and queue mutations are out of scope for runtime-generation
+  fencing.
+- `turn/start` and `turn/steer` accept optional `deliveryId` (non-empty string)
+  for admission correlation. When `deliveryId` is set without `idempotencyKey`,
+  it acts as `idempotencyKey`; passing both with different values fails with
+  `invalid_params`.
+- For non-injected user prompts, `turn/start` populates `turn.inputEntryId`
+  (preserving caller-supplied `clientUserMessageId` or minting a deterministic
+  message entry ID matching the actual history entry) and echoes `deliveryId`
+  and `runtimeGeneration`. `turn/steer` returns `{accepted: true, lastEventId,
+  turnId, messageEntryId, deliveryId?, runtimeGeneration}` where
+  `messageEntryId` matches the actual `turn_steer` user history entry.
+- Within a live attachment, the server keeps a bounded in-memory LRU window
+  (the most recent 256 receipts, ambiguous steers, and entry claims) so
+  retrying recent `turn/start` or `turn/steer` calls with the same `deliveryId`
+  / `idempotencyKey` returns the original admitted receipt without re-running
+  or double-steering, and reusing a key across a different method or
+  `expectedTurnId` fails with `conflict`. For older completed turns evicted
+  from the in-memory window, or across a crash or reconnect, clients reconcile
+  delivery against persisted session history and event replay (`session/read` /
+  `events/read`) using the returned or deterministic `messageEntryId` (no
+  separate on-disk receipt journal is written).
+- On the local direct runtime path, when the client opts in via
+  `initialize.capabilities.turnSteered: true` (default `false`), the server
+  emits a sequenced `turn/steered` notification (`{eventId, sessionId,
+  emittedAt, turnId, messageEntryId, deliveryId?}`) through the normal event
+  stream and `events/read` replay buffer once the runtime confirms that a
+  steered message was delivered to the model. Clients that do not declare
+  `turnSteered: true` do not receive `turn/steered` notifications (either live
+  or via `events/read`) and observe a contiguous `eventId` stream with no gaps.
+  Initial `turn/start` delivery already emits `turn/started` with populated
+  `turn.inputEntryId`. (Session API and target runtime `turn/steered`
+  projection is tracked as a follow-up once the runtime exposes
+  `TurnSteeredObservation` over the Session API.)
 
 `turn/start` takes an optional `injected` flag (default `false`); `turn/steer`
 does not, and rejects it as an unknown field. Injected input reaches the model like any other input but creates no
@@ -324,7 +383,7 @@ is serialized and closes staged resources if adoption fails.
 Projection events carry positive monotonic IDs within their session: a
 connection carries the root's sequence and, for a client that asks for them,
 one sequence per child (see below). Session events the server announces itself
-(`artifacts/created`, `artifacts/updated`, the `session/updated` that announces
+(`artifacts/created`, `artifacts/updated`, `artifacts/dismissed`, the `session/updated` that announces
 a folder or worktree change, and the `history/entryAdded` of a worktree
 failure) take the next ID of the same session sequence. The snapshot's
 `eventId` is its watermark.
@@ -387,8 +446,8 @@ params}], oldestEventId, hasMore}`:
   (and still re-subscribing global feeds as `connection/resync` requires).
 
 Notifications include session snapshots/handoffs/updates, history additions
-and patches, queue updates, turn start/completion and session statistics.
-Warnings, errors and resource notifications remain typed.
+and patches, queue updates, turn start/steer-delivery/completion and session
+statistics. Warnings, errors and resource notifications remain typed.
 
 `PublicSessionState.retrying` is present only while the live turn waits for a
 model retry. It clears before resumed output, terminal state, interruption,
@@ -422,17 +481,32 @@ A `callback/result` for a question whose `output` is not a
 `user_input` answer fails with `invalid_params`, and the question stays open
 for another answer.
 
-`session/pendingCallbacks/read` lists, in one place, every open approval and
-question of the connection's owner, so a client can show them outside each
+`session/pendingCallbacks/read` `{status?: "open" | "settled", cursor?, limit?}`
+lists, in one place, the open (default) or recently settled approvals and
+questions of the connection's owner, so a client can show them outside each
 session's pane: each entry's `sessionId`, `title` (its title, else its
-preview, or `null`), `cwd`, `project` when the session has one, `openedAt` and
-`callback`, the `PublicCallbackEntry` `callback/call` delivers (an approval's
-`choices`, a question's `request`). Oldest first. Only a root session's own
-`approval` and `user_input` callbacks are listed: not a subagent's, not those
-of an archived session or of one a session host started, and no other
-callback kind. Like `session/turnsInFlight/read`, a
+preview, or `null`), `cwd`, `project` when the session has one, `openedAt`,
+`closedAt` (when settled) and `callback`, the `PublicCallbackEntry`
+`callback/call` delivers (an approval's `choices`, a question's `request`, and
+its terminal `state` when settled, with large tool payloads stripped). Open
+entries are oldest `openedAt` first; like `session/turnsInFlight/read`, a
 multiplexed process answers for the other multiplexed processes of its Vibe
-home, and names those that did not answer in `unanswered`.
+home and names those that did not answer in `unanswered` (`cursor` is rejected
+with `invalid_params` and `limit` is ignored). Settled entries are persisted
+per owner under `$VIBE_HOME/pending-callbacks` (up to 200 entries / 30 days,
+shared across processes), returned newest `closedAt` first with keyset
+pagination (`limit` `1..100`, default `50`; `nextCursor` is omitted on the last
+page and on open reads so older `extra="forbid"` peers stay compatible; a
+malformed `cursor` or out-of-range `limit` fails with `invalid_params`).
+Deleting a session scrubs its settled entries across every owner's file and
+archiving hides them dynamically; settled reads overlay live `title`, `cwd`,
+and `project` from the session store, and both archive and delete emit
+`session/states/changed`. Only a root
+session's own `approval` and `user_input` callbacks are listed: not a
+subagent's, not those of an archived session or of one a session host started,
+and no other callback kind. Servers older than `status`/`cursor`/`limit` reject
+those fields with `invalid_params` (`extra="forbid"`), so clients omit `status`
+for default open reads.
 
 `session/pendingCallback/answer` `{sessionId, callbackId, kind, output}`
 answers a listed callback as `callback/result` would, after the same checks
@@ -459,6 +533,14 @@ other multiplexed processes of its Vibe home, so a client connected to one of
 them hears the changes of all. The client reads again what it shows for that
 session (such as `session/list` with `sessionIds` or
 `session/pendingCallbacks/read`).
+
+The notice carries `settledChanged: true` when that session's settled
+callbacks changed too: an ask was filed (answered from the list or in its
+pane), or the session was archived or deleted. Those are the only changes
+that move what `session/pendingCallbacks/read` returns with `status:
+"settled"`, so a client that pages through that history reads it again on
+such a notice, and when its stream starts, and on no other change; every
+notice still moves the open list.
 
 The list, the answer and this notice cover the other processes only through
 the multiplexed processes' loopback link (`--multiplex`, as Desktop starts
@@ -492,6 +574,8 @@ remembered answer would cover:
   | `tool` | display name, e.g. `Create issue` | every Create issue call |
   | `permission` | a label | the label |
 
+  A list holds at most one `exact_command`: when several commands of a call
+  are remembered exactly, its subject is the whole call's command.
   An unknown `kind` shows its `subject`, or nothing without one. The server
   escapes control and bidi characters in subjects; render them as plain text.
   A remembering answer missing from `grantScopes`, or with an empty list, gets
@@ -649,8 +733,45 @@ second later.
   holds is opened on a channel of the server's own, under the process's resume
   claim, as a loop reopen opens one, and that channel closes once the message
   is in: a turn the message started runs on there, parked, and a client that
-  opens the session attaches to it. The call waits for a slow open (up to 180
-  seconds) instead of dropping the message.
+  opens the session attaches to it. An archived session is refused before it
+  is opened. The call waits for a slow open instead of dropping the message,
+  and after 10 seconds, counted from the call, while the session is still
+  being opened it answers `{sessionId, queued: true, targetOpening: true}`:
+  the message is taken and goes on being delivered in the background, and the
+  turn it starts starts once the session is open. Only an open that is still
+  running answers that way: a session a process holds answers as before, after
+  at most 180 seconds. A resend of the same text to a session still being
+  opened waits for that delivery and does not send the message twice. Once it
+  has landed, the same text is a new message, unless an earlier resend was
+  told to wait for it: the next send of that text then gets that delivery's
+  answer. Only the tool answers with `targetOpening`: a reply or a notice the
+  server sends for a session keeps the full wait. A
+  delivery that fails after such an answer is logged as a warning naming the
+  sender and the session, and so is a message the failed open kept as described
+  next; the sender is not told in either case.
+
+  A message is refused only for a peer that is archived (`details: {reason:
+  "session_archived"}`) or that no session has the id of (`details: {reason:
+  "session_not_found"}`). When opening a peer fails for any other reason, the
+  message is kept with it and the result carries `stored: true` along with
+  `queued: true` and `open_error` (why it could not be opened); no turn was
+  started. The `session/turn/enqueue` request is appended to
+  the peer's `inbox.json`, beside its `meta.json` and read only by the open
+  and by the senders (under the session's lease), at most 50 and 2 MB,
+  deduplicated by its idempotency key (a full inbox, or a peer another process
+  holds, refuses the message). A reply, or an answer a session waits for, is not
+  kept: its sender keeps it owed and sends it again until the peer opens. A
+  permanent refusal by the peer's runtime (`NOT_IMPLEMENTED`) is not kept
+  either. The next open of the peer queues each kept message as `delivery:
+  "queue"` through the same path as a live message (sender role, paused queue),
+  in the background after its response (or at the first enqueue, should the
+  response never have gone out); the first message enqueued meanwhile waits for
+  them, up to 10 seconds. One that invokes a skill is sent as its sender sent
+  it once the open has restored the session's skills, which may start a turn.
+  A paused, archived or busy refusal at that point leaves the message kept; any
+  other failure is retried at the next opens and the message dropped after the
+  third, with a note to the model. A message this build cannot read stays in
+  `inbox.json`, and an unreadable `inbox.json` is never overwritten.
 - `archive_sessions`, `restore_sessions`, `rename_session`,
   `mark_sessions_seen` and `pin_sessions` apply `session/archive` (with
   `requireIdle`), `session/rename`, `session/markAsSeen` and `session/pin` to
@@ -811,13 +932,24 @@ the count, and so does a scheduled loop firing, whoever set it up, while a
 message joining a turn raises it. A loop fires at most every 30 s, so the count
 does not build up across its firings; sessions waking each other in between
 still reach the limit. A goal continuing keeps the count, since a goal without
-a budget runs until it ends. Past `MAX_SESSION_HOPS` (32)
-the server refuses `send_to_session` and `start_session`. A detached session
-keeps the hops of its first turn too, so detached starts cannot chain past it.
+a budget runs until it ends. At `MAX_SESSION_HOPS` (32) the server no longer
+refuses `send_to_session` or `start_session`: it paces them. A new send or start
+from a turn at the cap waits until `HOP_PACE_SECONDS` (30 s) after the message
+or task that started the turn arrived, so time spent working counts toward the
+wait, siblings sent at once share one wait, and what it sends carries the cap,
+not one more. The wait comes last: the target, an owed reply, the turn's start
+limit and a pending delivery of the same message (which a resend joins at once)
+are settled first, and a send holds its turn slot while it waits. A capped
+message joining the running turn does not move the deadline. The arrival time
+lives in memory only (a restart forgets it, so the first send after one is not
+delayed); a turn the user starts or a loop firing clears it and releases the
+sends waiting. A detached session keeps the hops of its first turn
+too, so detached starts stay paced.
 It also refuses `start_session` from a session attached to the one that started
 it (read from the starter the session saved, so it holds across restarts), and
 past `MAX_TURN_STARTED_SESSIONS` (32) sessions started in one turn. Each refusal is a tool error whose `details.reason` is
-`session_depth`, `started_sessions`, `session_hops` or `reply_pending`. A turn a
+`session_depth`, `started_sessions` or `reply_pending` (`session_hops`, from
+older servers, no longer occurs). A turn a
 session's message or an attached `start_session` started owes that session one reply: its
 final message, sent with `reply: true` when it ends. A reply owes nothing back,
 and while the turn runs the server refuses its `send_to_session` to that session
@@ -871,7 +1003,9 @@ before it; a process that already holds the lease runs the session, which
 `requireIdle` refuses as `"busy"` and a plain archive saves over as before (the
 holder can then save its own metadata over the archive). A saved session no
 process holds has an empty queue: a queue lives only in the process that runs
-it.
+it. `session/archive` and `session/rename` also succeed on legacy sessions
+without taking the closed-session lease, and legacy session rows carry
+`archivedAt`.
 
 `session/archive` with `archived: true` and `includeStartedSessions: true`
 also archives the sessions the session started, and those they started in
@@ -981,6 +1115,19 @@ fail with a `CONFLICT` whose `data.harnessCode` is
 `session/read`, without resuming it, and can continue it in a fork. The
 field is left out otherwise.
 
+A session whose pinned plugin environment cannot be rebuilt fails
+`session/resume`, `session/continue`, a `session/start` whose plugins the
+provider did not hand over (a pin mismatch), and a plugin re-pin with a
+`CONFLICT` whose `data.harnessCode` is `plugin_restore_failed` and whose
+`data.details.diagnostics[*].code` lists why, per plugin:
+`plugin_snapshot_unavailable`, `plugin_package_unavailable`,
+`plugin_package_corrupt`, `plugin_lock_invalid` or `plugin_pin_mismatch`. A
+missing snapshot or package is the user's to fix; a pin mismatch or an invalid
+lock can be a plugin or a Vibe version to update, or a Vibe or provider fault,
+so the app server logs a warning for it. Older
+app servers sent the same `harnessCode` with `internal_error`: a client matches
+on `harnessCode`, not on the code or the message.
+
 Every `PublicSession` carries its `project` stamp (`{kind, id}`), null while
 unstamped. A listing gives an
 unstamped session, or one stamped with a removed local project, the local
@@ -1085,7 +1232,7 @@ JSON Patch operations, as for any other `PublicSession` field:
 path: "/goal"}` clears it, and a change to the current goal usually arrives as
 `add`, `replace` or `remove` operations on its fields, such as
 `{op: "replace", path: "/goal/status"}`,
-`/goal/tokensUsed` or `/goal/timeUsedSeconds` while a goal turn runs, or
+`/goal/tokensUsed`, `/goal/timeUsedSeconds` or `/goal/cost` while a goal turn runs, or
 `/goal/goalId` and the other fields when a goal replaces it. Apply every
 operation whose path starts with `/goal`, not only `add` and `remove`.
 
@@ -1098,9 +1245,26 @@ operation whose path starts with `/goal`, not only `add` and `remove`.
 | `status` | `active`, `paused`, `blocked`, `complete`, `budget_limited`, `usage_limited` | See below. |
 | `statusReason` | `null`, `user`, `interrupted`, `suspended`, `model`, `no_progress`, `tool_failures`, `turn_failed` | Why the goal left `active`; `null` while active and for budget and usage limits. |
 | `tokenBudget` | int or `null` | `null` means no budget; under `max_goal_token_budget` a goal always has one. |
+| `costBudgetUsd` | number or absent | Spend budget in US dollars, checked against `cost.amountUsd`; absent means none. |
+| `reachedBudget` | `token`, `cost` or absent | On a `budget_limited` goal: the budget that stopped it, `token` when both were reached. Absent otherwise. |
 | `tokensUsed` | int | Billable tokens of the turns bound to the goal, subagents included; live while a goal turn runs. |
 | `timeUsedSeconds` | int | Time those turns ran, without the time spent waiting for the user; live while a goal turn runs. |
+| `cost` | `GoalCost` or absent | Estimated cost of those turns; live while a goal turn runs. Absent until a model with configured rates is used, so an unpriced goal never shows $0; under a cost budget, unpriced usage alone reads as a partial `0`, so the budget's gap shows. |
 | `createdAt`, `updatedAt` | int | Milliseconds since the epoch. |
+
+`GoalCost` is estimated from the configured rates of each model
+(`input_price`, `output_price`, `cached_input_price`), at the time its tokens
+were spent: the root session's usage at the session's model, a subagent's at
+its own model when it called exactly one configured model, else at the root's.
+A model whose input and output rates are 0 and that has no cached input rate
+is unpriced. As for `--max-price` and `/status`, cached input tokens on a model
+without a cached input rate cost its input rate.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `amountUsd` | number | The estimate, in US dollars. |
+| `isPartial` | bool | Some model the goal used is unpriced: its usage is not counted. |
+| `models` | `GoalModelCost[]` | Every model the goal used, in first-used order: `model` (its display name, else its alias; a display name two models share is followed by the alias, as in `Devstral 2 (devstral-local)`) and `amountUsd` (`null` when unpriced). |
 
 Status transitions:
 
@@ -1114,8 +1278,13 @@ Status transitions:
   requires a plan upgrade, the continuation failed to start, or the session
   was archived. The goal stops instead of waiting active with nothing to say
   it stopped, and its `blocked` notice says why.
-- `budget_limited`: `tokensUsed` reached `tokenBudget`. The limit is soft:
-  the running turn is not interrupted, and no new continuation starts.
+- `budget_limited`: `tokensUsed` reached `tokenBudget`, or `cost.amountUsd`
+  reached `costBudgetUsd`; `reachedBudget` records which, so clients name
+  the same budget as the notice. The limit is soft: the running turn is not
+  interrupted, and no new continuation starts. Usage of an unpriced model
+  adds nothing to `cost`, so a goal that switches to one keeps running past
+  its cost budget until its token budget, if any, stops it. Clients warn
+  about it when `cost.isPartial` is set on a goal with a cost budget.
 - `usage_limited`: a goal turn failed with the `usage_limit` turn error.
 - `complete`: the model marked the goal complete. Once the turn that
   completed it ends, the server records the `completed` notice and clears the
@@ -1127,15 +1296,19 @@ Status transitions:
   `goal/set` response count the goal's running turns, as `PublicSession.goal`
   does.
 - **`goal/set`** `{sessionId, idempotencyKey?, expectedGoalId?,
-  expectedRevision?, replace?, objective?, status?, tokenBudget?}` returns
+  expectedRevision?, replace?, objective?, status?, tokenBudget?,
+  costBudgetUsd?}` returns
   `{goal}`. Without a current goal, or with `replace: true`, it creates a new
   goal and needs `objective`; `status: "paused"` creates it paused. Otherwise
   it edits the current goal: a new `objective`, a `status` of `active`
-  (resume) or `paused`, and `tokenBudget`. An omitted `tokenBudget` keeps
-  the budget; an explicit `null` removes it, or sets it to
-  `max_goal_token_budget` when that is set. Raising or removing the budget of
-  a `budget_limited` goal makes it active again; resuming it without that
-  fails. A request that changes nothing returns the goal unchanged; pausing a
+  (resume) or `paused`, `tokenBudget` and `costBudgetUsd`. An omitted
+  `tokenBudget` keeps the budget; an explicit `null` removes it, or sets it to
+  `max_goal_token_budget` when that is set. An omitted `costBudgetUsd` keeps
+  the cost budget and an explicit `null` removes it. Setting a cost budget
+  fails while the session's model has no configured rates, as nothing would
+  count against it; that model's `costBudgetAvailable` is then `false`. Raising or removing the budget that stopped a
+  `budget_limited` goal makes it active again, unless the other budget is
+  also reached; resuming it without that fails. A request that changes nothing returns the goal unchanged; pausing a
   goal that is already `paused`, whatever its `statusReason`, changes nothing.
 - **`goal/clear`** `{sessionId, idempotencyKey?, expectedGoalId}` returns
   `{cleared}`, `false` when there was no goal.
@@ -1155,7 +1328,7 @@ hidden note before its next turn, so a running turn finishes on what it had.
 | Error | When | Client action |
 | --- | --- | --- |
 | `conflict` | `expectedGoalId` or `expectedRevision` is stale, or names a goal that no longer exists. | Reload the goal, then retry or tell the user. |
-| `invalid_params` | Empty or over-4,000-character objective; budget `<= 0` or above `max_goal_token_budget`; a new goal without an objective; resuming a `budget_limited` goal; editing a `complete` goal. | Show the message. |
+| `invalid_params` | Empty or over-4,000-character objective; budget `<= 0` or above `max_goal_token_budget`; cost budget `<= 0`, or set while the session's model has no configured rates; a new goal without an objective; resuming a `budget_limited` goal; editing a `complete` goal. | Show the message. |
 | `not_implemented` | The session cannot hold a goal (headless, or closed). | Hide or disable goal controls. |
 | `method_not_found` | The app server predates goals. | Treat goals as unavailable. |
 
@@ -1207,6 +1380,52 @@ fork's copied entries carry no turn ids and share the fork's time, so the
 notices could not be placed among them. Headless sessions (`vibe -p`,
 `vibe-acp`) have no goal.
 
+### History cursors
+
+`historyBeforeCursor` (in a session state) and `nextCursor` (in a
+`session/history/list` response) point at the history before what the client
+holds. A cursor is an opaque string: a client keeps it as it got it, sends it
+back as `page.cursor`, and never reads inside it or builds one. A session that
+is open answers from the cursor: a page holds about `page.limit` entries of
+the runtime's history (the app server's own notices and rows come on top) and
+about 256 KiB of text, and at least one entry, so a page can be shorter than
+`limit`. A page keeps a tool result with its call: when parallel calls put the
+page edge among them, the page reads on past `limit` and past the 256 KiB to the
+call, so a page can be larger than the cap by one group of parallel calls. Only a
+call that is further than a few reads from its result stays apart from it; the
+result then shows nothing, as it did before. A cursor reads backwards, without a
+`turnId` filter (`invalid_params` otherwise); `previousCursor` is `null` for it.
+
+A page can end with entries the client already holds, equal to its copies (a page
+lists its entries oldest first, so they sit next to the client's oldest ones): a
+page that starts inside an entry the app server shows as several (a message and
+its skill effect) brings the entry whole, and a goal notice that spans a page
+edge shows on both pages. A client keeps one entry per ID. Clients differ on
+a copy that is not equal: the TUI and the Desktop runner keep the entry they hold,
+and the Python client (`prepend_history_page`) raises, adding none of the page's entries and
+leaving its cursor where it was. A page that holds only entries a client already shows still has
+a `nextCursor`: the TUI goes on with it, and stops when a page names the cursor it answers.
+The TUI reads the session again from its latest history when a page is refused as `stale_cursor`.
+
+A window or a page can start inside a turn. Its entries still name the input they
+answer (`inputEntryId`): the last user message of their turn before them, even
+when that message is on an older page. The app server looks back at most about
+2 MiB into the turn for it; entries of a longer turn name no input until a page
+reaches the message.
+
+A cursor is bound to a session and to the history it was made from. One the
+server can no longer read (another session, another version, or history a
+rewind removed) is refused with `stale_cursor` and
+`data: {reason: "cursor_stale", anchorCursor}`; `anchorCursor` reads the
+latest history again, and is `null` when the session is not open or has no
+history. A cursor made by an earlier attach of the session is stale too. The
+client shows its own text for the reason, and never an empty page for it.
+
+For one release the server still reads an entry ID as a cursor, as earlier
+clients send one: it reads the history before that entry. A cursor is only the
+answer of a Session that is open: a session that is not, and a
+`session/history/list` without a cursor, still answer with the ID of an entry.
+
 ### Goal notices in the transcript
 
 The server adds a `notice` history entry for each step a reader of the
@@ -1215,8 +1434,11 @@ in `goal-notices.json` beside the session, and places them in the history it
 returns: `history/entryAdded` delivers one live, and `session/read` and
 `session/history/list` return them after a resume. A page that does not start
 at the first entry shows a notice only when it shows the notice's turn (or,
-for a notice without a turn, its time), and never as its first item, so the
-page's cursor stays a history entry and paging repeats and skips nothing. An
+for a notice without a turn, its time), and, of the notices without a turn,
+none made at or after the time the first entry of the next newer page was
+created, so paging shows a notice on the page that holds its turn or its time;
+one that spans a page edge shows on both pages, equal, and a client skips an
+equal entry it has. An
 in-place rewind drops the notices of the turns it removes, and the notices
 without a turn recorded after the rewound message. Its `detail` has `kind: "goal"`:
 
@@ -1228,7 +1450,9 @@ without a turn recorded after the rewound message. Its `detail` has `kind: "goal
 | `status`, `statusReason` | as in `PublicGoal` | The goal's state right after the event. |
 | `continuation` | int or `null` | On `continued`: the continuation's number for this goal. |
 | `startsGoal` | `true` or absent | On the first `continued` of a goal the user set, when `session/rewind` can take the goal's `set` notice. Not kept in `goal-notices.json`: worked out again when the notices are read back. |
-| `tokensUsed`, `tokenBudget`, `timeUsedSeconds` | as in `PublicGoal` | Counters right after the event. |
+| `tokensUsed`, `tokenBudget`, `costBudgetUsd`, `timeUsedSeconds` | as in `PublicGoal` | Counters right after the event. |
+| `reachedBudget` | as in `PublicGoal` | On `budget_limited`: the budget that stopped the goal. |
+| `cost` | `GoalCost` or absent | As in `PublicGoal`, right after the event. |
 | `error` | string or `null` | On `blocked` with `statusReason: "turn_failed"`: the failed turn's error message, or why the next turn cannot run, at most 300 characters. |
 | `turnId` | string or `null` | Only on a `set` the model made: the turn whose tool call set the goal. The notice entry itself has no `turnId` and sits where its time puts it, inside that turn. Not kept in `goal-notices.json`, so a notice read back after a resume lacks it. |
 
@@ -1250,8 +1474,9 @@ the error may pass on a retry, or `/rewind` or a new session when the same
 request would fail again (a 4xx other than a timeout, conflict or rate limit,
 a context or image error, an invalid model or key). Other changes the model makes stay
 visible as its goal tool calls. `message` is a plain-text fallback, such as `Goal set:
-<objective>` or `Working on the goal`, for clients without a dedicated
-rendering. The model never sees these notices.
+<objective>`, `Working on the goal` or `Goal stopped: cost budget reached`
+(naming the token budget when the goal reached both), for clients without a
+dedicated rendering. The model never sees these notices.
 
 `max_goal_token_budget` caps the budget a goal may set, and is the budget of
 a goal set without one (`/goal <objective>`, `tokenBudget: null`, or the
@@ -1769,13 +1994,18 @@ This section describes the shared app server of
 [0023](../adr/0023-shared-app-server.md). It is being built behind
 `experimental_shared_app_server`, off by default. Its value is, in this order:
 the organization's config, then `VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1|0`, then
-the user's `config.toml` (or its `config.d` fragments), then off. The variable overrides the user's config,
-never the organization's. `vibe-rs` decides before any app server runs. It
-reads the variable from its own environment at launch, and the organization's
-and the user's values from the startup cache, which the app server last wrote.
-The app server leaves the variable out of what it reports. So a config change
-takes effect one launch late, and the variable only affects its own launch.
-Until it ships, every client runs a private server.
+the user's `config.toml` (or its `config.d` fragments), then the GrowthBook
+feature `vibe_cli_shared_app_server`, then off. The variable overrides the
+user's config and GrowthBook, never the organization's. GrowthBook only turns
+the flag on: when it serves nothing, or when Vibe does not ask it (telemetry or
+experiments off, a self-hosted deployment), the flag falls back to off.
+`vibe-rs` decides before any app server runs. It reads the variable from its
+own environment at launch, and the organization's, the user's or GrowthBook's
+value from the startup cache, which the app server last wrote. The app server
+leaves the variable out of what it reports. So a config or GrowthBook change
+takes effect one launch late (the launch after the app server fetched it), and
+the variable only affects its own launch. Until it ships, every client runs a
+private server.
 
 ### Who uses it
 
@@ -1886,7 +2116,13 @@ Vibe home `C:\Users\ada\.vibe`, build `3.2.0+r.3fa9c1d2e4b5`, machine id
     - `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance.
   - The server publishes the pipe name in
     `$VIBE_HOME\active\shared-app-server\<key>.json`, in a directory with an
-    owner-only DACL:
+    owner-only DACL. The server refuses to start (exit 78) unless the user
+    owns `$VIBE_HOME\active` and only the user, SYSTEM and Administrators may
+    write in it. Every Vibe process that makes `$VIBE_HOME\active`, any app
+    server registering, makes it with the user as its owner and the DACL it
+    inherits, even from an elevated terminal, whose token would otherwise make
+    Administrators the owner. One that Administrators already own is refused,
+    never fixed, with the advice to close every Vibe and delete it:
 
     ```json
     {"pipe": "\\\\.\\pipe\\vibe-<user SID>-<key>-<random 128-bit hex>", "pid": 5151}
@@ -1925,10 +2161,19 @@ is never an OS service (no login item, user unit or scheduled task).
 - A client that cannot connect takes `<key>.spawn.lock` without waiting, starts
   the server, and polls the endpoint for up to 30 s. A client that does not get
   the spawn lock only polls.
-- The server takes `<key>.lock`, waiting up to 10 s for a server that is still
-  draining. A server that does not get it exits with code 75 and touches
-  nothing. A spawning client that sees 75 keeps polling until its deadline, and
-  may start the server once more if the endpoint still does not answer.
+- The server takes `<key>.lock`, waiting up to 27 s for a server that is still
+  draining, longer than an idle stop can hold it once its endpoint is gone: up
+  to 15.1 s for the hellos still under way (see [Lifetime](#lifetime)), then at
+  most 10 s to wind down, after which that server exits at once. A server that
+  does not get it exits with code 75 and touches nothing.
+- In that worst case, the new server gets the lock about 25 s after its client
+  started it. Only about 5 s of the client's 30 s are then left for it to bind,
+  load its runtime and answer the hello; a loaded machine may miss that, and the
+  client then uses a private server.
+- A spawning client that sees 75 keeps polling until its deadline. It may start
+  the server once more 2 s after a 75, but a 75 comes at the earliest 27 s
+  after the first start, so that second server practically never answers
+  before the deadline.
 - Only then does the server remove a stale socket file and bind a new socket. It
   never binds by path in a way that removes a live socket.
 - A server that must not serve this key exits with code 78, and writes the
@@ -1953,13 +2198,28 @@ is never an OS service (no login item, user unit or scheduled task).
   server sees only its immediate job, not the jobs that contain it, so the CLI
   never starts the shared server without `CREATE_BREAKAWAY_FROM_JOB`; if
   breakaway is refused, the CLI uses a private server (VIBE-6428, P9b).
+- On Windows a server in a launcher's job first starts itself again out of
+  it (VIBE-6813): on the base interpreter (`sys._base_executable`, with
+  `__PYVENV_LAUNCHER__` set in a venv, which the new process then removes),
+  with the same arguments and environment and a private marker variable that
+  holds the first process's pid, trusted only when it names the new process's
+  parent. The launcher's job lets the children of its process leave it, and
+  the CLI starts the launcher in no job, so the new process is in none, and
+  runs the whole start (the refusals, the election, the publication, its
+  stderr log). The first process does not serve: it waits for the new one for
+  its whole life and exits with its exit code, so the process the CLI started
+  lives as long as the server and exits with the server's code (75, 78, ...).
+  If the new process cannot start, or is still in a job (it then exits at once
+  with 77), the first process serves itself in the launcher's job, and its log
+  says `could not restart out of its launcher's job`.
 - On Windows the server puts itself in a job object of its own, which every
   process its sessions start is in unless started with
-  `CREATE_BREAKAWAY_FROM_JOB` (access check 2). Under a launcher, that job is
-  nested in the launcher's job, which kills its processes when the launcher
-  exits after the server. Known difference from POSIX and from a private
-  server on Windows: an ordinary process a session leaves running (a dev
-  server, a watcher) stops when the shared server exits.
+  `CREATE_BREAKAWAY_FROM_JOB` (access check 2). That job does not end its
+  processes when it closes, so an ordinary process a session leaves running (a
+  dev server, a watcher) outlives the shared server, as on POSIX and with a
+  private server. In the fallback above, the job is nested in the launcher's,
+  which ends its processes when the launcher exits after the server: such a
+  process then stops with the server.
 - The server runs without a controlling terminal. Its stdin and stdout are null,
   and its stderr goes to
   `$VIBE_HOME/logs/app-server/<safe build>-<pid>.stderr.log`, where
@@ -2037,7 +2297,14 @@ Errors are `{"vibeHello":1,"ok":false,"error":...}`:
 - `not_allowed`, with a `reason`, when the access checks below refuse the peer;
 - `overloaded` when the server could not start the peer's access checks in
   time, because too many other peers were being checked (see below). It says
-  nothing about who the peer is; the client uses a private server.
+  nothing about who the peer is. The `connect` client tries once more after a
+  pause of 0.5 to 1 second, chosen at random so that the clients of one burst
+  do not come back together, when its deadline leaves room for it; it uses a
+  private server when that try is refused too, or when there is no room for it.
+  `vibe status` and `vibe stop` say the server is too busy to check the CLI
+  right now and to try again in a moment; `vibe stop` leaves it running, even
+  with `--force`, since it answered. CLIs built before this error existed show it as a refusal of the
+  CLI and report the fallback reason `not_allowed`.
 
 `status` and `stop` answer any build. A client shows a `state` value it does not
 know as is: values are only ever added.
@@ -2089,6 +2356,10 @@ command can leave the server's process tree. They do not cover, for example:
 - on Windows, a command that leaves the server's job: one started with
   `CREATE_BREAKAWAY_FROM_JOB`, or by a process outside the job through WMI
   (`Win32_Process.Create`), a scheduled task (`schtasks`) or a service;
+- on Windows, a process a session left running when its shared server exited
+  (it outlives the server, VIBE-6813): it is in that server's job, not in the
+  job of a later server, whose check 2 accepts it. On POSIX check 2 refuses it,
+  since its session leader exited;
 - on Windows, a pid reused before the server handled the connection: the
   server checks that the client's process was created before the time its
   event loop handled the connection, not before the client connected, so a
@@ -2265,6 +2536,41 @@ the server starts for the session**:
   `APPDATA`, `LOCALAPPDATA` and `USERPROFILE`;
 - helper processes of the runtime.
 
+**Programs.** A program the server starts for a session by name is looked up on
+the session's `PATH`, never the server process's: the client's, or the OS
+default when it sent none, and never the server's working folder, which Windows
+otherwise searches first. Relative and empty `PATH` entries are skipped on
+purpose, on every OS: a program is never looked up relative to a working folder,
+the server's or the session's. This covers `gh`, `glab` and credential helpers,
+`node` for plugin libraries, and on Windows the Git Bash and PowerShell shells
+(chosen per `PATH`, so a session's shell tool and system prompt follow its own
+client). An MCP stdio server's command is looked up on the `PATH` it starts
+with: the client's, or the one its config's `env` sets; the server's when
+neither sets one, since the server then inherits it. The same rule applies:
+relative and empty entries are skipped, although POSIX `exec` would search them
+under the session's working folder. On POSIX, an entry is taken as written
+(quotes are part of a folder's name) and, as `exec` does, a file that cannot run
+(not executable, or a script whose `#!` interpreter is missing) is passed over
+for the next one. On Windows, quotes around an entry are removed; the MCP SDK
+and `CreateProcess` would otherwise search the server process's `PATH`. A bare
+command name is looked up once each time the session's MCP configuration is
+applied (session open, config reload, `/mcp` refresh), and that one program is
+used throughout: the server's tools are discovered and cached under it, a
+process pooled for other sessions is shared only if it started from it, and it
+is what starts. Sessions whose `PATH`s find different programs for the same
+config each list and run their own, and a session never lists the tools of a
+bare command its `PATH` cannot start. A command written as a path (`./mcp.sh`,
+`/opt/bin/mcp`) is not looked up and is cached by its text. A bare command that
+`PATH` does not find is not started: the server is unavailable, and its error
+in `mcp/read` (and the message of a call to one of its tools) says the command
+"was not found on the session PATH"; one that `PATH` finds but that cannot run
+says it "was found on the session PATH at '<path>', but it cannot run". Such a
+server stays unavailable until the configuration is applied again (a new
+session, a config reload or an `/mcp` refresh): installing the program changes
+nothing before that. One exception remains: Vibe's own `git` (worktrees, fetch,
+the status in the system prompt) is the one the server process finds on its own
+`PATH`.
+
 A subprocess gets the session environment only. A provider key that setup holds
 in memory, or that `$VIBE_HOME/.env` or the keyring stores, never reaches a
 session's commands, hooks or MCP servers, and an HTTP MCP server's `api_key_env`
@@ -2408,6 +2714,11 @@ while the connection is open.
   one of them is a `connect`, the server cancels the stop, binds its socket
   again and serves them. Otherwise it drains. No client that connected before
   the stop decision is lost.
+- Before deciding, it waits for the hellos still under way, those of the queued
+  connections included. It decides as soon as none is left, and waits at most
+  the longest a hello may take before its `connect` is answered: three times
+  the 5 s hello timeout, one for each access check (with its wait for a check
+  thread) and one for the hello read, so 15 s plus a 50 ms settle.
 - While draining (after an idle stop, `vibe stop`, SIGTERM, a changed install,
   or a lost socket or lock file), it stops taking connections, closes the
   queued ones without serving them (their clients start a new server), removes
@@ -2468,10 +2779,20 @@ while the connection is open.
   lock 15 s later (a drain that hangs), the CLI checks the lock again, then
   sends SIGTERM to the pid of that registry entry, and SIGKILL 10 s later if the
   lock is still held. Without `--force`, such a server is reported and left
-  running. It never picks a process by name. This fallback exists on macOS and
-  Linux only in this milestone: on Windows, `vibe status` and `vibe stop` reach
-  the server over the pipe its registry entry names (with the client's checks),
-  and `--force` names the pid to end instead of ending it.
+  running. It never picks a process by name. On Windows, `vibe status` and
+  `vibe stop` reach the server over the pipe its registry entry names (with the
+  client's checks), and `--force` ends the pid of that registry entry with
+  `TerminateProcess` (exit code 1), with no graceful step before it. The CLI
+  first opens that pid, so it cannot name another process while the handle is
+  open, then ends it only if its token user is this user's SID, it did not
+  start more than 1 s after the entry's `startedAt` (a later start is a reused
+  pid), and the registry lock is still held, read last. A free lock means the
+  server exited: nothing is ended. `TerminateProcess` ends only the server:
+  the processes its sessions started keep running, as when it exits, and the
+  process the CLI started, which waits for the server, exits with code 1.
+  Only when the server could not restart out of its launcher's job does that
+  job end them, as when it exits (see the job rules under
+  [Start and election](#start-and-election)).
 
 ## Reconnect, shutdown and security
 

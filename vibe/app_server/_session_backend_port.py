@@ -686,6 +686,14 @@ class SessionBackendTurnWork(Protocol):
     def has_turn_work(self) -> bool: ...
 
 
+@runtime_checkable
+class SessionBackendRuntimeGeneration(Protocol):
+    """Opaque per-attachment runtime generation token stamped when a session opens."""
+
+    @property
+    def runtime_generation(self) -> str | None: ...
+
+
 type OwnTurnStatus = Literal["running", "waiting_for_user", "none"]
 
 
@@ -895,6 +903,15 @@ class SessionBackendHost(Protocol):
     ) -> SessionTitleUpdateResponse: ...
 
     async def shutdown(self) -> None: ...
+
+
+@runtime_checkable
+class SessionBackendHostMailbox(Protocol):
+    """Optional durable inbox for a session no process can open."""
+
+    async def leave_session_message(
+        self, session_id: str, enqueue: dict[str, Any]
+    ) -> None: ...
 
 
 @runtime_checkable

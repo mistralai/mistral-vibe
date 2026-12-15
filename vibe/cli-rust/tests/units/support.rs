@@ -204,7 +204,7 @@ pub fn rail(app: &mut App, width: u16) -> Buffer {
     })
 }
 
-/// The cell where `text` starts in a row of one-cell glyphs, some multi-byte (`⧉`, `·`).
+/// The cell where `text` starts in a row of one-cell glyphs, some multi-byte (`·`, `…`).
 pub fn column(row: &str, text: &str) -> u16 {
     let byte = row.find(text).expect("text");
     row[..byte].chars().count() as u16

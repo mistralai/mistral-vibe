@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
+import os
 from pathlib import Path
 import sys
+import tracemalloc
 
+from mistralai.vibe.harness._project_instructions import FoundFile
 import pytest
 
-from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.core.config.harness_files import HarnessFilesManager, _harness_manager
 from vibe.core.paths import VIBE_HOME
 from vibe.core.trusted_folders import trusted_folders_manager
 
@@ -414,6 +418,24 @@ class TestLoadProjectDocs:
         assert mgr.load_project_docs() == []
 
 
+def _huge_sparse_file(directory: Path) -> Path:
+    """A 1 GiB file of ``a`` then zeros, which takes no disk space past its
+    first MiB.
+    """
+    path = directory / "huge.md"
+    with path.open("wb") as handle:
+        handle.write(b"a" * 1_048_576)
+        handle.truncate(1 << 30)
+    return path
+
+
+def _fifo(directory: Path) -> Path:
+    """A named pipe no one writes to."""
+    path = directory / "pipe"
+    os.mkfifo(path)
+    return path
+
+
 class TestFindSubdirectoryAgentsMd:
     def test_returns_empty_when_project_not_in_sources(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -478,7 +500,7 @@ class TestFindSubdirectoryAgentsMd:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.find_subdirectory_agents_md(target)
         assert len(docs) == 1
-        assert docs[0] == (sub.resolve(), "# Sub instructions")
+        assert docs[0][:2] == (sub.resolve(), "# Sub instructions")
 
     def test_returns_multiple_agents_md_outermost_first(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -495,8 +517,8 @@ class TestFindSubdirectoryAgentsMd:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.find_subdirectory_agents_md(target)
         assert len(docs) == 2
-        assert docs[0] == (outer.resolve(), "# Outer")
-        assert docs[1] == (inner.resolve(), "# Inner")
+        assert docs[0][:2] == (outer.resolve(), "# Outer")
+        assert docs[1][:2] == (inner.resolve(), "# Inner")
 
     def test_skips_dirs_without_agents_md(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -513,7 +535,7 @@ class TestFindSubdirectoryAgentsMd:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.find_subdirectory_agents_md(target)
         assert len(docs) == 1
-        assert docs[0] == (inner.resolve(), "# Inner")
+        assert docs[0][:2] == (inner.resolve(), "# Inner")
 
     def test_ignores_empty_agents_md(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -527,6 +549,121 @@ class TestFindSubdirectoryAgentsMd:
         target.write_text("", encoding="utf-8")
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr.find_subdirectory_agents_md(target) == []
+
+    def test_skips_the_directories_given(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: Two nested AGENTS.md, the outer one past the budget.
+        *Do*: Find the docs of a file in the inner directory, skipping the outer.
+        *Assert*: Only the inner doc comes back, whole, and only it was read.
+        """
+        # Prepare
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
+        outer = tmp_path.resolve() / "a"
+        inner = outer / "b"
+        inner.mkdir(parents=True)
+        (outer / "AGENTS.md").write_text("a" * 1_048_577, encoding="utf-8")
+        (inner / "AGENTS.md").write_text("# Inner", encoding="utf-8")
+        mgr = HarnessFilesManager(sources=("user", "project"))
+        read: list[Path] = []
+        agents_md_file = _harness_manager._agents_md_file
+
+        def recording(directory: Path) -> FoundFile | None:
+            read.append(directory)
+            return agents_md_file(directory)
+
+        monkeypatch.setattr(_harness_manager, "_agents_md_file", recording)
+
+        # Do
+        docs = mgr.find_subdirectory_agents_md(inner / "file.py", skip={outer})
+
+        # Assert
+        assert [(doc.directory, doc.text) for doc in docs] == [(inner, "# Inner")]
+        assert read == [inner]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="no /dev/zero")
+    @pytest.mark.parametrize(
+        ("make_target", "expected"),
+        [
+            (
+                _huge_sparse_file,
+                "a" * 1_048_576
+                + "\n\n[Cut at 1048576 of 1073741824 bytes: read {doc} for the rest.]",
+            ),
+            (lambda _: Path("/dev/zero"), None),
+            (_fifo, None),
+        ],
+        ids=["huge-file", "dev-zero", "fifo"],
+    )
+    @pytest.mark.timeout(10)
+    def test_a_linked_doc_is_read_up_to_the_budget(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        make_target: Callable[[Path], Path],
+        expected: str | None,
+    ) -> None:
+        """*Prepare*: An AGENTS.md below the root that links to a 1 GiB file
+        outside it, to ``/dev/zero``, or to a pipe no one writes to.
+        *Do*: Find the docs of a file beside it, tracing memory.
+        *Assert*: The huge file is cut at the 1 MiB budget, with a note;
+        ``/dev/zero`` and the pipe, not regular files, are not read, and the
+        pipe does not hold the read up; no read takes more than a few MiB.
+        """
+        # Prepare
+        project = tmp_path.resolve() / "project"
+        sub = project / "sub"
+        sub.mkdir(parents=True)
+        monkeypatch.chdir(project)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
+        doc = sub / "AGENTS.md"
+        doc.symlink_to(make_target(tmp_path))
+        mgr = HarnessFilesManager(sources=("user", "project"))
+
+        # Do
+        tracemalloc.start()
+        try:
+            docs = mgr.find_subdirectory_agents_md(sub / "file.py")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        # Assert
+        assert [(d.directory, d.text) for d in docs] == (
+            [] if expected is None else [(sub, expected.format(doc=doc))]
+        )
+        assert peak < 8 * 1024 * 1024
+
+    def test_a_cut_doc_is_told_blank_from_its_start_as_it_is_shown(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: An AGENTS.md of cp1252 no-break spaces then text, one byte
+        past a budget of 5 bytes.
+        *Do*: Find the docs of a file beside it.
+        *Assert*: The doc is kept, cut with a note: its start is decoded as
+        UTF-8, as the model is shown it, and so is not blank, though a guess
+        from those 5 bytes alone would take them for cp1252 blank space.
+        """
+        # Prepare
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
+        monkeypatch.setattr(_harness_manager, "AGENTS_MD_MAX_BYTES", 5)
+        sub = tmp_path.resolve() / "sub"
+        sub.mkdir()
+        (sub / "AGENTS.md").write_bytes("\u00a0 \u00a0\r\n#".encode("cp1252"))
+        mgr = HarnessFilesManager(sources=("user", "project"))
+
+        # Do
+        docs = mgr.find_subdirectory_agents_md(sub / "file.py")
+
+        # Assert
+        assert [(doc.directory, doc.text) for doc in docs] == [
+            (
+                sub,
+                f"\ufffd\n\n[Cut at 5 of 6 bytes: read {sub}/AGENTS.md for the rest.]",
+            )
+        ]
 
 
 class TestProjectSkillsDirs:

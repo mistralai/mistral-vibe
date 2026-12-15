@@ -372,10 +372,11 @@ def _classifier_sampling(
     # Greedy sampling keeps verdicts stable, but some reasoning models reject any
     # temperature other than their own. On the session's model the classifier
     # reuses the session's temperature and top_p, which that model already
-    # accepts; another model samples greedily.
+    # accepts; another model samples greedily, with top_p 1: Mistral refuses any
+    # other top_p there, and some models default below 1 when it is omitted.
     if classify_model == session.model:
         return session.temperature, session.top_p
-    return 0.0, None
+    return 0.0, 1.0
 
 
 def _error_reason(error: BaseException, described: str) -> str:

@@ -192,6 +192,7 @@ class _StubAdapter:
         self._metadata = None
         self._holding_announcements = 0
         self._held_announcements: list[Any] = []
+        self.history_generation = 0
 
     def _session_display_roots(self) -> tuple[Path, ...]:
         return ()
@@ -207,6 +208,9 @@ class _StubAdapter:
 
     def _hold_undelivered_announcements(self) -> None:
         pass
+
+    def _rewrite_timed_out_callback(self, raw_callback: object) -> object:
+        return raw_callback
 
 
 class _PathFeed:

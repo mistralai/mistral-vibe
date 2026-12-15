@@ -1735,3 +1735,104 @@ fn a_short_request_whose_large_block_is_omitted_from_the_cut_is_kept_whole(
     };
     assert_eq!(content, &kept, "only the omitted block is left out");
 }
+
+/// *Prepare*: The head of a rebuilt history, carrying one user message, then the
+/// summary's message word for word as a user's message, a Runtime's context and a
+/// hook's retry feedback.
+/// *Do*: Find the compaction summary, with and without the head.
+/// *Assert*: Only the message the head holds the summary in is the summary: not the
+/// system prompt, the preamble, the carried message or any copy after it, and a copy
+/// is none without the head.
+#[test]
+fn only_the_rebuilt_summary_message_reads_as_a_compaction_summary() {
+    // Prepare
+    let carried = [user("carried request")];
+    let mut messages =
+        rebuilt_history_head(system("agent system prompt"), &[], &carried, "the summary");
+    let Message::User { content, .. } = messages[3].message.clone() else {
+        panic!("the summary is a user message");
+    };
+    let copies = [
+        StoredMessage::visible(Message::user(content.clone())),
+        StoredMessage::injected(Message::context(content.clone())),
+        StoredMessage::injected(Message::user(content)),
+    ];
+    messages.extend(copies.iter().cloned());
+
+    // Do
+    let found = compaction_summary_index(&messages);
+    let found_without_head = compaction_summary_index(&copies);
+
+    // Assert
+    assert_eq!(found, Some(3));
+    assert_eq!(found_without_head, None);
+}
+
+/// *Prepare*: A user's message pasting the preamble of a rebuilt history word for word,
+/// then a hook's retry feedback holding the summary's message word for word.
+/// *Do*: Find the compaction summary.
+/// *Assert*: There is none: only a preamble Core injected opens a rebuilt history.
+#[test]
+fn a_pasted_preamble_opens_no_rebuilt_history() {
+    // Prepare
+    let head = rebuilt_history_head(system("agent system prompt"), &[], &[], "the summary");
+    let [_, preamble, summary] = head.as_slice() else {
+        panic!("the head holds the system prompt, the preamble and the summary");
+    };
+    let messages = [
+        StoredMessage::visible(preamble.message.clone()),
+        StoredMessage::injected(summary.message.clone()),
+    ];
+
+    // Do
+    let found = compaction_summary_index(&messages);
+
+    // Assert
+    assert_eq!(found, None);
+}
+
+/// *Prepare*: A user's request, then a hook's retry feedback repeating the preamble
+/// of a rebuilt history and another repeating the summary's message, word for word.
+/// *Do*: Find the compaction summary.
+/// *Assert*: There is none: a rebuilt history opens right after the system prompt.
+#[test]
+fn injected_copies_of_the_head_after_the_history_open_no_rebuilt_history() {
+    // Prepare
+    let head = rebuilt_history_head(system("agent system prompt"), &[], &[], "the summary");
+    let [system_prompt, preamble, summary] = head.as_slice() else {
+        panic!("the head holds the system prompt, the preamble and the summary");
+    };
+    let messages = [
+        system_prompt.clone(),
+        user("a request"),
+        StoredMessage::injected(preamble.message.clone()),
+        StoredMessage::injected(summary.message.clone()),
+    ];
+
+    // Do
+    let found = compaction_summary_index(&messages);
+
+    // Assert
+    assert_eq!(found, None);
+}
+
+/// *Prepare*: A rebuilt history carrying a Turn's input, whose request the provider
+/// then rejected, so a note in injected context replaced the input in place.
+/// *Do*: Find the compaction summary.
+/// *Assert*: It is still the summary's message, after the note.
+#[test]
+fn a_carried_input_replaced_by_a_rejection_note_keeps_the_summary() {
+    // Prepare
+    let carried = [user("an earlier request"), user("the rejected request")];
+    let mut messages =
+        rebuilt_history_head(system("agent system prompt"), &[], &carried, "the summary");
+    messages[3] = StoredMessage::injected(Message::context(vec![ContentBlock::text(
+        "The provider rejected this request.",
+    )]));
+
+    // Do
+    let found = compaction_summary_index(&messages);
+
+    // Assert
+    assert_eq!(found, Some(4));
+}

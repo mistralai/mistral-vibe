@@ -113,8 +113,9 @@ fn ctrl_r_redoes_in_normal_mode_even_with_voice_mode() {
 #[test]
 fn ctrl_r_cancels_a_pending_operator() {
     let mut normal = app(Mode::Normal, "hello world", 0);
-    type_keys(&mut normal, "d");
+    type_keys(&mut normal, "dwud");
     send_key(&mut normal, ctrl('r'));
+    assert_eq!(normal.chat_input.input, "hello world");
     assert_eq!(type_keys(&mut normal, "w"), ("hello world".to_owned(), 6));
 }
 
@@ -156,6 +157,61 @@ fn substitute_deletes_character_or_line_and_enters_insert() {
     assert_eq!(run("one\ntwo\nthree", 5, "SX").0, "one\nX\nthree");
     assert_eq!(run("", 0, "Sa").0, "a");
     assert_eq!(run("hello big", 6, "SXY⎋u").0, "hello big");
+}
+
+#[test]
+fn replace_char_replaces_in_place_and_stays_in_normal_mode() {
+    let mut normal = app(Mode::Normal, "hello", 1);
+    assert_eq!(type_keys(&mut normal, "ra"), ("hallo".to_owned(), 1));
+    assert_eq!(normal.vim.mode, Mode::Normal);
+    assert_edit("abc", 2, "rZ", ("abZ", 2));
+    assert_edit("hello", 0, "ri", ("iello", 0));
+    assert_edit("hello", 0, "rr", ("rello", 0));
+    assert_edit("cafe\u{301}", 3, "rx", ("cafx", 3));
+    assert_edit("ab", 0, "r€", ("€b", 0));
+    assert_edit("", 0, "ra", ("", 0));
+    assert_edit("a\n\nb", 2, "rx", ("a\n\nb", 2));
+    assert_edit("hello", 1, "r⎋l", ("hello", 2));
+    assert_edit("hello", 1, "r⌫l", ("hello", 2));
+    assert_eq!(run("hello", 1, "rau").0, "hello");
+
+    let mut redo = app(Mode::Normal, "hello", 1);
+    type_keys(&mut redo, "rau");
+    send_key(&mut redo, ctrl('r'));
+    assert_eq!(redo.chat_input.input, "hallo");
+
+    let mut ctrl_h = app(Mode::Normal, "hello", 1);
+    type_keys(&mut ctrl_h, "r");
+    send_key(&mut ctrl_h, ctrl('h'));
+    assert_eq!(ctrl_h.chat_input.input, "hello");
+    assert_eq!(ctrl_h.vim.pending, None);
+
+    let mut enter = app(Mode::Normal, "hello", 1);
+    type_keys(&mut enter, "r");
+    send_key(
+        &mut enter,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert_eq!(enter.chat_input.input, "hello");
+    assert_eq!(enter.vim.pending, None);
+}
+
+#[test]
+fn replace_char_on_a_mention_stays_on_the_new_character() {
+    let replaced = |text: &str, end, keys| {
+        let mut normal = app(Mode::Normal, text, 0);
+        normal.chat_input.add_mention(0, end);
+        type_keys(&mut normal, keys)
+    };
+    assert_eq!(replaced("@a.txt hello", 6, "rx"), ("x hello".to_owned(), 0));
+    assert_eq!(replaced("@a.txt hello", 6, "rxx"), (" hello".to_owned(), 0));
+    assert_eq!(
+        replaced("[Pasted 1200 characters] cd", 24, "rqx"),
+        (" cd".to_owned(), 0)
+    );
+    let mut middle = app(Mode::Normal, "hi @a.txt there", 3);
+    middle.chat_input.add_mention(3, 9);
+    assert_eq!(type_keys(&mut middle, "rzx"), ("hi  there".to_owned(), 3));
 }
 
 #[test]

@@ -13,11 +13,11 @@ Kept synchronous on purpose: the sync engine offloads the write via
 from __future__ import annotations
 
 from pathlib import Path
-import tomllib
 
 from vibe.core.config.harness_files._paths import GLOBAL_REGISTRY_SKILLS_CACHE_DIR
 from vibe.core.skills.registry import _records
 from vibe.observability.logging import logger
+from vibe.utils.cache_store import read_cache_file
 from vibe.utils.vibe_home import get_vibe_home
 
 _LEGACY_SECTION = "registry_resolved_aliases"
@@ -88,11 +88,7 @@ def _read() -> dict[str, int]:
 
 
 def _legacy() -> dict[str, int]:
-    try:
-        with (get_vibe_home() / "cache.toml").open("rb") as file:
-            section = tomllib.load(file).get(_LEGACY_SECTION)
-    except FileNotFoundError:
-        return {}
+    section = read_cache_file(get_vibe_home() / "cache.toml").get(_LEGACY_SECTION)
     return _versions(section) if isinstance(section, dict) else {}
 
 

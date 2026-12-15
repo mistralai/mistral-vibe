@@ -1,4 +1,4 @@
-//! `/goal edit` bottom app: the objective field, the budget field, an error line and hints.
+//! `/goal edit` bottom app: the objective field, the budget fields, an error line and hints.
 
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -8,11 +8,13 @@ use super::goal_panel::{body, frame, heading, put_line};
 use super::tab_cells::cells;
 use super::{hint_line, theme};
 use crate::app::App;
-use crate::goal::edit::OBJECTIVE_ROWS;
+use crate::goal::edit::{Focus, OBJECTIVE_ROWS};
 use crate::goal::{EditForm, Panel};
 use crate::hints::{action, key, Hint};
 
-const BUDGET_PLACEHOLDER: &str = "No budget (e.g. 200k, 1.5m)";
+const BUDGET_PLACEHOLDER: &str = "No limit (e.g. 200k, 1.5m)";
+const COST_BUDGET_PLACEHOLDER: &str = "No limit (e.g. $5, 0.50)";
+const COST_BUDGET_UNAVAILABLE: &str = "Cost budgets need a model with configured prices.";
 
 fn form(app: &mut App) -> Option<&mut EditForm> {
     match app.goal.panel.as_mut() {
@@ -31,7 +33,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let nested = matches!(app.goal.panel, Some(Panel::Edit { nested: true, .. }));
     let extra = hint_line::extra(&footer(nested), area.width);
     let kind = super::bottom_app::Kind::Goal;
-    super::bottom_app::draw(app, f, area, rows + 9 + extra, kind, draw_box);
+    super::bottom_app::draw(app, f, area, rows + 11 + extra, kind, draw_box);
 }
 
 fn footer(nested: bool) -> [Hint; 4] {
@@ -65,35 +67,39 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect) {
     let rows = (form.layout().height() as usize).clamp(1, OBJECTIVE_ROWS);
     let objective = Rect::new(x, content.y + 2, form.width, rows as u16).intersection(body);
     draw_objective(f, form, objective, cursor_on);
-    let budget_y = content.y + 3 + rows as u16;
-    put_line(f, body, budget_y, Line::styled("Token budget", label));
-    let field = Rect::new(x, budget_y + 1, content.width.saturating_sub(2), 1);
-    if field.y < body.bottom() {
-        bar(f, content.x, field.y, form.budget_focused);
-        draw_budget(f, field, form, cursor_on);
+    let mut y = content.y + 3 + rows as u16;
+    for focus in [Focus::Tokens, Focus::Cost] {
+        let (title, field, placeholder) = match focus {
+            Focus::Cost => (
+                "Cost budget",
+                &mut form.cost_budget,
+                match form.cost_budget_disabled {
+                    true => COST_BUDGET_UNAVAILABLE,
+                    false => COST_BUDGET_PLACEHOLDER,
+                },
+            ),
+            _ => ("Token budget", &mut form.budget, BUDGET_PLACEHOLDER),
+        };
+        put_line(f, body, y, Line::styled(title, label));
+        let area = Rect::new(x, y + 1, content.width.saturating_sub(2), 1);
+        if area.y < body.bottom() {
+            let focused = form.focus == focus;
+            bar(f, content.x, area.y, focused);
+            super::proxy_setup::draw_field_or_placeholder(
+                f,
+                area,
+                field,
+                placeholder,
+                focused,
+                cursor_on,
+            );
+        }
+        y += 2;
     }
     if let Some(error) = form.error {
-        put_line(
-            f,
-            body,
-            field.y + 1,
-            Line::styled(error, theme::text(theme::error())),
-        );
+        put_line(f, body, y, Line::styled(error, theme::text(theme::error())));
     }
     super::goal_panel::draw_hints(f, content, &hints);
-}
-
-fn draw_budget(f: &mut Frame, field: Rect, form: &mut EditForm, cursor_on: bool) {
-    let focused = form.budget_focused;
-    let budget = &mut form.budget;
-    super::proxy_setup::draw_field_or_placeholder(
-        f,
-        field,
-        budget,
-        BUDGET_PLACEHOLDER,
-        focused,
-        cursor_on,
-    );
 }
 
 /// The focus bar left of a field.
@@ -111,7 +117,7 @@ fn draw_objective(f: &mut Frame, form: &mut EditForm, area: Rect, cursor_on: boo
     if area.is_empty() {
         return;
     }
-    let focused = !form.budget_focused;
+    let focused = form.focus == Focus::Objective;
     bar(f, area.x - 2, area.y, focused);
     let layout = form.layout();
     let top = layout.viewport_top(form.scroll, area.height as usize);

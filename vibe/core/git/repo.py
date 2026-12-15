@@ -25,7 +25,12 @@ from vibe.core.git.errors import (
     GitUnavailableError,
 )
 from vibe.core.git.fetch import UnsafeGitFetchError, fetch_remote
-from vibe.core.git.remote import GitHubRemoteInfo, find_github_remote, find_remote_url
+from vibe.core.git.remote import (
+    GitHubRemoteInfo,
+    find_github_remote,
+    find_remote_url,
+    names_github_repository,
+)
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
 from vibe.observability.logging import logger
 from vibe.utils.platform import (
@@ -276,6 +281,14 @@ def untrusted_status_options(
         if repository_is_trusted(repo, trust_store, trust_root=trust_root)
         else ("--ignore-submodules=all",)
     )
+
+
+def commit_is_stored(repo: Repo, commit: str) -> bool:
+    try:
+        repo.git.rev_parse("--quiet", "--verify", f"{commit}^{{commit}}")
+    except _git_python().git_command_error:
+        return False
+    return True
 
 
 def has_indexed_submodules(repo: Repo, *, base_commit: str | None = None) -> bool:
@@ -541,6 +554,10 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         except GitError:
             return None
 
+    def pushes_to(self, branch: str, repository: str) -> bool:
+        url = self.push_remote_url(branch)
+        return url is not None and names_github_repository(url, repository)
+
     def has_commits(self) -> bool:
         # Refs only: peeling HEAD to its commit opens the packs, which takes
         # seconds in a partial clone with thousands of them.
@@ -727,12 +744,10 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
 
     def is_linked_worktree(self) -> bool:
         try:
-            git_dir, common_git_dir = self._repo.git.rev_parse(
-                "--git-dir", "--git-common-dir"
-            ).splitlines()
-        except (self._gitpy.git_command_error, ValueError) as e:
+            common_git_dir = Path(self._repo.common_dir).resolve()
+        except OSError as e:
             raise GitError(f"Failed to read the repository layout: {e}") from e
-        return self.resolve_git_dir(git_dir) != self.resolve_git_dir(common_git_dir)
+        return Path(self._repo.git_dir).resolve() != common_git_dir
 
     # Derived on first use, not in __init__: reading the repository layout can
     # fail on a linked worktree with a separate git directory, and a caller that

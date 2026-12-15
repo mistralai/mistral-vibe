@@ -20,7 +20,7 @@ pub struct HookEntry {
     pub description: Option<String>,
 }
 
-/// A hooks file a session reads: `project`, `user`, `project_plugin` or `user_plugin`.
+/// A hooks file a session reads: `managed`, `project`, `user`, `project_plugin` or `user_plugin`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HookFile {

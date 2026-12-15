@@ -64,6 +64,7 @@ mod observability_file_logging;
 mod observability_sentry;
 mod oidc_endpoints;
 mod oidc_migration_cache;
+mod oidc_tenant_picker;
 mod onboarding_boot;
 mod onboarding_custom_domain_inputs;
 mod onboarding_dual_domain;

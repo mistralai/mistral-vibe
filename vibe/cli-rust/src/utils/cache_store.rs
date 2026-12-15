@@ -1,7 +1,9 @@
 //! `cache.toml` section reads and writes under `VIBE_HOME`; one section is
 //! left untouched by another's write.
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
 
 use toml_edit::{value, DocumentMut, Item, Table};
 
@@ -15,18 +17,20 @@ pub enum SectionValue {
     Int(i64),
 }
 
-/// Several subsystems read and write different sections
-/// of the same file, so the whole-file access is serialized per process.
-fn file_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+// Matches Python's `exclusive_file_lock(cache_path)`; the sibling survives atomic replacement.
+fn open_lock(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_file_name(".cache.toml.lock"))
 }
 
 fn read() -> Option<DocumentMut> {
-    // Hold the lock across the read.
-    let _lock = file_lock();
     let text = std::fs::read_to_string(cache_file()?).ok()?;
     text.parse::<DocumentMut>().ok()
 }
@@ -34,9 +38,8 @@ fn read() -> Option<DocumentMut> {
 /// The store a write starts from: an absent file opens a fresh document, while
 /// one that exists but does not parse fails the write instead of rewriting the
 /// file without its unparsed sections.
-fn read_for_write() -> std::io::Result<DocumentMut> {
-    let path = cache_file().ok_or_else(|| std::io::Error::other("no Vibe home"))?;
-    let text = match std::fs::read_to_string(&path) {
+fn read_for_write(path: &Path) -> std::io::Result<DocumentMut> {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(DocumentMut::new()),
         Err(err) => {
@@ -114,62 +117,132 @@ pub fn insert_section(doc: &mut DocumentMut, section: &str, entries: &[(&str, Se
 
 /// Write several keys of one section, preserving every other section and key.
 pub fn write_section(section: &str, entries: &[(&str, SectionValue)]) -> std::io::Result<()> {
-    let _lock = file_lock();
-    let mut doc = read_for_write()?;
-    insert_section(&mut doc, section, entries);
-    store(&doc)
+    modify(|doc| {
+        insert_section(doc, section, entries);
+        true
+    })
 }
 
-/// Read-modify-write of the whole file under the lock — unlike paired
-/// `read_section`/`write_section` calls, no other writer can interleave. The
-/// closure sees the current document and returns whether to persist it.
-pub fn modify<F>(modify: F) -> std::io::Result<()>
+/// Atomically modify the file; the closure returns whether to persist its changes.
+pub fn modify<F>(modify: F) -> io::Result<()>
 where
     F: FnOnce(&mut DocumentMut) -> bool,
 {
-    let _lock = file_lock();
-    let mut doc = read_for_write()?;
-    if modify(&mut doc) {
-        store(&doc)?;
-    }
+    let path = cache_file().ok_or_else(|| io::Error::other("no Vibe home"))?;
+    let lock = open_lock(&path)?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
+    update(&path, modify)?;
     Ok(())
+}
+
+/// Do not wait for another writer when an optional UI hint is about to paint.
+pub fn try_modify<F>(modify: F) -> io::Result<bool>
+where
+    F: FnOnce(&mut DocumentMut) -> bool,
+{
+    let path = cache_file().ok_or_else(|| io::Error::other("no Vibe home"))?;
+    let lock = open_lock(&path)?;
+    match lock.try_lock() {
+        Ok(()) => update(&path, modify),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+fn update(path: &Path, modify: impl FnOnce(&mut DocumentMut) -> bool) -> io::Result<bool> {
+    let mut doc = read_for_write(path)?;
+    if !modify(&mut doc) {
+        return Ok(false);
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("no Vibe home"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(doc.to_string().as_bytes())?;
+    tmp.persist(path)?;
+    Ok(true)
 }
 
 /// Write one section key, preserving every other section and key.
 pub fn write_string(section: &str, key: &str, new_value: &str) {
-    let _ = write_section(section, &[(key, SectionValue::Str(new_value.to_owned()))]);
+    write_value(section, key, SectionValue::Str(new_value.to_owned()));
 }
 
 /// Write one section's integer key, preserving every other section and key.
 pub fn write_int(section: &str, key: &str, new_value: i64) {
-    let _ = write_section(section, &[(key, SectionValue::Int(new_value))]);
+    write_value(section, key, SectionValue::Int(new_value));
 }
 
-/// Write one section's string-array key, preserving every other section and key.
-pub fn write_string_list(section: &str, key: &str, new_value: &[String]) {
-    let _lock = file_lock();
-    let mut doc = match read_for_write() {
-        Ok(doc) => doc,
-        Err(_) => return,
-    };
-    if let Some(table) = section_mut(&mut doc, section) {
-        let mut array = toml_edit::Array::new();
-        for item in new_value {
-            array.push(item.as_str());
+fn write_value(section: &str, key: &str, new_value: SectionValue) {
+    let (section, key) = (section.to_owned(), key.to_owned());
+    update_with_retry(move |doc| {
+        let Some(table) = section_mut(doc, &section) else {
+            return false;
+        };
+        let item = match &new_value {
+            SectionValue::Str(text) => value(text),
+            SectionValue::Int(number) => value(*number),
+        };
+        table.insert(&key, item);
+        true
+    });
+}
+
+fn update_with_retry(edit: impl Fn(&mut DocumentMut) -> bool + Send + Sync + 'static) {
+    if !modify(&edit).is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock) {
+        return;
+    }
+    let edit = std::sync::Arc::new(edit);
+    crate::work::spawn(async move {
+        let _ = retry_on_contention(|| {
+            let edit = edit.clone();
+            async move {
+                crate::work::spawn_blocking(move || modify(|doc| edit(doc)))
+                    .await
+                    .map_err(io::Error::other)?
+            }
+        })
+        .await;
+    });
+}
+
+/// Retry a user-requested write briefly without waiting on the file lock.
+pub async fn retry_on_contention<F: std::future::Future<Output = io::Result<()>>>(
+    mut write: impl FnMut() -> F,
+) -> io::Result<()> {
+    for _ in 0..10 {
+        match write().await {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                crate::clock::sleep_real(std::time::Duration::from_millis(25)).await;
+            }
+            result => return result,
         }
-        table.insert(key, value(array));
-        let _ = store(&doc);
     }
+    write().await
 }
 
-fn store(doc: &DocumentMut) -> std::io::Result<()> {
-    let path = cache_file().ok_or_else(|| std::io::Error::other("no Vibe home"))?;
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(err) = std::fs::write(&path, doc.to_string()) {
-        tracing::debug!(%err, "failed to write cache.toml");
-        return Err(err);
-    }
-    Ok(())
+/// Add entries to a section's string-array key without losing concurrent additions.
+pub fn merge_string_list(section: &str, key: &str, additions: &[String]) {
+    let (section, key, additions) = (section.to_owned(), key.to_owned(), additions.to_vec());
+    update_with_retry(move |doc| {
+        let Some(table) = section_mut(doc, &section) else {
+            return false;
+        };
+        let mut merged: Vec<&str> = table
+            .get(&key)
+            .and_then(Item::as_array)
+            .into_iter()
+            .flat_map(toml_edit::Array::iter)
+            .filter_map(toml_edit::Value::as_str)
+            .chain(additions.iter().map(String::as_str))
+            .collect();
+        merged.sort_unstable();
+        merged.dedup();
+        let array: toml_edit::Array = merged.into_iter().collect();
+        table.insert(&key, value(array));
+        true
+    });
 }

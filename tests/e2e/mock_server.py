@@ -3,12 +3,81 @@ from __future__ import annotations
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import selectors
+import socket
 import ssl
 import threading
 import time
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 
 from tests.constants import CHAT_COMPLETIONS_PATH
+
+
+class _DrainingThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that drains queued and in-flight requests on stop."""
+
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[BaseHTTPRequestHandler],
+    ) -> None:
+        self._in_flight_condition = threading.Condition()
+        self._in_flight_handlers = 0
+        super().__init__(server_address, handler_class)
+
+    def process_request(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
+    ) -> None:
+        with self._in_flight_condition:
+            self._in_flight_handlers += 1
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self._in_flight_condition:
+                self._in_flight_handlers -= 1
+                self._in_flight_condition.notify_all()
+            raise
+
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._in_flight_condition:
+                self._in_flight_handlers -= 1
+                self._in_flight_condition.notify_all()
+
+    @property
+    def active_handler_count(self) -> int:
+        with self._in_flight_condition:
+            return self._in_flight_handlers
+
+    def drain_queued_connections(self, *, deadline: float) -> None:
+        """Accept and dispatch connections already queued in the listen backlog."""
+        if self.fileno() < 0:
+            return
+        previous_timeout = self.timeout
+        self.timeout = 0.0
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(self, selectors.EVENT_READ)
+                while time.monotonic() < deadline and selector.select(timeout=0):
+                    self.handle_request()
+        finally:
+            self.timeout = previous_timeout
+
+    def wait_for_handlers(self, *, deadline: float) -> bool:
+        with self._in_flight_condition:
+            while self._in_flight_handlers > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._in_flight_condition.wait(timeout=remaining)
+            return True
 
 
 class StreamOptionsPayload(TypedDict, total=False):
@@ -198,13 +267,18 @@ class StreamingMockServer:
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.requests: list[ChatCompletionsRequestPayload] = []
+        # Counted on entering do_POST for chat completions, before body read/parse,
+        # so truncated or aborted POSTs are still observable after stop().
+        self.received_request_count: int = 0
         # Each request's Authorization header, in the order of ``requests``.
         self.authorizations: list[str | None] = []
         self._lock = threading.Lock()
         self._chunk_factory = chunk_factory
         self._status_factory = status_factory
         self._error_message_factory = error_message_factory
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._build_handler())
+        self._server = _DrainingThreadingHTTPServer(
+            ("127.0.0.1", 0), self._build_handler()
+        )
         self._scheme = "https" if ssl_context is not None else "http"
         if ssl_context is not None:
             self._server.socket = ssl_context.wrap_socket(
@@ -229,6 +303,9 @@ class StreamingMockServer:
                     self.send_response(404)
                     self.end_headers()
                     return
+
+                with parent._lock:
+                    parent.received_request_count += 1
 
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
@@ -302,10 +379,25 @@ class StreamingMockServer:
     def api_base(self) -> str:
         return f"{self._scheme}://127.0.0.1:{self._server.server_port}/v1"
 
+    @property
+    def active_handler_count(self) -> int:
+        return self._server.active_handler_count
+
     def start(self) -> None:
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, *, drain: bool = False, handler_timeout: float = 5.0) -> None:
         self._server.shutdown()
-        self._server.server_close()
         self._thread.join(timeout=1)
+        if not drain:
+            self._server.server_close()
+            return
+        if self._scheme != "http":
+            self._server.server_close()
+            raise ValueError("Draining stop() is only supported for HTTP servers")
+        deadline = time.monotonic() + handler_timeout
+        try:
+            self._server.drain_queued_connections(deadline=deadline)
+        finally:
+            self._server.server_close()
+        self._server.wait_for_handlers(deadline=deadline)

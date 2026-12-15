@@ -637,6 +637,7 @@ async def test_cold_start_local_strips_open_url_on_async_connector_refresh() -> 
         mcp_enable_system_trust_store=False,
         mcp_client_certificate=None,
         mcp_user_agent="test",
+        mcp_client_info=None,
         http_transport_pool=None,
         platform_credentials=None,
     )
@@ -736,6 +737,7 @@ async def test_concurrent_sessions_on_shared_host_do_not_clobber_web_fetch_sourc
             mcp_enable_system_trust_store=False,
             mcp_client_certificate=None,
             mcp_user_agent="test",
+            mcp_client_info=None,
             http_transport_pool=None,
             platform_credentials=None,
         )
@@ -1845,6 +1847,7 @@ async def test_reconfigure_connectors_reapplies_when_web_fetch_source_changes() 
         mcp_enable_system_trust_store=False,
         mcp_client_certificate=None,
         mcp_user_agent="test",
+        mcp_client_info=None,
         http_transport_pool=None,
         platform_credentials=None,
     )

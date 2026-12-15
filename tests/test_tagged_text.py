@@ -28,14 +28,6 @@ def test_tagged_text_from_string_with_known_tag(tag: str) -> None:
 
 
 @pytest.mark.parametrize("tag", KNOWN_TAGS)
-def test_tagged_text_from_string_with_known_tag_multiline(tag: str) -> None:
-    text = f"<{tag}>This is a tagged text</{tag}>"
-    tagged = TaggedText.from_string(text)
-    assert tagged.message == "This is a tagged text"
-    assert tagged.tag == tag
-
-
-@pytest.mark.parametrize("tag", KNOWN_TAGS)
 def test_tagged_text_from_string_with_known_tag_whitespace(tag: str) -> None:
     text = f"<{tag}>  This is a tagged text  </{tag}>"
     tagged = TaggedText.from_string(text)

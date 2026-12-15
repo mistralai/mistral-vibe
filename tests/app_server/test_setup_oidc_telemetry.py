@@ -130,12 +130,18 @@ def oidc_analytics(monkeypatch):
         callbacks.append(value)
         return value
 
+    allow_api_key_auth = {"enabled": False}
+
     def analytics_response(request):
         # Producer: albe/services/auth/grants/oidc_id_token.py requires tenant
         # context; services/oidc_id_token.py requires sub/sid/email/exp claims.
-        assert request.headers.get("Authorization") != "Bearer synthetic-api-key"
+        auth = request.headers.get("Authorization", "")
+        if allow_api_key_auth["enabled"] and auth == "Bearer synthetic-api-key":
+            requests.append(request)
+            return httpx2.Response(201)
+        assert auth != "Bearer synthetic-api-key"
         assert request.headers["x-external-organization-id"] == "synthetic-org"
-        token = request.headers["Authorization"].removeprefix("Bearer ")
+        token = auth.removeprefix("Bearer ")
         claims = jwt.decode(token, key, algorithms=["RS256"]).claims
         assert claims["iss"] == _ISSUER
         assert claims["aud"] == config.client_id
@@ -162,6 +168,7 @@ def oidc_analytics(monkeypatch):
         nonlocal nonce
         nonce = parse_qs(urlsplit(url).query)["nonce"][0]
 
+    set_nonce.allow_api_key_auth = allow_api_key_auth  # type: ignore[attr-defined]
     return service, store, callbacks, requests, sessions, set_nonce
 
 
@@ -757,19 +764,21 @@ async def test_success_never_falls_back_to_ambient_api_key_when_oidc_unavailable
 
 
 @pytest.mark.asyncio
-async def test_deferred_failure_from_api_key_connection_preserves_prior_auth_mechanism(
+async def test_failure_from_api_key_connection_emits_immediately_and_preserves_auth_mechanism(
     oidc_analytics, monkeypatch
 ):
-    """When an API-key-bound CLI user tries OIDC, fails once, and succeeds on
-    retry, the deferred failure retains the prior ``api_key`` / ``inferred``
-    state rather than being stamped with the post-login ``oidc`` / ``explicit``
-    mechanism.
+    """When an API-key-bound CLI user (e.g. during OIDC migration or `/login`)
+    tries OIDC and fails, ``vibe.onboarding_sign_in.started`` and ``.done``
+    emit immediately over the existing API key credential — retaining
+    ``api_key`` / ``inferred`` — rather than being deferred and dropped on exit.
+    A subsequent successful retry emits over the new OIDC credential.
     """
     from vibe.app_server._credential_selection import ConnectionCredentialSelection
     from vibe.setup.auth._auth_mechanism import AuthMechanism, AuthMechanismSource
     from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
     service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    set_nonce.allow_api_key_auth["enabled"] = True
     monkeypatch.setenv("MISTRAL_API_KEY", "synthetic-api-key")
     config = build_test_vibe_config(enable_telemetry=True)
     selection = ConnectionCredentialSelection(
@@ -804,7 +813,14 @@ async def test_deferred_failure_from_api_key_connection_preserves_prior_auth_mec
             OidcError("OIDC authorization was declined", reason="access_denied")
         )
         await service._attempt.task
-        assert requests == []
+        async with asyncio.timeout(2):
+            while len(requests) < 2:
+                await asyncio.sleep(0)
+        assert len(requests) == 2
+        assert all(
+            r.headers.get("Authorization") == "Bearer synthetic-api-key"
+            for r in requests
+        )
 
         second = await handler.dispatch(
             "setup/oidc-start",
@@ -826,6 +842,7 @@ async def test_deferred_failure_from_api_key_connection_preserves_prior_auth_mec
                 payload["properties"]
             )
         assert set(by_attempt) == {first.attempt_id, second.attempt_id}
+        assert len(by_attempt[first.attempt_id]) == 2
         for props in by_attempt[first.attempt_id]:
             assert props["auth_mechanism"] == "api_key"
             assert props["auth_mechanism_source"] == "inferred"
@@ -836,6 +853,82 @@ async def test_deferred_failure_from_api_key_connection_preserves_prior_auth_mec
             assert props["credential_source"] == "cli_oidc"
     finally:
         await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_deferred_onboarding_failure_flushes_when_user_falls_back_to_api_key(
+    oidc_analytics, monkeypatch, process_services, tmp_path
+):
+    """When fresh unauthenticated OIDC onboarding fails and the user falls back
+    to storing a Mistral API key via ``setup/store-credential``, the deferred
+    ``vibe.onboarding_sign_in.started`` and ``.done`` error events flush over
+    the newly stored API key without duplicates.
+    """
+    from tests.app_server._helpers import setup_client
+
+    service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    set_nonce.allow_api_key_auth["enabled"] = True
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path / "fallback-home"))
+    config = build_test_vibe_config(enable_telemetry=True)
+    monkeypatch.setattr(
+        HostRequestHandler,
+        "_load_config",
+        lambda self, cwd: asyncio.sleep(0, result=config),
+    )
+    client, client_transport, server_transport = await setup_client(
+        entrypoint="cli", process_services=process_services
+    )
+    try:
+        started = await client.request("setup/oidc-start", {})
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_exception(
+            OidcError("OIDC authorization was declined", reason="access_denied")
+        )
+        await service._attempt.task
+        poll = await client.request(
+            "setup/oidc-poll", {"attemptId": started["attemptId"]}
+        )
+        assert poll["status"] == "failed"
+        assert poll["errorType"] == "oidc_error"
+        assert poll["errorReason"] == "access_denied"
+        # Unauthenticated: nothing sent yet.
+        await asyncio.sleep(0)
+        assert requests == []
+
+        # User falls back to adding an API key (e.g. custom domain fallback).
+        stored = await client.request(
+            "setup/store-credential",
+            {
+                "provider": "mistral",
+                "apiKey": "synthetic-api-key",
+                "customDomain": True,
+            },
+        )
+        assert stored["outcome"] == "completed"
+        await client.close()
+
+        sign_in_payloads = [
+            json.loads(r.content)
+            for r in requests
+            if json.loads(r.content)["event"].startswith("vibe.onboarding_sign_in.")
+        ]
+        assert sorted(p["event"] for p in sign_in_payloads) == [
+            "vibe.onboarding_sign_in.done",
+            "vibe.onboarding_sign_in.started",
+        ]
+        done = next(
+            p for p in sign_in_payloads if p["event"] == "vibe.onboarding_sign_in.done"
+        )
+        assert done["properties"]["attempt_id"] == started["attemptId"]
+        assert done["properties"]["status"] == "error"
+        assert done["properties"]["error_type"] == "oidc_error"
+        assert done["properties"]["error_reason"] == "access_denied"
+        assert done["properties"]["auth_mechanism"] == "api_key"
+        assert done["properties"]["credential_source"] == "cli_oidc"
+    finally:
+        await client.close()
+        await client_transport.close()
+        await server_transport.close()
 
 
 @pytest.mark.asyncio

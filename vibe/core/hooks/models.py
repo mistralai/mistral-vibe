@@ -134,9 +134,17 @@ class HookConfigIssue(BaseModel):
     message: str
 
 
+class HookFileScope(StrEnum):
+    MANAGED = auto()
+    PROJECT = auto()
+    USER = auto()
+
+
 class HookConfigResult(BaseModel):
     hooks: list[HookConfig]
     issues: list[HookConfigIssue]
+    # Which hooks file each surviving hook came from; unlisted names count as project.
+    scopes: dict[str, HookFileScope] = Field(default_factory=dict)
     runtime_hooks: list[RuntimeHookDefinition] = Field(default_factory=list)
 
 

@@ -2,6 +2,7 @@
 
 mod agent_message;
 mod escape_xml;
+mod json_len;
 mod normalize_image;
 mod prompt_template;
 mod schema_errors;
@@ -12,6 +13,7 @@ pub(crate) use agent_message::{
     render_agent_message,
 };
 pub(crate) use escape_xml::escape_xml;
+pub(crate) use json_len::json_len;
 #[cfg(feature = "python-binding")]
 pub(crate) use normalize_image::normalize_image_bytes;
 pub(crate) use normalize_image::{

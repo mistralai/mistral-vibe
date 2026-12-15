@@ -59,6 +59,9 @@ DENY_CONTINUE_HINT = (
     "action -- a repeat asks the user to confirm it, rather than being blocked again."
 )
 NO_REASON = "Smart approve could not confirm this call is safe."
+BROWSER_APPROVAL_REASON = (
+    "Browser access uses your logged-in session and requires domain approval."
+)
 RULES_NOTE = "Auto-approved: allowed by your permission rules"
 SESSION_GRANT_NOTE = "Approved earlier this session"
 # Process calls that only observe or revoke processes the Session started under
@@ -133,6 +136,18 @@ class SmartApprovePolicy:
                 state.start_turn(call.turn_id)
                 pending = self._decide_allowed(state, call, rules)
                 return self._finish(state, call, pending)
+        if _requires_browser_domain_approval(call):
+            # Browser tools share the user's logged-in cookies and sessions,
+            # and the classifier does not see the resolved page origin or
+            # element labels. Always escalate ungranted browser calls once per
+            # domain; once granted, subsequent calls hit `rules.allowed_by`.
+            async with state.lock:
+                state.start_turn(call.turn_id)
+                return self._finish(
+                    state,
+                    call,
+                    _Pending(AskUser(BROWSER_APPROVAL_REASON), classification=None),
+                )
         result = await self._classifier.classify(
             ClassificationRequest(
                 tool_name=call.tool_name,
@@ -417,6 +432,10 @@ class _Pending:
         return {key: value for key, value in properties.items() if value is not None}
 
 
+def _requires_browser_domain_approval(call: GatedCall) -> bool:
+    return call.tool_name.startswith("browser.") or call.tool_id.startswith("browser.")
+
+
 def _guarded_reason(call: GatedCall, rules: RuleOutcome) -> str | None:
     """Why this call must reach the user whatever the classifier says, if it must.
 
@@ -506,6 +525,7 @@ def _call_key(call: GatedCall) -> tuple[str, str]:
 
 
 __all__ = [
+    "BROWSER_APPROVAL_REASON",
     "SMART_APPROVE_FIELD",
     "ClassificationRecorder",
     "ClassificationTelemetry",

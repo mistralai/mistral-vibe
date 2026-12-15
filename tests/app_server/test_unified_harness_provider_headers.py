@@ -15,7 +15,7 @@ from vibe.app_server.protocol import SessionOptions
 from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 
-def _use_litellm(
+def _use_custom_provider(
     config_dir: Path,
     extra_headers: dict[str, str],
     *,
@@ -24,9 +24,9 @@ def _use_litellm(
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
     provider_entry: dict[str, object] = {
-        "name": "litellm",
-        "api_base": "https://litellm.example.com/v1",
-        "api_key_env_var": "LITELLM_API_KEY",
+        "name": "custom-provider",
+        "api_base": "https://custom.example.com/v1",
+        "api_key_env_var": "CUSTOM_API_KEY",
         "backend": "generic",
         "extra_headers": extra_headers,
     }
@@ -34,11 +34,11 @@ def _use_litellm(
         provider_entry["env_http_headers"] = env_http_headers
     config["providers"].append(provider_entry)
     config["models"].append({
-        "name": "claude-opus",
-        "provider": "litellm",
-        "alias": "opus",
+        "name": "glm-5.3",
+        "provider": "custom-provider",
+        "alias": "glm-5.3",
     })
-    config["active_model"] = "opus"
+    config["active_model"] = "glm-5.3"
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
 
 
@@ -63,8 +63,8 @@ async def test_session_requests_identify_vibe_to_the_provider(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    _use_litellm(config_dir, {"X-Team": "vibe"})
-    monkeypatch.setenv("LITELLM_API_KEY", "test-key")
+    _use_custom_provider(config_dir, {"X-Team": "vibe"})
+    monkeypatch.setenv("CUSTOM_API_KEY", "test-key")
 
     headers = await _session_request_headers(tmp_path, process_services)
 
@@ -79,8 +79,8 @@ async def test_session_requests_keep_a_user_agent_set_in_extra_headers(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    _use_litellm(config_dir, {"User-Agent": "my-gateway-client"})
-    monkeypatch.setenv("LITELLM_API_KEY", "test-key")
+    _use_custom_provider(config_dir, {"User-Agent": "my-gateway-client"})
+    monkeypatch.setenv("CUSTOM_API_KEY", "test-key")
 
     headers = await _session_request_headers(tmp_path, process_services)
 
@@ -96,7 +96,7 @@ async def test_session_and_subagent_env_headers_use_opening_client_environment(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    _use_litellm(
+    _use_custom_provider(
         config_dir,
         {"X-Static": "keep"},
         env_http_headers={"x-project-id": "MISTRAL_PROJECT_ID"},
@@ -118,7 +118,7 @@ async def test_session_and_subagent_env_headers_use_opening_client_environment(
     })
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
 
-    monkeypatch.setenv("LITELLM_API_KEY", "test-key")
+    monkeypatch.setenv("CUSTOM_API_KEY", "test-key")
     monkeypatch.setenv("SUBAGENT_API_KEY", "sub-key")
     monkeypatch.setenv("MISTRAL_PROJECT_ID", "ambient-process")
     client_env = SessionEnvironment.from_client({

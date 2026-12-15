@@ -215,3 +215,38 @@ def test_session_loader_delegates_to_index(save_dir: Path) -> None:
 
     assert [s["session_id"] for s in result] == ["aaaa"]
     assert session_index_for(config) is session_index_for(config)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-09-10T14:30:00+02:00", "2026-09-10T12:30:00+00:00"),
+        ("not-a-date", None),
+        (123, None),
+        ("", None),
+    ],
+)
+def test_archived_at_normalized_and_persisted(
+    save_dir: Path, raw: object, expected: str | None
+) -> None:
+    meta_file = _make_session(save_dir, "a", "aaaa") / "meta.json"
+    meta = json.loads(meta_file.read_text())
+    meta_file.write_text(json.dumps({**meta, "archived_at": raw}))
+    assert SessionIndex(save_dir, "session").list()[0]["archived_at"] == expected
+    assert SessionIndex(save_dir, "session").list()[0]["archived_at"] == expected
+
+
+def test_persisted_index_without_archived_at_rebuilds(save_dir: Path) -> None:
+    folder = _make_session(save_dir, "a", "aaaa")
+    meta_file = folder / "meta.json"
+    meta = json.loads(meta_file.read_text())
+    ts = "2026-09-10T14:30:00+02:00"
+    meta_file.write_text(json.dumps({**meta, "archived_at": ts}))
+    index_path = save_dir / INDEX_FILENAME
+    SessionIndex(save_dir, "session").list()
+    stale = json.loads(index_path.read_text())
+    stale[folder.name].pop("archived_at")
+    index_path.write_text(json.dumps(stale))
+    expected = "2026-09-10T12:30:00+00:00"
+    assert SessionIndex(save_dir, "session").list()[0]["archived_at"] == expected
+    assert json.loads(index_path.read_text())[folder.name]["archived_at"] == expected

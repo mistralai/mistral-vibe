@@ -679,6 +679,7 @@ async def _spawn_driver(
     extra_env: Mapping[str, str] | None = None,
     perf_probe_dir: Path | None = None,
     count_bytes: bool = False,
+    cpu_pin: int | None = None,
 ) -> _SharedDriver:
     base_cmd = launcher.command()
     if control_dir is not None:
@@ -691,6 +692,8 @@ async def _spawn_driver(
         ]
     else:
         cmd = base_cmd
+    if cpu_pin is not None:
+        cmd = ["taskset", "-c", str(cpu_pin), *cmd]
 
     extra: dict[str, str] = {"HOME": str(vibe_home.parent)}
     if control_dir is not None:

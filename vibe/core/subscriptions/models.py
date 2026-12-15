@@ -123,6 +123,8 @@ class SubscriptionEvent:
     # Text written by people (comment bodies): data, never instructions.
     untrusted: tuple[str, ...] = ()
     author: EventAuthor | None = None
+    # The pull request's author is left out: the session answers as them.
+    earlier_thread_authors: tuple[EventAuthor, ...] = ()
 
 
 Guard = Callable[[Subscription, SubscriptionEvent], GuardVerdict]

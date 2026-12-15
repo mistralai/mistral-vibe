@@ -519,6 +519,49 @@ class TestMCPConfigModels:
 
         assert config.argv() == ["/opt/my server/run", "--flag"]
 
+    @pytest.mark.parametrize(
+        ("command", "expected", "windows"),
+        [
+            (" {exe} ", ["{exe}"], False),
+            ("{exe} --stdio", ["{exe}", "--stdio"], False),
+            ("{root}/No App/run --stdio", ["{root}/No", "App/run", "--stdio"], False),
+            ("Da Vinci/run", ["Da", "Vinci/run"], False),
+            ("{exe} --root C:\\srv\\data", ["{exe}", "--root", "C:\\srv\\data"], True),
+            ("/usr/bin/env python -m x", ["/usr/bin/env", "python", "-m", "x"], False),
+            ("{quoted} --x", ["{quoted}", "--x"], False),
+            ('{exe} "a b" --x', ["{exe}", "a b", "--x"], False),
+            ("{quoted} --" + "a" * 5000, ["{quoted}", "--" + "a" * 5000], False),
+        ],
+        ids=[
+            "whole",
+            "with-flag",
+            "missing",
+            "relative",
+            "windows-lexer-args",
+            "normal-system",
+            "apostrophe",
+            "quoted-arg",
+            "apostrophe-long-arg",
+        ],
+    )
+    def test_mcp_stdio_argv_with_unquoted_spaced_path(
+        self, tmp_path, monkeypatch, command, expected, windows
+    ):
+        executable = tmp_path / "Da Vinci" / "run"
+        executable.parent.mkdir()
+        executable.touch()
+        quoted = tmp_path / "Paul's App" / "run"
+        quoted.parent.mkdir()
+        quoted.touch()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("vibe.core.config.models.is_windows", lambda: windows)
+        values = {"exe": str(executable), "quoted": str(quoted), "root": str(tmp_path)}
+        config = MCPStdio(
+            name="test", transport="stdio", command=command.format(**values)
+        )
+
+        assert config.argv() == [part.format(**values) for part in expected]
+
     def test_mcp_stdio_argv_with_list_command(self):
         config = MCPStdio(
             name="test",
@@ -925,6 +968,7 @@ class TestMCPStdioCwd:
             env=None,
             cwd="/tmp/myproject",
             startup_timeout_sec=srv.startup_timeout_sec,
+            client_info=None,
         )
 
 

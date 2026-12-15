@@ -31,6 +31,9 @@ pub(crate) fn loading_region(app: &mut App, f: &mut Frame, area: Rect, tip: Rect
         true => area,
         false => area.union(tip),
     };
+    if selectable != app.view.loading_selection_region.area {
+        crate::selection::clear_region(app, RegionId::Loading);
+    }
     app.view.loading_selection_region = frame_region(selectable);
     overlay_region(app, f, RegionId::Loading);
 }
@@ -68,6 +71,7 @@ pub fn overlay_region(app: &mut App, f: &mut Frame, owner: RegionId) {
     if !cache_and_copy(app, f, &spans) {
         return;
     }
+    let spans = unhung(&spans, &region::folds(app, owner));
     let style = Style::default()
         .fg(theme::selection_fg())
         .bg(theme::selection_bg());
@@ -76,6 +80,20 @@ pub fn overlay_region(app: &mut App, f: &mut Frame, owner: RegionId) {
         paint_row(buf, content_chat, style, span);
     }
     app.view.copy_light.paint(buf, &spans);
+    app.view.selection_spans.extend(spans);
+}
+
+/// `spans` without the wrap indentation of folded rows, which the copy drops too.
+fn unhung(spans: &[RowSpan], folds: &fold::Folds) -> Vec<RowSpan> {
+    spans
+        .iter()
+        .filter_map(|&(y, x0, x1)| {
+            let x0 = folds
+                .at(y)
+                .map_or(x0, |fold| x0.max(folds.x.saturating_add(fold.hang)));
+            (x0 <= x1).then_some((y, x0, x1))
+        })
+        .collect()
 }
 
 /// On the finalized (pending) frame, extract the selected text once, cache it so
@@ -97,7 +115,13 @@ fn cache_and_copy(app: &mut App, f: &mut Frame, spans: &[RowSpan]) -> bool {
     }
     let text = region::extract_document(app)
         .or_else(|| crate::selection::copy_preview(app, f.buffer_mut()))
-        .unwrap_or_else(|| fold::extract(f.buffer_mut(), spans, &region::folds(app, owner)));
+        .unwrap_or_else(|| match owner {
+            // Structure splits a screen row into several spans; they join on one line.
+            RegionId::Screen => {
+                fold::extract_joined(f.buffer_mut(), spans, &region::folds(app, owner))
+            }
+            _ => fold::extract(f.buffer_mut(), spans, &region::folds(app, owner)),
+        });
     if !pending {
         if let Some(selection) = app.selection.region.as_mut() {
             selection.text = text;

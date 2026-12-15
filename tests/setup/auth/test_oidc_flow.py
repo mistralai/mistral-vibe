@@ -61,7 +61,7 @@ class FakeStore(OidcCredentialStore):
         self.raw = tokens.model_dump_json()
         self.saved.append(tokens)
 
-    def _clear(self) -> None:
+    def _clear(self, *, leftovers: bool = True, keep_sealed: bool = False) -> None:
         self.raw = None
         self.clears += 1
 
@@ -1322,9 +1322,9 @@ async def test_clear_invalidates_inflight_refresh_before_save_or_return(
         operations.append("save")
         original_save(tokens)
 
-    def record_clear() -> None:
+    def record_clear(**kwargs: bool) -> None:
         operations.append("clear")
-        original_clear()
+        original_clear(**kwargs)
 
     async def record_service_clear() -> None:
         clearing.set()

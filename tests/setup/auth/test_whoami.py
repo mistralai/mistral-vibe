@@ -15,6 +15,7 @@ from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
 from vibe.core.platform_auth._api_key import api_key_principal
 from vibe.setup.auth.whoami import (
     _WHOAMI_CACHE_TTL_SECONDS,
+    UNKNOWN_API_KEY_SCOPE,
     AccountGatewayUnauthorized,
     AccountGatewayUnavailable,
     HttpAccountGateway,
@@ -85,6 +86,62 @@ async def test_fetch_whoami_maps_primitive_access_scope(
 
     assert result is not None
     assert result.can_access_private_resources is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_scope", "expected"),
+    [
+        ("vibe", "vibe"),
+        (" VIBE ", "vibe"),
+        ("workspace", "workspace"),
+        ("codestral", "codestral"),
+        ("future_scope", "future_scope"),
+        # Absent / null / blank normalize to None (legacy backend fallback).
+        ("", None),
+        ("   ", None),
+        (None, None),
+        # Present-but-malformed non-string values map to the fail-closed sentinel.
+        (123, UNKNOWN_API_KEY_SCOPE),
+        (True, UNKNOWN_API_KEY_SCOPE),
+        (["vibe"], UNKNOWN_API_KEY_SCOPE),
+        ({"scope": "vibe"}, UNKNOWN_API_KEY_SCOPE),
+    ],
+)
+async def test_fetch_whoami_parses_api_key_scope(
+    respx_mock, raw_scope: object, expected: str | None
+) -> None:
+    respx_mock.get("https://console.test/api/vibe/whoami").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "plan_type": "CHAT",
+                "plan_name": "INDIVIDUAL",
+                "api_key_scope": raw_scope,
+            },
+        )
+    )
+
+    result = await fetch_whoami("https://console.test", _key("secret"))
+
+    assert result is not None
+    assert result.api_key_scope == expected
+
+
+@pytest.mark.asyncio
+async def test_fetch_whoami_tolerates_missing_api_key_scope_from_older_backend(
+    respx_mock,
+) -> None:
+    respx_mock.get("https://console.test/api/vibe/whoami").mock(
+        return_value=httpx.Response(
+            200, json={"plan_type": "CHAT", "plan_name": "INDIVIDUAL"}
+        )
+    )
+
+    result = await fetch_whoami("https://console.test", _key("secret"))
+
+    assert result is not None
+    assert result.api_key_scope is None
 
 
 @pytest.mark.asyncio
@@ -522,11 +579,33 @@ def test_derive_user_plan_returns_none_for_unknown_plan() -> None:
 
 
 def test_store_and_load_cached_whoami_round_trips() -> None:
-    result = WhoAmIResult(plan_type=AccountPlanKind.CHAT, plan_name="TEAM")
+    result = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT, plan_name="TEAM", api_key_scope="vibe"
+    )
 
     store_cached_whoami("secret", result)
 
-    assert load_cached_whoami("secret") == result
+    loaded = load_cached_whoami("secret")
+    assert loaded == result
+    assert loaded is not None
+    assert loaded.api_key_scope == "vibe"
+
+
+def test_load_cached_whoami_invalidates_format_3_entries() -> None:
+    store_cached_whoami(
+        "secret",
+        WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT, plan_name="TEAM", api_key_scope="vibe"
+        ),
+    )
+
+    path = WHOAMI_CACHE_FILE.path
+    entries = json.loads(path.read_text())
+    entries["secret"]["format"] = 3
+    entries["secret"]["payload"].pop("api_key_scope", None)
+    path.write_text(json.dumps(entries))
+
+    assert load_cached_whoami("secret") is None
 
 
 def test_load_cached_whoami_returns_none_when_missing() -> None:

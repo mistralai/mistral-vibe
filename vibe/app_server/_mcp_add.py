@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from vibe.app_server._dispatch import validate_params
 from vibe.app_server.protocol import MCPAddParams
 from vibe.core.config import MCPHttp, MCPStaticAuth, MCPStdio, MCPStreamableHttp
 from vibe.core.config.mcp_servers import (
@@ -50,14 +51,17 @@ async def persist_mcp_add(
             raise MCPServerAddError("env must use valid environment variable names.")
         if any("\x00" in value for value in params.env.values()):
             raise MCPServerAddError("env values must not contain null bytes.")
-        server = MCPStdio.model_validate({
-            "name": params.name,
-            "transport": "stdio",
-            "command": params.command,
-            "args": params.args,
-            "env": params.env,
-            **timeouts,
-        })
+        server = validate_params(
+            MCPStdio,
+            {
+                "name": params.name,
+                "transport": "stdio",
+                "command": params.command,
+                "args": params.args,
+                "env": params.env,
+                **timeouts,
+            },
+        )
         try:
             argv = server.argv()
         except ValueError as exc:
@@ -86,13 +90,16 @@ async def persist_mcp_add(
     if params.name is None:
         raise MCPServerAddError("name is required with static auth.")
     model = MCPHttp if params.transport == "http" else MCPStreamableHttp
-    remote = model.model_validate({
-        "name": params.name,
-        "transport": params.transport,
-        "url": params.url,
-        "auth": _static_auth(params),
-        **timeouts,
-    })
+    remote = validate_params(
+        model,
+        {
+            "name": params.name,
+            "transport": params.transport,
+            "url": params.url,
+            "auth": _static_auth(params),
+            **timeouts,
+        },
+    )
     return await persist_remote_mcp_server(
         orchestrator, remote, allow_insecure_http=params.allow_insecure_http
     )
@@ -113,7 +120,7 @@ def _static_auth(params: MCPAddParams) -> MCPStaticAuth:
     ):
         if value is not None:
             values[name] = value
-    auth = MCPStaticAuth.model_validate(values)
+    auth = validate_params(MCPStaticAuth, values)
     if auth.api_key_env and any(
         name.lower() == auth.api_key_header.lower() for name in auth.headers
     ):

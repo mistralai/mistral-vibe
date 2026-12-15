@@ -12,7 +12,7 @@ use crate::server::{
 };
 
 /// Read the session's artifacts; the rail's PR item renders from the
-/// answer. A failed read is an empty list, never a notice.
+/// answer. A failed read changes nothing and shows no notice.
 pub fn fetch(app: &mut App, client: &Arc<Client>) {
     let Some(session_id) = app.session.session_id.clone() else {
         return;
@@ -26,11 +26,13 @@ pub fn fetch(app: &mut App, client: &Arc<Client>) {
         let response = client
             .request(method::ARTIFACTS_LIST, json!({ "sessionId": session_id }))
             .await;
-        let artifacts = response
+        let Some(artifacts) = response
             .ok()
             .and_then(|value| serde_json::from_value::<ArtifactsListResponse>(value).ok())
             .map(|parsed| parsed.artifacts)
-            .unwrap_or_default();
+        else {
+            return;
+        };
         let read = CommandEvent::ArtifactsRead {
             session_id,
             artifacts,
@@ -47,23 +49,63 @@ pub fn follow_session(app: &mut App, client: &Arc<Client>) {
     fetch(app, client);
 }
 
-/// Store a read's artifacts, latest first, unless the session moved on since.
+/// Replace the list with a read's artifacts, latest first, unless the session moved on since.
 pub fn apply_list(app: &mut App, session_id: &str, artifacts: Vec<PublicSessionArtifact>) {
     if app.session.session_id.as_deref() != Some(session_id) {
         return;
     }
+    let gone: Vec<PublicSessionArtifact> = app
+        .session
+        .artifacts
+        .iter()
+        .filter(|known| {
+            !artifacts
+                .iter()
+                .any(|read| read.external_key == known.external_key)
+        })
+        .cloned()
+        .collect();
     for artifact in artifacts {
         upsert(app, artifact);
     }
+    for artifact in &gone {
+        remove(app, artifact);
+    }
 }
 
-/// Apply an `artifacts/created` or `artifacts/updated` notification.
+pub fn remove(app: &mut App, artifact: &PublicSessionArtifact) {
+    let highlighted = crate::artifacts_modal::selected(app).map(|known| known.external_key.clone());
+    app.session
+        .artifacts
+        .retain(|known| known.id != artifact.id && known.external_key != artifact.external_key);
+    app.session.artifacts_unseen.remove(&artifact.id);
+    if app.session.artifacts.is_empty() {
+        crate::artifacts_modal::close(app);
+        return;
+    }
+    let last = app.session.artifacts.len() - 1;
+    let index = highlighted
+        .and_then(|key| {
+            app.session
+                .artifacts
+                .iter()
+                .position(|known| known.external_key == key)
+        })
+        .unwrap_or_else(|| app.artifacts_modal.list.selected().min(last));
+    app.artifacts_modal.list.highlight(index);
+}
+
+/// Apply an `artifacts/created`, `artifacts/updated` or `artifacts/dismissed` notification.
 pub fn on_notification(
     app: &mut App,
     client: &Arc<Client>,
     method: &str,
     artifact: PublicSessionArtifact,
 ) {
+    if method == crate::server::notification::ARTIFACTS_DISMISSED {
+        remove(app, &artifact);
+        return;
+    }
     // A PR/MR created while the user looks at the list is seen as it lands.
     let seen = (method == crate::server::notification::ARTIFACTS_CREATED
         && artifact.viewed_at.is_none()

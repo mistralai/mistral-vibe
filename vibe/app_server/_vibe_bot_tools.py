@@ -29,6 +29,7 @@ from vibe.core.utils.matching import name_matches
 from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe import MCPHTTPTransportPolicy
     from mistralai_vibe_local_harness.vibe._mcp_runtime import MCPRuntime
     from vibe.app_server._session_backend_port import (
         MCPAuthorizationProvider,
@@ -465,10 +466,12 @@ class HarnessLocalMCP(LocalMCP):
         catalog: Callable[[object], Awaitable[ResolvedMCPCatalog]],
         authorization: MCPAuthorizationProvider,
         cache_root: Path,
+        http_policy: MCPHTTPTransportPolicy | None = None,
     ) -> None:
         self._catalog = catalog
         self._authorization = authorization
         self._cache_root = cache_root
+        self._http_policy = http_policy
         self._runtime: MCPRuntime | None = None
         self._opened: set[str] = set()
         self._lock = asyncio.Lock()
@@ -605,15 +608,21 @@ class HarnessLocalMCP(LocalMCP):
         return runtime, tuple(s for s in kept if s.name in servers)
 
     def _new_runtime(self) -> MCPRuntime:
-        from mistralai_vibe_local_harness.vibe import MCPDescriptorCachePolicy
+        from mistralai_vibe_local_harness.vibe import (
+            MCPDescriptorCachePolicy,
+            MCPHTTPTransportPolicy,
+        )
         from mistralai_vibe_local_harness.vibe._mcp_runtime import MCPRuntime
         from vibe.app_server._unified_harness_backend_adapter import (
             _HarnessMCPAuthorizationProviderAdapter,  # pyright: ignore[reportPrivateUsage]
         )
 
+        http_policy = self._http_policy or MCPHTTPTransportPolicy()
         return MCPRuntime(
             cache_root=self._cache_root,
             cache_policy=MCPDescriptorCachePolicy(),
+            http_transport_policy=http_policy,
+            stdio_client_info=http_policy.client_info,
             authorization_provider=_HarnessMCPAuthorizationProviderAdapter(
                 self._authorization
             ),

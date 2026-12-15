@@ -96,7 +96,6 @@ expression: reviewable(snapshot)
           "**IMPORTANT:** The sandboxed environment expects a `main` function that will be run automatically.",
           "- You MUST always define an `async function main() { /* ... */ }` containing all your code",
           "- You MUST NOT call `main()` yourself - the sandbox calls it automatically",
-          "- The result of the `main` function will be visible as a { type: \"success\", value } object.",
           "- The input must contain inline `code`.",
           "- A failed tool call throws a `ToolError`, a subclass of `Error`: `name` is `\"ToolError\"`, `message` explains the failure, `code` is a stable error code, `tool` names the called function (`tools.<group>.<function>`), and `details` or `structuredContent` hold extra data when the tool gives it, such as a failed command's output. Codes include:",
           "  - `invalid_arguments`: the arguments are invalid; the call did not run.",
@@ -637,7 +636,7 @@ expression: reviewable(snapshot)
         "namespace": "process",
         "name": "start"
       },
-      "description": "Start a long-running command in the Runtime execution environment and return immediately with a stable process ID.",
+      "description": "Start a long-running command in the Runtime execution environment and return immediately with a stable process ID. Pass one object, `{ command, cwd?, env? }`: `command` is the command string, `cwd` a working directory, by default the current one (a relative path resolves from it), and `env` extra environment variables as string values.",
       "input_schema": {
         "type": "object",
         "additionalProperties": false,

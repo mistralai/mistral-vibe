@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from pydantic import HttpUrl, TypeAdapter, ValidationError
 
 from vibe.core.config._defaults import PUBLIC_REGIONAL_MISTRAL_API_HOSTS
+from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
@@ -87,11 +88,13 @@ def _self_hosted_host(api_base: str) -> str | None:
 
 
 def experiments_allowed(config: VibeConfigSchema) -> bool:
-    """Whether *config* lets Vibe ask GrowthBook: telemetry and the A/B opt-in
-    are on, and the deployment is not self-hosted.
+    """Whether *config* lets Vibe ask GrowthBook: external monitoring is not
+    disabled by the host, telemetry and the A/B opt-in are on, and the
+    deployment is not self-hosted.
     """
     return (
-        config.enable_telemetry
+        not is_external_monitoring_disabled()
+        and config.enable_telemetry
         and config.experiments.enable
         and self_hosted_host(config) is None
     )
@@ -99,7 +102,11 @@ def experiments_allowed(config: VibeConfigSchema) -> bool:
 
 def crash_reports_allowed(config: VibeConfigSchema) -> bool:
     """Whether *config* lets Vibe send crash reports to Mistral's Sentry."""
-    return config.enable_telemetry and self_hosted_host(config) is None
+    return (
+        not is_external_monitoring_disabled()
+        and config.enable_telemetry
+        and self_hosted_host(config) is None
+    )
 
 
 def log_self_hosted_services(config: VibeConfigSchema) -> None:

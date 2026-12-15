@@ -9,10 +9,12 @@ from typing import Any, Literal, cast
 import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    CheckpointHistoryEntry,
     Event,
     HistoryEntry,
     HistoryEntryAddedEvent,
     HistoryEntryCompletedEvent,
+    NoticeEvent,
     NoticeHistoryEntry,
     Page,
     Session,
@@ -264,3 +266,121 @@ def test_enqueue_runtime_notices_preserves_fan_out_numbering_for_disconnect_hand
         before_a,
         before_b,
     ]
+
+
+def _ckpt(kind: Literal["compaction", "model_change"]) -> CheckpointHistoryEntry:
+    meta = dict(id=kind, index=1, turn_id=None, generation_status="complete")
+    return CheckpointHistoryEntry(
+        **cast(Any, meta),
+        created_at=10,
+        updated_at=10,
+        checkpoint_kind=kind,
+        details={},
+    )
+
+
+async def _send_batch(
+    path: SessionApiPath, ids: Any, *payloads: Any
+) -> list[str | None]:
+    evs = tuple(
+        Event(event_id=f"e{next(ids)}", emitted_at=10, session_id=SESSION_ID, payload=p)
+        for p in payloads
+    )
+    batch = SessionBatch(SESSION_ID, StreamBatch(events=evs))
+    out = await path._batch_events(cast(Any, SimpleNamespace()), batch)
+    return [
+        e.event.params.warning.code for e in out if isinstance(e.event, ServerWarning)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_live_notice_dedupes_and_re_emits_after_model_change() -> None:
+    d: dict[str, Any] = {"code": "images_replaced", "subject": "input_modalities"}
+    live, ids, state = (
+        NoticeEvent(message="m", details=d),
+        iter(range(9)),
+        _state_with([]),
+    )
+    path = _path(_RecordingAdapter(), state, on_target=True)
+    added = HistoryEntryAddedEvent(entry=_notice("n-1", 0, message="m", details=d))
+    chg = HistoryEntryAddedEvent(entry=_ckpt("model_change"))
+    assert await _send_batch(path, ids, live, added) == ["images_replaced"]
+    assert await _send_batch(path, ids, live) == []
+    assert await _send_batch(path, ids, chg, live) == ["images_replaced"]
+    assert len(state.runtime_notices) == 1
+    await _send_batch(path, ids, HistoryEntryAddedEvent(entry=_ckpt("compaction")))
+    assert state.runtime_notices == ()
+
+
+@pytest.mark.asyncio
+async def test_live_notice_dedupes_history_entry_in_later_batch() -> None:
+    d: dict[str, Any] = {"code": "images_replaced", "subject": "input_modalities"}
+    entry = _notice("n-1", 0, message="m", details=d)
+    live, ids, state = (
+        NoticeEvent(message="m", details=d),
+        iter(range(9)),
+        _state_with([]),
+    )
+    path = _path(_RecordingAdapter(), state, on_target=True)
+    assert await _send_batch(path, ids, live) == ["images_replaced"]
+    assert await _send_batch(path, ids, HistoryEntryAddedEvent(entry=entry)) == []
+    assert "n-1" in path._published_runtime_notices
+    assert path._runtime_notice_events([entry], model_changed=True) == []
+    assert await _send_batch(path, ids, live) == ["images_replaced"]
+
+
+@pytest.mark.asyncio
+async def test_standalone_history_notices_with_same_key_both_emit() -> None:
+    d: dict[str, Any] = {"code": "compaction_inputs_reduced"}
+    ids, state = iter(range(9)), _state_with([])
+    path = _path(_RecordingAdapter(), state, on_target=True)
+    first = HistoryEntryAddedEvent(
+        entry=_notice("c-1", 0, message="reduced", details=d)
+    )
+    second = HistoryEntryAddedEvent(
+        entry=_notice("c-2", 1, message="reduced", details=d)
+    )
+    assert await _send_batch(path, ids, first) == ["compaction_inputs_reduced"]
+    assert await _send_batch(path, ids, second) == ["compaction_inputs_reduced"]
+
+
+@pytest.mark.parametrize(
+    ("image_input", "notice_index", "compacted", "want"),
+    [
+        (True, 0, False, []),
+        (False, 0, False, ["images_replaced"]),
+        (False, 0, True, []),
+        (False, 2, True, ["images_replaced"]),
+    ],
+)
+def test_reopen_images_replaced_history_notices(
+    image_input: bool, notice_index: int, compacted: bool, want: list[str]
+) -> None:
+    entries: list[HistoryEntry] = [
+        _notice("n-1", notice_index, details={"code": "images_replaced"})
+    ]
+    if compacted:
+        entries.append(_ckpt("compaction"))
+    adapter, state = _RecordingAdapter(), _state_with(entries)
+    adapter._image_input = image_input  # type: ignore[attr-defined]
+    sub = _SubscriberQueue()
+    _path(adapter, state, on_target=True)._enqueue_runtime_notices(sub, state)
+    assert [w.params.warning.code for w in _queued_warnings(sub)] == want
+
+
+@pytest.mark.parametrize("image_input", [False, True])
+def test_reopen_queues_reload_notice_events_and_dedupes(image_input: bool) -> None:
+    d: dict[str, Any] = {"code": "images_replaced", "subject": "input_modalities"}
+    reopen = (NoticeEvent(message="m", details=d),)
+    entries: list[HistoryEntry] = [
+        _notice("n-1", 0, message="m", details=d),
+        _ckpt("compaction"),
+    ]
+    adapter, state = _RecordingAdapter(), _state_with(entries)
+    adapter._image_input = image_input  # type: ignore[attr-defined]
+    path = _path(adapter, state, on_target=True)
+    path._reopen_runtime_notices = reopen
+    sub = _SubscriberQueue()
+    path._enqueue_runtime_notices(sub, state)
+    want = [] if image_input else ["images_replaced"]
+    assert [w.params.warning.code for w in _queued_warnings(sub)] == want

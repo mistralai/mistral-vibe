@@ -137,3 +137,26 @@ def test_only_a_skill_load_carries_the_skill_source_and_registry_id(
     assert (skill["skill_source"], skill["skill_id"]) == ("registry", "cid")
     assert "skill_source" not in bash
     assert "skill_id" not in bash
+
+
+def test_record_manual_shell_done_emits_command_done_event(
+    telemetry_events: list[dict[str, Any]],
+) -> None:
+    service = _service()
+
+    service.record_manual_shell_done(
+        status="error",
+        error_type="timeout",
+        is_exit_nonzero=True,
+        command_environment="unix",
+        duration_ms=30_000,
+    )
+
+    events = [e for e in telemetry_events if e["event_name"] == "vibe.command.done"]
+    assert len(events) == 1
+    assert events[0]["properties"]["command_kind"] == "manual_shell"
+    assert events[0]["properties"]["status"] == "error"
+    assert events[0]["properties"]["error_type"] == "timeout"
+    assert events[0]["properties"]["is_exit_nonzero"] is True
+    assert events[0]["properties"]["command_environment"] == "unix"
+    assert events[0]["properties"]["duration_ms"] == 30_000

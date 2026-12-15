@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -20,6 +21,9 @@ from vibe.app_server.protocol import (
 from vibe.app_server.transport import memory_transport_pair
 from vibe.core.config import MCPHttp, MCPStreamableHttp, build_user_config_orchestrator
 
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe import MCPClientInfo
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disabled", [None, "mcp/authUrl", "mcp_catalog/authUrl"])
@@ -35,7 +39,13 @@ async def test_sessionless_login_delivers_auth_url_before_login_completes(
         *,
         on_url: Callable[[str], Awaitable[None]],
         headers: Mapping[str, str] | None = None,
+        desktop_client_info: MCPClientInfo | None = None,
     ) -> None:
+        assert desktop_client_info is not None
+        assert (desktop_client_info.name, desktop_client_info.version) == (
+            "vibe_desktop",
+            "1.8.0",
+        )
         await on_url("https://auth.example.invalid/login")
         await authorized.wait()
 
@@ -54,7 +64,7 @@ async def test_sessionless_login_delivers_auth_url_before_login_completes(
     pending_login = None
     try:
         await client.initialize(
-            ClientInfo(name="test", version="1"),
+            ClientInfo(name="vibe_desktop", version="1.8.0", entrypoint="desktop"),
             ClientCapabilities(disabled_notifications=[disabled] if disabled else []),
         )
         await client.notify("initialized")

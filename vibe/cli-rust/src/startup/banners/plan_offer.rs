@@ -10,6 +10,8 @@ pub const PLAN_OFFER_TITLE: &str = "Vibe Pro plan";
 /// `AccountView.planOffer` as a call to action.
 pub struct PlanOffer {
     pub switch_key: bool,
+    /// The Vibe Pro plans page, or the Vibe Pro key page for a `switch_api_key` offer.
+    pub url: String,
     pub text: String,
 }
 
@@ -26,7 +28,11 @@ pub fn plan_offer(account: &Value, auth: Option<&Value>) -> Option<PlanOffer> {
     } else {
         format!("Unlock more with Vibe - [Upgrade to Vibe Pro]({url})")
     };
-    Some(PlanOffer { switch_key, text })
+    Some(PlanOffer {
+        switch_key,
+        url: url.to_owned(),
+        text,
+    })
 }
 
 fn switch_key_text(url: &str, source: Option<&ActiveCredentialSource>) -> String {

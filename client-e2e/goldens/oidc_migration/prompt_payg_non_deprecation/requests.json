@@ -2,6 +2,7 @@
  {
   "method": "setup/oidc-start",
   "params": {
+   "deferApiKeyCleanup": true,
    "removeStoredApiKey": true
   }
  },

@@ -60,6 +60,10 @@ class ModelConfigView(ProtocolModel):
     # Set while the model's provider key cannot be resolved: the picker asks
     # for it before switching. None from an older server (ADR 0014).
     missing_api_key: MissingApiKeyView | None = None
+    # Whether a goal on this model can take a cost budget: the model has a
+    # configured price, the rule ``goal/set`` enforces. Absent from an older
+    # server, which also has no cost budget (ADR 0014): clients read it as false.
+    cost_budget_available: bool = False
 
 
 class TranscribeModelConfigView(ProtocolModel):
@@ -155,9 +159,10 @@ class ConfigView(ProtocolModel):
     enable_pr_monitoring: bool = True
     # Hides or shows the storage UI only: storage/usage/* answer either way.
     experimental_enable_storage_usage: bool = False
-    # The user's or the organization's choice, which the Rust client caches
-    # for its next launches; VIBE_EXPERIMENTAL_SHARED_APP_SERVER is the
-    # client's own and never reaches it. Absent from an older server: off.
+    # The organization's or the user's choice, else the GrowthBook rollout's,
+    # which the Rust client caches for its next launches;
+    # VIBE_EXPERIMENTAL_SHARED_APP_SERVER is the client's own and never
+    # reaches it. Absent from an older server: off.
     experimental_shared_app_server: bool = False
     # Whether the organization's config set it: the client then ignores
     # VIBE_EXPERIMENTAL_SHARED_APP_SERVER, as the admin layer wins over the

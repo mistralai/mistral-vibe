@@ -6,117 +6,7 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::selection::cells::is_blank;
-use crate::selection::region::RowSpan;
 use crate::selection::RegionId;
-
-/// Structural cells painted as chrome in onboarding: box borders, rules, bars, scrollbar eighths, and braille art.
-pub(crate) fn is_structural_cell(symbol: &str) -> bool {
-    let mut chars = symbol.chars();
-    let Some(ch) = chars.next() else {
-        return false;
-    };
-    if chars.next().is_some() {
-        return false;
-    }
-    matches!(
-        ch,
-        '\u{2500}'..='\u{257F}'
-            | '\u{2580}'..='\u{259F}'
-            | '\u{2800}'..='\u{28FF}'
-            | '\u{1FB82}'..='\u{1FB86}'
-    )
-}
-
-/// Mark structural cells, explicit chrome, and adjacent padding as selection chrome gaps.
-pub(super) fn collect_structural_chrome(
-    buf: &Buffer,
-    area: Rect,
-    gaps: &mut Vec<RowSpan>,
-    preview_box: Option<Rect>,
-) {
-    for y in area.y..area.bottom() {
-        let mut is_chrome = vec![false; usize::from(area.width)];
-        for (i, x) in (area.x..area.right()).enumerate() {
-            let sym = buf.cell((x, y)).map_or("", |c| c.symbol());
-            if is_structural_cell(sym) {
-                is_chrome[i] = true;
-            }
-        }
-        for &(gy, gx0, gx1) in gaps.iter() {
-            if gy != y {
-                continue;
-            }
-            for x in gx0.max(area.x)..=gx1.min(area.right().saturating_sub(1)) {
-                is_chrome[usize::from(x - area.x)] = true;
-            }
-        }
-        let has_text = (area.x..area.right()).enumerate().any(|(i, x)| {
-            !is_chrome[i]
-                && !buf
-                    .cell((x, y))
-                    .map_or("", |c| c.symbol())
-                    .trim()
-                    .is_empty()
-        });
-        gaps.retain(|&(gy, _, _)| gy != y);
-        if !has_text {
-            if area.width > 0 {
-                gaps.push((y, area.x, area.right() - 1));
-            }
-            continue;
-        }
-        // Expand structural/explicit chrome into adjacent blanks while preserving preview code indentation.
-        let structural = is_chrome.clone();
-        for (i, &is_struct) in structural.iter().enumerate() {
-            if !is_struct {
-                continue;
-            }
-            let mut left = i;
-            while left > 0 && !is_chrome[left - 1] && is_blank(buf, area.x + left as u16 - 1, y) {
-                left -= 1;
-                is_chrome[left] = true;
-            }
-            let limit = preview_indent_limit(buf, preview_box, area.x + i as u16, y)
-                .map(|col| usize::from(col.saturating_sub(area.x)).min(is_chrome.len()))
-                .unwrap_or(is_chrome.len());
-            let mut right = i + 1;
-            while right < limit && !is_chrome[right] && is_blank(buf, area.x + right as u16, y) {
-                is_chrome[right] = true;
-                right += 1;
-            }
-        }
-        // Mark leading and trailing blank margins on text rows so drags highlight only text.
-        for (i, chrome) in is_chrome.iter_mut().enumerate() {
-            if is_blank(buf, area.x + i as u16, y) {
-                *chrome = true;
-            } else {
-                break;
-            }
-        }
-        for (i, chrome) in is_chrome.iter_mut().enumerate().rev() {
-            if is_blank(buf, area.x + i as u16, y) {
-                *chrome = true;
-            } else {
-                break;
-            }
-        }
-        let mut run: Option<(u16, u16)> = None;
-        for (i, &chrome) in is_chrome.iter().enumerate() {
-            let x = area.x + i as u16;
-            if chrome {
-                run = Some(match run {
-                    Some((start, _)) => (start, x),
-                    None => (x, x),
-                });
-            } else if let Some((x0, x1)) = run.take() {
-                gaps.push((y, x0, x1));
-            }
-        }
-        if let Some((x0, x1)) = run {
-            gaps.push((y, x0, x1));
-        }
-    }
-}
 
 /// Inside the theme preview pane, stop border-padding expansion before content/code indentation.
 fn preview_indent_limit(
@@ -145,11 +35,12 @@ pub(super) fn finish(app: &mut App, f: &mut Frame, area: Rect, preview_box: Opti
         let cells = (track.y..track.bottom()).map(|y| (y, track.x, track.right() - 1));
         app.view.bottom_app_selection_chrome.extend(cells);
     }
-    collect_structural_chrome(
-        f.buffer_mut(),
+    let buf: &Buffer = f.buffer_mut();
+    crate::selection::structure::collect_chrome(
+        buf,
         area,
         &mut app.view.bottom_app_selection_chrome,
-        preview_box,
+        |border_x, y| preview_indent_limit(buf, preview_box, border_x, y),
     );
     app.view
         .bottom_app_selection_folds
@@ -176,7 +67,7 @@ fn overlay_onboarding(app: &mut App, f: &mut Frame) {
         .as_ref()
         .is_some_and(|sel| sel.pending_copy);
     let folds = crate::selection::region::folds(app, RegionId::BottomApp);
-    let text = extract_onboarding(f.buffer_mut(), &spans, &folds);
+    let text = crate::selection::fold::extract_joined(f.buffer_mut(), &spans, &folds);
     if !pending {
         if let Some(selection) = app.selection.region.as_mut() {
             selection.text = text;
@@ -203,35 +94,7 @@ fn overlay_onboarding(app: &mut App, f: &mut Frame) {
         }
     }
     app.view.copy_light.paint(buf, &spans);
-}
-
-/// Extract selected onboarding spans, joining multiple segments on the same row with spaces and rejoining folded wraps.
-fn extract_onboarding(buf: &Buffer, spans: &[RowSpan], folds: &crate::selection::Folds) -> String {
-    let mut text = String::new();
-    let mut previous: Option<u16> = None;
-    for &(y, x0, x1) in spans {
-        let fold = folds.at(y);
-        let x0 = fold.map_or(x0, |fold| x0.max(folds.x.saturating_add(fold.hang)));
-        let row = crate::selection::fold::cells(buf, x0, x1, y);
-        let row = row.trim_end();
-        match (previous, fold) {
-            (None, _) => {}
-            (Some(above), _) if above == y => {
-                if !row.is_empty() {
-                    text.push_str("  ");
-                }
-            }
-            (Some(above), Some(fold)) if !fold.breaks && above.checked_add(1) == Some(y) => {
-                if !row.is_empty() {
-                    text.extend(std::iter::repeat_n(' ', usize::from(fold.gap)));
-                }
-            }
-            (Some(_), _) => text.push('\n'),
-        }
-        text.push_str(row);
-        previous = Some(y);
-    }
-    text
+    app.view.selection_spans.extend(spans);
 }
 
 /// Paint the clipboard copy notice on the last row of the onboarding screen.

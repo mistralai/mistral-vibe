@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -9,8 +10,10 @@ from vibe.core.config import SessionLoggingConfig
 from vibe.core.session.saved_sessions import (
     delete_saved_session,
     relocate_saved_session,
+    update_saved_session_archive,
     update_saved_session_title,
 )
+from vibe.core.session.session_index import SessionIndex
 
 
 @pytest.fixture
@@ -319,6 +322,119 @@ class TestUpdateSavedSessionTitle:
         assert (
             json.loads(metadata_file.read_text(encoding="utf-8")) == original_metadata
         )
+
+
+def _read_meta(session_dir: Path) -> dict[str, object]:
+    return json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
+
+
+class TestUpdateSavedSessionArchive:
+    _PIN = "2024-01-01T12:00:00+00:00"
+    _ARC = "2024-02-01T08:30:00+00:00"
+    _LATER = "2024-03-01T00:00:00+00:00"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("init", "val", "exp"),
+        [
+            ({"pinned_at": _PIN}, _ARC, _ARC),
+            ({"archived_at": _ARC, "pinned_at": _PIN}, _LATER, _ARC),
+            ({"archived_at": _ARC}, None, None),
+            ({"archived_at": ""}, _ARC, _ARC),
+            ({"archived_at": 123}, _ARC, _ARC),
+        ],
+    )
+    async def test_archive_state_transitions(
+        self,
+        session_config: SessionLoggingConfig,
+        init: dict[str, object],
+        val: str | None,
+        exp: str | None,
+    ) -> None:
+        c, sid = session_config, "aaaaaaaa-1111"
+        base: dict[str, object] = {"session_id": sid, "title": "Saved"}
+        saved = write_saved_session(c, "20240101_120000", "aaaaaaaa", {**base, **init})
+        updated = await update_saved_session_archive(sid, val, c)
+        pin = {"pinned_at": None} if val is not None else {}
+        expected = {**base, "archived_at": exp, **pin}
+        assert updated == expected and _read_meta(saved) == expected
+
+    @pytest.mark.asyncio
+    async def test_exact_session_id_and_short_id_collision(
+        self, session_config: SessionLoggingConfig
+    ) -> None:
+        c, s1, s2 = session_config, "eeeeeeee-1111", "eeeeeeee-2222"
+        a = write_saved_session(c, "20240101_120000", "eeeeeeee", {"session_id": s1})
+        b = write_saved_session(c, "20240101_120500", "eeeeeeee", {"session_id": s2})
+        await update_saved_session_archive(s2, self._ARC, c)
+        assert "archived_at" not in _read_meta(a)
+        assert _read_meta(b)["archived_at"] == self._ARC
+        for bad in ("eeeeeeee", "missing-session"):
+            with pytest.raises(ValueError, match=f"Session not found: {bad}"):
+                await update_saved_session_archive(bad, self._ARC, c)
+
+    @pytest.mark.asyncio
+    async def test_rapid_metadata_update_advances_mtime_for_session_index(
+        self, session_config: SessionLoggingConfig
+    ) -> None:
+        c, sid = session_config, "abababab-1111"
+        d = write_saved_session(c, "20240101_120000", "abababab", {"session_id": sid})
+        meta = d / "meta.json"
+        future = meta.stat().st_mtime_ns + 60_000_000_000
+        os.utime(meta, ns=(future, future))
+        index = SessionIndex(Path(c.save_dir), c.session_prefix)
+        assert index.list()[0]["title"] is None
+        await update_saved_session_title(sid, "New", c)
+        after_rename = meta.stat().st_mtime_ns
+        assert after_rename > future and index.list()[0]["title"] == "New"
+        await update_saved_session_archive(sid, self._ARC, c)
+        assert meta.stat().st_mtime_ns > after_rename
+        assert index.list()[0]["archived_at"] == self._ARC
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("granularity_ns", "expected_steps"),
+        [
+            (1_000_000, [1_000, 1_000_000]),
+            (1_000_000_000, [1_000, 1_000_000, 1_000_000_000]),
+            (2_000_000_000, [1_000, 1_000_000, 1_000_000_000, 2_000_000_000]),
+        ],
+    )
+    async def test_persist_metadata_steps_mtime_on_coarse_filesystem(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        granularity_ns: int,
+        expected_steps: list[int],
+    ) -> None:
+        from vibe.core.session import metadata as metadata_module
+
+        meta = tmp_path / "meta.json"
+        meta.write_text('{"title": "Original"}', encoding="utf-8")
+        base_ns = (
+            (meta.stat().st_mtime_ns + 60_000_000_000) // granularity_ns
+        ) * granularity_ns
+        os.utime(meta, ns=(base_ns, base_ns))
+
+        real_utime = os.utime
+        steps: list[int] = []
+
+        def coarse_utime(
+            path: os.PathLike[str] | str,
+            times: tuple[int | float, int | float] | None = None,
+            *,
+            ns: tuple[int, int] | None = None,
+        ) -> None:
+            if ns is None:
+                real_utime(path, times)
+                return
+            steps.append(ns[1] - base_ns)
+            real_utime(path, ns=(ns[0], (ns[1] // granularity_ns) * granularity_ns))
+
+        monkeypatch.setattr(metadata_module.os, "utime", coarse_utime)
+        await metadata_module.persist_metadata({"title": "Updated"}, tmp_path)
+        assert steps == expected_steps
+        assert meta.stat().st_mtime_ns == base_ns + granularity_ns
 
 
 class TestDeleteSavedSession:

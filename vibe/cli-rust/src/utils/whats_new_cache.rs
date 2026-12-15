@@ -32,8 +32,26 @@ pub fn should_show(current_version: &str) -> bool {
 /// dismissal. The banner mount does not handle a failed write, so the log
 /// lives here.
 pub fn mark_seen(current_version: &str) {
-    let repository = FileSystemUpdateCacheRepository;
-    if let Err(err) = repository.modify(&mut |cache| {
+    match stamp_seen(current_version) {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            let current_version = current_version.to_owned();
+            crate::work::spawn(async move {
+                let result = super::cache_store::retry_on_contention(|| {
+                    std::future::ready(stamp_seen(&current_version))
+                })
+                .await;
+                if let Err(err) = result {
+                    tracing::debug!(%err, "Failed to mark what's-new version as seen");
+                }
+            });
+        }
+        Err(err) => tracing::debug!(%err, "Failed to mark what's-new version as seen"),
+        Ok(()) => {}
+    }
+}
+
+fn stamp_seen(current_version: &str) -> std::io::Result<()> {
+    FileSystemUpdateCacheRepository.modify(&mut |cache| {
         Some(match cache {
             Some(cache) => UpdateCache {
                 seen_whats_new_version: Some(current_version.to_owned()),
@@ -49,7 +67,5 @@ pub fn mark_seen(current_version: &str) {
                 source_stored_at: None,
             },
         })
-    }) {
-        tracing::debug!(%err, "Failed to mark what's-new version as seen");
-    }
+    })
 }

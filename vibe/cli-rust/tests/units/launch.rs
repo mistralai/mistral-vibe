@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use vibe_rs::server::{DEFAULT_APP_SERVER_ARGS, UV_PYTHON_REQUEST};
+use vibe_rs::server::{DEFAULT_APP_SERVER_ARGS, NO_TARGET_PRELOAD_ARG, UV_PYTHON_REQUEST};
 use vibe_rs::startup::resolve_launch;
 
 fn cwd() -> Option<PathBuf> {
@@ -128,6 +128,21 @@ fn replay_bin_wins_when_replaying() {
     );
     assert_eq!(launch.program, "/tmp/replay-bin");
     assert!(launch.args.is_empty());
+}
+
+#[test]
+fn a_launch_without_target_preload_keeps_its_command_and_adds_the_flag_last() {
+    let launch = resolve_launch(
+        None,
+        Some("/venv/bin/vibe-app-server".into()),
+        None,
+        false,
+        cwd(),
+    )
+    .without_target_preload();
+    assert_eq!(launch.program, "/venv/bin/vibe-app-server");
+    assert_eq!(launch.args, ["--cli-plugins", NO_TARGET_PRELOAD_ARG]);
+    assert_eq!(launch.cwd, cwd());
 }
 
 #[test]

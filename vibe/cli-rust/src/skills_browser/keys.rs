@@ -225,12 +225,14 @@ fn dropped(state: &mut State, event: &MouseEvent) -> bool {
     }
 }
 
-/// A press on a tab opens it, one on the search field focuses it.
+/// A click on a tab opens it, a press on the search field focuses it.
 fn list_mouse(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
     let at = (event.column, event.row);
-    if let Some(tab) = tab_bar::pressed(&app.skills_browser.tab_areas, &event) {
+    if let Some(tab) = tab_bar::at(&app.skills_browser.tab_areas, &event) {
+        let click =
+            event.kind == MouseEventKind::Up(MouseButton::Left) && crate::mouse::clicked(app, at);
         let state = &mut app.skills_browser;
-        if tab != state.tab {
+        if click && tab != state.tab {
             list::open_tab(state, tab);
         }
         return;

@@ -55,7 +55,7 @@ class FakeStore(OidcCredentialStore):
         self.raw = tokens.model_dump_json()
         self.saved.append(tokens)
 
-    def _clear(self) -> None:
+    def _clear(self, *, leftovers: bool = True, keep_sealed: bool = False) -> None:
         self.raw = None
         self.clears += 1
 

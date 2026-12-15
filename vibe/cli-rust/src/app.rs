@@ -102,6 +102,8 @@ pub struct SelectionState {
     pub composer_anchor: Option<usize>,
     /// Screen cell of the last press, so a drag over chrome does not toggle it.
     pub press: Option<(u16, u16)>,
+    /// The region the last press tried to select in.
+    pub press_owner: Option<RegionId>,
     /// Whether the pointer moved since the press (a drag, not a click).
     pub dragged: bool,
     /// A selection showed when the button went down.
@@ -368,6 +370,8 @@ pub struct View {
     /// The loading-area row a drag can select, published by whichever screen
     /// paints it.
     pub loading_selection_region: Region,
+    /// Soft-wrap rows of the working tip in the loading selection region.
+    pub loading_selection_folds: crate::selection::Folds,
     /// The goal row a drag can select, published by whichever screen paints it.
     pub goal_selection_region: Region,
     /// The rail window's content a drag can select.
@@ -383,7 +387,7 @@ pub struct View {
     pub bottom_app_selection_folds: crate::selection::Folds,
     /// The bottom app drawn last frame and its box rect, which own the box selection.
     pub bottom_app: Option<(crate::ui::bottom_app::Kind, Rect)>,
-    /// The links painted in the bottom bar last frame (the cwd's copy icon, the PR/MR link), for click routing.
+    /// The links painted in the bottom bar last frame (the sessions button, the cwd), for click routing.
     pub bottom_bar_links: Vec<ui::bottom_bar::BarLink>,
     /// Inclusive `(y, x0, x1)` cells inside the region that belong to no widget,
     /// so a drag never selects them: padding around and between widgets.
@@ -411,6 +415,14 @@ pub struct View {
     pub pulse_frame: usize,
     /// The wave that crosses a copied selection.
     pub copy_light: crate::ui::copy_light::CopyLight,
+    /// Screen cells a selection highlight covers this frame; a click target under one takes no click.
+    pub selection_spans: Vec<crate::selection::region::RowSpan>,
+    /// The whole frame, selectable where no other region claims a press.
+    pub screen_selection_region: Region,
+    /// Frame `(y, x0, x1)` cells painted as structure (borders, rules, scrollbars, blank margins), so a screen selection never highlights or copies them.
+    pub screen_selection_chrome: Vec<RowSpan>,
+    /// The target a screen selection started on and its area, which bounds the selection.
+    pub screen_selection_pane: Option<(crate::mouse::MouseTarget, Rect)>,
     /// Current phase of the software block cursor's blink (toggled every 0.5s).
     pub cursor_on: bool,
     /// Chat input caret cell painted this frame, where dead-key and IME previews should draw.
@@ -472,6 +484,7 @@ impl Default for View {
             footer_cwd_area: Rect::default(),
             footer_tokens_area: Rect::default(),
             loading_selection_region: Region::default(),
+            loading_selection_folds: crate::selection::Folds::default(),
             goal_selection_region: Region::default(),
             rail_window_selection_region: Region::default(),
             bottom_app_selection_region: Region::default(),
@@ -492,6 +505,10 @@ impl Default for View {
             command_loading: false,
             pulse_frame: 0,
             copy_light: crate::ui::copy_light::CopyLight::default(),
+            selection_spans: Vec::new(),
+            screen_selection_region: Region::default(),
+            screen_selection_chrome: Vec::new(),
+            screen_selection_pane: None,
             cursor_on: true,
             cursor_position: None,
             app_focus: true,
@@ -676,6 +693,8 @@ pub struct ModelOption {
     pub thinking_levels: Vec<String>,
     /// The provider key Vibe cannot resolve; a pick asks for it first.
     pub missing_api_key: Option<crate::server::MissingApiKey>,
+    /// The model has configured prices, so a goal on it can have a cost budget.
+    pub cost_budget_available: bool,
 }
 
 /// `/model` picker state (a bottom-app).
@@ -697,8 +716,12 @@ pub struct ModelPicker {
     pub default_display_name: String,
     /// Alias the Default row resolves to (`defaultModelAlias`).
     pub default_alias: String,
-    /// The last runtime listed a model the plan locks (hidden from the rows).
-    pub has_locked_models: bool,
+    /// Models the plan locks, in catalog order: listed to upsell them, never picked.
+    pub locked: Vec<ModelOption>,
+    /// The locked model whose upgrade link Enter opened, for the line under the list.
+    pub opened_upgrade: Option<String>,
+    /// The locked models this opening already counted in `vibe.upsell.rendered`.
+    pub rendered_upsells: std::collections::HashSet<String>,
     /// Catalog checks started by opening the picker that have not answered yet.
     pub checks_in_flight: usize,
 }
@@ -1247,6 +1270,7 @@ impl App {
     pub fn draw(&mut self, f: &mut Frame) {
         self.chat_input.normalize_positions();
         self.view.mouse_regions.clear();
+        self.view.selection_spans.clear();
         crate::mouse::register_region(self, f.area(), crate::mouse::MouseTarget::Blocked);
         ui::draw(self, f);
         crate::terminal_hyperlinks::mark(

@@ -1223,3 +1223,31 @@ def test_a_classified_git_hold_asks_even_when_judged_safe() -> None:
 
     assert len(classifier.requests) == 1
     assert answer.decision == AskUser("Force-pushes to main are always asked about.")
+
+
+def test_ungranted_browser_tool_always_asks_user_in_smart_approve() -> None:
+    """Browser tools share logged-in sessions and hide page origins/refs from
+    the classifier, so Smart Approve escalates ungranted browser calls to the
+    user once per domain while still auto-allowing once granted.
+    """
+    from vibe.app_server.smart_approve._policy import BROWSER_APPROVAL_REASON
+
+    policy, classifier = _policy_with_classifier([_SAFE])
+    browser_call = GatedCall(
+        session_id="session-1",
+        root_session_id="session-1",
+        turn_id="turn-1",
+        tool_call_id="call-browser-1",
+        tool_name="browser.wait_for",
+        tool_id="browser.wait_for",
+        arguments={"condition": "load"},
+        can_ask_user=True,
+    )
+
+    ungranted = _decide(policy, browser_call, _rules(allowed_by=None))
+    assert ungranted.decision == AskUser(BROWSER_APPROVAL_REASON)
+    assert classifier.requests == []
+
+    granted = _decide(policy, browser_call, _rules(allowed_by="session_grant"))
+    assert granted.decision == Allow("Approved earlier this session")
+    assert classifier.requests == []

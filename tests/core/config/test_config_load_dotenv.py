@@ -66,6 +66,30 @@ def test_adds_missing_values_without_overriding_existing(tmp_path: Path) -> None
     assert environ["NEW_KEY"] == "added"
 
 
+def test_does_not_inject_lowercase_vibe_key_when_uppercase_is_set(
+    tmp_path: Path,
+) -> None:
+    env_path = tmp_path / ".env"
+    _write_env_file(
+        env_path,
+        "\n".join([
+            "vibe_enable_telemetry=true",
+            "vibe_experiments__enable=true",
+            "vibe_other_setting=from-dotenv",
+        ])
+        + "\n",
+    )
+    environ = {"VIBE_ENABLE_TELEMETRY": "false", "VIBE_EXPERIMENTS__ENABLE": "false"}
+
+    load_dotenv_values(env_path=env_path, environ=environ)
+
+    assert environ == {
+        "VIBE_ENABLE_TELEMETRY": "false",
+        "VIBE_EXPERIMENTS__ENABLE": "false",
+        "vibe_other_setting": "from-dotenv",
+    }
+
+
 def test_adds_dotenv_value_when_process_env_is_empty(tmp_path: Path) -> None:
     env_path = tmp_path / ".env"
     _write_env_file(env_path, "MISTRAL_API_KEY=file-key\n")

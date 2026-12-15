@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--internal-output-discard"]:
+    from vibe.app_server._posix_output_discard import main as _output_discard_main
+
+    raise SystemExit(_output_discard_main(sys.argv[2:]))
+
 import argparse
 import asyncio
 from dataclasses import dataclass
 import os
 import selectors
 import stat
-import sys
 from typing import TYPE_CHECKING
 
 from vibe import __version__

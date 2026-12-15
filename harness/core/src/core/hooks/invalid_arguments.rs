@@ -12,6 +12,14 @@ use super::hook_failure_tool_result;
 /// each to this length, so a long list of fields never cuts the hint off.
 const DETAIL_LIMIT_CHARS: usize = 300;
 
+/// The error code a failed call carries when its pre-tool-call hooks left
+/// arguments that do not satisfy the tool's input schema.
+///
+/// A call a Runtime runs outside a turn carries the same code: a Runtime reads
+/// it from `provided_tool_hook_arguments_rejection` in place of writing it
+/// again, so one spelling names this failure everywhere.
+pub(crate) const INVALID_PRE_TOOL_CALL_ARGUMENTS_CODE: &str = "pre_tool_call_arguments_invalid";
+
 /// The failed result and the `warning` for a call whose pre-tool-call hooks
 /// returned arguments that do not satisfy the tool's input schema.
 ///
@@ -27,13 +35,9 @@ pub(crate) fn invalid_pre_tool_call_arguments(
     detail: &str,
 ) -> (ToolResult, Observation) {
     let tool = call.hook_tool_key().qualified_name;
-    let detail = worded(detail);
-    let message = format!(
-        "A pre_tool_call hook returned arguments for `{tool}` that do not satisfy its input \
-         schema: {detail}. The tool did not run."
-    );
+    let message = invalid_pre_tool_call_arguments_message(&tool, detail);
     let result = hook_failure_tool_result(ProtocolError {
-        code: "pre_tool_call_arguments_invalid".to_string(),
+        code: INVALID_PRE_TOOL_CALL_ARGUMENTS_CODE.to_string(),
         message: message.clone(),
         retryable: false,
         details: serde_json::Value::Null,
@@ -49,6 +53,19 @@ pub(crate) fn invalid_pre_tool_call_arguments(
         }),
     };
     (result, warning)
+}
+
+/// What a call of `tool` reads when its pre-tool-call hooks left arguments that
+/// do not satisfy the tool's input schema, from the schema error's `detail`.
+///
+/// A call a Runtime runs outside a turn reads the same sentence: the hooks make
+/// the same mistake there, so one wording states it everywhere.
+pub(crate) fn invalid_pre_tool_call_arguments_message(tool: &str, detail: &str) -> String {
+    let detail = worded(detail);
+    format!(
+        "A pre_tool_call hook returned arguments for `{tool}` that do not satisfy its input \
+         schema: {detail}. The tool did not run."
+    )
 }
 
 /// `detail` as the message's clause: shortened, without its own final period.

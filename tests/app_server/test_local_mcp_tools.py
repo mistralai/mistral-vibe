@@ -53,6 +53,10 @@ CHART_SCHEMA = {
 }
 
 
+def _desktop_client_info() -> ClientInfo:
+    return ClientInfo(name="vibe_desktop", version="1.8.0", entrypoint="desktop")
+
+
 def _stdio(name: str, *args: str) -> dict[str, Any]:
     return {
         "name": name,
@@ -92,9 +96,7 @@ async def client(process: HarnessProcess) -> AsyncIterator[AppServerClient]:
     )
     client = AppServerClient(client_transport, run_peer=server.serve)
     try:
-        await client.initialize(
-            ClientInfo(name="desktop", version="1", entrypoint="desktop")
-        )
+        await client.initialize(_desktop_client_info())
         await client.notify("initialized")
         yield client
     finally:
@@ -491,7 +493,7 @@ async def test_closed_tools_refuse_and_dropped_ones_open_again(
     client: AppServerClient, config_dir: Path, process: HarnessProcess
 ) -> None:
     _write_user_config(config_dir, mcp_servers=[_stdio("rich")])
-    tools = process.new_local_mcp_tools(lambda: "desktop")
+    tools = process.new_local_mcp_tools(_desktop_client_info)
     params = LocalMCPToolsCallParams(
         server="rich", tool="echo", arguments={"text": "a"}
     )
@@ -526,7 +528,7 @@ async def test_a_call_survives_a_settings_change_that_opens_a_new_runtime(
     _write_user_config(
         config_dir, mcp_servers=[_stdio("rich", str(RICH_SERVER), "slow")]
     )
-    tools = process.new_local_mcp_tools(lambda: "desktop")
+    tools = process.new_local_mcp_tools(_desktop_client_info)
     await tools.list_tools()
     first = _runtime_of(tools)
 
@@ -558,7 +560,7 @@ async def test_turning_mcp_off_releases_the_servers(
     config_dir: Path, process: HarnessProcess
 ) -> None:
     _write_user_config(config_dir, mcp_servers=[_stdio("rich")])
-    tools = process.new_local_mcp_tools(lambda: "desktop")
+    tools = process.new_local_mcp_tools(_desktop_client_info)
     await tools.list_tools()
     opened = _runtime_of(tools)
 
@@ -577,7 +579,7 @@ async def test_a_call_to_a_turned_off_server_is_refused_without_opening_it(
     config_dir: Path, process: HarnessProcess
 ) -> None:
     _write_user_config(config_dir, mcp_servers=[{**_stdio("rich"), "disabled": True}])
-    tools = process.new_local_mcp_tools(lambda: "desktop")
+    tools = process.new_local_mcp_tools(_desktop_client_info)
 
     with pytest.raises(RequestFailure) as refused:
         await tools.call_tool(
@@ -596,11 +598,11 @@ async def test_a_listing_from_cached_tools_refreshes_old_ones_in_the_background(
     from vibe.app_server import _unified_harness_backend_adapter as adapter
 
     _write_user_config(config_dir, mcp_servers=[_stdio("rich")])
-    discovered = process.new_local_mcp_tools(lambda: "desktop")
+    discovered = process.new_local_mcp_tools(_desktop_client_info)
     await discovered.list_tools()
     await discovered.aclose()
     monkeypatch.setattr(adapter, "_MCP_DESCRIPTOR_REFRESH_AFTER_S", 0)
-    tools = process.new_local_mcp_tools(lambda: "desktop")
+    tools = process.new_local_mcp_tools(_desktop_client_info)
 
     listed = await tools.list_tools()
     current = tools._current  # pyright: ignore[reportPrivateUsage]
@@ -621,7 +623,7 @@ async def test_closing_closes_a_released_runtime_a_call_still_uses(
     _write_user_config(
         config_dir, mcp_servers=[_stdio("rich", str(RICH_SERVER), "slow")]
     )
-    tools = process.new_local_mcp_tools(lambda: "desktop")
+    tools = process.new_local_mcp_tools(_desktop_client_info)
     await tools.list_tools()
     released = _runtime_of(tools)
     call = asyncio.create_task(
@@ -657,7 +659,7 @@ async def test_a_release_cancelled_while_closing_still_closes_the_servers(
     config_dir: Path, process: HarnessProcess, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_user_config(config_dir, mcp_servers=[_stdio("rich")])
-    tools = process.new_local_mcp_tools(lambda: "desktop")
+    tools = process.new_local_mcp_tools(_desktop_client_info)
     await tools.list_tools()
     released = _runtime_of(tools)
     assert released is not None
@@ -679,7 +681,7 @@ async def test_a_request_cancelled_while_an_old_runtime_closes_gives_its_runtime
     config_dir: Path, process: HarnessProcess, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_user_config(config_dir, mcp_servers=[_stdio("rich")])
-    tools = process.new_local_mcp_tools(lambda: "desktop")
+    tools = process.new_local_mcp_tools(_desktop_client_info)
     await tools.list_tools()
     old = _runtime_of(tools)
     assert old is not None
@@ -705,7 +707,7 @@ async def test_a_connection_close_cancelled_halfway_can_close_again(
     config_dir: Path, process: HarnessProcess, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_user_config(config_dir, mcp_servers=[_stdio("rich")])
-    tools = process.new_local_mcp_tools(lambda: "desktop")
+    tools = process.new_local_mcp_tools(_desktop_client_info)
     await tools.list_tools()
     opened = _runtime_of(tools)
     assert opened is not None

@@ -168,3 +168,30 @@ fn a_release_after_the_lost_one_is_ignored() {
 
     assert_eq!(mouse::route(&mut harness.app, up(40, 2)), None);
 }
+
+#[test]
+fn motion_without_a_button_ends_a_screen_drag_started_outside_the_owned_surfaces() {
+    let mut app = App::default();
+    vibe_rs::release_notes::open(&mut app);
+    let (x, y) = find(&mut app, "v3.");
+    send_mouse(
+        &mut app,
+        crate::support::mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+    );
+    send_mouse(
+        &mut app,
+        crate::support::mouse(MouseEventKind::Drag(MouseButton::Left), x + 3, y),
+    );
+    redraw(&mut app);
+    assert!(vibe_rs::selection::screen::dragging(&app));
+
+    send_mouse(&mut app, crate::support::mouse(MouseEventKind::Moved, x, y));
+
+    assert!(app.selection.drag.is_none());
+    let kept = app
+        .selection
+        .region
+        .as_ref()
+        .map(|selection| selection.text.as_str());
+    assert_eq!(kept, Some("v3."));
+}

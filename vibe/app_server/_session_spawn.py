@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import re
+import time
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 import uuid
 
@@ -13,7 +14,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from vibe.app_server.protocol import (
     SESSION_LIMIT_DEPTH,
-    SESSION_LIMIT_HOPS,
     SESSION_LIMIT_STARTED_SESSIONS,
     SessionLimitRefusal,
     SessionSpawnCheckout,
@@ -36,6 +36,79 @@ START_SESSION_TOOL_NAME = "start_session"
 MAX_TURN_STARTED_SESSIONS: Final = 32
 # Session messages and starts in a row with no user message between them.
 MAX_SESSION_HOPS: Final = 32
+# Past `MAX_SESSION_HOPS`, a send or start waits until this long after the
+# message that put its turn there arrived, as a scheduled loop does.
+HOP_PACE_SECONDS: Final = 30.0
+
+
+class HopPacer:
+    """Paces the sends and starts of a session whose chain is at the hop cap."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+        seconds: float = HOP_PACE_SECONDS,
+    ) -> None:
+        self._clock = clock
+        self._sleep = sleep
+        self._seconds = seconds
+        self._saturated_at: float | None = None
+        self._released = asyncio.Event()
+        self._generation = 0
+
+    def arrived(self, hops: int) -> None:
+        """A message, or a task, started the session's turn with ``hops``. A
+        turn the user starts clears the pace and releases whatever waits on it. A
+        capped arrival only restamps the deadline, so a failed start cannot
+        release the waiters; a capped turn replacing a running one extends them
+        to its own deadline.
+        """
+        if hops >= MAX_SESSION_HOPS:
+            self._saturated_at = self._clock()
+            return
+        self._saturated_at = None
+        self._generation += 1
+        released, self._released = self._released, asyncio.Event()
+        released.set()
+
+    def joined(self, hops: int) -> None:
+        """A message joined the running turn: its deadline stays the first
+        one's, whatever arrives after.
+        """
+        if hops >= MAX_SESSION_HOPS and self._saturated_at is None:
+            self._saturated_at = self._clock()
+
+    @property
+    def saturated_at(self) -> float | None:
+        return self._saturated_at
+
+    @saturated_at.setter
+    def saturated_at(self, value: float | None) -> None:
+        self._saturated_at = value
+
+    async def wait(self) -> None:
+        generation = self._generation
+        while (
+            self._generation == generation
+            and (saturated_at := self._saturated_at) is not None
+        ):
+            remaining = saturated_at + self._seconds - self._clock()
+            if remaining <= 0:
+                return
+            sleeping = asyncio.ensure_future(self._sleep(remaining))
+            released = asyncio.ensure_future(self._released.wait())
+            try:
+                await asyncio.wait(
+                    {sleeping, released}, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                sleeping.cancel()
+                released.cancel()
+            if sleeping.done() and not sleeping.cancelled():
+                sleeping.result()
+
 
 START_SESSION_TOOL_DESCRIPTION = f"""\
 Start a separate coding session that works on a task on its own, next to this \
@@ -60,7 +133,10 @@ set `model` or `reasoning_effort` only when the user asks for one. When you \
 tell the user, link the new session as in the result's `message`; do not \
 quote its id. A session attached to another session cannot start sessions \
 itself, and one turn starts at most {MAX_TURN_STARTED_SESSIONS} sessions: past \
-that, do the work here."""
+that, do the work here. After {MAX_SESSION_HOPS} messages and starts between \
+sessions in a row without the user writing, this call blocks until \
+{HOP_PACE_SECONDS:g} seconds after the message that started this turn arrived \
+(time spent working counts), then goes through: just wait for it."""
 
 ORCHESTRATION_INSTRUCTIONS = """\
 ## Orchestration
@@ -139,7 +215,7 @@ def spawn_models(
 
 def start_session_input_schema(models: Sequence[SpawnModel]) -> dict[str, Any]:
     """Models are named in descriptions rather than an enum, so a user's
-    "opus" can be matched to its alias, and the app-server checks the pick.
+    "glm" can be matched to its alias, and the app-server checks the pick.
     """
     schema = StartSessionArgs.model_json_schema()
     properties: dict[str, Any] = schema["properties"]
@@ -217,6 +293,8 @@ class SessionSpawnOrigin:
     # Saves a started session's client id with the caller, so it lists the
     # session before the process running it saves anything.
     remember_started: Callable[[str], Awaitable[None]] | None = None
+    # Waits out the hop pacing of the running turn's chain.
+    pace_hops: Callable[[], Awaitable[None]] | None = None
 
 
 class StartSessionResult(BaseModel):
@@ -264,13 +342,6 @@ async def run_start_session(
             "the task here, or tell the user what should run separately.",
             reason=SESSION_LIMIT_DEPTH,
         )
-    if origin.hops >= MAX_SESSION_HOPS:
-        raise SessionSpawnError(
-            f"Sessions have messaged or started each other {MAX_SESSION_HOPS} "
-            "times in a row without the user writing, so this one cannot start "
-            "sessions until the user does. Do the task here, or tell the user.",
-            reason=SESSION_LIMIT_HOPS,
-        )
     if origin.turn_starts >= MAX_TURN_STARTED_SESSIONS:
         raise SessionSpawnError(
             f"This turn already started {MAX_TURN_STARTED_SESSIONS} sessions, "
@@ -278,31 +349,36 @@ async def run_start_session(
             "user.",
             reason=SESSION_LIMIT_STARTED_SESSIONS,
         )
+    # The settings are those of the call; the hops and checkout are read again
+    # once the pace has passed.
     inherited = origin.settings
     model, reasoning_effort = _model_choice(args, origin)
     idempotency_key = str(
         uuid.uuid5(_IDEMPOTENCY_NAMESPACE, f"{parent_session_id}/{invocation_id}")
     )
-    params = SessionSpawnParams(
-        parent_session_id=parent_session_id,
-        prompt=args.prompt,
-        title=args.title,
-        checkout=(
-            SessionSpawnNewWorktree()
-            if args.placement == "new_worktree"
-            else origin.checkout
-        ),
-        idempotency_key=idempotency_key,
-        model=model,
-        reasoning_effort=reasoning_effort,
-        approval_policy=inherited.approval_policy,
-        agent=inherited.agent,
-        hops=origin.hops + 1,
-        attached=args.link == "attached",
-    )
     # Counted before the client answers, so starts made at once see each other.
     origin.count_turn_start(1)
     try:
+        if origin.hops >= MAX_SESSION_HOPS and origin.pace_hops is not None:
+            await origin.pace_hops()
+            origin = origin_of(parent_session_id)
+        params = SessionSpawnParams(
+            parent_session_id=parent_session_id,
+            prompt=args.prompt,
+            title=args.title,
+            checkout=(
+                SessionSpawnNewWorktree()
+                if args.placement == "new_worktree"
+                else origin.checkout
+            ),
+            idempotency_key=idempotency_key,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            approval_policy=inherited.approval_policy,
+            agent=inherited.agent,
+            hops=min(origin.hops + 1, MAX_SESSION_HOPS),
+            attached=args.link == "attached",
+        )
         async with asyncio.timeout(SPAWN_TIMEOUT_SECONDS):
             spawned = await spawner.spawn_session(params)
     except TimeoutError as exc:
@@ -387,12 +463,14 @@ def _escape_link_label(label: str) -> str:
 
 
 __all__ = [
+    "HOP_PACE_SECONDS",
     "MAX_SESSION_HOPS",
     "MAX_TURN_STARTED_SESSIONS",
     "ORCHESTRATION_INSTRUCTIONS",
     "SPAWN_TIMEOUT_SECONDS",
     "START_SESSION_TOOL_DESCRIPTION",
     "START_SESSION_TOOL_NAME",
+    "HopPacer",
     "SessionOriginResolver",
     "SessionSettings",
     "SessionSpawnError",
