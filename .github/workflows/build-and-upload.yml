@@ -197,7 +197,12 @@ jobs:
           # The staged gh/glab binaries must have landed in the archive, not
           # just on the build host: vibe-app-server.spec silently skips them
           # when the staging step did not run.
-          for cli in gh glab; do
+          clis="gh glab"
+          # No Windows arm64 glab at the pinned version, see download-cli-binaries.sh.
+          if [ "${{ matrix.os }}-${{ matrix.arch }}" = "windows-aarch64" ]; then
+            clis="gh"
+          fi
+          for cli in $clis; do
             cli_bin="$extract_dir/_internal/vibe/bin/$cli"
             if [ "${{ matrix.os }}" = "windows" ]; then
               cli_bin+=".exe"
