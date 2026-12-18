@@ -209,6 +209,11 @@ class _StubAdapter:
     def _hold_undelivered_announcements(self) -> None:
         pass
 
+    def _seed_process_effects(
+        self, session_id: str, processes: Sequence[object]
+    ) -> None:
+        pass
+
     def _rewrite_timed_out_callback(self, raw_callback: object) -> object:
         return raw_callback
 

@@ -204,7 +204,9 @@ fn recorded_waiting_context(state: &HarnessState) -> Option<usize> {
 /// A finished or committed-active Turn owns its latest group rather than leaving it waiting.
 fn legacy_waiting_context(state: &HarnessState) -> usize {
     match &state.turn {
-        TurnState::Idle | TurnState::Compacting { .. } => state.context.legacy_waiting_context(),
+        TurnState::Idle | TurnState::PostCompaction(_) | TurnState::Compacting { .. } => {
+            state.context.legacy_waiting_context()
+        }
         TurnState::Active(active) if active.is_awaiting_pre_agent_hook() => {
             state.context.legacy_waiting_context()
         }
@@ -221,6 +223,9 @@ fn is_no_estimate_correction(factor: &f64) -> bool {
 }
 
 fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
+    if let TurnState::PostCompaction(hook) = &state.turn {
+        validate_hook_binding_ids(&hook.bindings)?;
+    }
     if state
         .last_finished_turn_id
         .as_deref()
@@ -265,6 +270,10 @@ fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
         match &active.phase {
             ActivePhase::AwaitingCompletion { action_id } => {
                 insert_pending_action_id(&mut pending_action_ids, action_id)?;
+            }
+            ActivePhase::PostCompaction(hook) => {
+                validate_hook_binding_ids(&hook.bindings)?;
+                insert_pending_action_id(&mut pending_action_ids, &hook.id())?
             }
             ActivePhase::AwaitingCompaction { pending } => {
                 let Some((turn_id, iterations)) = pending.in_turn_identity() else {

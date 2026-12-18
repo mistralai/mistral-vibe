@@ -70,7 +70,7 @@ _REFUSED_BEFORE_RUNNING: Final = frozenset({
 type _Promotion = Literal["started", "context", "stopped", "retry", "refused"]
 
 
-class PromptQueue(SessionFollowerConsumer):
+class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per queue route and Session signal
     """One root Session's queued prompts, owned by the app server."""
 
     def __init__(
@@ -275,6 +275,7 @@ class PromptQueue(SessionFollowerConsumer):
             waits = (
                 self._runtime.active_turn_id() is not None
                 or self._runtime.compacting()
+                or self._runtime.running_shell()
                 or self._awaiting_turn_end is not None
                 or self._state.holds_items
             )
@@ -506,6 +507,12 @@ class PromptQueue(SessionFollowerConsumer):
         if status is PublicTurnStatus.FAILED and released:
             self.schedule_drain()
             return
+        self.pause_for_user()
+
+    def pause_for_user(self) -> None:
+        """Hold the queue for the user: after a failed or interrupted Turn, or
+        an interrupted `!` command, which ends without a Turn end.
+        """
         # At once, not in a task: a drain scheduled earlier must find it paused.
         if self._state.pause():
             self._spawn(self._publish())
@@ -615,8 +622,9 @@ class PromptQueue(SessionFollowerConsumer):
         ):
             # A running Turn, or one admitted ahead: its end drains again.
             return "stopped"
-        if self._runtime.compacting():
-            # No Turn end follows a compaction: its end wakes the drain.
+        if self._runtime.compacting() or self._runtime.running_shell():
+            # No Turn end follows a compaction or a `!` command: its end wakes
+            # the drain.
             return "stopped"
         head = self._state.peek_next()
         if head is None:
@@ -683,7 +691,12 @@ class PromptQueue(SessionFollowerConsumer):
     async def _mark_head_in_flight(self) -> InFlight | None:
         """Write 1 of a promotion: the head leaves the queue, marked in flight."""
         async with self._lock:
-            if self._runtime.active_turn_id() is not None:
+            # Again after the flush and settle: a `!` command may have started
+            # meanwhile, and its end drains again.
+            if (
+                self._runtime.active_turn_id() is not None
+                or self._runtime.running_shell()
+            ):
                 return None
             in_flight = self._state.begin_promotion()
             if in_flight is None:

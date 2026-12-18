@@ -893,7 +893,9 @@ class SessionArtifactService:
         A branch the session ``continued`` (``enter_worktree(branch=…)``) is
         the session's, as if it had checked it out; one it only opened in or
         moved to (``opened_in_worktree``) is listed, without the automation
-        defaults. A fork's PR/MR of the same branch name does not count: on
+        defaults. Only an open or draft PR/MR counts, so a reused branch name
+        does not bring back a merged or closed one. A fork's PR/MR of the same
+        branch name does not count either: on
         GitHub the PR's branch must live in the repository *cwd* pushes it to,
         on GitLab in the MR's own project. On open or move, a branch of this
         repository is not looked up again while the session lists an open

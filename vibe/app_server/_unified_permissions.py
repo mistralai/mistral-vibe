@@ -49,6 +49,7 @@ from mistralai_vibe_local_harness.vibe._permissions import (
 )
 from vibe.app_server._approval_permissions import (
     escaped_subject,
+    grants_every_workspace_edit,
     remembered_scope_kind,
     tool_grant_kind,
 )
@@ -2301,16 +2302,15 @@ class UnifiedPermissionResolver:
             # config if they answered "always". Remember nothing instead: the
             # answer releases the call it was asked about, and only that one.
             return record
+        # A process id dies with the session; a saved unscoped edit is accept-edits.
+        session_only = (
+            builtin in _PROCESS_SESSION_GRANT_BUILTINS
+            or grants_every_workspace_edit(builtin, required_permissions)
+        )
         for name in self.vibe_tool_names(builtin):
-            # A grant scoped to a process id names an object that dies with the
-            # session; the config layer outlives it and has no place to record
-            # one. Session-scoped memory is the whole grant.
             record = record.merged(
                 await self._record_grant(
-                    name,
-                    required_permissions,
-                    permanent=permanent
-                    and builtin not in _PROCESS_SESSION_GRANT_BUILTINS,
+                    name, required_permissions, permanent=permanent and not session_only
                 )
             )
         return record

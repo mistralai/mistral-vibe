@@ -166,7 +166,10 @@ def test_resumed_session_prints_only_fresh_token_usage_on_exit(
         child.expect(pexpect.EOF, timeout=10)
 
     first_output = strip_ansi(captured.getvalue())
-    resume_match = re.search(r"Or: vibe --resume ([0-9a-f-]+)", first_output)
+    resume_match = re.search(
+        r"Or: vibe --resume ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b",
+        first_output,
+    )
     assert resume_match is not None
     session_id = resume_match.group(1)
     assert (

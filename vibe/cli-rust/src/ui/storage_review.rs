@@ -72,8 +72,6 @@ fn session_lines(app: &App, all: &[Row], now: u64, title_width: usize) -> Vec<Li
         .collect()
 }
 
-/// The tag of an item the server could not check: offered unchecked, out of the suggestion.
-const UNVERIFIED: &str = "too large to check";
 const UNMANAGED: &str = "not created by Vibe";
 /// The tag of a broken managed worktree: removed without a snapshot, offered unchecked.
 const BROKEN: &str = "broken · not saved to git";
@@ -138,13 +136,9 @@ fn leftover(item: &leftovers::Item, selected: bool, highlighted: bool, width: us
         runs.push((format!("{UNMANAGED}  "), dim));
         room = room.saturating_sub(UNMANAGED.len() + 2);
     }
-    if let Some(tag) = item
-        .unverified
-        .then_some(UNVERIFIED)
-        .or_else(|| item.broken.then_some(BROKEN))
-    {
-        runs.push((format!("{tag}  "), base.fg(super::theme::text_warning())));
-        room = room.saturating_sub(tag.chars().count() + 2);
+    if item.broken {
+        runs.push((format!("{BROKEN}  "), base.fg(super::theme::text_warning())));
+        room = room.saturating_sub(BROKEN.chars().count() + 2);
     }
     runs.push((tail(&item.path, room), dim));
     runs

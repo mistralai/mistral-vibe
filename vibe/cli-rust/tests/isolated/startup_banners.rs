@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::common::entries::assistant;
 use serde_json::json;
 use vibe_rs::app::App;
-use vibe_rs::commands::shell;
+use vibe_rs::commands::waiting::Waiting;
 use vibe_rs::message_queue::{Prompt, QueueItem};
 use vibe_rs::server::Client;
 use vibe_rs::startup::banners;
@@ -170,18 +170,14 @@ async fn a_submission_waiting_at_startup_defers_what_s_new_to_a_fresh_session() 
         revision: 0,
         replacing: false,
     });
-    let with_command = App {
-        pending_command: Some("/model".to_owned()),
-        ..App::default()
-    };
+    let mut with_command = App::default();
+    with_command
+        .waiting
+        .push_back(Waiting::Command("/model".to_owned()));
     let mut with_shell = App::default();
-    shell::run(
-        &mut with_shell,
-        &Arc::new(Client::stub()),
-        "ls".to_owned(),
-        "!ls",
-    );
-    assert!(with_shell.session.pending_shell.is_some());
+    with_shell
+        .waiting
+        .push_back(Waiting::Shell("ls".to_owned()));
 
     for waiting in [with_prompt, with_queued, with_command, with_shell] {
         assert_eq!(whats_new(&launch.mount_on(waiting)), None);

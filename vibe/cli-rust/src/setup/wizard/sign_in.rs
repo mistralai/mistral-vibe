@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::clock::UiInstant;
 
-use crate::setup::auth::sign_in_flow::{SignInEvent, SignInStatus};
+use crate::setup::auth::sign_in_flow::{OidcFallbackReason, SignInEvent, SignInStatus};
 
 use super::Action;
 
@@ -33,6 +33,7 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
             verification_uri,
             verification_uri_complete,
             user_code,
+            fallback_reason,
         } => {
             let copy_url = verification_uri_complete
                 .clone()
@@ -43,6 +44,7 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
                 verification_uri,
                 verification_uri_complete,
                 user_code,
+                fallback_reason,
             });
             state.show_url_help = true;
             state.reveal_sign_in_url = false;
@@ -65,8 +67,10 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
         },
         SignInEvent::Completed { api_key } => state.finish(Action::SubmitApiKey(api_key)),
         SignInEvent::OidcCompleted {
-            cli_auth_mechanism, ..
-        } => state.finish(Action::CompleteOidc(cli_auth_mechanism)),
+            cli_auth_mechanism,
+            storage_notice,
+            ..
+        } => state.finish(Action::CompleteOidc(cli_auth_mechanism, storage_notice)),
         SignInEvent::OidcTenantSelectionRequired { .. }
         | SignInEvent::OidcTenantSelectionFailed { .. } => {}
         SignInEvent::Failed { message, .. } => {
@@ -94,6 +98,7 @@ pub struct DeviceCodeInfo {
     pub verification_uri: String,
     pub verification_uri_complete: Option<String>,
     pub user_code: String,
+    pub fallback_reason: Option<OidcFallbackReason>,
 }
 
 /// Browser sign-in view state.

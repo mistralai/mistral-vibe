@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 import os
@@ -217,22 +218,7 @@ def _may_hold_secret_service_item(service: str, username: str) -> bool:
 
 def _get_password(service: str, username: str) -> str | None:
     if _should_use_macos_security():
-        try:
-            result = _run_security([
-                "find-generic-password",
-                "-s",
-                service,
-                "-a",
-                username,
-                "-w",
-            ])
-        except subprocess.CalledProcessError as exc:
-            if _is_security_not_found(exc):
-                return None
-            detail = (exc.stderr or "").strip()
-            message = "Can't get password from macOS Keychain"
-            raise KeyringError(f"{message}: {detail}" if detail else message) from exc
-        return result.stdout.removesuffix("\n")
+        return _find_macos_password(service, username, read_secret=True)
 
     try:
         if not _may_hold_secret_service_item(service, username):
@@ -243,6 +229,27 @@ def _get_password(service: str, username: str) -> str | None:
     except Exception as exc:
         _raise_windows_credential_error(exc, "get password from")
         raise
+
+
+def _find_macos_password(
+    service: str, username: str, *, read_secret: bool
+) -> str | None:
+    """The item's secret, or ``""`` when ``read_secret`` is off and it exists.
+
+    Without -w, security reads only the item's attributes, which its ACL does
+    not guard: an item another binary wrote (the legacy service, written by
+    Python keyring) raises no "security wants to use" dialog.
+    """
+    args = ["find-generic-password", "-s", service, "-a", username]
+    try:
+        result = _run_security([*args, "-w"] if read_secret else args)
+    except subprocess.CalledProcessError as exc:
+        if _is_security_not_found(exc):
+            return None
+        detail = (exc.stderr or "").strip()
+        message = "Can't get password from macOS Keychain"
+        raise KeyringError(f"{message}: {detail}" if detail else message) from exc
+    return result.stdout.removesuffix("\n") if read_secret else ""
 
 
 def _delete_password(service: str, username: str) -> None:
@@ -334,6 +341,19 @@ def _get_uncached_password(
     if locked is not None:
         raise locked
     return None
+
+
+def _holds_uncached_password(username: str) -> bool:
+    if not _should_use_macos_security():
+        return bool(
+            _get_uncached_password(
+                username, search_legacy_services=True, migrate_legacy=False
+            )
+        )
+    return any(
+        _find_macos_password(service, username, read_secret=False) is not None
+        for service in (_KEYRING_SERVICE, *_LEGACY_KEYRING_SERVICES)
+    )
 
 
 def get_api_key_from_keyring(
@@ -482,6 +502,28 @@ def probe_api_key_from_keyring(env_key: str) -> str | None:
     does: the store cannot hold a key, so the source is checked-and-empty, not
     unavailable. Only a keyring that exists but cannot be read raises.
     """
+    return _probe(
+        env_key,
+        lambda: _get_uncached_password(
+            env_key, search_legacy_services=True, migrate_legacy=False
+        ),
+    )
+
+
+def keyring_has_api_key(env_key: str) -> bool:
+    """Whether the keyring holds an item for ``env_key``, raising as
+    ``probe_api_key_from_keyring`` does.
+
+    On macOS this checks existence only, never reading a secret the cache does
+    not hold: reading an item another binary wrote asks the user to let
+    ``security`` use it, unprompted by anything they did. An item whose secret
+    the user denied, or that is empty, counts as held there. Elsewhere the
+    secret is read, and an empty one is no key.
+    """
+    return bool(_probe(env_key, lambda: _holds_uncached_password(env_key)))
+
+
+def _probe[T](env_key: str, read: Callable[[], T]) -> str | T | None:
     if not env_key or _is_keyring_disabled():
         return None
     with _cache_lock:
@@ -501,9 +543,7 @@ def probe_api_key_from_keyring(env_key: str) -> str | None:
         if recent_timeout is not None:
             raise KeyringError(recent_timeout.reason)
         try:
-            return _get_uncached_password(
-                env_key, search_legacy_services=True, migrate_legacy=False
-            )
+            return read()
         except NoKeyringError:
             return None
         except _KeychainTimeoutError as exc:
@@ -514,8 +554,9 @@ def probe_api_key_from_keyring(env_key: str) -> str | None:
 
 
 def keyring_holds_api_key(env_key: str) -> bool:
-    """Whether the keyring holds ``env_key``, as ``probe_api_key_from_keyring``
-    tells it, an unreadable keyring reading as no; remembered for
+    """Whether the keyring holds ``env_key``, as ``keyring_has_api_key``
+    tells it (on macOS an item whose secret cannot be read is held), a keyring
+    that cannot be searched reading as no; remembered for
     ``cached_probe_answer``.
     """
     held, _changed = _probe_and_remember(env_key)
@@ -534,7 +575,7 @@ def refresh_probe_answer(env_key: str) -> bool:
 def _probe_and_remember(env_key: str) -> tuple[bool, bool]:
     generation = probe_generation()
     try:
-        held = bool(probe_api_key_from_keyring(env_key))
+        held = keyring_has_api_key(env_key)
     except KeyringError:
         held = False
     return held, remember_probe_answer(env_key, held, generation=generation)

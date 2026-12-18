@@ -114,6 +114,7 @@ MODEL_CATALOG_CACHE_FILE = GlobalPath(
     lambda: VIBE_HOME.path / "model_catalog_cache.json"
 )
 WHOAMI_CACHE_FILE = GlobalPath(lambda: VIBE_HOME.path / "whoami_cache.json")
+API_KEY_SCOPE_CACHE_FILE = GlobalPath(lambda: VIBE_HOME.path / "api_key_scope.json")
 UTILITY_MODEL_CACHE_FILE = GlobalPath(
     lambda: VIBE_HOME.path / "utility_model_cache.json"
 )

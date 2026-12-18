@@ -13,7 +13,7 @@ mod title;
 use ratatui::layout::Rect;
 use ratatui::Frame;
 
-use super::{hint_line, search_field, theme};
+use super::{hint_line, pane_rule, search_field, theme};
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
 use crate::mouse::{register_region, MouseTarget};
@@ -126,7 +126,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     app.view.bottom_app_selection_folds = Folds::default();
     if let Some(folders) = columns.folders {
         folders::draw(app, f, folders);
-        rule(f, Rect::new(folders.right() + 1, body.y, 1, body.height));
+        pane_rule::vertical(f, folders.right() + 1, body.y, body.height);
     }
     list::draw(app, f, columns.list);
     // The preview paints its conversation area again each frame; a column
@@ -137,7 +137,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     view.outlines.clear();
     view.selection = crate::selection::Region::default();
     if let Some(preview) = columns.preview {
-        rule(f, Rect::new(preview.x - 1, body.y, 1, body.height));
+        pane_rule::vertical(f, preview.x - 1, body.y, body.height);
         preview::draw(app, f, preview);
     }
     super::selection::overlay_region(app, f, RegionId::BottomApp);
@@ -194,13 +194,6 @@ fn columns(app: &App, width: u16, body: Rect) -> Columns {
         folders,
         list: Rect::new(x, body.y, right.saturating_sub(x), body.height),
         preview,
-    }
-}
-
-fn rule(f: &mut Frame, area: Rect) {
-    for y in area.y..area.bottom() {
-        f.buffer_mut()
-            .set_string(area.x, y, "│", theme::dim(theme::border_blurred()));
     }
 }
 

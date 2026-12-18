@@ -1713,6 +1713,7 @@ async def test_sign_in_and_sign_out_rebind_credentials_in_place_through_app_serv
         authorization_url=AUTHORIZATION_URL,
         status="completed",
         detail=None,
+        storage_notice=None,
     )
     received_starts: list[tuple[str | None, bool]] = []
 
@@ -2352,6 +2353,7 @@ async def test_delegated_auto_fallback_to_browser_and_non_delegated_browser_flow
         expires_in=None,
         status="waiting",
         detail=None,
+        storage_notice=None,
     )
     poll_count = 0
 
@@ -2613,3 +2615,66 @@ async def test_acp_expired_oidc_with_ignore_shell_api_key_does_not_fall_back_to_
     assert status["authenticated"] is False
     assert status["authState"] == AuthStateKind.SIGNED_OUT.value
     assert status["signOutAvailable"] is False
+
+
+@pytest.mark.asyncio
+async def test_delegated_browser_fallback_forwards_fallback_reason_in_meta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When browser sign-in falls back to device code on ``callback_bind_error``,
+    ``browser-auth-delegated`` forwards ``fallbackReason='callback_bind_error'``.
+    """
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+    attempt = SimpleNamespace(
+        attempt_id="fallback-bind-attempt",
+        flow="device",
+        flow_fallback="browser_to_device",
+        flow_fallback_reason="callback_bind_error",
+        authorization_url=None,
+        verification_uri="https://auth.mistral.ai/device",
+        verification_uri_complete="https://auth.mistral.ai/device?user_code=WDJB-MJHT",
+        user_code="WDJB-MJHT",
+        expires_in=600,
+        status="waiting",
+        detail=None,
+    )
+
+    async def _start(
+        *, flow: str | None = None, delegated: bool = False
+    ) -> SimpleNamespace:
+        return attempt
+
+    def _poll(attempt_id: str) -> SimpleNamespace:
+        assert attempt_id == "fallback-bind-attempt"
+        return attempt
+
+    fake_service = SimpleNamespace(
+        start=_start,
+        poll=_poll,
+        cancel=AsyncMock(),
+        probe=AsyncMock(),
+        clear=AsyncMock(),
+        on_attempt_started=None,
+        on_attempt_done=None,
+        on_credentials_changed=None,
+    )
+    monkeypatch.setattr(
+        OidcService, "from_env", lambda *, require_flag=True: fake_service
+    )
+
+    agent = VibeAcpAgent(browser_opener=RecordingBrowser(), oidc_poll_interval=0)
+    client = FakeClient()
+    agent.on_connect(client)
+    client.on_connect(agent)
+    try:
+        start_resp = await agent.authenticate("browser-auth-delegated", action="start")
+        assert start_resp is not None and start_resp.field_meta is not None
+        meta = start_resp.field_meta["browser-auth-delegated"]
+        assert meta["flow"] == "device"
+        assert meta["userCode"] == "WDJB-MJHT"
+        assert meta["verificationUri"] == "https://auth.mistral.ai/device"
+        assert meta["fallbackReason"] == "callback_bind_error"
+    finally:
+        await agent.close()

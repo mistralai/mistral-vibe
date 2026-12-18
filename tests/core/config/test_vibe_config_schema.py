@@ -303,6 +303,16 @@ def test_outside_workdir_denied_reads_the_global_and_per_tool_policies(
     assert outside_workdir_denied(VibeConfigSchema.model_validate(config)) is expected
 
 
+def test_the_resident_session_cap_defaults_to_16_and_zero_turns_it_off() -> None:
+    assert VibeConfigSchema().max_resident_sessions == 16
+    assert VibeConfigSchema(max_resident_sessions=0).max_resident_sessions == 0
+    with pytest.raises(ValidationError):
+        VibeConfigSchema(max_resident_sessions=-1)
+    assert "applies when a session is next opened or used" in (
+        VibeConfigSchema.model_fields["max_resident_sessions"].description or ""
+    )
+
+
 def test_subagent_limits_default_to_32() -> None:
     config = VibeConfigSchema()
     assert config.max_subagents == 32
@@ -1382,20 +1392,24 @@ def test_the_vibebot_local_tools_are_exposed_only_by_the_users_own_config(
         ("growthbook", True),
     ],
 )
-def test_only_the_users_or_the_orgs_config_or_growthbook_sets_the_shared_app_server(
-    layer: str, kept: bool
+@pytest.mark.parametrize(
+    "key", ["experimental_shared_app_server", "experimental_enable_sandbox"]
+)
+def test_only_the_users_or_the_orgs_config_or_growthbook_sets_a_user_only_key(
+    layer: str, kept: bool, key: str
 ) -> None:
-    """Which process serves every CLI cannot follow a folder, a session or
-    one launch's environment. GrowthBook's rollout is per account, like the
-    user's config, and sits below it.
+    """Which process serves every CLI, or whether shell commands run sandboxed
+    and auto-approved, cannot follow a folder, a session or one launch's
+    environment. GrowthBook's rollout is per account, like the user's config,
+    and sits below it.
     """
     layers = VibeConfigSchema.prepare_layers([
-        (layer, {"experimental_shared_app_server": True, "theme": "ansi-dark"})
+        (layer, {key: True, "theme": "ansi-dark"})
     ])
 
     expected: dict[str, object] = {"theme": "ansi-dark"}
     if kept:
-        expected["experimental_shared_app_server"] = True
+        expected[key] = True
     assert [data for _, data in layers] == [expected]
 
 

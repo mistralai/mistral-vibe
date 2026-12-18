@@ -33,6 +33,7 @@ from vibe.app_server._storage_usage.attribution import (
     read_worktrees,
     session_places,
 )
+from vibe.app_server._storage_usage.cleanup import FRESHNESS_CHUNK_JOB, freshness_chunk
 from vibe.app_server._storage_usage.histories import history_signature
 from vibe.app_server._storage_usage.rules import (
     RESERVATION_GRACE_S,
@@ -368,7 +369,7 @@ def storage_jobs() -> JobSet:
     def run(args: dict[str, Any]) -> dict[str, Any]:
         return scan(ScanRequest.from_args(args))
 
-    return {SCAN_JOB: Job(run)}
+    return {SCAN_JOB: Job(run), FRESHNESS_CHUNK_JOB: Job(freshness_chunk)}
 
 
 def _measure_histories(

@@ -479,11 +479,54 @@ def test_durable_legacy_inference_migrates_once_and_skips_repeat_keyring_reads(
 
     # Even if keyring later fails/locks, the persisted file keeps API_KEY
     # without touching keyring again.
-    def _fail_probe(_env_key: str) -> str | None:
+    def _fail_probe(_env_key: str) -> bool:
         raise KeyringError("keyring locked")
 
-    monkeypatch.setattr("vibe.utils.keyring.probe_api_key_from_keyring", _fail_probe)
+    monkeypatch.setattr("vibe.utils.keyring.keyring_has_api_key", _fail_probe)
     assert effective_cli_auth_mechanism(mechanism_path) is AuthMechanism.API_KEY
+
+
+def test_legacy_inference_tells_a_legacy_keychain_key_without_reading_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """macOS asks the user to let ``security`` read the legacy ``vibe`` item,
+    which Python keyring wrote, and asks again on every start once denied
+    (DSK-3257). Telling that the item exists needs no read of its secret.
+    """
+    import subprocess
+
+    import vibe.utils.keyring as keyring_utils
+
+    real_run = subprocess.run
+    secret_reads: list[str] = []
+
+    def _security(args: list[str], **kwargs: object) -> object:
+        if args[0] != "/usr/bin/security":
+            return real_run(args, **kwargs)  # type: ignore[call-overload]
+        service = args[args.index("-s") + 1]
+        account = args[args.index("-a") + 1]
+        if (service, account) == ("vibe", "MISTRAL_API_KEY"):
+            if "-w" not in args:
+                return subprocess.CompletedProcess(args, 0, stdout="attributes\n")
+            secret_reads.append(service)
+            # The user denied the dialog.
+            raise subprocess.CalledProcessError(128, args)
+        raise subprocess.CalledProcessError(
+            44, args, stderr="The specified item could not be found in the keychain."
+        )
+
+    monkeypatch.setattr(keyring_utils, "_should_use_macos_security", lambda: True)
+    monkeypatch.setattr(keyring_utils.subprocess, "run", _security)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    mechanism_path = tmp_path / "auth_mechanism.json"
+
+    mechanism = effective_cli_auth_mechanism(mechanism_path)
+
+    assert secret_reads == []
+    assert mechanism is AuthMechanism.API_KEY
+    assert read_persisted_auth_mechanism(mechanism_path) is AuthMechanism.API_KEY
 
 
 def test_durable_legacy_inference_survives_read_only_filesystem(

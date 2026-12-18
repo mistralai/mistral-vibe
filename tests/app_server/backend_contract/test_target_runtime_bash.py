@@ -1,4 +1,4 @@
-"""Behavioral proof that target runtime foreground ``bash`` stops on interrupt and stdio EOF."""
+"""Behavioral proof that target runtime foreground ``bash`` streams its output and stops on interrupt and stdio EOF."""
 
 from __future__ import annotations
 
@@ -27,7 +27,12 @@ from tests.app_server.backend_contract.conftest import (
 from vibe.app_server import stdio
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.client import AppServerClient
-from vibe.app_server.models import TextContentBlock
+from vibe.app_server.models import (
+    CompletedEffectState,
+    PublicEffectEntry,
+    RunningEffectState,
+    TextContentBlock,
+)
 from vibe.app_server.protocol import (
     AgentConfig,
     ClientCapabilities,
@@ -574,3 +579,74 @@ async def test_target_foreground_bash_timeout_kills_immediately_without_running_
             == command_timeout_seconds
         )
         assert tool_payload["output"]["returncode"] == -signal.SIGKILL
+
+
+async def _running_output(
+    client: AppServerClient, session_id: str, needle: str
+) -> RunningEffectState:
+    """The state of the Session's running call, once its output holds ``needle``."""
+    async with asyncio.timeout(_READY_TIMEOUT_SECONDS):
+        while True:
+            history = (await read_session(client, session_id)).state.history or []
+            for entry in history:
+                if (
+                    isinstance(entry, PublicEffectEntry)
+                    and isinstance(entry.state, RunningEffectState)
+                    and needle in entry.state.output_text
+                ):
+                    return entry.state
+            await asyncio.sleep(0.02)
+
+
+@pytest.mark.asyncio
+async def test_a_running_target_bash_call_shows_what_it_printed_before_it_ends(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: A target Session, and a model that runs a command printing a
+    line, then waiting for a file before printing another.
+    *Do*: Start the turn, read the Session until its running call shows the
+    first line, then create the file.
+    *Assert*: The call shows the first line while it still runs, without the
+    second; once the turn completed, the settled call shows both lines, each
+    once. This crosses the released Harness's
+    executor, which gives the call its partial results target, the app server's
+    runner, which publishes the output, and the projection that shows it.
+    """
+    # Prepare
+    gate = workspace / "go"
+    command = _exec_python_command(
+        "import pathlib, sys, time\n"
+        "sys.stdout.write('first line\\n')\n"
+        "sys.stdout.flush()\n"
+        f"gate = pathlib.Path({str(gate)!r})\n"
+        "deadline = time.monotonic() + 30\n"
+        "while not gate.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.01)\n"
+        "print('second line')\n"
+    )
+    target_model.mock(
+        side_effect=[
+            _bash_tool_call(backend_contract_mistral_response, command),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    session_id = await _start_auto_approved_session(vibe_client, workspace)
+
+    # Do
+    await _start_turn(vibe_client, session_id, "run a command that prints")
+    try:
+        running = await _running_output(vibe_client, session_id, "first line")
+    finally:
+        gate.touch()
+    await until_idle(vibe_client, session_id)
+
+    # Assert
+    assert running.output_text == "first line\n"
+    state = (await read_session(vibe_client, session_id)).state
+    assert (state.turns or [])[-1].status.value == "completed"
+    (settled,) = [e for e in state.history or [] if isinstance(e, PublicEffectEntry)]
+    assert isinstance(settled.state, CompletedEffectState)
+    assert settled.state.output_text == "first line\nsecond line\n"

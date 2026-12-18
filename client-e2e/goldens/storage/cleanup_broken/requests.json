@@ -33,6 +33,7 @@
     "dashboard-aaaaaaaaaaaa/broken-wt"
    ],
    "folderIds": [],
+   "operationId": "<client-message-id>",
    "worktreeIds": [
     "dashboard-aaaaaaaaaaaa/old-spike"
    ]

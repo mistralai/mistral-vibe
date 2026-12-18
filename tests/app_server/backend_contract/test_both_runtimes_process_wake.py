@@ -163,6 +163,12 @@ async def test_a_process_that_ends_after_the_turn_wakes_the_session_once(
     [marker] = entry.user_display_content.content
     assert marker["type"] == "vibe.subscription_event"
     assert str(marker["externalKey"]).startswith("process:")
+    processes = marker["processes"]
+    assert isinstance(processes, list)
+    assert len(processes) == 1
+    assert isinstance(processes[0], dict)
+    assert processes[0]["status"] == "failed"
+    assert processes[0]["exitCode"] == 3
     assert "failed, exit code 3 (process " in entry.text
 
 

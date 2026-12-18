@@ -33,9 +33,11 @@ mod contract;
 pub(crate) mod testing;
 pub(crate) use checkpoint::Checkpoint;
 #[allow(unused_imports)]
-pub(crate) use checkpoint::checkpoint_requires_newer_reader;
-#[allow(unused_imports)]
 pub(crate) use checkpoint::decode_checkpoint;
+#[allow(unused_imports)]
+pub(crate) use checkpoint::{
+    checkpoint_requires_newer_reader, checkpoint_requires_newer_reader_from,
+};
 pub(crate) use config::HarnessConfig;
 pub(crate) use conversation::{ConversationCut, ConversationSeed, SpawnContext};
 pub(crate) use error::RestoreError;
@@ -54,7 +56,9 @@ pub(crate) use features::large_output::hard_limited_tool_result;
 // The results Core gives a tool call a Hook skipped or whose Hook failed. A Runtime that runs a
 // tool call of its own, outside the Turns, answers it as Core answers the model's call.
 #[cfg(feature = "python-binding")]
-pub(crate) use hooks::{hook_failure_tool_result, skipped_tool_result};
+pub(crate) use hooks::{
+    hook_failure_tool_result, post_tool_call_result_inconsistency, skipped_tool_result,
+};
 // Under test, the `testing` list below re-exports it.
 #[cfg(all(feature = "python-binding", not(test)))]
 pub(crate) use hooks::HookToolKey;
@@ -624,9 +628,6 @@ pub(crate) fn advance_in_place(
     command: HarnessCommand,
     determinism: DeterminismContext,
 ) -> Result<Transition, CoreError> {
-    // Every program evaluation of this command shares one deadline, counted
-    // from here.
-    let _clock = crate::core::features::programmatic_tool_calling::ApplyClock::start();
     let Outcome {
         actions,
         observations,

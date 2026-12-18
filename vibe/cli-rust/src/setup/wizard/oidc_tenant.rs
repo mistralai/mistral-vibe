@@ -70,7 +70,9 @@ pub(super) async fn complete_oidc(
     wizard: &mut OnboardingState,
     client: &Arc<Client>,
     cli_auth_mechanism: Option<CliAuthMechanism>,
+    storage_notice: Option<String>,
 ) -> Option<Close> {
+    wizard.oidc_storage_notice = storage_notice;
     match oidc::list_tenants(client).await {
         Ok(list) => {
             if list.env_override.is_some() || list.tenants.is_empty() {

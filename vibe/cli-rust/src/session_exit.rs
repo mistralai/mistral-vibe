@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 
 use crate::app::App;
 use crate::server::{method, Client, TokenUsage};
-use crate::sessions_page;
 use crate::utils::text::thousands;
 
 /// Bound on the quit-time `session/log/read`: a hung server must not stall the
@@ -76,17 +75,11 @@ pub fn session_resume_message(
             text.push_str(&format!(
                 "To continue this session, run: {code}vibe --continue{RESET}\n"
             ));
-            text.push_str(&format!(
-                "Or: {code}vibe --resume {}{RESET}\n",
-                sessions_page::short_id(session_id)
-            ));
+            text.push_str(&format!("Or: {code}vibe --resume {session_id}{RESET}\n"));
         }
         None => {
             text.push_str("To continue this session, run: vibe --continue\n");
-            text.push_str(&format!(
-                "Or: vibe --resume {}\n",
-                sessions_page::short_id(session_id)
-            ));
+            text.push_str(&format!("Or: vibe --resume {session_id}\n"));
         }
     }
     text

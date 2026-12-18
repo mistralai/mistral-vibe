@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
-use super::event::{dispatch, CommandEvent};
+use super::reply::{self, Reply};
 use super::retry_prompt::build_retry_prompt;
 use super::submission::{new_message_id, start_injected_turn};
 use crate::app::{App, QueuedPrompt, Status};
+use crate::operation::Kind;
+use crate::server::deadline::REQUEST_TIMEOUT;
 use crate::server::{Client, EntryHead};
 
 /// Silent retries of a truncated stream before it surfaces as a `/retry` offer.
@@ -143,13 +145,16 @@ pub fn on_entry_added(app: &mut App, entry: &EntryHead) {
     }
 }
 
-/// Silently retry a truncated stream while the budget lasts and the server queue is idle.
+/// Silently retry a truncated stream while the budget lasts and the server queue is idle, unless
+/// a queued `/compact` waits for the turn the user interrupted to run it, or a waiting command, now.
 pub fn auto_continue_incomplete_stream(
     app: &mut App,
     client: &Arc<Client>,
     turn: &crate::server::PublicTurn,
 ) -> bool {
-    if turn.failure() != Some("incomplete_stream") {
+    if turn.failure() != Some("incomplete_stream")
+        || crate::commands::compact_queue::kept_through_interrupt(app)
+    {
         return false;
     }
     if app.session.incomplete_stream_retries >= MAX_INCOMPLETE_STREAM_RETRIES {
@@ -174,9 +179,10 @@ pub fn auto_continue_incomplete_stream(
 
 /// Send the retried turn, busy at once with the loader reading Retrying.
 fn send(app: &mut App, client: &Arc<Client>, cmd_args: &str) -> bool {
-    let Some((session_id, tx)) = dispatch(app) else {
+    let Some((operation, tx)) = reply::begin(app, Kind::Retry) else {
         return false;
     };
+    let session_id = operation.session_id.clone();
     app.session.can_retry = false;
     show_interrupt_hint(app, false);
     if let Some(presentation) = &mut app.session.retry_presentation {
@@ -193,15 +199,14 @@ fn send(app: &mut App, client: &Arc<Client>, cmd_args: &str) -> bool {
         text: build_retry_prompt(cmd_args),
     };
     let client = client.clone();
-    crate::work::spawn(async move {
-        // A failed turn/start never gets a turn/completed, so its event must unstick the busy state.
-        let event = match start_injected_turn(client, session_id, prompt).await {
-            Ok(()) => CommandEvent::RetryStarted,
-            Err(error) => CommandEvent::RetryFailed {
+    // A failed turn/start never gets a turn/completed, so its reply must unstick the busy state.
+    reply::spawn(operation, tx, REQUEST_TIMEOUT, async move {
+        match start_injected_turn(client, session_id, prompt).await {
+            Ok(turn_id) => Reply::RetryStarted { turn_id },
+            Err(error) => Reply::RetryFailed {
                 error: error.to_string(),
             },
-        };
-        let _ = tx.try_send(event);
+        }
     });
     true
 }

@@ -98,7 +98,7 @@ pub(crate) fn handle_copy_key(app: &mut App, key: &KeyEvent) -> bool {
         return false;
     }
     app.chat_input.normalize_positions();
-    if copy_selected_input(app) {
+    if crate::config_edit::copy_selection(app) || copy_selected_input(app) {
         return true;
     }
     if let Some(text) = selection_text(app) {
@@ -161,7 +161,10 @@ pub fn handle_priority_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) -
     if crate::tmux_hint::handle_key(app, &key) {
         return Some(false);
     }
-    if key.modifiers.contains(KeyModifiers::SHIFT) && app.focus() != Focus::SessionsPage {
+    // Full-screen pages cover the conversation and use Shift+↑↓ themselves.
+    if key.modifiers.contains(KeyModifiers::SHIFT)
+        && !matches!(app.focus(), Focus::SessionsPage | Focus::Config)
+    {
         match key.code {
             KeyCode::Up => scroll_chat(app, true, KEY_SCROLL_STEP),
             KeyCode::Down => scroll_chat(app, false, KEY_SCROLL_STEP),
@@ -172,17 +175,21 @@ pub fn handle_priority_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) -
     None
 }
 
-fn has_selected_input(app: &App) -> bool {
+pub(crate) fn selected_input_range(app: &App) -> Option<(usize, usize)> {
     let input = &app.chat_input;
-    chat_input::selection_range(&input.input, input.cursor, input.anchor).is_some()
+    crate::vim::selection(app)
+        .or_else(|| chat_input::selection_range(&input.input, input.cursor, input.anchor))
+}
+
+fn has_selected_input(app: &App) -> bool {
+    selected_input_range(app).is_some()
 }
 
 fn copy_selected_input(app: &App) -> bool {
-    let input = &app.chat_input;
-    let Some((lo, hi)) = chat_input::selection_range(&input.input, input.cursor, input.anchor)
-    else {
+    let Some((lo, hi)) = selected_input_range(app) else {
         return false;
     };
+    let input = &app.chat_input;
     // A collapsed paste copies as the text it stands for; pasted back, it collapses again.
     let text = input.mentions.expanded_range(&input.input, lo, hi);
     clipboard::copy_to_clipboard(&text);
@@ -337,7 +344,9 @@ fn handle_key_inner(
         crate::transcript_search::shortcut(app);
         return false;
     }
-    if composer_stash::is_stash_key(&key) && !app.queue.editing && !composer_hidden(app) {
+    // The /btw box is text only: no stash, no mode, no queue.
+    let btw = app.side_question.typing;
+    if composer_stash::is_stash_key(&key) && !app.queue.editing && !composer_hidden(app) && !btw {
         composer_stash::toggle(app);
         return false;
     }
@@ -352,7 +361,7 @@ fn handle_key_inner(
         paste_image::request(app, true, paste_image::pastes_text(&key));
         return false;
     }
-    if app.chat_input.apply_mode_key(&key) {
+    if !btw && app.chat_input.apply_mode_key(&key) {
         app.chat_input.scroll = None;
         crate::long_paste::dismiss(app);
         reset_history_state(app);
@@ -372,7 +381,7 @@ fn handle_key_inner(
         app.chat_input.scroll = None;
         if matches!(action, chat_input::Action::Undo | chat_input::Action::Redo) {
             crate::long_paste::dismiss(app);
-            crate::composer_history::restore(app, &action);
+            crate::composer_history::restore(app, &action, false);
             return false;
         }
         let edit = action.is_edit();
@@ -397,6 +406,7 @@ fn handle_key_inner(
                 });
             if action.is_kill() && !removed.is_empty() {
                 app.chat_input.kill_buffer = removed;
+                app.chat_input.kill_linewise = false;
             }
             completion_manager::input_changed(app);
         } else {
@@ -432,7 +442,7 @@ fn handle_key_inner(
             app.chat_input.scroll = None;
             let (target, column, moved_row) = crate::ui::chat_input::vertical_move(app, false);
             app.chat_input.vertical_column = None;
-            if !handle_history_up(app, !moved_row) {
+            if crate::vim::is_visual(app) || !handle_history_up(app, !moved_row) {
                 move_vertically(app, target, column);
             }
         }
@@ -440,14 +450,14 @@ fn handle_key_inner(
             app.chat_input.scroll = None;
             let (target, column, moved_row) = crate::ui::chat_input::vertical_move(app, true);
             app.chat_input.vertical_column = None;
-            if !handle_history_down(app, !moved_row) {
+            if crate::vim::is_visual(app) || !handle_history_down(app, !moved_row) {
                 if !moved_row {
                     app.set_app_focus(true);
                 }
                 move_vertically(app, target, column);
             }
         }
-        KeyCode::Tab if submission::run_pending_now(app, client, config_tx) => {}
+        KeyCode::Tab if crate::commands::waiting::run_now(app, client, config_tx) => {}
         KeyCode::Tab => completion_manager::tab(app),
         // A file (`@`) or skill (`/`) mention completion accepts on Enter without submitting.
         KeyCode::Enter
@@ -676,7 +686,7 @@ fn handle_history_up(app: &mut App, on_first_row: bool) -> bool {
         app.chat_input.cursor = 0;
         app.chat_input.anchor = None;
         mark_cursor_moved(app);
-    } else if !message_queue::enter(app) {
+    } else if app.side_question.typing || !message_queue::enter(app) {
         // Queued prompts take the recall Up before input history does.
         recall_previous(app);
     }
@@ -776,8 +786,14 @@ pub fn handle_paste(app: &mut App, text: String) {
         return;
     }
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    crate::vim::pasted(app, &text);
     app.chat_input.normalize_positions();
     let before = crate::edit_history::Snapshot::capture(&app.chat_input);
+    if let Some((lo, hi)) = crate::vim::selection(app) {
+        app.chat_input.anchor = Some(lo);
+        app.chat_input.cursor = hi;
+    }
+    crate::vim::exit_visual(app);
     let probe = handle_paste_inner(app, &text);
     app.chat_input
         .record_edit(before, true, crate::clock::now());

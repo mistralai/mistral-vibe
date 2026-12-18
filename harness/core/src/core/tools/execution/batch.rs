@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 #[cfg(test)]
 use serde_json::json;
 
@@ -51,6 +53,8 @@ pub(crate) struct ToolBatchTransition {
     pub(crate) resolution: ToolBatchResolution,
     pub(crate) observations: Vec<Observation>,
     pub(crate) program_calls: Vec<ProgramCalls>,
+    /// The connectors whose guidance the batch's tool searches printed.
+    pub(crate) connector_guidance_printed: BTreeSet<String>,
 }
 
 pub(crate) fn start_tool_batch(
@@ -69,6 +73,7 @@ pub(crate) fn start_tool_batch(
         .collect::<Vec<_>>();
     let mixed_batch = calls.len() > 1;
     let mut program_calls = Vec::new();
+    let mut connector_guidance_printed = BTreeSet::new();
     for call in calls {
         let (execution, mut call_effects, call_observations) = if mixed_batch && call.name == "wait"
         {
@@ -84,7 +89,14 @@ pub(crate) fn start_tool_batch(
             } else {
                 Vec::new()
             };
-            start_tool_execution(tools, call, determinism, &earlier, &mut program_calls)?
+            start_tool_execution(
+                tools,
+                call,
+                determinism,
+                &earlier,
+                &mut program_calls,
+                &mut connector_guidance_printed,
+            )?
         };
         executions.push(execution);
         effects.append(&mut call_effects);
@@ -94,6 +106,7 @@ pub(crate) fn start_tool_batch(
         resolution: resolve_tool_batch(ToolBatch { executions }, effects),
         observations,
         program_calls,
+        connector_guidance_printed,
     })
 }
 
@@ -117,6 +130,7 @@ fn start_tool_execution(
     determinism: DeterminismContext,
     earlier_siblings: &[Option<ProgramCalls>],
     program_calls: &mut Vec<ProgramCalls>,
+    connector_guidance_printed: &mut BTreeSet<String>,
 ) -> Result<(ToolExecution, Vec<Action>, Vec<Observation>), CoreError> {
     if let Some(error) = &call.argument_error {
         let result = invalid_tool_call_result(invalid_json_arguments_reason(error));
@@ -124,7 +138,9 @@ fn start_tool_execution(
     }
     let core_tool = core_tool(tools, &call);
     if core_tool == Some(CoreTool::ToolDiscovery)
-        && let Some(result) = tool_discovery::dispatch(&call, |request| tools.search(request))
+        && let Some(result) = tool_discovery::dispatch(&call, |request| {
+            tools.search(request, connector_guidance_printed)
+        })
     {
         let observations = result
             .summary
@@ -657,6 +673,7 @@ pub(crate) fn finish_tool_batch_action(
         resolution: resolve_tool_batch(batch, effects),
         observations,
         program_calls,
+        connector_guidance_printed: BTreeSet::new(),
     })
 }
 
@@ -702,6 +719,7 @@ pub(crate) fn finish_tool_batch_filesystem_write(
         resolution: resolve_tool_batch(batch, Vec::new()),
         observations: completed.observations,
         program_calls: Vec::new(),
+        connector_guidance_printed: BTreeSet::new(),
     })
 }
 
@@ -744,6 +762,7 @@ pub(crate) fn finish_tool_batch_approval(
                             resolution: resolve_tool_batch(batch, vec![action]),
                             observations: Vec::new(),
                             program_calls: Vec::new(),
+                            connector_guidance_printed: BTreeSet::new(),
                         });
                     }
                     Err(not_started) => not_started,
@@ -773,6 +792,7 @@ pub(crate) fn finish_tool_batch_approval(
             resolution: resolve_tool_batch(batch, actions),
             observations,
             program_calls,
+            connector_guidance_printed: BTreeSet::new(),
         });
     }
 
@@ -807,6 +827,7 @@ pub(crate) fn finish_tool_batch_approval(
                 resolution: resolve_tool_batch(batch, vec![action]),
                 observations: Vec::new(),
                 program_calls: Vec::new(),
+                connector_guidance_printed: BTreeSet::new(),
             });
         }
         Ok(ApprovalOutcome::Reject) => approval_rejected_result(reason.clone()),
@@ -828,6 +849,7 @@ pub(crate) fn finish_tool_batch_approval(
         resolution: resolve_tool_batch(batch, Vec::new()),
         observations: completed.observations,
         program_calls: Vec::new(),
+        connector_guidance_printed: BTreeSet::new(),
     })
 }
 
@@ -1044,6 +1066,7 @@ pub(crate) fn finish_tool_batch_hook(
         resolution: resolve_tool_batch(batch, effects),
         observations,
         program_calls,
+        connector_guidance_printed: BTreeSet::new(),
     })
 }
 
@@ -1108,6 +1131,7 @@ pub(crate) fn fail_tool_batch_hook(
         resolution: resolve_tool_batch(batch, effects),
         observations,
         program_calls,
+        connector_guidance_printed: BTreeSet::new(),
     })
 }
 

@@ -7,6 +7,7 @@ use super::request::summarize;
 use super::summary::{Refused, Scope};
 use super::{options, Event, Step};
 use crate::app::App;
+use crate::operation::Operation;
 use crate::server::{Client, RpcError};
 
 /// `data.reason` of a rewind, fork or summary refused for running processes
@@ -41,6 +42,7 @@ pub(super) fn running_commands(error: &RpcError) -> Option<Vec<String>> {
 /// Ask to stop `commands`, or show the refusal when the panel moved on from `entry_id`.
 pub(super) fn ask(
     app: &mut App,
+    client: &Arc<Client>,
     entry_id: &str,
     inplace: bool,
     commands: Vec<String>,
@@ -48,7 +50,7 @@ pub(super) fn ask(
 ) {
     app.rewind.sending = false;
     if !app.rewind.open || app.rewind.entry_id.as_deref() != Some(entry_id) {
-        return super::apply_event(app, Event::Failed(message));
+        return super::apply_event(app, client, Event::Failed(message));
     }
     app.rewind.step = Step::StopProcesses(PendingStop::Rewind { inplace });
     app.rewind.processes = commands;
@@ -60,23 +62,24 @@ pub(super) fn ask(
 /// meanwhile, or a turn started, the summary fails on the refusal instead.
 pub(super) fn ask_for_summary(
     app: &mut App,
+    client: &Arc<Client>,
     status_id: String,
-    old_session_id: String,
+    operation: Operation,
     refused: Refused,
     commands: Vec<String>,
     message: String,
 ) {
-    if !app.is_session(&old_session_id) || app.rewind.open || super::busy(app) {
+    if !app.is_session(&operation.session_id) || app.rewind.open || super::busy(app) {
         let failed = Event::Summarized {
             status_id,
-            old_session_id,
+            operation,
             scope: refused.scope,
             state: Err(message),
         };
-        return super::apply_event(app, failed);
+        return super::apply_event(app, client, failed);
     }
+    crate::operation::finish(app, &operation);
     app.rewind.sending = false;
-    app.compacting = false;
     app.view.transcript.remove(&status_id);
     let entry_index = refused.target.entry_index(app);
     refused.target.show(app, entry_index);

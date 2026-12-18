@@ -1,19 +1,24 @@
-//! `/compact`: send `session/compact` and show a status indicator until the
-//! server answers with `session/compacted`.
+//! `/compact`: send `session/compact` and show a status indicator until it answers.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::event::{dispatch, CommandEvent};
+use super::reply::{self, Reply};
 use super::submission::new_message_id;
 use crate::app::{App, Status};
+use crate::operation::Kind;
 use crate::server::{method, Client, PublicSessionState};
+use crate::session_state::Adopt;
 use crate::transcript::local;
 
-/// Start compaction. Does nothing while a turn is generating or if there is
-/// no conversation history.
-pub fn start_compact(app: &mut App, client: &Arc<Client>, value: &str) {
+/// A compaction summarizes the whole history with the model; past this other commands run while it still waits.
+const COMPACT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Start compaction, holding the prompts typed meanwhile when `holds_prompts`. Does
+/// nothing while a turn is generating or if there is no conversation history.
+pub fn start_compact(app: &mut App, client: &Arc<Client>, value: &str, holds_prompts: bool) {
     if matches!(app.session.status, Status::Generating { .. }) {
         local::add_command_error(
             &mut app.view.transcript,
@@ -31,78 +36,70 @@ pub fn start_compact(app: &mut App, client: &Arc<Client>, value: &str) {
         );
         return;
     }
-    let Some(session_id) = app.session.session_id.clone() else {
-        return;
-    };
     let extra = value
         .split_once(char::is_whitespace)
         .map(|(_, rest)| rest.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
-    let Some((_, tx)) = dispatch(app) else {
+    let Some((operation, tx)) = reply::begin(app, Kind::Compact { holds_prompts }) else {
         return;
     };
-    app.compacting = true;
     let status_id = new_message_id();
     local::add_compact_status(&mut app.view.transcript, &status_id);
     let client = client.clone();
-    crate::work::spawn(async move {
+    let session_id = operation.session_id.clone();
+    reply::spawn(operation, tx, COMPACT_TIMEOUT, async move {
         let params = json!({
             "sessionId": &session_id,
             "extraInstructions": extra,
         });
-        let event = match client.request(method::SESSION_COMPACT, params).await {
+        match client.request(method::SESSION_COMPACT, params).await {
             Ok(result) => match result
                 .get("state")
                 .cloned()
                 .and_then(|state| serde_json::from_value::<PublicSessionState>(state).ok())
             {
-                Some(state) => CommandEvent::Compacted {
-                    session_id: session_id.clone(),
+                Some(state) => Reply::Compacted {
                     state: Box::new(state),
-                    status_id: status_id.clone(),
+                    status_id,
                 },
-                None => CommandEvent::CompactError {
-                    status_id: status_id.clone(),
+                None => Reply::CompactError {
+                    status_id,
                     error: "Compaction returned no state.".to_owned(),
                 },
             },
-            Err(error) => CommandEvent::CompactError {
-                status_id: status_id.clone(),
+            Err(error) => Reply::CompactError {
+                status_id,
                 error: error.to_string(),
             },
-        };
-        let _ = tx.try_send(event);
+        }
     });
 }
 
-/// Settle the compaction state on the main thread (on `session/compacted`).
-pub fn settle_compact(app: &mut App) {
-    app.compacting = false;
-}
-
-/// Settle and adopt the session a compaction handed off to.
-pub fn apply_compacted(app: &mut App, state: &PublicSessionState) {
-    settle_compact(app);
-    crate::background_work::adopt_session(app, state);
+/// Adopt the session a compaction handed off to.
+pub fn apply_compacted(app: &mut App, client: &Arc<Client>, state: &PublicSessionState) {
+    // The side chats are about the same conversation, which only changed session.
+    let side_chats = std::mem::take(&mut app.side_question);
+    crate::session_state::adopt(app, client, state, Adopt::Handoff);
+    app.side_question = side_chats;
     app.session.context_unmeasured = true;
     if app.session.session_log_enabled {
         app.session.session_persisted = true;
     }
-    crate::subagents::refresh(app);
 }
 
 /// Apply a `session/compacted` handoff. The bare `sessionId` fallback has no
 /// state, so the replacement starts a fresh lineage.
-pub fn apply_compacted_notification(app: &mut App, params: &Value) {
+pub fn apply_compacted_notification(app: &mut App, client: &Arc<Client>, params: &Value) {
     if let Some(state) = handoff_state(params) {
-        return apply_compacted(app, &state);
+        return apply_compacted(app, client, &state);
     }
-    settle_compact(app);
     let Some(id) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else {
         return;
     };
+    let side_chats = std::mem::take(&mut app.side_question);
     app.set_session_id(id.to_owned());
+    app.side_question = side_chats;
     app.session.context_unmeasured = true;
     if app.session.session_log_enabled {
         app.session.session_persisted = true;
@@ -126,7 +123,7 @@ pub fn apply_manual_compacted(
 ) {
     // The session's queue survives its compaction; a handoff leaves it behind with the old session.
     let handoff = compacted_session_id != state.session.id;
-    apply_compacted(app, &state);
+    apply_compacted(app, client, &state);
     app.session.tokens = (0, app.session.tokens.1);
     app.subagents.main_tokens = app.session.tokens;
     local::settle_compact_status(&mut app.view.transcript, status_id, None);
@@ -139,7 +136,6 @@ pub fn apply_manual_compacted(
 
 /// Settle a failed manual compaction, which never sees `session/compacted`, then send the prompts that waited for it.
 pub fn apply_compact_error(app: &mut App, client: &Arc<Client>, status_id: &str, error: &str) {
-    settle_compact(app);
     local::settle_compact_status(&mut app.view.transcript, status_id, Some(error));
     super::compact_queue::release(app, client);
 }

@@ -189,22 +189,99 @@ Scenarios (`--scenarios`):
 - `stdio_mcp`: `0 -> 1 -> 10` sessions calling `--mcp-servers` (default `3`) local fake stdio MCP servers via `run_typescript` + post-close orphan check (skipped on `target` until stdio MCPs are wired there).
 - `first_send` (local runtime only): `history`, with a turn sent to each session as it is resumed, so each store publishes after its load. Its `steady_bytes_per_session` (the `bytes` objects a held session keeps, 1 MiB at most) catches an encoded copy of the history kept beside the decoded one. Its `post_close_chunk_body_bytes` (the process-wide chunk-body pool, which the probe reads itself because the app server's `gc.freeze()` hides it from the object walk, 0 once every session closed) catches a store that does not give its bodies back.
 - `subagents`: `0 -> 1 -> 5` sessions (`--subagent-counts`), each spawning `--subagents` (default `3`) subagents in one turn through `tools.agents.spawn`, on both runtimes. It shows what a subagent costs on top of its session: one more history projection, no more feeds or contexts.
+- `resident`: `--resident-sessions` (default `4`) idle sessions, each on its own channel whose client declares `idleSessionRelease`, over `max_resident_sessions = --resident-cap` (default `2`). The surplus must come back as `session/released`, the least recently used first (the scenario shortens the 60 s minimum idle time through `shared_probe`). The scenario waits up to 30 s for them. Another order or more than the surplus fails the scenario; fewer leaves `resident_sessions_after_release` (sessions still resident) above its budget in `shared_budgets.toml`.
 
-Two more scenarios are opt-in (`--scenarios subagent_memory,subagent_busy`): they take minutes and have their own knobs. Both run on
+Three more scenarios are opt-in (`--scenarios subagent_memory,subagent_busy,subagent_cycles`): they take minutes and have their own knobs. All run on
 either runtime, but on `target` the loaded-children columns are not measured and the unload delay does not apply (the target runtime
-releases idle Sessions on its own after 60 s: use `--subagent-idle-s 80`). Only `subagent_memory` has budget rows, local only: CPU, lag and GIL
-wait have no guard, and `shared run --check` leaves both scenarios out of the multiplicity guard (their reports have no per-session snapshots).
+releases idle Sessions on its own after 60 s, which the default idle phase outlasts; a shorter `--subagent-idle-s` gets a warning). Only `subagent_memory` has budget rows, local only: CPU, lag and GIL
+wait have no guard, `subagent_cycles` is judged by its rule below, and `shared run --check` leaves all three out of the multiplicity guard (their reports have no per-session snapshots).
 
 - `subagent_memory`: for each history (`--subagent-histories small,large,tools`; large is `--subagent-large-rounds` answers of
   `--subagent-large-reply-bytes` each, tools is large with a `run_typescript` call in every child turn, which starts the child's script runtime) and child count (`--subagent-memory-counts`, default `1,5,32`), a fresh app server
-  runs one root that spawns the children and keeps them talking, waits `--subagent-idle-s`, then reads one child and sends
+  runs one root that spawns the children and keeps them talking, stays idle for `--subagent-idle-s` (default `75`, on every
+  runtime), then reads one child and sends
   every child a follow-up. It reports footprint, gc objects, open fds and loaded child Sessions with every child loaded, after the
   idle phase and after the follow-up (`--subagent-relief` reports the footprint after the allocator gives memory back,
   `--traced` adds the traced heap per child), the follow-up's latency to the first and the last child request, and
   checks: each child still saw all its earlier answers, the client saw every child's turn complete, the app server's
-  warnings. At 32 children it also spawns past the limit: a 33rd subagent closes the one that has waited longest, and the spawn is expected to succeed (`over_limit_spawn_ok`). `--subagent-idle-unload-s` sets how long a settled subagent
-  stays loaded in builds that unload idle subagents (through the probe: the app server has no setting for it); keep it longer
-  than the children take to settle, or early children unload before the loaded snapshot.
+  warnings. At 32 children it also spawns past the limit: a 33rd subagent closes the one that has waited longest, and the spawn is expected to succeed (`over_limit_spawn_ok`). `--subagent-idle-unload-s` (default `60`, the target runtime's own release) sets how long a settled subagent
+  stays loaded in local-runtime builds that unload idle subagents (through the probe: the app server has no setting for it); keep it longer
+  than the children take to settle, or early children unload before the loaded snapshot. A build without that limit keeps its
+  children loaded through the idle phase, and the report says the delay was not applied (`idle_unload_applied`).
+  Each combo waits out one idle phase, so the default six combos spend at least 7.5 minutes idle on each runtime (2.5 minutes
+  before the phase went from 25 s to 75 s).
+
+  What it measures after close and while idle:
+
+  | metric | what it is |
+  | --- | --- |
+  | `gc_objects_after_close` | gc objects once the root closed, over the snapshot taken with the root open and no child yet: what the children and the turns leave behind, net of what the root itself frees on close. It still counts what the first child turn loads for the life of the process (the target runtime imports modules then), so it is no measure of growth from one Session to the next: `subagent_cycles` is |
+  | `gc_objects_after_close_from_empty` | the same over the snapshot taken before the first Session, so it also counts what the first Session loads for the life of the process (the target runtime imports its modules then) |
+  | `open_fds_after_close` | open fds once the root closed, over the snapshot with the root open, so net of the root's own (its lock file makes it -1 when nothing else stays open) |
+  | `gc_objects_held_by_timers_after_close` | gc objects that the closed snapshot's timer drop freed (see "Timer drop" below; information) |
+  | `idle_window_s` | seconds of probe intervals inside the idle phase that the idle metrics cover |
+  | `idle_cpu_ms_per_s` | the server's CPU per idle second over that window |
+  | `idle_gc_pause_max_ms`, `idle_loop_lag_max_ms` | the longest collector pause and event-loop lag in that window |
+
+  The idle window starts once the loaded snapshot and the child listing returned, and counts only the probe intervals that
+  lie wholly inside the phase: the snapshots on either side run a full `gc.collect()` that holds the GIL, so their pause
+  and the loop lag it causes are the probe's own. Older reports carry `idle_cpu_s`, the CPU seconds of the whole phase,
+  which lasted 25 s on `local` and 75 s on `target`, and count `gc_objects_after_close` from before the first Session (the
+  metric now named `gc_objects_after_close_from_empty`): comparing such a report with a newer one puts two different
+  quantities under that name; their idle pause and lag include the loaded snapshot's collection, and their closed snapshot
+  does not drop the cancelled timers.
+- `subagent_cycles`: whether memory grows from one root Session to the next in one long-running app server. For each history and
+  child count of `subagent_memory` (`--subagent-histories`, `--subagent-memory-counts`), one fresh app server takes the `0_empty`
+  snapshot, then plays `--subagent-cycles` (default `5`, at least `3`) of `subagent_memory`'s roots one after another, each on a new
+  channel: open the root (snapshot `c<k>_root`), spawn the children, the history's follow-up rounds, the idle phase of
+  `--subagent-idle-s`, the child read, a follow-up to every child, close the channel (snapshot `c<k>_closed`). The first root loads
+  what lives as long as the process, so growth counts from the second root's close.
+
+  | metric | what it is |
+  | --- | --- |
+  | `cycle_gc_objects_growth` | gc objects at the last root's close minus at the second root's: the criterion |
+  | `cycle_tracked_classes_grown` | tracked classes (the probe's `class_counts`) with more live instances at the last root's close than at the second's; their names are in the combo's `checks.tracked_classes_grown` |
+  | `cycle_open_fds_growth` | open fds at the last root's close minus at the second root's |
+  | `cold_gc_objects_after_close` | gc objects at the first root's close over its open snapshot: the first Session's cost, as `subagent_memory`'s `gc_objects_after_close` (information) |
+  | `cycle_timers_drained` | cancelled timer handles dropped over all the closed snapshots (information) |
+  | `cycle_gc_objects_held_by_timers` | the most gc objects one closed snapshot's timer drop freed (information; each close's count is in the combo's `checks.gc_objects_held_by_timers_per_cycle`) |
+  | `cycle_footprint_growth_mib` | footprint at the last root's close minus at the second's, each after relief (information: the allocator keeps some freed memory, so it moves without a leak) |
+  | `cycle_traced_growth_mib` | traced heap at the last root's close minus at the second's, with `--traced` (information). The gc count misses `str` and `bytes`, so a leak of the reply texts shows here and in the footprint rather than in the objects |
+  | `history_intact` | every root's children saw all their earlier answers |
+  | `child_turns_seen_after_followup` | children whose follow-up turn the client saw complete, in the root that saw the fewest (each root's count is in the combo's `checks.child_turns_seen_per_cycle`) |
+
+  The combo also lists the gc objects at every close (`cycle_gc_objects_after_close`). In a compare, the Change column of the
+  `_growth` rows is the absolute difference, marked as a change only past the snapshot noise (250 objects, 1 fd).
+
+  Timer drop: the closed snapshot of `subagent_memory` and `subagent_cycles` first drops the app server's cancelled asyncio
+  timer handles, on the loop's own thread, and gives memory back to the OS (relief). A cancelled handle never runs but keeps
+  its context until its deadline (up to 720 s for the target runtime's stream guard), which would read as growth; asyncio
+  drops such handles itself, only later. The objects they held are counted on the loop's thread around the drop and
+  reported (`..._held_by_timers`). `children_loaded_after_close` counts the child backends from before the drop, since a
+  child that only such a timer keeps alive stays loaded for minutes. The other snapshots do not drop timers.
+
+  Pass rule: On subagent_cycles (small and large history, 5 children, 5 root cycles in one app server), the target runtime's
+  cycle_gc_objects_growth is at most 500 objects and cycle_tracked_classes_grown is 0; the local runtime's figures in the same
+  compare show the snapshot noise.
+
+  The report judges it: each target combo gets `pass` or `fail` in the `pass rule` column (and in its `checks.rule`), and
+  `shared run --check` fails on a `fail`. The rule holds at its own settings only (`RULE_*` in `shared_subagents.py`): the
+  500-object cap covers the three roots from the second close to the fifth, so another cycle or child count, another history,
+  a `large` history of other than 6 rounds of 100,000-byte replies (`--subagent-large-rounds`, `--subagent-large-reply-bytes`),
+  or an idle phase shorter than 65 s gets `n/a`, and so does the local runtime. When the timer drop fails at the second or the
+  last close (`timers_drained` null), `cycle_gc_objects_growth` and `cycle_tracked_classes_grown` are not measured and the
+  rule fails. The rule also fails when a root did not do its work: `history_intact` is not 1, or `child_turns_seen_after_followup`
+  is below the child count. Roots that hold less than they should leave less to grow, so their growth says nothing.
+  `cycle_timers_drained` gets no mark in a compare: it is information.
+
+  ```bash
+  # from vibe/
+  uv run python -m scripts.perf shared compare origin/main@local <ref>@target --scenarios subagent_cycles \
+    --subagent-histories small,large --subagent-memory-counts 5 --subagent-cycles 5 --root <scratch> --lock <scratch>/lock
+  ```
+
+  It has no budget rows (`shared_budget.UNBUDGETED`). Each root waits out one idle phase, so the command above spends at
+  least 12.5 minutes idle on each runtime: 5 roots of 75 s for each of its two combos.
 - `subagent_busy`: `--subagent-busy-counts` (default `1,5,16`) subagents each streaming an answer for 0.8–1.0 × `--subagent-busy-s`
   seconds, measured while all of them stream. It reports the server's CPU per active subagent, event-loop lag and GIL wait (the perf probe), and footprint.
   It raises `max_concurrent_subagents` to the child count, so all children run at once.
@@ -220,7 +297,7 @@ shared resource regresses. Both read the report of the scenarios above.
 | --- | --- | --- |
 | [`multiplicity.py`](multiplicity.py) live class counts at every session count | one `SessionConfigCache`, `MCPAuthenticationService`, `MCPStdioPoolService`, shared HTTP transport pool, `WorkspaceAssetsCache`, `PluginPackageStore` and `SharedReadStores` (the read-only session reads) per root per process; one `TargetRuntimeHost` on `target` and none on `local`; `ApiHistoryProjection` per agent and `UnifiedSessionContext`/`SessionApiFeed` per session; none of the per-session classes left after close | `[local/empty/3_sessions]: SessionConfigCache has 5 live instance(s), expected 1 (every channel or session builds its own config cache)` |
 | stdio MCP process count (`stdio_mcp`) | sessions with the same MCP config share one process per distinct server config | `fake_mcp_1 runs 3 stdio process(es), expected 1` |
-| [`shared_budgets.toml`](shared_budgets.toml) | HTTP clients created, children and file descriptors left after close, file descriptors and gc objects per extra session, and the bytes the read-store cache keeps once every viewed session of `history` was opened and closed again (`post_close_read_store_bytes`, local runtime only), per runtime and scenario | `[target/subagents] total_http_clients: 30, budget 24` |
+| [`shared_budgets.toml`](shared_budgets.toml) | HTTP clients created, children and file descriptors left after close, file descriptors and gc objects per extra session, sessions still resident over the cap, and the bytes the read-store cache keeps once every viewed session of `history` was opened and closed again (`post_close_read_store_bytes`, local runtime only), per runtime and scenario | `[target/subagents] total_http_clients: 30, budget 24` |
 
 The lane's test runs the app server of the venv it runs in; outside CI set
 `VIBE_PERF_SERVER_PYTHONPATH` (for example the checkout and a Harness copy with its native build)
@@ -237,7 +314,7 @@ each on `target`, none on `local`.
 
 `shared_budgets.toml` pins the session and subagent counts it was measured with, and `--check` refuses
 a report run with other counts. Reproduce the lane with
-`shared run .@local --scenarios empty,history,first_send,stdio_mcp,subagents --counts 1,3 --turns 20
+`shared run .@local --scenarios empty,history,first_send,stdio_mcp,subagents,resident --counts 1,3 --turns 20
 --mcp-counts 1,3 --mcp-servers 2 --subagent-counts 1,3 --subagents 2 --check` (same with `.@target`,
 which skips `stdio_mcp`).
 
@@ -278,7 +355,10 @@ into the wheel). It adds about 10 minutes to a build, in parallel with the
 other Vibe lanes (the job took 9 min 41 s: the scenario takes 468 s on CI, of which the work pass is 150 s; the install and checkout come on top).
 
 What it does, per shape. A shape is a session of 12 or of 96 turns; each turn writes a 250 KB file
-through a tool call (`store_gen`, role `bulk`), and a real app server generates it once. At rest
+through a tool call (`store_gen`, role `bulk`), and a real app server generates it once. Each run
+resumes it in the home it was generated in, restored from a copy (`home.generated_home`): the
+paths the session saved (its plugin skills') still hold, so `attach` measures a resume, not the
+config write a moved home costs. At rest
 they weigh 9.8 and 38.2 MB, 3.9x apart, and the same turns weigh the same from one CI build to the
 next (within 0.2 %). The shape is a number of turns, not of bytes: growing a session to a size on
 disk gave 8.9 and 13.6 MB for 11 and 10 turns, and the memory of a phase with it. The run fails
@@ -292,8 +372,9 @@ cannot make the guard pass by measuring half-empty sessions.
    `idle` (5 s), `close`, `reopen` and `reopen_close`.
 
 It repeats this on 3 fresh app servers per shape (`--tm-repeats`, 3 by default, as CI) and reports
-the median; a report of fewer repeats is refused by `check` and cannot seed limits. Per phase and
-shape:
+the median (the lowest for the 12-turn `reopen` peak: "The 12-turn reopen peak is the lowest
+repeat", below); a report of fewer repeats is refused by `check` and cannot seed limits. Per phase
+and shape:
 
 - `peak`: the highest the process got from the phase's start until its steady level has been
   sampled (about two seconds after the action returns), over its level before the session was
@@ -303,7 +384,26 @@ shape:
   `proc_reset_footprint_interval` (physical footprint); Linux writes `5` to
   `/proc/<pid>/clear_refs` and reads `VmHWM` (peak resident set), together with a 2 ms sampler of
   `VmRSS`, with the server pinned to one CPU (next section). The peak is the higher of the two.
-- `held`: the steady level after the phase over the level before the session was touched.
+- `held`: the steady level after the phase over the level before the session was touched, read
+  after a full garbage collection in the server (the shared probe, `shared_probe.py`, answers a
+  `collect_only` request: the collection and a count of live objects, no walk of them; the level
+  before the session is read after one too). Garbage in reference cycles stays resident until a
+  full collection, which the server's tuned thresholds make rare (`_gc_tuning.py`), so the level
+  before one depended on whether it had run yet. Each run records the level before the
+  collection: `held_uncollected_mib` per phase and `base_uncollected_mib` for the level before the
+  session, with `gc_unreachable` (the objects the collection found in reference cycles) and
+  `gc_objects` (live objects after it). No limit reads them; the lane's table shows the median of
+  `held_uncollected_mib` under the limits. Since the level before the session and each earlier
+  phase end with a collection, `held_uncollected_mib` holds only the garbage made since the last
+  one, not all the garbage a server without the probe would hold. The trade: memory a change
+  leaks into reference cycles leaves the held rows, and only the peak rows, which are looser,
+  still read it: `t96_turn_peak_mib` (471, against turn peaks of 404 to 423 MiB in the lane
+  reports of this meter) and `t12_turn_peak_mib` (122, against 100 to 106). The probe also runs
+  in the measured server: a hook that counts HTTP clients, and a thread that sleeps on a pipe
+  until the driver writes to it after a request (a probe that looked for requests every 20 ms
+  would show in the idle phases' CPU rows, which read 0.0 s). The fd counts leave that pipe out,
+  as the CPU counts leave out the probe's snapshots. The collection runs after a phase's CPU is
+  read, so no phase counts it.
 
 **Why the peak is an absolute mark.** It used to be the rise over the level just before the
 phase. The same transients then read bigger whenever the phase before had left less memory
@@ -369,6 +469,50 @@ repeats in one lane (about 4 % of lanes in a bootstrap over the 9 repeats) fail 
 reopen row, and the lane's retry covers it. All limits come from one build, whose three lane
 medians agree within 5 % on the 96-turn turn; a second build in the pool is the next ratchet's
 first step.
+
+**The 12-turn reopen peak is the lowest repeat.** On `main` the repeat that read 109 above came back
+far more often than the bootstrap said: 40 of the 255 12-turn repeats of 85 lane reports of
+dashboard-cd (14 Dec 17:55 to 16 Dec 15:49 UTC, from the first build with absolute peaks) read 97 to
+111 MiB, the others 51 to 68. Each of the 40 is the close's held level plus 6.0 to 7.1 MiB: the
+close kept about 100 MiB of the heap it freed, instead of 7 to 53 (80 % of them 23 to 42), and the
+reopen ran inside it, so its peak reads what the close kept, not what the reopen reached. Two such
+repeats in one lane failed 6 of the 85 reports (7 %), on unrelated PRs as well. So
+`t12_reopen_peak_mib` takes the lowest of the repeats (`LOWEST_OF_REPEATS` in
+`shared_target_memory.py`), the reopen after a close that gave its heap back; every other row keeps
+the median. A close that keeps its heap on every repeat still fails that row: its lowest then reads
+the kept level plus 6, over 75 (the held rows, at 122, let about 100 pass). `calibration` (and with
+it `update` and `lower`) takes the worst lowest of 3 over every choice of 3 repeats, the third
+highest, so a limit still holds for every lane the noise can produce. The 75 limit did not move: it
+comes from repeats of the lower group only. Ratchet the row with `lower`: a pool that holds three
+repeats of the higher group makes `update` set its limit from that group, which loosens it. The
+96-turn reopen peak keeps the median: it failed none of the 85 reports, its lowest still spans 108
+to 240, and the lowest would let a 96-turn reopen grow by 30 MiB without failing any of them (the
+median: 6).
+
+Replayed over the same 85 reports, the 12-turn reopen row fails 1 (all three of its closes kept the
+heap: the retry of a build whose first attempt had two, on a commit that changed only
+documentation), against 6 with the median. For a reopen that grows, the replay adds the growth to
+the repeats under 80 MiB and leaves the others, which ran inside the kept heap: +15 MiB fails 7
+reports (median: 27), +20 fails 73 (median: 83), +30 fails all 85. The lowest has one blind spot: a
+change that shows in one or two of the three repeats passes at any size while one repeat stays low.
+
+The 96-turn turn and idle held rows had a higher group as well: 24 of the 255 repeats held 253 to
+278 MiB after the same turn peak, the others 167 to 229, and two in one lane failed 4 of the 85
+reports (limit 246). That group is garbage that no full collection had freed yet: in the three
+lane reports of the meter that reads `held` after a full collection (dashboard-prs builds 494600,
+495246 and 495457), two of the nine 96-turn repeats read 252.5 and 253.2 MiB before the
+collection (`held_uncollected_mib`) and 189.9 and 190.7 after it, inside the other group (157 to
+221). A full collection frees objects in reference cycles and the free lists of a few built-in
+types, which hold far less, so the 62 MiB were most likely cycles; reports since `gc_unreachable`
+was added count them. It is not the 12-turn kept heap above: the collection that now ends the
+close does not give that heap back (3 of the 9 12-turn closes still held 103 to 106 MiB after it,
+and 3 reopens peaked at 109 to 112), so the 12-turn reopen peak keeps the lowest of the repeats.
+The 96-turn rows keep the median, and their limits came down to 242 (turn, idle), 241 (close)
+and 235 (reopen, reopen_close). Replayed over the same 85 reports, with 62.5 MiB taken off each
+repeat of the higher group (what the collection freed in those two), they fail none (the median
+before the collection, against 246: 4). A turn that holds more is caught more often than before: +20
+MiB fails 1 report (before: 4, all of them the higher group), +30 fails 14 (8), +40 fails 29 (23),
++60 fails 80 (66).
 
 `memory_probe.calibrate` runs at the start of every run: a child allocates, touches and frees
 24 MiB, once holding it for 30 ms and five times freeing it at once, and the meter must read
@@ -702,12 +846,14 @@ Limits only go down in a PR that removes memory, and only up in a PR that adds i
    cannot set.
    When the meter itself changed (what a row measures), the old limits mean nothing: meter the
    rows again with `shared_budget update --only target_memory:_attach_peak_mib --only
-   target_memory:_turn_peak_mib --only target_memory:_reopen_peak_mib <reports>` (name the three
-   absolute phases: `_peak_mib` alone would also re-seed the quiet phases' rise rows). Reports
-   carry `peak_meter` (2 since this meter); a report without it or with another value, such as
-   the artifacts of builds before it, sets no `*_peak_mib` row in `update`, `update --only` or
-   `lower`, and the command says how many it skipped. The first build with it is the one that
-   merges the meter. It replaces just those rows of that scenario, up or down, from the pooled reports and
+   target_memory:_turn_peak_mib --only target_memory:_reopen_peak_mib --only
+   target_memory:_held_mib <reports>` (name the three absolute phases: `_peak_mib` alone would
+   also re-seed the quiet phases' rise rows). Reports carry `memory_meter` (3 since the held
+   levels are read after a full collection; the absolute peaks were 2, under the name
+   `peak_meter`); a report without it or with another value, such as the artifacts of builds
+   before it, sets no `*_peak_mib` or `*_held_mib` row in `update`, `update --only` or `lower`,
+   and the command says how many it skipped; `check` refuses it. The first build with it is the one that merges the
+   meter. It replaces just those rows of that scenario, up or down, from the pooled reports and
    leaves every other row as it is; it refuses a report of other shapes, a suffix that matches no
    row, and any command but `update`;
    say in the PR which rows were metered again and why.

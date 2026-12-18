@@ -16,14 +16,16 @@ from vibe.utils.keyring_reads import traced_after_keyring_reads
 from vibe.utils.session_environment import credential_variables
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from mistralai_vibe_local_harness.protocol import RustContentBlock, RustMessage
     from mistralai_vibe_local_harness.vibe import (
         CompletionPricing,
         LocalRuntimeAdapterConfig,
         ProviderCredentialProvider,
+        ProviderRetry,
         ProviderRetryObserver,
+        ProviderStreamDelta,
         SharedCompletionBudget,
         UtilityReply,
     )
@@ -93,6 +95,7 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
     pricing: CompletionPricing | None = None,
     reasoning: ReasoningSupport | None | Literal["model"] = "model",
     budget: SharedCompletionBudget | None = None,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
 ) -> UtilityReply:
     """One completion outside a turn, on the Harness provider adapters.
 
@@ -109,6 +112,8 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
     ``reasoning`` replaces the reasoning levels compiled for the model;
     ``budget`` admits the call before it is sent and is charged its usage, a
     refusal raising ``UtilityCompletionError`` from ``CompletionBudgetDenied``.
+    ``on_text`` gets the whole reply written so far each time it grows, from
+    the start again after a provider retry.
     """
     # Imported here: the Harness pulls the provider SDKs, which stay off the
     # CLI startup path.
@@ -187,6 +192,7 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
         reasoning=(
             compiled.profile.format.reasoning if reasoning == "model" else reasoning
         ),
+        picks_own_sampling=compiled.profile.format.picks_own_sampling,
         request_thinking=request_thinking,
         max_output_tokens=(
             model.max_output_tokens
@@ -197,6 +203,7 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
     )
     if on_request is not None:
         on_request(sent_reasoning(config, route))
+    streamed = None if on_text is None else _StreamedText(on_text, on_retry)
     try:
         return await execute_utility_completion(
             _harness_messages(messages),
@@ -204,7 +211,8 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
             credential=credential,
             route=route,
             metadata=metadata,
-            on_retry=on_retry,
+            on_retry=on_retry if streamed is None else streamed.on_retry,
+            on_delta=None if streamed is None else streamed.on_delta,
         )
     except UtilityCompletionError as exc:
         if credentials is not None and exc.rejection is not None:
@@ -216,6 +224,31 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
                     observed_revision=refused, reason=exc.rejection
                 )
         raise
+
+
+class _StreamedText:
+    """The reply written so far, told to ``on_text`` as it grows; a retry starts it over."""
+
+    def __init__(
+        self,
+        on_text: Callable[[str], Awaitable[None]],
+        on_retry: ProviderRetryObserver | None,
+    ) -> None:
+        self._on_text = on_text
+        self._on_retry = on_retry
+        self._text = ""
+
+    async def on_delta(self, delta: ProviderStreamDelta) -> None:
+        if not delta.text:
+            return
+        self._text += delta.text
+        await self._on_text(self._text)
+
+    async def on_retry(self, retry: ProviderRetry | None) -> None:
+        if retry is not None:
+            self._text = ""
+        if self._on_retry is not None:
+            await self._on_retry(retry)
 
 
 def _compile_reasoning(

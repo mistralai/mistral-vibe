@@ -8,8 +8,7 @@
 mod tools;
 
 pub(crate) use tools::{
-    LIST_TOOL_ID, REQUEST_TOOL_ID, ToolName, direct_tools, is_direct_name, offered,
-    runtime_contracts,
+    LIST_TOOL_ID, REQUEST_TOOL_ID, ToolName, direct_names, direct_tools, offered, runtime_contracts,
 };
 
 /// The tool group name a caller cannot take: the first part of the sign-in

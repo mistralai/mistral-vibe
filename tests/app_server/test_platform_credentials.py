@@ -84,7 +84,11 @@ class _ResolvingIdentityGateway:
         if not isinstance(resolved, PlatformCredentialSnapshot):
             raise RuntimeError("Expected the identity credential to resolve")
         self.snapshots.append(resolved)
-        return IdentityResult(id="desktop-user")
+        return IdentityResult.model_validate({
+            "id": "desktop-user",
+            "workspace": {"id": "ws-browser", "name": "Browser Workspace"},
+            "organization": {"id": "org-browser", "name": "Browser Org"},
+        })
 
 
 @pytest.mark.asyncio
@@ -377,6 +381,8 @@ async def test_identity_read_uses_connection_oauth_credentials(
 
         assert identity is not None
         assert identity.id == "desktop-user"
+        assert identity.workspace is None
+        assert identity.organization is None
         assert requests
         assert all(request.audience == "https://api.mistral.ai" for request in requests)
         assert gateway.snapshots
@@ -435,6 +441,10 @@ async def test_identity_read_without_capability_keeps_api_key_credentials(
 
         assert identity is not None
         assert identity.id == "desktop-user"
+        assert identity.workspace is not None
+        assert identity.workspace.name == "Browser Workspace"
+        assert identity.organization is not None
+        assert identity.organization.name == "Browser Org"
         assert gateway.snapshots
         assert all(snapshot.kind == "api_key" for snapshot in gateway.snapshots)
         assert all(

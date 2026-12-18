@@ -6,7 +6,8 @@ pub mod auth_app;
 pub mod banner;
 pub(crate) mod bottom_app;
 pub mod bottom_bar;
-mod bottom_bar_parts;
+pub(crate) mod bottom_bar_parts;
+mod bottom_bar_targets;
 pub mod braille_renderer;
 pub mod branch_app;
 pub(crate) mod browser_box;
@@ -16,7 +17,9 @@ pub mod completion_popup;
 pub(crate) mod composer_layout;
 pub mod composer_title;
 pub mod config;
+mod config_details;
 pub mod config_edit;
+mod config_groups;
 mod config_options;
 pub mod connector_auth;
 pub mod context_app;
@@ -50,6 +53,9 @@ pub mod model_picker;
 pub mod narrator;
 pub mod notice;
 pub mod oidc_migration;
+pub mod oidc_recovery;
+pub mod org_picker;
+pub mod pane_rule;
 pub mod plugins;
 mod popup_box;
 pub mod pr_row;
@@ -83,6 +89,7 @@ pub mod tab_cells;
 pub mod task_output;
 pub mod tasks_window;
 pub mod tenant_picker;
+pub mod text_cell;
 pub mod theme;
 pub mod theme_picker;
 pub mod thinking_picker;
@@ -96,6 +103,7 @@ pub(crate) mod trust_folders_selection;
 mod trust_folders_text;
 pub mod trusted_folders;
 pub mod trusted_folders_add;
+pub mod usage_app;
 pub mod user_hint;
 pub mod visual_lines;
 pub mod voice_app;
@@ -109,6 +117,12 @@ use crate::focus::Focus;
 
 /// Lay out the screen and draw every component.
 pub fn draw(app: &mut App, f: &mut Frame) {
+    crate::side_question::sync_input(app);
+    // A /btw box typing in holds the composer's input: the frame draws the composer's own draft.
+    let typing = app.side_question.typing;
+    if typing {
+        crate::side_question::swap_drafts(app);
+    }
     app.chat_input.sync_mentions();
     app.view.loading_selection_folds.rows.clear();
     code_preview::reset(app);
@@ -126,6 +140,9 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     // A selection over the whole frame paints last, over every surface it crosses.
     selection::overlay_region(app, f, crate::selection::RegionId::Screen);
     list_hover::paint(app, f);
+    if typing {
+        crate::side_question::swap_drafts(app);
+    }
 }
 
 /// The width the session screen gets in a `width`-column terminal, beside
@@ -175,13 +192,16 @@ fn draw_session_screen(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect
         Focus::Hooks => hooks::draw(app, f, area),
         Focus::Skills => skills_browser::draw(app, f, area),
         Focus::ContextApp => context_app::draw(app, f, area),
+        Focus::UsageApp => usage_app::draw(app, f, area),
         Focus::McpOAuth => mcp_oauth::draw(app, f, area),
         Focus::ConnectorAuth => connector_auth::draw(app, f, area),
+        Focus::OidcRecovery => oidc_recovery::draw(app, f, area),
         Focus::OidcMigration => oidc_migration::draw(app, f, area),
         Focus::Rewind => rewind::draw(app, f, area),
         Focus::ProviderKey => provider_key::draw(app, f, area),
         Focus::ThemePicker => theme_picker::draw(app, f, area),
         Focus::ModelPicker => model_picker::draw(app, f, area),
+        Focus::OrgPicker => org_picker::draw(app, f, area),
         Focus::LogLevelPicker => log_level_picker::draw(app, f, area),
         Focus::ThinkingPicker => thinking_picker::draw(app, f, area),
         Focus::ModePicker => mode_picker::draw(app, f, area),
@@ -210,11 +230,9 @@ fn draw_session_screen(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect
 
 /// Input-box height: rendered chat rows, capped near 50vh.
 pub fn input_box_height(app: &App, area_width: u16, area_height: u16) -> u16 {
-    let max_content = (area_height / 2).max(1);
-    let input = &app.chat_input;
-    let lines =
-        composer_layout::capped_height(&input.input, input.mode.marker(), area_width, max_content);
-    lines.clamp(1, max_content) + 2
+    let (i, cap) = (&app.chat_input, (area_height / 2).max(1));
+    let n = composer_layout::capped_height(&i.input, i.mode.marker(), area_width, cap);
+    n.clamp(1, cap) + 2
 }
 
 /// Transcript rows an expanded rail window leaves above the loading row.
@@ -229,7 +247,7 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     // Paint the theme background on every cell first, since widgets set only fg.
     f.buffer_mut().set_style(area, theme::screen_style());
 
-    // `#loading-area`: a blank row over 1 row by default, expanding for wrapping, failures or a notice above the rail.
+    // `#loading-area`: a blank row over 1 row by default, expanding for wrapping or a failure block.
     let loading_height = loading_height(app, area.width);
     // The shared slash-command/file popup sits above the input box.
     completion_popup::reconcile_scroll(app, area.width);
@@ -238,10 +256,8 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     let box_height = input_box_height(app, area.width, area.height);
     let room = bottom_app::room(app, area).saturating_sub(popup_height);
     let window_height = rail_window::slot_height(app, area, box_height, room);
-    let input_height = match app.subagents.viewed_subagent_id.is_some() || window_height > 0 {
-        true => 0,
-        false => box_height,
-    };
+    let hide_input = app.subagents.viewed_subagent_id.is_some() || window_height > 0;
+    let input_height = if hide_input { 0 } else { box_height };
     let chunks = Layout::vertical([
         Constraint::Min(1),                                          // #chat — height: 1fr
         Constraint::Length(loading_height),                          // #loading-area — height: auto
@@ -284,16 +300,16 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
             .subagents
             .transcripts
             .child(&child_id)
-            .and_then(|child| child.placeholder())
+            .and_then(|c| c.placeholder())
         {
             if let Some(top) = app.view.entry_hitmap.first().map(|(top, _, _, _)| *top) {
                 if top > chunks[0].y {
-                    let row = Rect {
-                        y: top - 1,
-                        width: chunks[0].width.saturating_sub(1),
-                        x: chunks[0].x + 1,
-                        height: 1,
-                    };
+                    let row = Rect::new(
+                        chunks[0].x + 1,
+                        top - 1,
+                        chunks[0].width.saturating_sub(1),
+                        1,
+                    );
                     f.render_widget(
                         ratatui::widgets::Paragraph::new(placeholder).style(theme::muted_style()),
                         row,

@@ -20,6 +20,7 @@ from vibe.app_server.protocol import (
     SERVER_METHODS,
     AppServerResponseError,
     ProtocolErrorCode,
+    SetupAuthStatusResponse,
     SetupProviderView,
     SetupStatusParams,
     SetupStatusResponse,
@@ -983,3 +984,125 @@ async def test_server_without_setup_methods_answers_method_not_found(
 
     assert exc_info.value.error.code is ProtocolErrorCode.METHOD_NOT_FOUND
     assert tomllib.loads((config_dir / "config.toml").read_text()) == get_base_config()
+
+
+@pytest.mark.asyncio
+async def test_auth_status_reports_signed_out_without_a_key(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Prepare a world with no stored key.
+
+    Do read the auth status.
+
+    Assert the state is signed out and sign-out is not offered.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        response = validate_wire(
+            SetupAuthStatusResponse, await client.request("setup/auth-status", {})
+        )
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert response.authenticated is False
+    assert response.auth_state == "signed_out"
+    assert response.sign_out_available is False
+    assert response.custom_domain is None
+
+
+@pytest.mark.asyncio
+async def test_auth_status_reports_keyring_state_with_sign_out_available(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Prepare a keyring-only credential.
+
+    Do read the auth status.
+
+    Assert the state is the keyring and sign-out is offered.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(
+        keyring, "get_password", lambda service, username: "keyring-key"
+    )
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        response = validate_wire(
+            SetupAuthStatusResponse, await client.request("setup/auth-status", {})
+        )
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert response.authenticated is True
+    assert response.auth_state == "os_keyring"
+    assert response.sign_out_available is True
+    assert response.custom_domain is None
+
+
+@pytest.mark.asyncio
+async def test_sign_out_removes_the_stored_key(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Prepare a keyring-only credential and a removal recorder.
+
+    Do sign out.
+
+    Assert the removal ran for the active provider.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    removed: list[str] = []
+
+    def _record_removal(provider: object) -> None:
+        removed.append(getattr(provider, "name", "unknown"))
+
+    monkeypatch.setattr("vibe.app_server._setup.remove_api_key", _record_removal)
+    monkeypatch.setattr(
+        keyring, "get_password", lambda service, username: "keyring-key"
+    )
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        await client.request("setup/sign-out", {})
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert removed == ["mistral"]
+
+
+@pytest.mark.asyncio
+async def test_sign_out_is_rejected_when_the_state_does_not_allow_it(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Prepare a world with no stored key.
+
+    Do sign out.
+
+    Assert the refusal is a typed invalid-params error, not a silent no-op.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        with pytest.raises(AppServerResponseError) as exc_info:
+            await client.request("setup/sign-out", {})
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert "Sign out is not available" in exc_info.value.error.message

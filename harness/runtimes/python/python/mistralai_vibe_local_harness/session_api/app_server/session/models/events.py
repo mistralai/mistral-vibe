@@ -30,6 +30,7 @@ from .common import (
     SessionId,
     TurnId,
     UnixMs,
+    UnknownValue,
 )
 from .content import UNSUPPORTED_CONTENT_ERROR
 from .history import HistoryEntry
@@ -258,6 +259,80 @@ class SessionUsageUpdatedEvent(SessionModel):
     )
 
 
+class ModelAttemptFinishedEvent(SessionModel):
+    """One model attempt of the Session ended: its model, outcome, duration and token usage.
+
+    An attempt is one completion that the Runtime asks a provider for. It includes the provider
+    calls that the Runtime retries in place. Failed and cancelled attempts are reported too, so
+    the attempts of a Turn can outnumber the replies it kept: do not add them to
+    ``SessionState.usage``. A subagent's attempts are on the subagent Session's stream. The event
+    carries no content.
+
+    The event is delivered at least once: a reader drops one whose ``attemptId`` it has seen.
+    Unlike ``session_retry_updated``, it is retained, so a reader that reconnects or reads the
+    Session's events later gets every attempt.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    type: Literal["model_attempt_finished"] = "model_attempt_finished"
+    attempt_id: str = Field(
+        description=(
+            "Identifies the attempt within the Session. The attempts of one model call share "
+            "its `callId`."
+        )
+    )
+    call_id: str = Field(
+        description=(
+            "The model call the attempt belongs to, unique within the Session: the `callId` of "
+            "its `session_retry_updated` events."
+        )
+    )
+    turn_id: TurnId | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The Turn the attempt ran in. Absent for a compaction outside a Turn.",
+    )
+    model: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The model the attempt asked for, as the agent's configuration names it. A Session's "
+            "model can change between attempts. Absent in an encrypted Session, which carries it "
+            "in `encryptedModel`."
+        ),
+    )
+    encrypted_model: EncryptedValue | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="In an encrypted Session, the model as a sealed value; `model` stays absent.",
+    )
+    outcome: Literal["completed", "failed", "cancelled"] | UnknownValue = Field(
+        description=(
+            "`completed` when the provider finished its reply, also when its stream then failed "
+            "to close (the reply and its tokens are kept), `failed` when the attempt ended with an "
+            "error, `cancelled` when the Turn or Session stopped it."
+        )
+    )
+    duration_ms: Annotated[int, Field(ge=0)] = Field(
+        description=(
+            "The attempt's wall-clock time in milliseconds, from preparing the request to its "
+            "end. It includes the provider calls retried in place and the waits between them."
+        )
+    )
+    usage: SessionTokenUsage | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The tokens of every provider call the attempt made. A failed call's tokens are "
+            "included when the provider reported them. Absent when no provider call of the "
+            "attempt reported usage."
+        ),
+    )
+
+
 class BackgroundProcessesUpdatedEvent(SessionModel):
     """The Session's background processes changed: one started, changed status, or left the list.
 
@@ -381,6 +456,7 @@ type SessionClientEvent = (
     SessionUpdatedEvent
     | SessionUsageUpdatedEvent
     | SessionRetryUpdatedEvent
+    | ModelAttemptFinishedEvent
     | SessionTerminatedEvent
     | HistoryEntryAddedEvent
     | HistoryEntryPatchedEvent
@@ -404,6 +480,7 @@ type SessionEvent = Annotated[
     SessionUpdatedEvent
     | SessionUsageUpdatedEvent
     | SessionRetryUpdatedEvent
+    | ModelAttemptFinishedEvent
     | SessionTerminatedEvent
     | HistoryEntryAddedEvent
     | HistoryEntryPatchedEvent

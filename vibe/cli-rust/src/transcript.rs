@@ -26,7 +26,6 @@ use grouping::is_hidden_hook_notice;
 pub use grouping::{effect_kind, groups_with_tools, Group};
 pub use older::HistoryCursor;
 pub use paste_folds::{is_paste_key, paste_key};
-use patch::appended_text;
 pub use patch::apply_json_patch;
 pub use scheduled_loop::{split_prompt as split_loop_prompt, FiredLoop};
 pub use turn_details::{TurnDetails, KEY_PREFIX as TURN_DETAILS_PREFIX};
@@ -79,9 +78,6 @@ struct StoredEntry {
     /// Client-pinned to the document bottom (the what's-new message mounts
     /// after the messages area, so later entries slot in above it).
     pinned_bottom: bool,
-    /// The latest `/state/outputText` append this entry received (the stream
-    /// line shows the last patch's delta, not the merged text).
-    stream_delta: Option<String>,
     /// Completed subagent response carried by the following harness notification.
     attached_output: Option<String>,
     /// The scheduled loop whose firing sent this user prompt.
@@ -106,8 +102,6 @@ pub struct TranscriptEntry<'a> {
     pub steer: bool,
     /// Opens the queued run, so it paints the `» Queued` header above itself.
     pub queue_header: bool,
-    /// The latest text appended to a running effect's `state.outputText`.
-    pub stream_delta: Option<&'a str>,
     /// Completed subagent response carried by the following harness notification.
     pub attached_output: Option<&'a str>,
     /// The scheduled loop whose firing sent this user prompt.
@@ -161,6 +155,33 @@ impl Transcript {
         for entry in snapshot.entries {
             self.insert(entry, true);
         }
+    }
+
+    /// Add a client row beside the conversation, leaving a live tool group at the tail open.
+    pub fn add_aside(&mut self, params: &Value) {
+        self.aside(|transcript| transcript.add(params));
+    }
+
+    /// Edit client rows beside the conversation, leaving a live tool group at the tail open.
+    pub fn aside<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> R {
+        let open = self.live_tail_open;
+        let result = edit(self);
+        self.live_tail_open = open;
+        result
+    }
+
+    /// Move entry `id` right below entry `after`.
+    pub fn place_after(&mut self, id: &str, after: &str) {
+        let (Some(&from), Some(&anchor)) = (self.indices.get(id), self.indices.get(after)) else {
+            return;
+        };
+        let to = if from > anchor { anchor + 1 } else { anchor };
+        if from == to {
+            return;
+        }
+        let entry = self.entries.remove(from);
+        self.entries.insert(to, entry);
+        self.reindex(from.min(to));
     }
 
     /// Discard all visible entries for an optimistic `/clear`.
@@ -293,7 +314,7 @@ impl Transcript {
             self.insert(entry, true);
         }
         self.settle_rebuilt_compactions(state);
-        local::restore_positions(self, local_entries);
+        local::restore(self, local_entries);
     }
 
     /// `history/entryAdded`: finalize the open group when the entry cannot
@@ -316,12 +337,6 @@ impl Transcript {
         let stored = &mut self.entries[index];
         if let Some(ops) = params.get("patch").and_then(Value::as_array) {
             apply_json_patch(&mut stored.raw, ops);
-            // The stream line shows the patch's own append, and a patch without one
-            // leaves the previous delta in place.
-            let delta = appended_text(ops, "/state/outputText");
-            if !delta.is_empty() {
-                stored.stream_delta = Some(delta);
-            }
         }
         stored.typed = HistoryEntry::from_value(&stored.raw);
         self.next_rev += 1;
@@ -369,7 +384,7 @@ impl Transcript {
             })
             .unwrap_or_default();
         let fired_loop = scheduled_loop::from_display(&raw).or(fired_loop);
-        let stored = StoredEntry {
+        let mut stored = StoredEntry {
             id: id.clone(),
             typed,
             local: raw["local"] == true,
@@ -378,13 +393,13 @@ impl Transcript {
             followed_by_user,
             historical: historical || raw["historical"] == true,
             pinned_bottom: raw["pinnedBottom"] == true,
-            stream_delta: None,
             attached_output,
             fired_loop,
             raw,
             rev: self.next_rev,
         };
         if let Some(&index) = self.indices.get(&id) {
+            local::anchor(&self.entries, &mut stored, index);
             self.entries[index] = stored;
             return groups;
         }
@@ -435,9 +450,11 @@ impl Transcript {
                 self.entries[user].fired_loop = Some(fired);
             }
         }
+        local::anchor(&self.entries, &mut stored, at);
         self.entries.insert(at, stored);
         self.indices.insert(id, at);
         self.reindex(at + 1);
+        local::reanchor(&mut self.entries, at);
         groups
     }
 
@@ -596,7 +613,6 @@ impl Transcript {
             followed_by_user: stored.followed_by_user,
             steer: crate::server::is_steer(&stored.raw),
             queue_header: stored.pending && !self.previous_is_pending(index),
-            stream_delta: stored.stream_delta.as_deref(),
             attached_output: stored.attached_output.as_deref(),
             fired_loop: stored.fired_loop.as_ref(),
             hook_lines: self.prompt_hook_lines(index),

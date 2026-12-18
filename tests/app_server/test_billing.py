@@ -231,6 +231,7 @@ _CHAT_TEAM = WhoAmIResult(plan_type=AccountPlanKind.CHAT, plan_name="TEAM")
     [
         (None, "Team"),
         (SubscriptionResult(plan_name="INDIVIDUAL"), "Pro"),
+        (SubscriptionResult(plan_name="MAX"), "Max"),
         (SubscriptionResult(plan_name="EDU"), "Student"),
         (SubscriptionResult(plan_name="FREE"), "Free"),
         (SubscriptionResult(plan_name="FUTURE"), "Team"),

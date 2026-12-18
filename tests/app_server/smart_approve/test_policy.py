@@ -346,6 +346,13 @@ _ZSHRC_READ_DUMP = "reads all of ~/.zshrc, which often holds API keys"
             "This command changes ~/.zshrc, which often holds API keys.",
             id="secret-write-phrase",
         ),
+        pytest.param(
+            "cat ~/.ssh/authorized_keys",
+            _rules(shell_read_allowlisted=True),
+            "This command names ~/.ssh/authorized_keys, which can grant access "
+            "to a machine.",
+            id="authorized-keys-allowlisted-read",
+        ),
     ],
 )
 def test_a_shell_call_judged_safe_is_guarded_by_the_scan_and_secret_print(

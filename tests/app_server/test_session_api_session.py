@@ -766,19 +766,26 @@ async def test_a_batch_keeps_the_reading_unless_a_compaction_resets_it(
     """
     # Prepare
     host = UnifiedHarnessSessionBackendHost(tmp_path)
-    host.configure_runtime(
-        _core_config("runtime-template"),
-        LocalRuntimeAdapterConfig.at(cwd=tmp_path, session_api=True),
-    )
-    session = await host.start(SessionStartParams(history_limit=50))
-    transport = LocalSessionApiTransport(session, session_api_view_of(session))
-    await transport.open()
-    read, extensions = await transport.read_with_extensions(
-        SessionReadParams(session_id=session.session_id, history=_ALL)
-    )
-    state = ApiSessionState(session.session_id, (tmp_path,))
+    try:
+        host.configure_runtime(
+            _core_config("runtime-template"),
+            LocalRuntimeAdapterConfig.at(cwd=tmp_path, session_api=True),
+        )
+        session = await host.start(SessionStartParams(history_limit=50))
+        session_id = session.session_id
+        transport = LocalSessionApiTransport(session, session_api_view_of(session))
+        try:
+            await transport.open()
+            read, extensions = await transport.read_with_extensions(
+                SessionReadParams(session_id=session_id, history=_ALL)
+            )
+        finally:
+            await transport.close()
+    finally:
+        await host.shutdown()
+    state = ApiSessionState(session_id, (tmp_path,))
     state.reset(read, extensions)
-    batches = StreamBatches(session.session_id)
+    batches = StreamBatches(session_id)
     state.apply(batches.batch(_usage(150)))
 
     # Do

@@ -51,5 +51,5 @@ handshake = {
     },
 }
 
-screen_contains = ("default (currently", "defaults")
+screen_contains = ("default (currently", "Defaults")
 timeline: Timeline = ["/config\r", "\r"]

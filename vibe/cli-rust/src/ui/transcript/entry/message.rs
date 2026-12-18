@@ -36,7 +36,7 @@ pub(super) fn render(
 ) -> RenderedEntry {
     let mut lines = LinkedLines::default();
     match message.role.as_str() {
-        "user" => push_user(
+        "user" | crate::side_question::QUESTION_ROLE => push_user(
             &mut lines,
             message,
             width,
@@ -73,6 +73,29 @@ pub(super) fn render(
             theme::warning(),
         ),
         "command_error" => push_command_error(&mut lines, &message_text(message), width),
+        "side_chat" | "side_chat_divider" => super::status::push_side_chat(
+            &mut lines,
+            &message_text(message),
+            width,
+            crate::side_question::row_thread(entry.id),
+            message.role == "side_chat_divider",
+        ),
+        crate::side_question::INPUT_ROLE => {
+            let blocks: Vec<&str> = message
+                .content
+                .iter()
+                .filter_map(|content| match content {
+                    crate::server::MessageContent::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            super::status::push_side_input(
+                &mut lines,
+                &blocks,
+                width,
+                crate::side_question::input_thread(entry.id),
+            )
+        }
         "warning" => startup::push_warning(&mut lines, &message_text(message), width),
         "subagent_info" => {
             push_subagent_severity(&mut lines, &message_text(message), width, theme::success())

@@ -407,11 +407,25 @@ def _effect_progress_updates(
     previous: PublicEffectEntry, entry: PublicEffectEntry
 ) -> list[SessionUpdate]:
     previous_output = _output_text(previous)
-    output_delta = _text_delta(previous_output, _output_text(entry))
+    output = _output_text(entry)
+    output_delta = _text_delta(previous_output, output)
     became_terminal = (
         previous.generation_status is PublicEntryGenerationStatus.IN_PROGRESS
         and entry.generation_status is PublicEntryGenerationStatus.COMPLETED
     )
+    running = entry.generation_status is PublicEntryGenerationStatus.IN_PROGRESS
+    if (
+        (became_terminal or running)
+        and isinstance(entry.detail, ShellEffectDetail)
+        and previous_output
+        and not output.startswith(previous_output)
+    ):
+        # The client only appends to what it holds. The result's text joins
+        # stdout and stderr captured apart, so it may order them differently
+        # from the output streamed as it came, and a running call's output
+        # may start over. Sending it whole would show the output twice;
+        # ``raw_output`` still carries the result.
+        output_delta = ""
     state_changed = previous.state.status != entry.state.status
     detail_changed = previous.detail != entry.detail
 
@@ -554,19 +568,20 @@ def _effect_locations(entry: PublicEffectEntry) -> list[ToolCallLocation] | None
         case FileEditEffectDetail(input=value) if value is not None:
             output = _effect_output(entry, FileEditEffectOutput)
             path = output.file if output is not None else value.file_path
-            locations = [ToolCallLocation(path=_resolved_path(path))]
+            locations = _file_locations(path)
         case FileWriteEffectDetail(input=value) if value is not None:
             output = _effect_output(entry, FileWriteEffectOutput)
             path = output.file_path if output is not None else value.file_path
-            locations = [ToolCallLocation(path=_resolved_path(path))]
+            locations = _file_locations(path)
         case FileSearchEffectDetail():
             locations = _file_search_locations(entry)
         case FileReadEffectDetail(input=FileReadEffectInput() as value):
             output = _effect_output(entry, FileReadEffectOutput)
             if output is not None:
-                locations = [_read_result_location(output)]
+                location = _read_result_location(output)
             else:
-                locations = [_read_call_location(value)]
+                location = _read_call_location(value)
+            locations = [location] if location is not None else None
         case WebSearchEffectDetail():
             locations = _web_search_locations(entry)
         case WebFetchEffectDetail(input=WebFetchEffectInput() as value):
@@ -628,11 +643,18 @@ def _skill_locations(entry: PublicEffectEntry) -> list[ToolCallLocation] | None:
     output = _effect_output(entry, SkillEffectOutput)
     if output is None or output.skill_dir is None:
         return None
-    return [ToolCallLocation(path=_resolved_path(output.skill_dir))]
+    return _file_locations(output.skill_dir)
 
 
-def _read_call_location(value: FileReadEffectInput) -> ToolCallLocation:
+def _file_locations(value: str) -> list[ToolCallLocation] | None:
+    path = _resolved_path(value)
+    return [ToolCallLocation(path=path)] if path is not None else None
+
+
+def _read_call_location(value: FileReadEffectInput) -> ToolCallLocation | None:
     path = _resolved_path(value.file_path)
+    if path is None:
+        return None
     if value.limit != FileReadEffectInput.DEFAULT_LIMIT:
         return ToolCallLocation(
             path=path,
@@ -645,8 +667,10 @@ def _read_call_location(value: FileReadEffectInput) -> ToolCallLocation:
     return ToolCallLocation(path=path, line=value.offset, field_meta={"type": "file"})
 
 
-def _read_result_location(value: FileReadEffectOutput) -> ToolCallLocation:
+def _read_result_location(value: FileReadEffectOutput) -> ToolCallLocation | None:
     path = _resolved_path(value.file_path)
+    if path is None:
+        return None
     if (
         value.requested_limit != FileReadEffectInput.DEFAULT_LIMIT
         or value.was_truncated
@@ -664,8 +688,12 @@ def _read_result_location(value: FileReadEffectOutput) -> ToolCallLocation:
     )
 
 
-def _resolved_path(value: str) -> str:
-    return str(Path(value).resolve())
+def _resolved_path(value: str) -> str | None:
+    # Tool-call paths come from model output and may be invalid for the OS.
+    try:
+        return str(Path(value).resolve())
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def _normalized_web_url(value: str) -> str:
@@ -769,7 +797,10 @@ def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
             if output is not None and output.truncated:
                 meta["output_truncated"] = True
         case FileSearchEffectDetail(input=FileSearchEffectInput() as value):
-            meta.update(query=value.pattern, search_path=_resolved_path(value.path))
+            meta.update(
+                query=value.pattern,
+                search_path=_resolved_path(value.path) or value.path,
+            )
         case WebSearchEffectDetail(input=WebSearchEffectInput() as value):
             meta["query"] = value.query
         case SkillEffectDetail(input=SkillEffectInput() as value):

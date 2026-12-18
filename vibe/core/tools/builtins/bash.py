@@ -6,6 +6,7 @@ import fnmatch
 import glob
 import os
 from pathlib import Path
+import posixpath
 import shlex
 from typing import ClassVar, NamedTuple
 
@@ -132,7 +133,7 @@ def _split_command_tokens(command: str) -> list[str]:
 
 
 def _wrapped_guardrail_commands(command: str) -> list[str]:
-    """Extract statically visible commands invoked by shell builtins."""
+    """Extract statically visible commands run by shell builtins and wrappers."""
     tokens = _split_command_tokens(command)
     if not tokens:
         return []
@@ -143,11 +144,50 @@ def _wrapped_guardrail_commands(command: str) -> list[str]:
             return []
         return list(analyze_shell_command(evaluated).command_parts)
 
-    if tokens[0] != "exec":
-        return []
-
-    arguments = _exec_arguments(tokens)
+    arguments: list[str] = []
+    if Path(tokens[0]).name in _POSIX_COMMAND_WRAPPERS:
+        # env, timeout and friends run their operand: an allowlisted wrapper
+        # must not carry the operand past its own guardrails. An unreadable
+        # operand is not guessed: the wrapper is asked for as written.
+        arguments = _wrapper_operand(command) or []
+    elif tokens[0] in {"builtin", "command"}:
+        arguments = _builtin_arguments(tokens)
+    elif tokens[0] == "exec":
+        arguments = _exec_arguments(tokens)
     return [shlex.join(arguments)] if arguments else []
+
+
+def _wrapper_operand(command: str) -> list[str] | None:
+    """The command a POSIX wrapper runs, ``None`` when unreadable, else empty."""
+    tokens = _split_command_tokens(command)
+    grammar = _POSIX_COMMAND_WRAPPERS.get(Path(tokens[0]).name) if tokens else None
+    if grammar is None:
+        return []
+    # Passing tokens keeps _read_command's <redirect> marker on the operand.
+    return _wrapped_command(shell_arguments(command, tokens), grammar)
+
+
+def _unreadable_wrapper_needs_approval(
+    part: str, sensitive_file_patterns: list[str]
+) -> bool:
+    """Whether the guardrails must approve a wrapper as written.
+
+    A wrapper whose command cannot be read is approved as written. With
+    sensitive-file patterns, that check already requires the exact command
+    (session pattern ``part``) for it, so asking again would only repeat it.
+    """
+    return not sensitive_file_patterns and _wrapper_operand(part) is None
+
+
+def _builtin_arguments[T: str](tokens: list[T]) -> list[T]:
+    """The command ``builtin`` or ``command`` runs, empty when it runs none."""
+    if tokens[0] == "builtin":
+        return tokens[2:] if tokens[1:2] == ["--"] else tokens[1:]
+    arguments = tokens[1:]
+    while arguments and arguments[0] in {"-p", "--"}:
+        arguments = arguments[1:]
+    # ``command -v``/``-V`` only describes its operand.
+    return [] if arguments[:1] in (["-v"], ["-V"]) else arguments
 
 
 def _exec_arguments(tokens: list[str]) -> list[str]:
@@ -171,23 +211,55 @@ def _exec_arguments(tokens: list[str]) -> list[str]:
 
 
 def _expand_guardrail_commands(command_parts: list[str]) -> list[str]:
-    """Expand shell wrappers without dropping repeated command occurrences.
+    """Expand shell wrappers without dropping repeated command occurrences."""
+    return [part for part, _ in _expand_guardrail_command_inputs(command_parts)]
+
+
+def _expand_guardrail_command_inputs(
+    command_parts: list[str],
+) -> list[tuple[str, bool]]:
+    """Each expanded command, and whether a wrapper appends input operands to it.
 
     Repository guardrails depend on the directory reached at each occurrence,
     so equal command text cannot be deduplicated globally. The ancestry set only
     prevents a pathological wrapper expansion from cycling within one branch.
     """
-    expanded: list[str] = []
-    pending = [(part, frozenset()) for part in command_parts]
+    expanded: list[tuple[str, bool]] = []
+    pending = [(part, frozenset[str](), False, False) for part in command_parts]
     while pending:
-        part, ancestors = pending.pop(0)
-        expanded.append(part)
+        part, ancestors, operands_from_input, under_xargs = pending.pop(0)
+        expanded.append((part, operands_from_input))
         if part in ancestors:
             continue
         next_ancestors = ancestors | {part}
-        pending.extend(
-            (wrapped, next_ancestors) for wrapped in _wrapped_guardrail_commands(part)
-        )
+        tokens = _split_command_tokens(part)
+        name = Path(tokens[0]).name if tokens else ""
+        if name in _INPUT_OPERAND_WRAPPERS:
+            # xargs gives its command /dev/null as stdin, so a nested xargs
+            # that reads stdin only passes on the operands its outer one
+            # appended; one that reads an argument file appends its own.
+            options = _xargs_options(tokens)
+            arg_file = _xargs_arg_file(options)
+            # Operands an outer xargs appended still reach the command.
+            operands_from_input = _appends_input_operands(options) and (
+                operands_from_input
+                or (
+                    arg_file != "/dev/null"
+                    and (not under_xargs or arg_file not in {None, *_STDIN_FILES})
+                )
+            )
+            # Set at any depth below an xargs, through the other wrappers too.
+            under_xargs = True
+        else:
+            # Only a wrapper passes the appended operands on: eval would read
+            # them as more script.
+            operands_from_input &= name in _OPERAND_PASSING_COMMANDS
+        # Depth first: a wrapped command runs before the next outer one, so a
+        # later cd must not move the directory its operands resolve from.
+        pending[0:0] = [
+            (wrapped, next_ancestors, operands_from_input, under_xargs)
+            for wrapped in _wrapped_guardrail_commands(part)
+        ]
     return expanded
 
 
@@ -386,6 +458,7 @@ class _WrapperGrammar:
     numeric_short_option: bool = False
     leading_operands: int = 0
     skips_assignments: bool = False
+    dash_is_flag: bool = False
 
 
 _POSIX_COMMAND_WRAPPERS = {
@@ -395,6 +468,8 @@ _POSIX_COMMAND_WRAPPERS = {
         long_flags=frozenset({"--debug", "--ignore-environment", "--null"}),
         long_values=frozenset({"--unset"}),
         skips_assignments=True,
+        # A lone - is the POSIX spelling of -i.
+        dash_is_flag=True,
     ),
     "nice": _WrapperGrammar(
         short_values=frozenset("n"),
@@ -449,6 +524,14 @@ _POSIX_COMMAND_WRAPPERS = {
 }
 # These wrappers append operands read from input to the command they run.
 _INPUT_OPERAND_WRAPPERS = frozenset({"xargs"})
+# These pass the operands appended to them on to the command they run.
+_OPERAND_PASSING_COMMANDS = frozenset(_POSIX_COMMAND_WRAPPERS) | {
+    "builtin",
+    "command",
+    "exec",
+}
+# Argument files that name the stdin xargs would otherwise read.
+_STDIN_FILES = frozenset({"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
 
 
 def _wrapper_long_option_width(token: str, grammar: _WrapperGrammar) -> int | None:
@@ -460,6 +543,52 @@ def _wrapper_long_option_width(token: str, grammar: _WrapperGrammar) -> int | No
     if name in grammar.long_values:
         return 1 if separator else 2
     return None
+
+
+def _xargs_options(tokens: list[str]) -> dict[str, str]:
+    """The short option letters and long option names xargs is given, with values.
+
+    An option without a value maps to an empty string.
+    """
+    grammar = _POSIX_COMMAND_WRAPPERS[Path(tokens[0]).name]
+    options: dict[str, str] = {}
+    index = 1
+    while index < len(tokens) and tokens[index] not in {"-", "--"}:
+        token = tokens[index]
+        if not token.startswith("-"):
+            break
+        width = _wrapper_option_width(token, grammar) or 1
+        following = tokens[index + 1] if width > 1 and index + 1 < len(tokens) else ""
+        if token.startswith("--"):
+            name, _, value = token.partition("=")
+            # One key per option, so the last spelling given wins.
+            options[{"--arg-file": "a"}.get(name, name)] = value or following
+        else:
+            for position, option in enumerate(token[1:], start=2):
+                options[option] = ""
+                if option in grammar.short_values | grammar.short_optional_values:
+                    options[option] = token[position:] or following
+                    break
+        index += width
+    return options
+
+
+def _xargs_arg_file(options: dict[str, str]) -> str | None:
+    """The argument file xargs reads, with an absolute path normalised."""
+    arg_file = options.get("a")
+    if arg_file and arg_file.startswith("/"):
+        # POSIX normpath keeps a leading ``//``, which names the same file here.
+        return "/" + posixpath.normpath(arg_file).lstrip("/")
+    return arg_file
+
+
+def _appends_input_operands(options: dict[str, str]) -> bool:
+    """Whether xargs gives its command operands read from input, and no terminal.
+
+    With ``-I``/``-i``/``--replace`` input only fills a placeholder, so the
+    command can run bare; ``-o``/``--open-tty`` hands it the terminal.
+    """
+    return not options.keys() & {"I", "i", "o", "--open-tty", "--replace"}
 
 
 def _wrapper_option_width(token: str, grammar: _WrapperGrammar) -> int | None:
@@ -487,7 +616,7 @@ def _wrapped_command(tokens: list[str], grammar: _WrapperGrammar) -> list[str] |
         if token == "--":
             index += 1
             break
-        if not token.startswith("-") or token == "-":
+        if not token.startswith("-") or (token == "-" and not grammar.dash_is_flag):
             break
         width = _wrapper_option_width(token, grammar)
         if width is None:
@@ -568,18 +697,8 @@ def _sensitive_command_arguments(
                     for following in pending
                 ]
                 pending.insert(0, queued._replace(arguments=arguments))
-        elif tokens[0] == "builtin":
-            pending.insert(
-                0,
-                queued._replace(
-                    arguments=tokens[2:] if tokens[1:2] == ["--"] else tokens[1:]
-                ),
-            )
-        elif tokens[0] == "command":
-            arguments = tokens[1:]
-            while arguments and arguments[0] in {"-p", "--"}:
-                arguments = arguments[1:]
-            if arguments and arguments[0] not in {"-v", "-V"}:
+        elif tokens[0] in {"builtin", "command"}:
+            if arguments := _builtin_arguments(tokens):
                 pending.insert(0, queued._replace(arguments=arguments))
         elif tokens[0] == "eval":
             if any(
@@ -1051,13 +1170,16 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
         possible_cwds = {command_cwd}
         cwd_is_unknown = False
 
-        for part in _expand_guardrail_commands(command_parts):
+        for part, operands_from_input in _expand_guardrail_command_inputs(
+            command_parts
+        ):
             if matched := self._find_denylist_match(part):
                 return PermissionContext(
                     permission=ToolPermission.NEVER,
                     reason=f"Command denied: '{part}' matches denylist pattern '{matched}'. Do not attempt to run this command.",
                 )
-            if self._is_standalone_denylisted(part):
+            # xargs appends what it reads: its operand never runs standalone.
+            if not operands_from_input and self._is_standalone_denylisted(part):
                 return PermissionContext(
                     permission=ToolPermission.NEVER,
                     reason=f"Command denied: '{part}' is not allowed as a standalone command. Do not attempt to run this command.",
@@ -1074,7 +1196,13 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
                     for cwd in possible_cwds
                 )
             )
-            if not (policy.requires_approval or repository_requires_approval):
+            if not (
+                policy.requires_approval
+                or repository_requires_approval
+                or _unreadable_wrapper_needs_approval(
+                    part, self.config.sensitive_file_patterns
+                )
+            ):
                 continue
             permission_pattern = part
             if policy.inspect_git_repository:

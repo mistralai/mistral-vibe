@@ -43,7 +43,7 @@ fn a_failed_session_start_shows_the_error_and_sends_nothing() {
     let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
     let mut app = App::default();
     let failed = StartupEvent::Failed("session/start failed: session start failed".into());
-    assert!(!apply_startup_event(&mut app, &client, &config_tx, failed));
+    apply_startup_event(&mut app, &client, &config_tx, failed);
     assert!(matches!(app.session.status, Status::Failed));
     let text = screen(&mut app).join("\n");
     assert!(
@@ -54,6 +54,6 @@ fn a_failed_session_start_shows_the_error_and_sends_nothing() {
     app.chat_input.input = "hi".into();
     submission::submit(&mut app, &client, &config_tx);
     assert!(app.queue.is_empty());
-    assert!(app.pending_command.is_none());
+    assert!(vibe_rs::commands::waiting::next_command(&app).is_none());
     assert!(matches!(app.session.status, Status::Failed));
 }

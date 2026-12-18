@@ -19,6 +19,7 @@ use crate::{
 pub enum Step {
     Exit,
     CopyProxyField,
+    CopyConfigField,
     CancelRecording,
     StopStress,
     CancelReverseSearch,
@@ -59,9 +60,17 @@ pub fn step(app: &App) -> Step {
     [
         // The crash notice says "Press Ctrl+C to exit": nothing is left to copy, cancel or confirm.
         (app.server_closed, Step::Exit),
+        (
+            focus == Focus::OidcMigration && app.oidc_migration.is_forced_open(),
+            Step::Exit,
+        ),
         (focus == Focus::ProxySetup, Step::CopyProxyField),
         (app.recording_active(), Step::CancelRecording),
         (stress::running(app), Step::StopStress),
+        (
+            focus == Focus::Config && crate::config_edit::has_selection(app),
+            Step::CopyConfigField,
+        ),
         (
             composer && app.reverse_search.is_some(),
             Step::CancelReverseSearch,
@@ -120,8 +129,12 @@ pub fn run(app: &mut App, client: &Arc<Client>, key: KeyEvent) -> bool {
     app.chat_input.normalize_positions();
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     match step(app) {
-        Step::Exit => return true,
+        Step::Exit => {
+            crate::oidc_migration::cancel_for_exit(app, client);
+            return true;
+        }
         Step::CopyProxyField => _ = crate::proxy_setup::copy_selection(app, false),
+        Step::CopyConfigField => _ = crate::config_edit::copy_selection(app),
         Step::CancelRecording => app.cancel_recording(),
         Step::StopStress => _ = stress::stop(app),
         Step::CancelReverseSearch => _ = reverse_search::cancel(app),
@@ -156,3 +169,6 @@ pub fn run(app: &mut App, client: &Arc<Client>, key: KeyEvent) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests;

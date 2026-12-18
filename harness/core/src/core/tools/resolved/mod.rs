@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod assembly;
 mod contracts;
@@ -188,8 +188,12 @@ impl ResolvedTools {
         self.discovery.search(request)
     }
 
-    pub(crate) fn search_with_summary(&self, request: SearchRequest) -> ToolDiscoveryResult {
-        self.discovery.search_with_summary(request)
+    pub(crate) fn search_with_summary(
+        &self,
+        request: SearchRequest,
+        guidance_shown: &BTreeSet<String>,
+    ) -> ToolDiscoveryResult {
+        self.discovery.search_with_summary(request, guidance_shown)
     }
 
     pub(crate) fn programmatic_settings(&self) -> &Settings {
@@ -492,14 +496,19 @@ fn build_top_level_tools(config: &HarnessConfig) -> Vec<ToolDefinition> {
     tools
 }
 
-fn is_reserved_direct_name(config: &HarnessConfig, name: &str) -> bool {
-    tool_discovery::is_direct_name(name)
-        || programmatic_tool_calling::is_direct_name(name)
-        || assembly::is_reserved_direct_name(
+/// The direct names a caller's tool cannot take because a built-in holds them. The list does
+/// not grow (see `assembly::reserved_direct_names`); `built_in_bare_names_stay_closed` pins it.
+fn reserved_direct_names(config: &HarnessConfig) -> impl Iterator<Item = &'static str> {
+    tool_discovery::direct_names()
+        .chain(programmatic_tool_calling::direct_names())
+        .chain(assembly::reserved_direct_names(
             config.settings.tools.command_environment,
             config.settings.tools.skills,
-            name,
-        )
+        ))
+}
+
+fn is_reserved_direct_name(config: &HarnessConfig, name: &str) -> bool {
+    reserved_direct_names(config).any(|reserved| reserved == name)
 }
 
 #[cfg(test)]
@@ -957,6 +966,72 @@ mod tests {
                 None,
                 None,
             ]
+        );
+    }
+
+    ///
+    /// *Prepare*: A configuration with every built-in feature on. A new feature that adds a
+    /// built-in behind a setting turns that setting on here.
+    /// *Do*: Collect its top-level tool names and the direct names a caller's tool cannot take.
+    /// *Assert*: They are the pinned bare built-in names, so a new built-in cannot take a bare
+    /// name that a caller's saved configuration may hold.
+    ///
+    #[test]
+    fn built_in_bare_names_stay_closed() {
+        // Prepare
+        const BARE_BUILT_IN_NAMES: [&str; 16] = [
+            "bash",
+            "edit",
+            "list_unauthenticated_sources",
+            "process_list",
+            "process_output",
+            "process_start",
+            "process_stop",
+            "process_write",
+            "read_file",
+            "request_sign_in",
+            "run_typescript",
+            "search_tool_functions",
+            "skill",
+            "sleep",
+            "wait",
+            "write_file",
+        ];
+        let mut config = config();
+        config.settings.tools.command_environment = CommandEnvironment::Unix;
+        config.settings.tools.background_processes =
+            crate::core::features::background_processes::Mode::ENABLED;
+        config.settings.tools.subagents = crate::core::features::subagents::Mode::enabled();
+        config.settings.tools.sessions = crate::core::features::sessions::Mode::Enabled;
+        config.settings.tools.model_wait = crate::core::features::model_wait::Mode::Enabled {
+            external_input: true,
+        };
+        config.capabilities.skills = vec![SkillDefinition {
+            name: "review".to_string(),
+            description: "Review code.".to_string(),
+            path: "/skills/review/SKILL.md".to_string(),
+        }];
+        config.capabilities.sign_in = true;
+        config.capabilities.list_unauthenticated_sources = true;
+
+        // Do
+        let tools = ResolvedTools::compile(&config).unwrap();
+        let reserved = reserved_direct_names(&config).collect::<Vec<_>>();
+        let bare_names = tools
+            .top_level_tools()
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .chain(reserved)
+            .collect::<std::collections::BTreeSet<_>>();
+
+        // Assert
+        assert_eq!(
+            bare_names,
+            BARE_BUILT_IN_NAMES
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            "give a new built-in a namespaced name: a bare one refuses the saved configurations \
+             of callers whose direct tools took it"
         );
     }
 }

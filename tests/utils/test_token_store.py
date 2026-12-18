@@ -256,16 +256,44 @@ def test_file_token_store_rejects_symlinks_and_foreign_owner(
         FileTokenStore(lambda: owned).get("k")
 
 
+def test_file_token_store_recover_corrupt_on_write_keeps_fail_closed_reads_and_other_keys(
+    tmp_path: Path,
+) -> None:
+    token_file = tmp_path / "tokens.json"
+    store = FileTokenStore(lambda: token_file, recover_corrupt_on_write=True)
+
+    store.set("file_key", "file-val")
+    store.set("fallback_key", "fallback-val")
+    assert store.get("file_key") == "file-val"
+    assert store.get("fallback_key") == "fallback-val"
+
+    store.delete("fallback_key")
+    assert store.get("fallback_key") is None
+    assert store.get("file_key") == "file-val"
+
+    token_file.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(InvalidTokenStoreFileError):
+        store.get("file_key")
+
+    store.set("file_key", "recovered")
+    assert store.get("file_key") == "recovered"
+
+    token_file.write_text("{corrupt-again", encoding="utf-8")
+    store.delete("file_key")
+    assert not token_file.exists()
+
+
 @pytest.mark.parametrize(
-    ("single_entry", "recover_on_corrupt"),
-    [(False, True), (True, False)],
-    ids=["mcp_recover", "oidc_single_entry"],
+    ("single_entry", "recover_on_corrupt", "recover_corrupt_on_write"),
+    [(False, True, False), (True, False, False), (False, False, True)],
+    ids=["mcp_recover", "sealed_single_entry", "oidc_multi_entry"],
 )
 def test_file_token_store_preserves_unsupported_format_version_file(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     single_entry: bool,
     recover_on_corrupt: bool,
+    recover_corrupt_on_write: bool,
 ) -> None:
     token_file = tmp_path / "tokens.json"
     future_payload = json.dumps({"version": 99, "entries": {"k": "future-secret"}})
@@ -277,6 +305,7 @@ def test_file_token_store_preserves_unsupported_format_version_file(
         lambda: token_file,
         single_entry=single_entry,
         recover_on_corrupt=recover_on_corrupt,
+        recover_corrupt_on_write=recover_corrupt_on_write,
     )
 
     with caplog.at_level(logging.WARNING, logger="vibe"):

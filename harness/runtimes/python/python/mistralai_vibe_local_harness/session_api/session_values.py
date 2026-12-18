@@ -2,6 +2,7 @@
 
 import builtins
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Final, Literal, Self, TypeAliasType, get_args
@@ -156,6 +157,29 @@ A minor release can change or remove a model, field or value that carries the ma
 compatibility path. The Session API schema shows the mark as ``x-experimental``, and the public
 contract snapshot (``scripts/public_contract.py``) does not record what carries it.
 """
+
+# Plain set (no threading.Lock) so this module stays importable in Temporal workflow sandboxes.
+_experimental_warned: set[str] = set()
+
+
+def warn_experimental(keyword: str, *, stacklevel: int = 1) -> None:
+    """Warn once per process that ``keyword`` is experimental.
+
+    ``stacklevel`` counts from the caller of this function, as ``warnings.warn`` does from its own.
+    """
+    if keyword in _experimental_warned:
+        return
+    _experimental_warned.add(keyword)
+    warnings.warn(
+        f"{keyword} is experimental: a minor release may change or remove it.",
+        UserWarning,
+        stacklevel=stacklevel + 1,
+    )
+
+
+def _reset_experimental_warnings() -> None:
+    """Clear recorded experimental warning keys (for tests)."""
+    _experimental_warned.clear()
 
 
 class EncryptedValue(ForwardCompatibleModel):
@@ -427,3 +451,23 @@ class OutputType(SessionModel):
 
 
 _OUTPUT_TYPE_NAME_DISALLOWED = re.compile(r"[^A-Za-z0-9_-]")
+
+
+# How the model reads a context message: inside a `<Context>` block, so it does not take it for
+# the user's words. Each Runtime builds the block for its own model adapters with these.
+# TODO: remove the Agents SDK's Channels copies of this escape (`channels/handling.py` and
+# `channels/_prompts.py`). They are redundant, since the SDK pins this Harness, and they store
+# the escaped text in history; removing them changes that history, so it is a change of its own.
+CONTEXT_BLOCK_START: Final = "<Context>\n"
+CONTEXT_BLOCK_END: Final = "\n</Context>"
+# The start of the tag that closes a `<Context>` block, in any case.
+_CONTEXT_END_TAG = re.compile(r"</(?=context)", re.IGNORECASE)
+
+
+def escape_context_end_tag(text: str) -> str:
+    r"""`text` with each `</Context`, in any case, written `<\/Context`.
+
+    Text in a `<Context>` block that wrote the end tag would close the block early, and the
+    model would read what follows as the user's words. Text escaped this way stays as it is.
+    """
+    return _CONTEXT_END_TAG.sub(r"<\/", text)

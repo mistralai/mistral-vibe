@@ -165,7 +165,7 @@ async fn a_failed_take_back_restores_the_marker_and_the_retry_offer() {
     let mut h = harness();
     h.press(KeyCode::Esc);
     assert_eq!(h.next_method().await, "turn/interrupt");
-    rewind::apply_event(&mut h.app, rewind::Event::Failed("busy".into()));
+    rewind::apply_event(&mut h.app, &h.client, rewind::Event::Failed("busy".into()));
     assert!(!h.app.session.taking_back);
     assert!(has_interrupt_marker(&h));
     assert!(h.app.session.can_retry);

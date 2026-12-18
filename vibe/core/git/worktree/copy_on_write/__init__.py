@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+import contextvars
 from enum import StrEnum, auto
 from pathlib import Path
 import shutil
@@ -142,9 +143,11 @@ def schedule_refresh(
         running = _refreshes.get(bucket)
         if running is not None and running.is_alive():
             return
+        # In the session's context: a thread does not inherit it, and the
+        # refresh runs the session's git.
         thread = threading.Thread(
-            target=_refresh_logged,
-            args=(repo_root, bucket, trust_store),
+            target=contextvars.copy_context().run,
+            args=(_refresh_logged, repo_root, bucket, trust_store),
             name="vibe-worktree-template",
             daemon=True,
         )

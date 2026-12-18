@@ -93,6 +93,8 @@ pub fn open_link(app: &mut App, link: &crate::ui::markdown::Link) {
                 false
             });
         }
+        // The side chat belongs to the live session, not to a preview.
+        crate::ui::markdown::LinkKind::SideChat | crate::ui::markdown::LinkKind::SideInput => {}
         crate::ui::markdown::LinkKind::Paste if app.selection.had_selection_at_press => {}
         crate::ui::markdown::LinkKind::Paste => {
             with_shown(app, |transcript, view, _| {

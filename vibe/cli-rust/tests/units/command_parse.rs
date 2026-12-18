@@ -78,6 +78,7 @@ fn commands_a_turn_never_reads_run_while_busy_and_the_others_wait_for_idle() {
         "/help",
         "/status",
         "/whoami",
+        "/usage",
         "/copy",
         "/raw",
         "/log",

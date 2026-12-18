@@ -1,7 +1,10 @@
 use serde_json::{Value, json};
 
 use super::cases::*;
-use crate::core::checkpoint::{Checkpoint, checkpoint_requires_newer_reader, decode_checkpoint};
+use crate::core::checkpoint::{
+    Checkpoint, checkpoint_requires_newer_reader, checkpoint_requires_newer_reader_from,
+    decode_checkpoint,
+};
 use crate::core::testing::config;
 
 #[test]
@@ -14,6 +17,58 @@ fn decode_rejects_an_unsupported_version_before_reading_its_payload() {
     let error = decode_checkpoint(&checkpoint.to_string()).unwrap_err();
 
     assert_eq!(error, "unsupported session checkpoint version 4");
+}
+
+#[test]
+fn a_checkpoint_read_from_a_reader_gets_the_answer_of_the_same_text() {
+    // Prepare
+    let state = crate::core::initial_state(config()).unwrap();
+    let written = serde_json::to_value(Checkpoint::capture(&state).unwrap()).unwrap();
+    let written_version = written["checkpoint_version"].as_u64().unwrap();
+    let with_version = |version: &str| {
+        let mut checkpoint = written.clone();
+        checkpoint["checkpoint_version"] = json!("VERSION");
+        checkpoint.to_string().replace("\"VERSION\"", version)
+    };
+    let newer = (written_version + 1).to_string();
+    let texts = [
+        written.to_string(),
+        with_version(&newer),
+        with_version("0"),
+        with_version("18446744073709551616"),
+        with_version("\"2\""),
+        "{not json".to_string(),
+        format!("{} trailing", with_version(&newer)),
+    ];
+
+    // Do
+    let answers: Vec<_> = texts
+        .iter()
+        .map(|text| checkpoint_requires_newer_reader_from(text.as_bytes()).unwrap())
+        .collect();
+
+    // Assert
+    let whole: Vec<_> = texts
+        .iter()
+        .map(|text| checkpoint_requires_newer_reader(text))
+        .collect();
+    assert_eq!(answers[..6], whole[..6]);
+    assert_eq!(answers[6], None);
+}
+
+struct FailingReader;
+
+impl std::io::Read for FailingReader {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::TimedOut.into())
+    }
+}
+
+#[test]
+fn a_checkpoint_whose_reader_fails_is_an_error_not_an_older_checkpoint() {
+    let answer = checkpoint_requires_newer_reader_from(FailingReader);
+
+    assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
 }
 
 #[test]

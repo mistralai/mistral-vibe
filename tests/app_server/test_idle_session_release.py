@@ -7,15 +7,18 @@ attached session of a client declaring ``idleSessionRelease`` after
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import dataclasses
 import json
 from pathlib import Path
+import tomllib
 from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
 import pytest
 import respx
+import tomli_w
 
 from tests.app_server.test_parked_sessions import (
     _QUESTION_CALL,
@@ -34,7 +37,7 @@ from tests.constants import (
     CONNECTORS_BOOTSTRAP_PATH,
     MISTRAL_BASE_URL,
 )
-from vibe.app_server import _idle_release
+from vibe.app_server import _idle_release, _resident_sessions
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_hosts import NO_SESSION_HOSTS
@@ -1586,3 +1589,232 @@ async def test_process_subscribe_requests_do_not_reset_idle_grace(
     await asyncio.wait_for(released.wait(), 1.0)
     assert reasons == ["idle"]
     tracker.stop()
+
+
+_CAP_MIN_IDLE_S = 0.1
+
+
+@pytest.fixture
+def resident_cap(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[int], None]:
+    monkeypatch.setattr(_idle_release, "IDLE_SESSION_RELEASE_GRACE_S", 1000.0)
+    monkeypatch.setattr(_resident_sessions, "RESIDENT_MIN_IDLE_S", _CAP_MIN_IDLE_S)
+    monkeypatch.setattr(_resident_sessions, "RESIDENT_RECHECK_S", 0.05)
+
+    def set_cap(cap: int) -> None:
+        config_file = config_dir / "config.toml"
+        config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+        config["max_resident_sessions"] = cap
+        config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+    return set_cap
+
+
+async def _start_resident(
+    multiplex: _Multiplex, channel: str, *, idle_release: bool = True
+) -> str:
+    await multiplex.initialize(
+        channel, client_tools={"idleSessionRelease": True} if idle_release else None
+    )
+    started = await multiplex.request(channel, "session/start", {"agentConfig": {}})
+    session_id = started["state"]["session"]["id"]
+    # A session with no turn yet is ephemeral: never released.
+    await _send(multiplex, channel, session_id)
+    return session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_the_least_recently_used_idle_session_is_released_beyond_the_cap(
+    multiplex: _Multiplex, resident_cap: Callable[[int], None]
+) -> None:
+    resident_cap(2)
+    first = await _start_resident(multiplex, "1")
+    await _start_resident(multiplex, "2")
+    assert not _was_released(multiplex, "1")
+
+    await _start_resident(multiplex, "3")
+
+    released = await multiplex.wait_for_method("1", "session/released")
+    assert released["params"]["sessionId"] == first
+    assert released["params"]["reason"] == "idle"
+    await asyncio.sleep(_CAP_MIN_IDLE_S * 4)
+    assert not _was_released(multiplex, "2")
+    assert not _was_released(multiplex, "3")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_no_session_is_released_at_the_cap_or_when_it_is_off(
+    multiplex: _Multiplex, resident_cap: Callable[[int], None]
+) -> None:
+    resident_cap(0)
+    for channel in ("1", "2", "3"):
+        await _start_resident(multiplex, channel)
+
+    await asyncio.sleep(_CAP_MIN_IDLE_S * 4)
+
+    assert not any(_was_released(multiplex, c) for c in ("1", "2", "3"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_client_that_cannot_reopen_sessions_is_neither_counted_nor_released(
+    multiplex: _Multiplex, resident_cap: Callable[[int], None]
+) -> None:
+    resident_cap(1)
+    await _start_resident(multiplex, "1", idle_release=False)
+    second = await _start_resident(multiplex, "2")
+    await _start_resident(multiplex, "3")
+
+    released = await multiplex.wait_for_method("2", "session/released")
+
+    assert released["params"]["sessionId"] == second
+    await asyncio.sleep(_CAP_MIN_IDLE_S * 4)
+    assert not _was_released(multiplex, "1")
+    assert not _was_released(multiplex, "3")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_viewed_session_is_kept_and_the_next_oldest_goes(
+    multiplex: _Multiplex, resident_cap: Callable[[int], None]
+) -> None:
+    resident_cap(2)
+    first = await _start_resident(multiplex, "1")
+    await _view(multiplex, "1", first, viewing=True)
+    await _start_resident(multiplex, "2")
+    await _start_resident(multiplex, "3")
+
+    await multiplex.wait_for_method("2", "session/released")
+
+    await asyncio.sleep(_CAP_MIN_IDLE_S * 4)
+    assert not _was_released(multiplex, "1")
+    assert not _was_released(multiplex, "3")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_session_opened_to_view_it_is_not_released_for_the_cap_once_unviewed(
+    multiplex: _Multiplex,
+    tmp_path: Path,
+    resident_cap: Callable[[int], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_idle_release, "VIEWED_SESSION_RELEASE_GRACE_S", 1000.0)
+    resident_cap(1)
+    stored = await _stored_session(multiplex, tmp_path)
+    await _open_for_view(multiplex, "2", stored, idle_release=True)
+    await _view(multiplex, "2", stored, viewing=False)
+    await _start_resident(multiplex, "3")
+
+    await asyncio.sleep(_CAP_MIN_IDLE_S * 4)
+
+    assert not _was_released(multiplex, "2")
+    assert _was_released(multiplex, "3")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("question_model")
+async def test_a_session_waiting_on_a_question_is_kept_and_the_next_oldest_goes(
+    multiplex: _Multiplex, resident_cap: Callable[[int], None]
+) -> None:
+    resident_cap(2)
+    await multiplex.initialize("1", client_tools={"idleSessionRelease": True})
+    started = await multiplex.request(
+        "1", "session/start", {"agentConfig": {"enabledTools": ["ask_user_question"]}}
+    )
+    await multiplex.request(
+        "1",
+        "turn/start",
+        {
+            "sessionId": started["state"]["session"]["id"],
+            "message": [{"type": "text", "text": "ask me"}],
+        },
+    )
+    await multiplex.accept("1", await multiplex.wait_for_method("1", "callback/call"))
+    await _start_resident(multiplex, "2")
+    await _start_resident(multiplex, "3")
+
+    await multiplex.wait_for_method("2", "session/released")
+
+    await asyncio.sleep(_CAP_MIN_IDLE_S * 4)
+    assert not _was_released(multiplex, "1")
+    assert not _was_released(multiplex, "3")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_session_released_for_the_cap_reopens_on_the_next_use(
+    multiplex: _Multiplex, tmp_path: Path, resident_cap: Callable[[int], None]
+) -> None:
+    resident_cap(1)
+    first = await _start_resident(multiplex, "1")
+    await _start_resident(multiplex, "2")
+    await multiplex.wait_for_method("1", "session/released")
+    await _close(multiplex, "1")
+    await _released(_lease(tmp_path, first))
+
+    await _init_with_idle_release(multiplex, "3")
+    await multiplex.request("3", "session/resume", {"sessionId": first})
+    await _send(multiplex, "3", first)
+
+    read = await multiplex.request("3", "session/read", {"sessionId": first})
+    assert read["state"]["turns"][-1]["status"] == "completed"
+    assert len(read["state"]["history"]) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_session_with_a_live_background_process_is_kept_and_the_next_oldest_goes(
+    multiplex: _Multiplex,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    resident_cap: Callable[[int], None],
+) -> None:
+    call_start = {
+        "id": "call_start",
+        "index": 0,
+        "function": {
+            "name": "run_typescript",
+            "arguments": json.dumps({
+                "code": (
+                    "async function main() { return tools.process.start("
+                    "{command: 'sleep 30'}); }"
+                )
+            }),
+        },
+    }
+    _model(
+        respx_mock,
+        _sse("", [call_start]),
+        _sse("Started process"),
+        _sse("Done"),
+        _sse("Done"),
+    )
+    resident_cap(2)
+    await _init_with_idle_release(multiplex, "1")
+    started = await multiplex.request(
+        "1",
+        "session/start",
+        {"agentConfig": {"cwd": str(tmp_path), "autoApprove": True}},
+    )
+    first = started["state"]["session"]["id"]
+    await _send(multiplex, "1", first)
+    await _start_resident(multiplex, "2")
+    await _start_resident(multiplex, "3")
+
+    await multiplex.wait_for_method("2", "session/released")
+
+    await asyncio.sleep(_CAP_MIN_IDLE_S * 4)
+    assert not _was_released(multiplex, "1")
+    assert not _was_released(multiplex, "3")
+    read = await multiplex.request("1", "session/read", {"sessionId": first})
+    [process] = [
+        p for p in read["state"]["backgroundProcesses"] if p["status"] == "running"
+    ]
+    await multiplex.request(
+        "1",
+        "session/backgroundProcess/stop",
+        {"sessionId": first, "processId": process["processId"]},
+    )

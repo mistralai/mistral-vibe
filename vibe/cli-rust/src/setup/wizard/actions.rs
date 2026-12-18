@@ -52,6 +52,7 @@ pub async fn handle_onboarding_action(
             if let Some(previous) = sign_in_rx.take() {
                 previous.abort();
             }
+            wizard.oidc_storage_notice = None;
             super::close(wizard);
             Some(Close::Cancelled)
         }
@@ -128,7 +129,9 @@ pub async fn handle_onboarding_action(
             None
         }
         Action::SubmitApiKey(key) => submit_api_key(wizard, client, &key).await,
-        Action::CompleteOidc(m) => super::oidc_tenant::complete_oidc(wizard, client, m).await,
+        Action::CompleteOidc(m, notice) => {
+            super::oidc_tenant::complete_oidc(wizard, client, m, notice).await
+        }
         Action::SelectTenant {
             organization_id,
             workspace_id,
@@ -239,10 +242,15 @@ pub(super) async fn submit_choices(
         warnings.push(crate::setup::exit::provider_config_warning(&error));
     }
     super::close(wizard);
+    let storage_notice = wizard
+        .oidc_storage_notice
+        .take()
+        .filter(|_| matches!(saved, Some(SavedCredential::OidcSignIn)));
     Some(Close::Completed(SetupCompletion {
         warnings: std::mem::take(warnings),
         saved,
         shell_key_override,
+        storage_notice,
     }))
 }
 

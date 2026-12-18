@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
-import os
 from pathlib import Path
 import threading
 import time
@@ -42,11 +42,13 @@ from vibe.app_server._storage_usage.telemetry import (
 from vibe.app_server._time import now_ms
 from vibe.app_server._worktree_deletion import DeletedSessionsWorktrees
 from vibe.app_server.protocol import (
+    STORAGE_LEFTOVERS_CLEAN_PROGRESS,
     STORAGE_USAGE_UPDATED,
-    StorageLeftoverCleanup,
-    StorageLeftoverFolder,
     StorageLeftoverKept,
+    StorageLeftoversCleanCancelParams,
+    StorageLeftoversCleanCancelResponse,
     StorageLeftoversCleanParams,
+    StorageLeftoversCleanProgressParams,
     StorageLeftoversCleanResponse,
     StorageUsageReadResponse,
     StorageUsageRefreshParams,
@@ -54,7 +56,6 @@ from vibe.app_server.protocol import (
     StorageUsageSnapshot,
     StorageUsageStatus,
     StorageUsageUpdatedParams,
-    StorageWorktreeUsage,
 )
 from vibe.core.paths import SESSION_LOG_DIR, VIBE_HOME, WORKTREES_DIR
 from vibe.core.trusted_folders import TrustedFoldersManager
@@ -108,6 +109,10 @@ class _Cached:
     never_suggested: set[str] = field(default_factory=set)
 
 
+class DuplicateCleanOperationError(Exception):
+    """Raised when a connection reuses an already-active cleanup operationId."""
+
+
 class StorageUsageService:
     def __init__(
         self,
@@ -136,13 +141,6 @@ class StorageUsageService:
         # Replaced whole, never mutated: reads iterate it from worker threads.
         self._extra_roots: frozenset[Path] = frozenset()
         self._cached: _Cached | None = None
-        # Unknown folders a cleanup could not verify, with their top folder's
-        # mtime then: listed as unverified, out of the reclaimable total,
-        # until it changes or this process ends.
-        # Replaced whole, never mutated: reads use it from worker threads.
-        self._unverified: dict[str, int] = {}
-        # Written from the event loop and from read threads.
-        self._unverified_lock = threading.Lock()
         # Reads reload from threads while the loop adopts a finished scan.
         self._cache_lock = threading.Lock()
         self._failed = False
@@ -163,6 +161,9 @@ class StorageUsageService:
         # Deciding to scan awaits file reads: one decision at a time, so two
         # refreshes arriving together cannot both start a scan.
         self._refresh_lock = asyncio.Lock()
+        self._clean_lock = asyncio.Lock()
+        self._clean_runs: dict[tuple[int, str], _CleanRun] = {}
+        self._inflight_chunk: Future[dict[str, Any]] | None = None
         self._closed = False
         # Names this service's scans in the shared scanning marker.
         self._owner = uuid.uuid4().hex
@@ -197,6 +198,8 @@ class StorageUsageService:
 
     async def close(self) -> None:
         self._closed = True
+        for run in tuple(self._clean_runs.values()):
+            run.mark_cancelled()
         tasks = [task for task in (self._task, self._follower) if task is not None]
         for task in tasks:
             task.cancel()
@@ -236,9 +239,6 @@ class StorageUsageService:
         snapshot = cached.snapshot.model_copy(
             update={
                 "sessions": sessions,
-                "leftover_cleanup": self._offer(
-                    cached.snapshot.leftover_cleanup, cached.snapshot.worktrees
-                ),
                 "archive_suggestion": live.archive_suggestion(
                     cached.snapshot, open_ids, cached.never_suggested, now
                 ),
@@ -252,61 +252,6 @@ class StorageUsageService:
             snapshot=snapshot,
             disk=disk,
             stale=files.stale_marker_ms(home) > snapshot.scan_started_at,
-        )
-
-    def _offer(
-        self, offer: StorageLeftoverCleanup, worktrees: list[StorageWorktreeUsage]
-    ) -> StorageLeftoverCleanup:
-        """``offer`` with each folder or unmanaged worktree a cleanup could not
-        verify marked unverified and left out of ``reclaimable_bytes``, while
-        its top folder's mtime is unchanged; a changed one is forgotten.
-        """
-        unverified = self._unverified
-        if not unverified:
-            return offer
-        folders: list[StorageLeftoverFolder] = []
-        unverified_worktrees: list[str] = []
-        marked = 0
-        changed: set[str] = set()
-        for folder in offer.unknown_folders:
-            mtime = unverified.get(folder.id)
-            if mtime is not None and _mtime_ns(Path(folder.path)) == mtime:
-                folders.append(folder.model_copy(update={"unverified": True}))
-                marked += folder.bytes
-                continue
-            if mtime is not None:
-                changed.add(folder.id)
-            folders.append(folder)
-        worktrees_by_id = {row.id: row for row in worktrees}
-        for worktree_id in offer.worktree_ids:
-            mtime = unverified.get(worktree_id)
-            if mtime is None:
-                continue
-            row = worktrees_by_id.get(worktree_id)
-            if row is not None and _mtime_ns(Path(row.path)) == mtime:
-                unverified_worktrees.append(worktree_id)
-                marked += row.bytes or 0
-            else:
-                changed.add(worktree_id)
-        if changed:
-            with self._unverified_lock:
-                self._unverified = {
-                    key: value
-                    for key, value in self._unverified.items()
-                    if key not in changed
-                }
-        if (
-            not marked
-            and folders == offer.unknown_folders
-            and unverified_worktrees == offer.unverified_worktree_ids
-        ):
-            return offer
-        return offer.model_copy(
-            update={
-                "unverified_worktree_ids": unverified_worktrees,
-                "unknown_folders": folders,
-                "reclaimable_bytes": max(offer.reclaimable_bytes - marked, 0),
-            }
         )
 
     def _status(self, home: Path, cached: _Cached | None) -> StorageUsageStatus:
@@ -390,45 +335,214 @@ class StorageUsageService:
         self,
         params: StorageLeftoversCleanParams,
         trust_store: TrustedFoldersManager | None = None,
+        *,
+        owner: object,
+        notify: Notify,
     ) -> StorageLeftoversCleanResponse:
         """Every check runs again in ``cleanup.clean``; then a refresh, so
         the numbers show the space freed.
+
+        Runs serialize behind ``_clean_lock`` and are keyed by ``(owner,
+        operation_id)``. Cancelling a queued run marks it cancelled immediately
+        so it returns without starting.
         """
+        if self._closed:
+            return StorageLeftoversCleanResponse(cancelled=True)
+        operation_id = params.operation_id
+        run_key = (id(owner), operation_id)
+        if run_key in self._clean_runs:
+            raise DuplicateCleanOperationError(
+                f"Cleanup operationId {operation_id!r} is already active"
+            )
+        run = _CleanRun(operation_id=operation_id, owner=owner)
+        self._clean_runs[run_key] = run
+        try:
+            acquired = await self._acquire_clean_lock(run)
+            if not acquired:
+                return StorageLeftoversCleanResponse(cancelled=True)
+            return await self._clean_leftovers_locked(
+                params, run, trust_store, notify=notify
+            )
+        finally:
+            run.mark_cancelled()
+            self._clean_runs.pop(run_key, None)
+
+    def _release_lock_if_acquired(self, task: asyncio.Task[bool]) -> None:
+        if not task.cancelled() and task.exception() is None and task.result():
+            self._clean_lock.release()
+
+    async def _acquire_clean_lock(self, run: _CleanRun) -> bool:
+        if self._closed or run.cancel.is_set():
+            return False
+        acquire_task = asyncio.create_task(self._clean_lock.acquire())
+        cancel_task = asyncio.create_task(run.cancel_async.wait())
+        acquired = False
+        try:
+            done, _ = await asyncio.wait(
+                {acquire_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if acquire_task in done and not acquire_task.cancelled():
+                acquire_task.result()
+                if self._closed or run.cancel.is_set():
+                    self._clean_lock.release()
+                    return False
+                acquired = True
+                return True
+            return False
+        finally:
+            if not cancel_task.done():
+                cancel_task.cancel()
+            if not acquired:
+                if acquire_task.done():
+                    self._release_lock_if_acquired(acquire_task)
+                else:
+                    acquire_task.cancel()
+                    acquire_task.add_done_callback(self._release_lock_if_acquired)
+
+    def _make_chunk_runner(
+        self, run: _CleanRun
+    ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def run_chunk(args: dict[str, Any]) -> dict[str, Any]:
+            if run.cancel.is_set():
+                raise cleanup.FreshnessCancelledError
+            prev = self._inflight_chunk
+            if prev is not None and not prev.done():
+                if not run.wait_done(prev):
+                    raise cleanup.FreshnessCancelledError
+                if self._inflight_chunk is prev and prev.done():
+                    self._inflight_chunk = None
+            future = self._worker.submit(cleanup.FRESHNESS_CHUNK_JOB, args)
+            self._inflight_chunk = future
+            ok, result = run.wait_future(future)
+            if self._inflight_chunk is future and future.done():
+                self._inflight_chunk = None
+            if not ok:
+                raise cleanup.FreshnessCancelledError
+            return result
+
+        return run_chunk
+
+    def _release_or_handoff_clean_lock(
+        self,
+        thread_task: asyncio.Task[StorageLeftoversCleanResponse] | None,
+        progress: cleanup.CleanProgress,
+        home: Path,
+    ) -> None:
+        if thread_task is None or thread_task.done():
+            self._clean_lock.release()
+            return
+
+        def _on_thread_done(
+            done_task: asyncio.Task[StorageLeftoversCleanResponse],
+        ) -> None:
+            with suppress(BaseException):
+                done_task.exception()
+            if progress.removed:
+                with suppress(Exception):
+                    files.touch_stale_marker(home)
+            self._clean_lock.release()
+
+        thread_task.add_done_callback(_on_thread_done)
+
+    async def _clean_leftovers_locked(
+        self,
+        params: StorageLeftoversCleanParams,
+        run: _CleanRun,
+        trust_store: TrustedFoldersManager | None = None,
+        *,
+        notify: Notify,
+    ) -> StorageLeftoversCleanResponse:
+        thread_task: asyncio.Task[StorageLeftoversCleanResponse] | None = None
         paths = self._paths()
         progress = cleanup.CleanProgress()
         try:
-            effective_trust = (
-                trust_store
-                if trust_store is not None
-                else await asyncio.to_thread(self._trust_store)
+            if self._closed or run.cancel.is_set():
+                return StorageLeftoversCleanResponse(cancelled=True)
+            relay = _CleanProgressRelay(
+                operation_id=run.operation_id,
+                loop=asyncio.get_running_loop(),
+                publish=self._publish_clean_progress_to(notify),
             )
-            response = await asyncio.to_thread(
-                cleanup.clean,
-                cleanup.CleanRequest(
-                    worktrees_root=paths.worktrees_root,
-                    session_roots=paths.session_roots,
-                    worktree_ids=tuple(params.worktree_ids),
-                    broken_worktree_ids=tuple(params.broken_worktree_ids),
-                    folder_ids=tuple(params.folder_ids),
-                    trust_store=effective_trust,
-                ),
-                progress,
-            )
-        # Broad: ``clean`` keeps a failing item as ``error``; this is the net
-        # for a failure outside one item, such as emptying the trash. What it
-        # decided before stands; every other id is kept with ``error``.
-        except Exception:
-            logger.warning("Failed to clean up storage leftovers", exc_info=True)
-            # Built first: a failing refresh must not lose what went. Refresh
-            # anyway: a failure part way may have changed the disk.
-            response = _partial_clean(params, progress)
-            self._remember_unverified(progress)
-            await self._refresh_after_change()
-            return response
-        self._remember_unverified(progress)
-        if response.removed:
+            had_error = False
+            cancelled_task = False
+            try:
+                effective_trust = (
+                    trust_store
+                    if trust_store is not None
+                    else await asyncio.to_thread(self._trust_store)
+                )
+                thread_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        cleanup.clean,
+                        cleanup.CleanRequest(
+                            worktrees_root=paths.worktrees_root,
+                            session_roots=paths.session_roots,
+                            worktree_ids=tuple(params.worktree_ids),
+                            broken_worktree_ids=tuple(params.broken_worktree_ids),
+                            folder_ids=tuple(params.folder_ids),
+                            trust_store=effective_trust,
+                        ),
+                        progress,
+                        cancel=run.cancel,
+                        on_progress=relay.emit,
+                        chunk_runner=self._make_chunk_runner(run),
+                    )
+                )
+                response = await asyncio.shield(thread_task)
+            except asyncio.CancelledError:
+                cancelled_task = True
+                raise
+            # Broad: ``clean`` keeps a failing item as ``error``; this is the net
+            # for a failure outside one item, such as emptying the trash. What it
+            # decided before stands; every other id is kept with ``error``.
+            except Exception:
+                had_error = True
+                logger.warning("Failed to clean up storage leftovers", exc_info=True)
+                # Built first: a failing refresh must not lose what went.
+                response = _partial_clean(params, progress)
+            finally:
+                run.mark_cancelled()
+                if cancelled_task:
+                    relay.abort()
+                else:
+                    await relay.finish()
+        finally:
+            self._release_or_handoff_clean_lock(thread_task, progress, paths.home)
+        # Refresh on any removal or failure: a failure part way may have changed
+        # the disk.
+        if had_error or response.removed:
             await self._refresh_after_change()
         return response
+
+    def cancel_clean_leftovers(
+        self, params: StorageLeftoversCleanCancelParams, *, owner: object
+    ) -> StorageLeftoversCleanCancelResponse:
+        """Signal the matching active or queued leftover cleanup to stop."""
+        run = self._clean_runs.get((id(owner), params.operation_id))
+        if run is None:
+            return StorageLeftoversCleanCancelResponse(cancelled=False)
+        run.mark_cancelled()
+        return StorageLeftoversCleanCancelResponse(cancelled=True)
+
+    def cancel_owner_cleans(self, owner: object) -> None:
+        """Cancel every active or queued cleanup started by ``owner``."""
+        for run in tuple(self._clean_runs.values()):
+            if run.owner is owner:
+                run.mark_cancelled()
+
+    def _publish_clean_progress_to(
+        self, notify: Notify
+    ) -> Callable[[StorageLeftoversCleanProgressParams], Awaitable[None]]:
+        async def deliver(params: StorageLeftoversCleanProgressParams) -> None:
+            try:
+                await notify(STORAGE_LEFTOVERS_CLEAN_PROGRESS, params)
+            # Broad: a closed caller channel must not crash the cleanup relay.
+            except Exception:
+                logger.debug(
+                    "Could not deliver storage/leftovers/clean/progress", exc_info=True
+                )
+
+        return deliver
 
     async def _refresh_after_change(self) -> None:
         """A refresh after removals, whose failure never fails the call: the
@@ -439,13 +553,6 @@ class StorageUsageService:
         # Broad: the answer must still say what went.
         except Exception:
             logger.warning("Failed to refresh after a storage change", exc_info=True)
-
-    def _remember_unverified(self, progress: cleanup.CleanProgress) -> None:
-        if not progress.unverified:
-            return
-        # Replaced, not updated in place: reads iterate it from threads.
-        with self._unverified_lock:
-            self._unverified = {**self._unverified, **progress.unverified}
 
     # -- storage/sessions/delete ----------------------------------------------
 
@@ -795,11 +902,104 @@ class StorageUsageService:
         )
 
 
-def _mtime_ns(path: Path) -> int | None:
-    try:
-        return os.lstat(path).st_mtime_ns
-    except OSError:
-        return None
+@dataclass(slots=True)
+class _CleanRun:
+    operation_id: str
+    owner: object
+    cancel: threading.Event = field(default_factory=threading.Event)
+    cancel_async: asyncio.Event = field(default_factory=asyncio.Event)
+    _wait_cond: threading.Condition = field(default_factory=threading.Condition)
+
+    def mark_cancelled(self) -> None:
+        self.cancel.set()
+        self.cancel_async.set()
+        with self._wait_cond:
+            self._wait_cond.notify_all()
+
+    def wait_done(self, future: Future[Any]) -> bool:
+        """Wait for ``future`` to finish or cancellation, ignoring its outcome."""
+        if self.cancel.is_set():
+            return False
+        done = False
+
+        def _wake(_fut: Future[Any]) -> None:
+            nonlocal done
+            with self._wait_cond:
+                done = True
+                self._wait_cond.notify_all()
+
+        future.add_done_callback(_wake)
+        with self._wait_cond:
+            while not done and not self.cancel.is_set():
+                self._wait_cond.wait()
+        return not self.cancel.is_set()
+
+    def wait_future(self, future: Future[Any]) -> tuple[bool, Any]:
+        """Wait for ``future`` or cancellation without busy-waiting."""
+        if not self.wait_done(future):
+            return False, None
+        return True, future.result()
+
+
+class _CleanProgressRelay:
+    """Coalesces thread-emitted cleanup progress onto the event loop."""
+
+    def __init__(
+        self,
+        *,
+        operation_id: str,
+        loop: asyncio.AbstractEventLoop,
+        publish: Callable[[StorageLeftoversCleanProgressParams], Awaitable[None]],
+    ) -> None:
+        self._operation_id = operation_id
+        self._loop = loop
+        self._publish = publish
+        self._pending: StorageLeftoversCleanProgressParams | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    def emit(self, event: cleanup.CleanProgressEvent) -> None:
+        with suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._schedule, event)
+
+    def _schedule(self, event: cleanup.CleanProgressEvent) -> None:
+        if self._closed:
+            return
+        self._pending = StorageLeftoversCleanProgressParams(
+            operation_id=self._operation_id,
+            phase=event.phase,
+            item_index=event.item_index,
+            item_count=event.item_count,
+            item_id=event.item_id,
+            entries_checked=event.entries_checked,
+            removed_count=event.removed_count,
+            kept_count=event.kept_count,
+        )
+        if self._task is None:
+            self._task = asyncio.create_task(
+                self._flush(), name="vibe-storage-clean-progress"
+            )
+
+    async def _flush(self) -> None:
+        try:
+            while self._pending is not None:
+                current = self._pending
+                self._pending = None
+                await self._publish(current)
+        finally:
+            self._task = None
+
+    def abort(self) -> None:
+        self._closed = True
+        self._pending = None
+        if self._task is not None:
+            self._task.cancel()
+
+    async def finish(self) -> None:
+        await asyncio.sleep(0)
+        self._closed = True
+        if self._task is not None:
+            await self._task
 
 
 def _partial_clean(
@@ -807,15 +1007,18 @@ def _partial_clean(
 ) -> StorageLeftoversCleanResponse:
     removed = list(dict.fromkeys(progress.removed))
     kept = list(progress.kept)
-    decided = set(removed) | {item.id for item in kept}
-    for item in dict.fromkeys([
-        *params.worktree_ids,
-        *params.broken_worktree_ids,
-        *params.folder_ids,
-    ]):
-        if item not in decided:
-            kept.append(StorageLeftoverKept(id=item, reason="error"))
-    return StorageLeftoversCleanResponse(removed=removed, kept=kept)
+    if not progress.cancelled:
+        decided = set(removed) | {item.id for item in kept}
+        for item in dict.fromkeys([
+            *params.worktree_ids,
+            *params.broken_worktree_ids,
+            *params.folder_ids,
+        ]):
+            if item not in decided:
+                kept.append(StorageLeftoverKept(id=item, reason="error"))
+    return StorageLeftoversCleanResponse(
+        removed=removed, kept=kept, cancelled=progress.cancelled
+    )
 
 
 def _cache_landed(home: Path, before: files.CacheFingerprint | None) -> bool:

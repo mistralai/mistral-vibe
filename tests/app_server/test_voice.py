@@ -13,6 +13,7 @@ from vibe.app_server._model import ProtocolModel
 from vibe.app_server._voice_controller import VOICE_METHODS, VoiceController
 from vibe.app_server.config import ConfigView
 from vibe.app_server.protocol import SERVER_METHODS
+from vibe.cli.audio_request_metadata import RequestMetadataGetter
 from vibe.cli.narrator_manager.narrator_manager_port import (
     NarratorManagerListener,
     NarratorState,
@@ -21,6 +22,7 @@ from vibe.cli.voice_manager.voice_manager_port import (
     TranscribeState,
     VoiceManagerListener,
 )
+from vibe.core.telemetry.types import LaunchContext
 
 _SESSION_ID = "session-1"
 
@@ -32,6 +34,7 @@ class FakeVoiceManager:
         self.start_calls = 0
         self.cancel_calls = 0
         self.closed = False
+        self.request_metadata_getter: RequestMetadataGetter | None = None
 
     def add_listener(self, listener: VoiceManagerListener) -> None:
         self.listeners.append(listener)
@@ -60,6 +63,7 @@ class FakeNarratorManager:
         self.turn_ends = 0
         self.cancels = 0
         self.closed = False
+        self.request_metadata_getter: RequestMetadataGetter | None = None
 
     def add_listener(self, listener: NarratorManagerListener) -> None:
         self.listeners.append(listener)
@@ -116,10 +120,13 @@ def _unused_config() -> ConfigView:
     raise AssertionError("the patched factories never read the config")
 
 
-def _controller(notifier: FakeNotifier | None = None) -> VoiceController:
+def _controller(
+    notifier: FakeNotifier | None = None, launch_context: LaunchContext | None = None
+) -> VoiceController:
     return VoiceController(
         require_session=_require_session,
         config_getter=_unused_config,
+        launch_context_getter=lambda: launch_context,
         summary_generator=FakeTurnSummaries(),
         telemetry=None,
         notify=notifier or FakeNotifier(),
@@ -150,12 +157,14 @@ def managers(
 
     import vibe.cli.lazy_audio_managers as lazy
 
-    def fake_voice_manager(**_kwargs: Any) -> FakeVoiceManager:
+    def fake_voice_manager(**kwargs: Any) -> FakeVoiceManager:
         created.append("voice")
+        voice.request_metadata_getter = kwargs["request_metadata_getter"]
         return voice
 
-    def fake_narrator_manager(**_kwargs: Any) -> FakeNarratorManager:
+    def fake_narrator_manager(**kwargs: Any) -> FakeNarratorManager:
         created.append("narrator")
+        narrator.request_metadata_getter = kwargs["request_metadata_getter"]
         return narrator
 
     monkeypatch.setattr(lazy, "create_default_voice_manager", fake_voice_manager)
@@ -185,6 +194,36 @@ async def test_transcribe_start_materializes_managers_once_and_records(
     ) == {"ok": True}
     assert voice.start_calls == 1
     assert created == ["voice", "narrator"]
+
+
+@pytest.mark.asyncio
+async def test_managers_receive_billing_metadata(
+    managers: tuple[FakeVoiceManager, FakeNarratorManager, list[str]],
+) -> None:
+    voice, narrator, _ = managers
+    controller = _controller(
+        launch_context=LaunchContext(
+            agent_entrypoint="cli",
+            agent_version="1.0.0",
+            client_name="vibe_cli",
+            client_version="1.0.0",
+        )
+    )
+
+    await controller.dispatch("voice/transcribeStart", _wire())
+
+    voice_metadata = voice.request_metadata_getter
+    narrator_metadata = narrator.request_metadata_getter
+    assert voice_metadata is not None
+    assert narrator_metadata is not None
+    voice_request = voice_metadata()
+    narrator_request = narrator_metadata()
+    for request in (voice_request, narrator_request):
+        assert request["call_source"] == "vibe_code"
+        assert request["call_type"] == "secondary_call"
+        assert request["session_id"] == _SESSION_ID
+        assert request["agent_entrypoint"] == "cli"
+        assert request["client_name"] == "vibe_cli"
 
 
 @pytest.mark.asyncio

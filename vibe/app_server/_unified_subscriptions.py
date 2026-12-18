@@ -26,7 +26,6 @@ import secrets
 from typing import TYPE_CHECKING, Literal
 
 from vibe.app_server._context_turn import ContextTurnStartParams
-from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._pr_archive_on_merge import (
     SetPrArchiveOnMergeArgs,
     SetPrArchiveOnMergeResult,
@@ -1030,27 +1029,17 @@ class SubscriptionsAdapter:
         self._check_pull_request_list()
         artifact = self._listed_pull_request(args.pull_request)
         url = artifact.external_url
-        authored = await asyncio.to_thread(gh_account_authorship, url, self.cwd)
         try:
-            await self.dismiss_artifact(
-                artifact, github_auto_merge=authored is not False
-            )
-        except RequestFailure as exc:
-            raise PullRequestToolError(
-                f"GitHub did not turn auto-merge off for {url}, so it stays in "
-                f"this session's pull requests: {exc}"
-            ) from exc
+            await self.dismiss_artifact(artifact, github_auto_merge=False)
         except SessionBackendError as exc:
             raise PullRequestToolError(str(exc)) from exc
-        message = f"{url} is no longer in this session's pull requests"
         return DetachPullRequestResult(
             pull_request=artifact.external_key,
             url=url,
             message=(
-                f"{message}, and its automations are off."
-                if authored is not False
-                else f"{message}, and this session's automations for it are off. "
-                "Auto-merge on GitHub, if on, stays as it is: you did not open it."
+                f"{url} is no longer in this session's pull requests, and this "
+                "session's auto-fix and archive after merge for it are off. "
+                "Nothing changed on GitHub: auto-merge, if on, stays on."
             ),
         )
 

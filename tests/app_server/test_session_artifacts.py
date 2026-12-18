@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Callable
 import dataclasses
 from datetime import UTC, datetime
@@ -1085,7 +1086,68 @@ def _shell_effect_entry(
 
 def _state_with_entries(*entries: object) -> SimpleNamespace:
     """A session-state double exposing only what the collectors read."""
-    return SimpleNamespace(history=SimpleNamespace(entries=list(entries)))
+    return SimpleNamespace(
+        history=SimpleNamespace(entries=list(entries)), background_processes=[]
+    )
+
+
+def _process(
+    process_id: str,
+    command: str,
+    *,
+    status: Literal[
+        "running", "completed", "failed", "stopped", "orphaned"
+    ] = "completed",
+    exit_code: int | None = 0,
+) -> Any:
+    from mistralai_vibe_local_harness.session_protocol import PublicBackgroundProcess
+
+    return PublicBackgroundProcess(
+        process_id=process_id,
+        command=command,
+        status=status,
+        exit_code=exit_code,
+        created_at="2026-10-13T10:05:00Z",
+    )
+
+
+def _state_with_processes(*processes: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        history=SimpleNamespace(entries=[]), background_processes=list(processes)
+    )
+
+
+def _process_output(*pages: str | None) -> AsyncMock:
+    from mistralai_vibe_local_harness.session_protocol import (
+        BackgroundProcessOutputAvailable,
+        BackgroundProcessOutputUnavailable,
+    )
+
+    results: list[Any] = []
+    cursor = 0
+    for index, page in enumerate(pages):
+        if page is None:
+            results.append(BackgroundProcessOutputUnavailable(process_id="p-1"))
+            continue
+        data = page.encode()
+        results.append(
+            BackgroundProcessOutputAvailable(
+                process_id="p-1",
+                output_base64=base64.b64encode(data).decode(),
+                output_start_cursor=cursor,
+                next_cursor=cursor + len(data),
+                bytes_available=sum(len(p.encode()) for p in pages if p is not None),
+                has_more=index < len(pages) - 1,
+                truncated_before=False,
+                is_final=index == len(pages) - 1,
+            )
+        )
+        cursor += len(data)
+    return AsyncMock(side_effect=results)
+
+
+def _read_output_with(adapter: Any, read: AsyncMock) -> None:
+    adapter._commands = SimpleNamespace(read_background_process_output=read)
 
 
 def _pending_effect(
@@ -1159,6 +1221,9 @@ class _ArtifactSession:
 
     def configure_waiting_turn_steer(self, steered: Any) -> None:
         """Unused: no queued input joins a waiting turn here."""
+
+    def configure_model_wait_wake_source(self, source: Any) -> None:
+        """Unused: nothing outside the session ends a wait here."""
 
     def pin(self, _pin: Any) -> None:
         return None
@@ -2073,7 +2138,12 @@ class TestSubagentShellEffects:
         return entry
 
     @classmethod
-    def _child_state(cls, *entries: dict[str, Any]) -> dict[str, Any]:
+    def _child_state(
+        cls,
+        *entries: dict[str, Any],
+        created_at: int = 1,
+        processes: tuple[Any, ...] = (),
+    ) -> dict[str, Any]:
         from mistralai_vibe_local_harness.session_protocol import (
             IdleSessionStatus as HarnessIdleSessionStatus,
             PublicSession as HarnessPublicSession,
@@ -2087,12 +2157,15 @@ class TestSubagentShellEffects:
                 root_session_id=SESSION_ID,
                 parent_session_id=SESSION_ID,
                 status=HarnessIdleSessionStatus(),
-                created_at=1,
-                updated_at=1,
+                created_at=created_at,
+                updated_at=created_at,
             ),
             turn_queue=HarnessTurnQueue(items=[], paused=False, max_items=32),
         ).model_dump(mode="json", by_alias=True)
         state["history"]["entries"] = list(entries)
+        state["backgroundProcesses"] = [
+            process.model_dump(mode="json", by_alias=True) for process in processes
+        ]
         return state
 
     @classmethod
@@ -2101,6 +2174,10 @@ class TestSubagentShellEffects:
         adapter: Any,
         registered: list[dict[str, Any]],
         updated: list[dict[str, Any]],
+        *,
+        created_at: int = 1,
+        registered_processes: tuple[Any, ...] = (),
+        updated_processes: tuple[Any, ...] = (),
     ) -> None:
         root_state = PublicSessionState(
             event_id=0,
@@ -2114,7 +2191,11 @@ class TestSubagentShellEffects:
                 "sessionId": cls.CHILD_ID,
                 "eventId": 1,
                 "snapshot": {
-                    "state": cls._child_state(*registered),
+                    "state": cls._child_state(
+                        *registered,
+                        created_at=created_at,
+                        processes=registered_processes,
+                    ),
                     "historyLimit": 20,
                     "watermark": 0,
                 },
@@ -2130,7 +2211,9 @@ class TestSubagentShellEffects:
                     "type": "session_state_updated",
                     "sessionId": cls.CHILD_ID,
                     "eventId": 1,
-                    "state": cls._child_state(*updated),
+                    "state": cls._child_state(
+                        *updated, created_at=created_at, processes=updated_processes
+                    ),
                 },
             },
             20,
@@ -2264,6 +2347,337 @@ class TestSubagentShellEffects:
         await self._register_then_update(adapter, registered=[entry], updated=[entry])
 
         # Assert
+        assert adapter._artifact_service.list_artifacts() == []
+        assert services.notifications == []
+
+    @pytest.mark.asyncio
+    async def test_a_pr_a_new_subagent_made_before_it_registered_is_the_roots(
+        self, tmp_path: Path
+    ) -> None:
+        """*Prepare*: A root adapter on the direct path, and a subagent created
+            after the root opened whose ``gh pr create`` finished before its
+            registration reached the root.
+        *Do*: Register the subagent with that entry in its history.
+        *Assert*: The root records the PR: a new subagent has no past to skip.
+        """
+        # Prepare
+        pytest.importorskip("mistralai_vibe_local_harness.vibe")
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+        entry = self._projected_shell_effect()
+
+        # Do
+        await self._register_then_update(
+            adapter,
+            registered=[entry],
+            updated=[entry],
+            created_at=adapter._opened_at_ms + 1,
+        )
+
+        # Assert
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            GH_STDOUT.strip()
+        ]
+        assert [method for method, _ in services.notifications] == ["artifacts/created"]
+
+
+class TestBackgroundProcessEffects:
+    @pytest.mark.asyncio
+    async def test_a_pr_a_background_command_creates_is_recorded(
+        self, tmp_path: Path
+    ) -> None:
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+        read = _process_output("Creating pull request\n", GH_STDOUT)
+        _read_output_with(adapter, read)
+        adapter._collect_pending_shell_effects(
+            _state_with_processes(_process("p-1", GH_COMMAND))
+        )
+        await adapter._drain_pending_shell_effects()
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            GH_STDOUT.strip()
+        ]
+        assert [method for method, _ in services.notifications] == ["artifacts/created"]
+        assert [
+            (call.args[0], call.args[1].process_id, call.args[1].cursor)
+            for call in read.await_args_list
+        ] == [(SESSION_ID, "p-1", 0), (SESSION_ID, "p-1", 22)]
+
+    @pytest.mark.asyncio
+    async def test_only_finished_pr_commands_are_collected_once(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        running = _state_with_processes(
+            _process("p-1", GH_COMMAND, status="running", exit_code=None),
+            _process("p-2", "npm test"),
+        )
+        finished = _state_with_processes(_process("p-1", GH_COMMAND))
+
+        adapter._collect_pending_shell_effects(running)
+        assert adapter._pending_shell_effects == []
+
+        adapter._collect_pending_shell_effects(finished)
+        adapter._collect_pending_shell_effects(finished)
+        assert [e.effect_id for e in adapter._pending_shell_effects] == ["process:p-1"]
+
+    @pytest.mark.parametrize("status", ["stopped", "orphaned"])
+    @pytest.mark.asyncio
+    async def test_a_stopped_command_lists_the_pr_its_output_names_but_not_a_checkout(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        status: Literal["stopped", "orphaned"],
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        _read_output_with(adapter, _process_output(GH_STDOUT))
+        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+
+        adapter._collect_pending_shell_effects(
+            _state_with_processes(
+                _process(
+                    "p-1",
+                    f"{GH_COMMAND} && gh pr checks --watch",
+                    status=status,
+                    exit_code=None,
+                ),
+                _process("p-2", "gh pr checkout 42", status=status, exit_code=None),
+            )
+        )
+        await adapter._drain_pending_shell_effects()
+
+        resolve.assert_not_awaited()
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            GH_STDOUT.strip()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_finished_command_is_parsed_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        parsed: list[str] = []
+
+        def is_pr_creation_command(command: str) -> bool:
+            parsed.append(command)
+            return False
+
+        monkeypatch.setattr(
+            "vibe.app_server._unified_harness_backend_adapter.is_pr_creation_command",
+            is_pr_creation_command,
+        )
+        state = _state_with_processes(_process("p-1", "npm test"))
+
+        adapter._collect_pending_shell_effects(state)
+        adapter._collect_pending_shell_effects(state)
+
+        assert parsed == ["npm test"]
+        assert adapter._pending_shell_effects == []
+
+    @pytest.mark.asyncio
+    async def test_a_process_finished_before_the_resume_is_not_detected(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        state = _state_with_processes(
+            _process("p-1", GH_COMMAND), _process("p-2", "sleep 5", status="running")
+        )
+
+        adapter._seed_artifact_effects(state)
+        adapter._collect_pending_shell_effects(state)
+        assert adapter._pending_shell_effects == []
+
+        adapter._collect_pending_shell_effects(
+            _state_with_processes(_process("p-2", "gh pr checkout 42"))
+        )
+        assert [e.effect_id for e in adapter._pending_shell_effects] == ["process:p-2"]
+
+    @pytest.mark.parametrize(
+        "read",
+        [
+            pytest.param(lambda: _process_output(None), id="unavailable"),
+            pytest.param(
+                lambda: AsyncMock(side_effect=RuntimeError("gone")), id="read-error"
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_checkout_resolves_without_its_output(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        read: Callable[[], AsyncMock],
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path, cwd=str(tmp_path))
+        _read_output_with(adapter, read())
+        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+
+        adapter._collect_pending_shell_effects(
+            _state_with_processes(_process("p-1", "gh pr checkout 42"))
+        )
+        await adapter._drain_pending_shell_effects()
+
+        resolve.assert_awaited_once_with(
+            CheckedOutPullRequest(provider="github", ref="42"), None
+        )
+        assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+            "github.com/mistralai/dashboard/pull/42"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_checkout_by_number_is_not_resolved_in_the_sessions_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path, cwd=str(tmp_path))
+        _read_output_with(adapter, _process_output(""))
+        view = AsyncMock()
+        monkeypatch.setattr("vibe.core.session.artifact_detector._view_pr", view)
+
+        adapter._collect_pending_shell_effects(
+            _state_with_processes(
+                _process("p-1", "gh pr checkout 42"),
+                _process(
+                    "p-2",
+                    "gh pr checkout https://github.com/mistralai/dashboard/pull/43",
+                ),
+            )
+        )
+        await adapter._drain_pending_shell_effects()
+
+        view.assert_not_awaited()
+        assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+            "github.com/mistralai/dashboard/pull/43"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_checkout_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path, cwd=str(tmp_path))
+        _read_output_with(adapter, _process_output(""))
+        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+
+        adapter._collect_pending_shell_effects(
+            _state_with_processes(
+                _process("p-1", "gh pr checkout 42", status="completed", exit_code=1)
+            )
+        )
+        await adapter._drain_pending_shell_effects()
+
+        resolve.assert_not_awaited()
+        assert adapter._artifact_service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    async def test_pr_monitoring_off_collects_nothing(self, tmp_path: Path) -> None:
+        adapter = _artifact_adapter(tmp_path, pr_monitoring=False)
+
+        adapter._collect_pending_shell_effects(
+            _state_with_processes(_process("p-1", GH_COMMAND))
+        )
+        adapter._collect_process_effects("child-1", [_process("p-2", GH_COMMAND)])
+
+        assert adapter._pending_shell_effects == []
+        assert adapter._processed_effect_ids == set()
+
+    @pytest.mark.asyncio
+    async def test_a_new_subagent_registered_with_a_finished_pr_process_records_it(
+        self, tmp_path: Path
+    ) -> None:
+        pytest.importorskip("mistralai_vibe_local_harness.vibe")
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+        _read_output_with(adapter, _process_output(GH_STDOUT))
+        recorded = services.notify
+
+        async def notify(method: str, params: Any) -> None:
+            if not adapter.announce(method, params):
+                await recorded(method, params)
+
+        services.notify = notify  # type: ignore[method-assign]
+        adapter._events_subscribed = True
+        adapter._translated_state = PublicSessionState(
+            event_id=0,
+            session=PublicSession(
+                id=SESSION_ID, status=IdleSessionStatus(), created_at=1, updated_at=1
+            ),
+        )
+        created_at = adapter._opened_at_ms + 1
+
+        translated = await adapter._translate_direct_event(
+            {
+                "type": "child_session_registered",
+                "sessionId": TestSubagentShellEffects.CHILD_ID,
+                "eventId": 1,
+                "snapshot": {
+                    "state": TestSubagentShellEffects._child_state(
+                        created_at=created_at, processes=(_process("p-1", GH_COMMAND),)
+                    ),
+                    "historyLimit": 20,
+                    "watermark": 0,
+                },
+            },
+            20,
+        )
+
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            GH_STDOUT.strip()
+        ]
+        assert [event.method for event in translated] == [
+            "session/childSessionUpdated",
+            "artifacts/created",
+        ]
+        assert adapter._host_shell.queue.empty()
+        assert adapter._translated_state is not None
+        assert adapter._translated_state.event_id == adapter._event_id
+
+    @pytest.mark.asyncio
+    async def test_a_pr_a_subagents_background_command_creates_is_the_roots(
+        self, tmp_path: Path
+    ) -> None:
+        pytest.importorskip("mistralai_vibe_local_harness.vibe")
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+        read = _process_output(GH_STDOUT)
+        _read_output_with(adapter, read)
+        child_id = TestSubagentShellEffects.CHILD_ID
+        await TestSubagentShellEffects._register_then_update(
+            adapter,
+            registered=[],
+            updated=[],
+            registered_processes=(
+                _process("p-1", GH_COMMAND, status="running", exit_code=None),
+            ),
+            updated_processes=(_process("p-1", GH_COMMAND),),
+        )
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            GH_STDOUT.strip()
+        ]
+        created = services.notifications[0][1]
+        assert isinstance(created, ArtifactCreatedParams)
+        assert created.session_id == SESSION_ID
+        assert read.await_args is not None
+        assert read.await_args.args[0] == child_id
+
+    @pytest.mark.asyncio
+    async def test_a_reopened_subagents_finished_process_is_not_detected(
+        self, tmp_path: Path
+    ) -> None:
+        pytest.importorskip("mistralai_vibe_local_harness.vibe")
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+        read = _process_output(GH_STDOUT)
+        _read_output_with(adapter, read)
+        finished = (_process("p-1", GH_COMMAND),)
+
+        await TestSubagentShellEffects._register_then_update(
+            adapter,
+            registered=[],
+            updated=[],
+            registered_processes=finished,
+            updated_processes=finished,
+        )
+
+        read.assert_not_awaited()
         assert adapter._artifact_service.list_artifacts() == []
         assert services.notifications == []
 
@@ -5021,39 +5435,36 @@ class TestAgentPullRequestList:
         return author
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("mine", "turned_off"), [(True, [False]), (None, [False]), (False, [])]
-    )
-    async def test_detaching_leaves_github_auto_merge_on_only_on_someone_elses_pr(
-        self,
-        tmp_path: Path,
-        github: _GitHub,
-        monkeypatch: pytest.MonkeyPatch,
-        authored: dict[str, bool | None],
-        mine: bool | None,
-        turned_off: list[bool],
+    async def test_detaching_turns_off_the_sessions_automations_but_not_github_auto_merge(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         github.snapshot = _snapshot(is_auto_merge_enabled=True)
         calls: list[bool] = []
         _patch_set_auto_merge(
             monkeypatch, lambda gh_path, host, ref, *, enabled: calls.append(enabled)
         )
-        authored["mine"] = mine
-        adapter, _services = self._adapter(tmp_path)
+        adapter, _services = self._adapter(tmp_path, auto_fix=True)
+        artifact = _seed_service_with_artifact(adapter._artifact_service)
+        adapter._auto_fixable = AsyncMock(return_value=[artifact.external_key])
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+        host._adapters[SESSION_ID] = adapter
 
         try:
-            await adapter.attach_pull_request(
-                AttachPullRequestArgs(pull_request=_PR_URL)
-            )
+            await _auto_fix(host, artifact)
+            await _archive_on_merge(host, artifact)
             result = await adapter.detach_pull_request(
-                DetachPullRequestArgs(pull_request=_PR_URL)
+                DetachPullRequestArgs(pull_request=artifact.external_url)
             )
         finally:
             await _close_cache()
 
-        assert calls == turned_off
+        assert calls == []
         assert adapter._artifact_service.list_artifacts() == []
-        assert ("you did not open it" in result.message) is (mine is False)
+        assert [
+            (item.enabled, item.archive_on_merge)
+            for item in adapter._subscriptions.snapshot()
+        ] == [(False, None)]
+        assert "Nothing changed on GitHub" in result.message
 
     @staticmethod
     def _host_of(tmp_path: Path, adapter: Any) -> Any:

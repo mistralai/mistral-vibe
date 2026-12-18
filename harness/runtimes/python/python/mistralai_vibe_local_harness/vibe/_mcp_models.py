@@ -99,8 +99,9 @@ class ResolvedMCPServerConfig:
     # ``CreateProcess`` would search the process's ``PATH``, not the one
     # ``env`` gives the server.
     command_search_path: str | None = field(default=None, repr=False)
-    # The program ``command`` names on ``command_search_path``, looked up once
-    # per configuration by the Runtime: the server's descriptors, its pooled
+    # The program ``command`` names, looked up once per configuration by the
+    # Runtime: a bare name on ``command_search_path``, a relative path under
+    # ``cwd`` (or this process's folder). The server's descriptors, its pooled
     # process and its start all use this one, so they never disagree.
     program: str | None = field(default=None, repr=False)
     # Why that lookup found no program it can start, when it did not: the

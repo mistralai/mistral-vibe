@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import MappingProxyType
 from typing import Any, cast
 
 import pytest
@@ -110,11 +111,14 @@ def _patch_spawn(
     events: list[str],
     *,
     captured_flags: list[int] | None = None,
+    captured_env: list[object] | None = None,
     fail_resume: bool = False,
 ) -> None:
     async def fake_exec(*_argv: object, **kwargs: Any) -> asyncio.subprocess.Process:
         if captured_flags is not None:
             captured_flags.append(kwargs["creationflags"])
+        if captured_env is not None:
+            captured_env.append(kwargs.get("env"))
         events.append("spawn")
         return cast(asyncio.subprocess.Process, fake_proc)
 
@@ -1296,3 +1300,16 @@ def test_windows_native_proactor_startup_cancel_and_setup_failures_clean_up(
 ) -> None:
     """Native Proactor proof: startup cancel and assign/resume failure leave no child."""
     _run_outer_job_scenario(tmp_path, mode)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", [None, {"K": "v"}])
+async def test_spawn_in_windows_job_forwards_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str] | None
+) -> None:
+    seen: list[object] = []
+    job, proc = _FakeJob([], active_sequence=(0,)), _FakeProcess(4243)
+    _patch_spawn(monkeypatch, proc, job, [], captured_env=seen)
+    arg = None if env is None else MappingProxyType(env)
+    (await spawn_in_windows_job(["pwsh.exe"], cwd=tmp_path, env=arg)).close()
+    assert seen == [env] and (env is None or type(seen[0]) is dict)

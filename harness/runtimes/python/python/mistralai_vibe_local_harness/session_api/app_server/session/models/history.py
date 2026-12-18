@@ -55,13 +55,18 @@ type AppToolCallCheckpointKind = Annotated[
 """Experimental: a minor release may change or remove it. An app's call of a plugin tool, outside
 the model's calls, writes it; its `details` hold `origin` (`"app"`), `tool`, `call_id`,
 `arguments`, `is_error`, and the call's result as `content`, `structured_content` and
-`error_message`. `arguments` are the ones the tool ran with, which a `pre_tool_call` hook can
-change, not the ones the app sent; when the call ended before the tool ran, because a hook skipped
-or failed it or the Session refused what a hook left, they are the ones the app sent. An entry a
-release before the result wrote holds the first five
-keys only, so read each of the other three as absent. A result too large for one session event is
-left out: the entry then holds `is_error` and an `error_message` that gives its size. The model
-does not see the call."""
+`error_message`, with `error_code`, the code of a failed call's error (`tool_skipped` when a
+`pre_tool_call` hook skipped it with a reason) or `null` for a success. `arguments` are the ones
+the tool ran with, which a `pre_tool_call` hook can change, not the ones the app sent; when the
+call ended before the tool ran, because a hook skipped or failed it or the Session refused what a
+hook left, they are the ones the app sent. An entry a release before the result wrote holds the
+first five keys only, so read `content`, `structured_content` and `error_message` as absent; an
+entry written by an agent on a release before `error_code` was added has none. A result too large
+for one session event is left out, and so are the arguments when they alone are too large: the
+entry then holds `is_error`, and an `error_message` that says what was left out and gives the
+size. A call that failed keeps its own `error_code`, and its own message before that note unless
+the message is what is too large; a call that succeeded gets `tool_result_too_large_for_history`.
+The model does not see the call."""
 type OutboundsChangeCheckpointKind = Annotated[
     Literal["outbounds_change"], Field(json_schema_extra=EXPERIMENTAL)
 ]

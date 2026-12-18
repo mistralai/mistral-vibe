@@ -15,7 +15,7 @@ use crate::core::step_protocol::ToolDefinition;
 use crate::core::tools::command_environment::CommandEnvironment;
 use crate::core::tools::external::ToolTarget;
 use crate::core::tools::resolved::assembly::{SELF_NAMESPACE, ToolBinding};
-use crate::core::tools::resolved::self_tools::self_tools;
+use crate::core::tools::resolved::self_tools::program_self_tools;
 
 const SELF_SEARCH_DESCRIPTION: &str = "Tools for bounded agent self-coordination, including sleeping while background work continues.";
 
@@ -195,7 +195,7 @@ impl AcceptedProgramGroups {
                 prompt: PromptContribution::Listed,
                 search_description: SELF_SEARCH_DESCRIPTION.to_string(),
                 connector_icon_url: configured_icon(&provided_groups, SELF_NAMESPACE),
-                tools: self_tools(config.settings.tools.programmatic.max_sleep_ms)
+                tools: program_self_tools(&config.settings.tools)
                     .into_iter()
                     .map(ProgramTool::from_tool_binding)
                     .collect(),

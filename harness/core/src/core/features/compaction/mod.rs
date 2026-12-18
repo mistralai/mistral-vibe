@@ -66,13 +66,14 @@ pub(in crate::core) use context::{
 };
 pub(in crate::core) use context_usage::reply_context_usage;
 pub(in crate::core) use execution::{
-    CompactionAttemptResolution, CompactionRequest, CompactionResolution,
+    AcceptedCompaction, CompactionAttemptResolution, CompactionRequest, CompactionResolution,
     CompactionStartResolution, CompactionTooLarge, PendingCompaction, fail_compaction_or_fall_back,
     finish_compaction, plan_compaction, refit_refused_compaction, start_compaction,
 };
 pub(in crate::core) use orchestration::{
-    AgentRefusal, correct_refused_agent_request, finish_summary_request,
-    next_turn_compaction_unfit, start_automatic_compaction, start_manual_compaction,
+    AgentRefusal, SummaryResolution, correct_refused_agent_request, finish_compaction_hook,
+    finish_summary_request, next_turn_compaction_unfit, start_automatic_compaction,
+    start_manual_compaction,
 };
 pub(in crate::core) use overflow::{
     EstimateCorrection, ExactRequestTokens, RequestRevision, is_context_overflow,

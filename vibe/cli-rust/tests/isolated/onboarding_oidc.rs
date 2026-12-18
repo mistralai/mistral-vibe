@@ -168,6 +168,7 @@ async fn completed_status_emits_credential_free_completion() {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            ..
         })
     ));
     drop(handle);
@@ -213,7 +214,7 @@ async fn complete_oidc_submits_choices_without_changing_the_gateway() {
         &mut wizard,
         &mut None,
         &client,
-        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc), None),
     )
     .await;
     assert!(matches!(close, Some(actions::Close::Completed(..))));
@@ -387,6 +388,7 @@ async fn device_flow_completes_without_opening_browser() {
             verification_uri,
             verification_uri_complete,
             user_code,
+            fallback_reason,
         }) => {
             assert_eq!(verification_uri, "https://auth.mistral.ai/device");
             assert_eq!(
@@ -394,6 +396,7 @@ async fn device_flow_completes_without_opening_browser() {
                 Some("https://auth.mistral.ai/device?user_code=WDJB-MJHT")
             );
             assert_eq!(user_code, "WDJB-MJHT");
+            assert_eq!(fallback_reason, None);
         }
         other => panic!("expected DeviceCodeReady, got {other:?}"),
     }
@@ -417,6 +420,7 @@ async fn device_flow_completes_without_opening_browser() {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            ..
         })
     ));
     assert!(sandbox.recorded_opens().is_empty());
@@ -570,6 +574,7 @@ async fn device_flow_auto_fallback_to_browser_emits_started_and_opens_url() {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            ..
         })
     ));
     assert_eq!(sandbox.recorded_opens().len(), 1);
@@ -605,6 +610,7 @@ async fn poll_error_checks_cancel_for_late_completion_in_wizard_and_migration() 
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
             stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
             shell_api_key_preserved: false,
+            ..
         })
     ));
 
@@ -620,6 +626,7 @@ async fn poll_error_checks_cancel_for_late_completion_in_wizard_and_migration() 
                     cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                     stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
                     shell_api_key_preserved: false,
+                    ..
                 }
             ));
         }

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 import errno
 import json
 import logging
 from pathlib import Path
 import socket
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 from acp import RequestError
@@ -24,8 +24,14 @@ from tests.acp.test_prompt_usage_limit import (
 from tests.acp.test_session import _make_session
 from tests.stubs.fake_client import FakeClient
 from vibe.acp.agent import VibeAcpAgent
-from vibe.acp.exceptions import InternalError, UsageLimitError
+from vibe.acp.exceptions import (
+    INVALID_PARAMS,
+    InternalError,
+    InvalidRequestError,
+    UsageLimitError,
+)
 from vibe.app_server._background_worker import BackgroundWorkerDiedError
+from vibe.app_server.events import AppServerEvent
 from vibe.app_server.local import LocalHarnessOptions
 from vibe.app_server.models import (
     AccountStatus,
@@ -40,6 +46,7 @@ from vibe.app_server.protocol import (
 )
 from vibe.app_server.session import AppServerSession
 from vibe.core.utils.remote_cache import RemoteFetchFailedError
+from vibe.observability.sentry import capture_sentry_exception
 from vibe.setup.auth.onboarding_context import OnboardingContext
 
 
@@ -242,6 +249,158 @@ async def test_a_mapped_turn_failure_is_not_reported(
     assert sentry_events == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "exception_type"),
+    [
+        ("[Errno -3] Temporary failure in name resolution", "ConnectError"),
+        ("All connection attempts failed", "ConnectError"),
+        (
+            "Timed out connecting to the model provider (ConnectTimeout).",
+            "ConnectTimeout",
+        ),
+        ("The model request failed (ReadError).", "ReadError"),
+    ],
+)
+async def test_a_turn_that_cannot_reach_the_model_api_is_answered_but_not_reported(
+    sentry_events: list[dict[str, Any]], message: str, exception_type: str
+) -> None:
+    reply = await _prompt_failing_with(
+        PublicError(
+            code=TurnErrorCode.BACKEND_ERROR,
+            message=message,
+            details={"provider": "mistral", "exceptionType": exception_type},
+        )
+    )
+
+    assert isinstance(reply, InternalError)
+    assert str(reply) == message
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"exceptionType": "HTTPStatusError", "httpStatus": 504},
+        {"exceptionType": "RemoteProtocolError"},
+        {"exceptionType": "ReadTimeout"},
+    ],
+)
+async def test_a_turn_failing_on_the_backend_is_still_reported(
+    sentry_events: list[dict[str, Any]], details: dict[str, Any]
+) -> None:
+    await _prompt_failing_with(
+        PublicError(code=TurnErrorCode.BACKEND_ERROR, message="failed", details=details)
+    )
+
+    assert len(sentry_events) == 1
+
+
+async def _prompt_refused_with(error: ProtocolError, stage: str) -> Exception:
+    account = AccountView(status=AccountStatus.READY)
+    agent, session = _agent_whose_turn_fails(
+        PublicError(message="unused"), AsyncMock(return_value=account)
+    )
+
+    async def act(*_args: Any, **_kwargs: Any) -> AsyncIterator[AppServerEvent]:
+        raise AppServerResponseError(error)
+        yield
+
+    if stage == "prepare":
+        del cast(Any, agent)._prepare_turn_input
+        workspace = cast(Any, session.app_server).resources.workspace
+        workspace.prepare_prompt = AsyncMock(side_effect=AppServerResponseError(error))
+    else:
+        cast(Any, session.app_server).act = act
+    with pytest.raises(Exception) as raised:
+        await agent.prompt(session.id, [TextContentBlock(type="text", text="hi")])
+    return raised.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["prepare", "turn"])
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Too many file mentions: 8 maximum",
+        "Too many image attachments (got 9, max 8).",
+        "Failed to attach file @notes.md: [Errno 13] Permission denied",
+        "Failed to attach image @shot.png: cannot identify image file",
+    ],
+)
+async def test_a_prompt_refused_for_its_user_input_is_answered_as_invalid_params(
+    sentry_events: list[dict[str, Any]], message: str, stage: str
+) -> None:
+    reply = await _prompt_refused_with(
+        ProtocolError(code=ProtocolErrorCode.INVALID_PARAMS, message=message), stage
+    )
+
+    assert isinstance(reply, InvalidRequestError)
+    assert str(reply) == message
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["prepare", "turn"])
+@pytest.mark.parametrize(
+    ("message", "data"),
+    [
+        (
+            "Invalid request parameters",
+            {"errorCount": 1, "issues": [{"path": ["text"], "message": "missing"}]},
+        ),
+        ("Client plugins require tools/call", None),
+        ("Too many file mentions: 8 maximum", {"kind": "unexpected"}),
+    ],
+)
+async def test_a_prompt_refused_for_params_vibe_acp_built_is_still_reported(
+    sentry_events: list[dict[str, Any]],
+    message: str,
+    data: dict[str, Any] | None,
+    stage: str,
+) -> None:
+    reply = await _prompt_refused_with(
+        ProtocolError(
+            code=ProtocolErrorCode.INVALID_PARAMS, message=message, data=data
+        ),
+        stage,
+    )
+
+    assert not isinstance(reply, InvalidRequestError)
+    assert _tags(sentry_events, "vibe_boundary", "acp_method") == [
+        {"vibe_boundary": "acp_request_handler", "acp_method": "session/prompt"}
+    ]
+
+
+def _load_session_without_id(agent: VibeAcpAgent, cwd: str) -> Awaitable[Any]:
+    return agent.load_session(cwd=cwd, session_id="", mcp_servers=[])
+
+
+def _resume_session_without_id(agent: VibeAcpAgent, cwd: str) -> Awaitable[Any]:
+    return agent.resume_session(session_id="", cwd=cwd, mcp_servers=[])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_handler", [_load_session_without_id, _resume_session_without_id]
+)
+async def test_opening_a_session_without_its_id_is_answered_as_invalid_params(
+    sentry_events: list[dict[str, Any]],
+    tmp_path: Path,
+    request_handler: Callable[[VibeAcpAgent, str], Awaitable[Any]],
+) -> None:
+    agent = _agent_failing_with(RuntimeError("boom"))
+    try:
+        with pytest.raises(RequestError) as raised:
+            await request_handler(agent, str(tmp_path))
+    finally:
+        await agent.close()
+
+    assert raised.value.code == INVALID_PARAMS
+    assert sentry_events == []
+
+
 def _log_exception(
     error: Exception, message: str = "Failed to sync registry skills"
 ) -> None:
@@ -396,3 +555,42 @@ def test_an_unreachable_remote_config_is_not_reported(
     )
 
     assert sentry_events == []
+
+
+def _loop_stopped_by_an_interrupt() -> RuntimeError:
+    try:
+        try:
+            raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            raise RuntimeError("Event loop stopped before Future completed.")
+    except RuntimeError as error:
+        return error
+
+
+@pytest.mark.parametrize(
+    ("error", "reported"),
+    [
+        (_loop_stopped_by_an_interrupt(), 0),
+        (
+            BaseExceptionGroup(
+                "Failed to close the harness process",
+                [KeyboardInterrupt(), asyncio.CancelledError()],
+            ),
+            0,
+        ),
+        (
+            BaseExceptionGroup(
+                "Failed to close the harness process",
+                [asyncio.CancelledError(), RuntimeError("boom")],
+            ),
+            1,
+        ),
+        (RuntimeError("Event loop stopped before Future completed."), 1),
+    ],
+)
+def test_a_shutdown_interrupted_by_a_signal_is_not_reported(
+    sentry_events: list[dict[str, Any]], error: BaseException, reported: int
+) -> None:
+    capture_sentry_exception(error, fatal=True)
+
+    assert len(sentry_events) == reported

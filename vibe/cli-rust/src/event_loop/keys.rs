@@ -277,12 +277,11 @@ pub(crate) fn dispatch_key(
     if crate::rail::nav_key(app, client, &key) {
         return false;
     }
-    let esc = key.code == KeyCode::Esc;
     match app.focus() {
-        // Handled above, before the priority keys.
-        Focus::Trust => {}
+        Focus::Trust => {} // Handled above, before the priority keys.
         // A docked plan panel closes before Esc rejects the tool or question the turn waits on.
-        Focus::Approval | Focus::Question if esc && app.todo_sidebar.close() => {}
+        Focus::Approval | Focus::Question
+            if key.code == KeyCode::Esc && app.todo_sidebar.close() => {}
         Focus::Approval => crate::approval::handle_key(app, client, key),
         Focus::Question => crate::question_input::handle_key(app, client, key),
         Focus::Config => config::handle_key(app, client, config_tx, key),
@@ -298,8 +297,13 @@ pub(crate) fn dispatch_key(
         Focus::Hooks => crate::hooks::handle_key(app, client, key),
         Focus::Skills => crate::skills_browser::handle_key(app, client, key),
         Focus::ContextApp => crate::context_app::handle_key(app, key),
+        Focus::UsageApp => crate::usage_app::handle_key(app, key),
         Focus::McpOAuth => input::handle_mcp_oauth_key(app, client, key),
         Focus::ConnectorAuth => input::handle_connector_auth_key(app, client, key),
+        Focus::OidcRecovery if crate::oidc_recovery::dismiss_for_typing(app, &key) => {
+            return dispatch_key(app, client, config_tx, key, vim_pending);
+        }
+        Focus::OidcRecovery => crate::oidc_recovery::handle_key(app, client, key),
         Focus::OidcMigration if crate::oidc_migration::dismiss_for_typing(app, &key) => {
             return dispatch_key(app, client, config_tx, key, vim_pending);
         }
@@ -308,6 +312,7 @@ pub(crate) fn dispatch_key(
         Focus::ProviderKey => crate::provider_key::handle_key(app, client, key),
         Focus::ThemePicker => input::handle_theme_key(app, client, key),
         Focus::ModelPicker => input::handle_model_key(app, client, key),
+        Focus::OrgPicker => crate::org_picker::handle_key(app, client, key),
         Focus::LogLevelPicker => input::handle_log_level_key(app, client, key),
         Focus::ThinkingPicker => input::handle_thinking_key(app, client, key),
         Focus::ModePicker => crate::mode_picker::handle_key(app, client, key),
@@ -318,7 +323,7 @@ pub(crate) fn dispatch_key(
         Focus::Rail if crate::rail::handle_key(app, client, &key) => {}
         // Over a question, the key that left the rail answers it; an approval takes only a key pressed on it.
         Focus::Rail if app.focus() == Focus::Question => {
-            return dispatch_key(app, client, config_tx, key, vim_pending);
+            return dispatch_key(app, client, config_tx, key, vim_pending)
         }
         Focus::Rail if app.focus() == Focus::Approval => {}
         Focus::Composer if crate::sessions_page::left_opens(app, &key, vim_pending) => {

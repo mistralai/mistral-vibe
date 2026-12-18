@@ -1,13 +1,13 @@
 //! Client-owned transcript messages preserved until the server supersedes them.
 
+mod anchors;
 mod fork;
 mod interrupt;
-mod positions;
 
+pub(super) use anchors::{anchor, preserve_file_image_links, reanchor};
+pub use anchors::{preserve, restore};
 pub use fork::add_rewind_fork;
 pub use interrupt::{add_interrupt, is_interrupt, set_interrupt_retryable};
-pub(super) use positions::preserve_file_image_links;
-pub use positions::{preserve, restore, restore_positions};
 
 use serde_json::Value;
 

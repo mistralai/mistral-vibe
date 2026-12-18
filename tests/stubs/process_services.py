@@ -27,6 +27,7 @@ from vibe.app_server._missing_model_warnings import MissingModelWarnings
 from vibe.app_server._model_catalog_service import ModelCatalogService
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._org_config_service import OrgConfigService
+from vibe.app_server._otel import ProcessOtel
 from vibe.app_server._platform_credential_lenders import PlatformCredentialLenders
 from vibe.app_server._process_services import ProcessServices, StartupTiming
 from vibe.app_server._scheduled_loop_registry import ScheduledLoopRegistry
@@ -160,6 +161,7 @@ class FakeModelCatalogServer:
 def fake_process_services(
     org_server: FakeOrgConfigServer | None = None,
     *,
+    otel: ProcessOtel | None = None,
     connector_catalog: SharedConnectorCatalog | None = None,
     experiments: ExperimentsService | None = None,
     model_catalog_server: FakeModelCatalogServer | None = None,
@@ -203,6 +205,7 @@ def fake_process_services(
     settled_callbacks = SettledCallbacksStore()
     session_hosts = vibe_bot_session_hosts(vibe_bot_sessions)
     return ProcessServices(
+        otel=otel if otel is not None else ProcessOtel(),
         org_config=OrgConfigService(fetch=server.fetch, clock=clock, **org_config),
         connector_catalog=catalog,
         oidc_tenants=OidcTenantResolver(),

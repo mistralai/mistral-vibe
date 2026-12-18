@@ -15,6 +15,7 @@ from vibe.app_server.session import AppServerSession
 from vibe.observability.logging import logger
 
 _TURN_RECHECK_SECONDS = 1.0
+_ENDED_EVENTS_TURN_WAIT_SECONDS = 30.0
 
 
 class AcpSession:
@@ -72,21 +73,31 @@ class AcpSession:
         # until session/cancel; True when such a turn ran meanwhile.
         loop = asyncio.get_running_loop()
         deadline = loop.time() + backoff
+        give_up_at: float | None = None
         other_turn_ran = False
-        while not self.prompt_cancelled and not self._unsolicited_events_ended:
+        while not self.prompt_cancelled:
             turn_active = self.app_server.turn_active
             other_turn_ran = other_turn_ran or turn_active
+            events_ended = self._unsolicited_events_ended
             # The other turn's last updates and usage land before this prompt starts.
-            active = turn_active or self.app_server.unsolicited_events_pending
+            active = turn_active or (
+                not events_ended and self.app_server.unsolicited_events_pending
+            )
             remaining = deadline - loop.time()
             if not active and remaining <= 0:
                 break
+            timeout = _TURN_RECHECK_SECONDS if active else remaining
+            if events_ended:
+                # No event reports the turn's end anymore: poll it for a while only.
+                if give_up_at is None:
+                    give_up_at = loop.time() + _ENDED_EVENTS_TURN_WAIT_SECONDS
+                if loop.time() >= give_up_at:
+                    break
+                timeout = min(timeout, give_up_at - loop.time())
             self._session_changed.clear()
             with suppress(TimeoutError):
                 # Recheck: a turn can end without an unsolicited event waking this wait.
-                async with asyncio.timeout(
-                    _TURN_RECHECK_SECONDS if active else remaining
-                ):
+                async with asyncio.timeout(timeout):
                     await self._session_changed.wait()
         return other_turn_ran
 

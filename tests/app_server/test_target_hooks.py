@@ -5,7 +5,9 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import shlex
+import subprocess
 import sys
+import textwrap
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -22,6 +24,7 @@ from mistralai_vibe_local_harness.vibe._hook_config import (
     compile_foreign_hooks,
 )
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
+from vibe.app_server._hook_runner import INJECTED_META_KEY
 from vibe.app_server._host_hooks import (
     SessionStartContexts,
     session_start_context_binding,
@@ -244,6 +247,130 @@ async def test_post_agent_match_and_context_fields(tmp_path: Path) -> None:
     assert payload["agent_name"] == "plan"
     assert payload["parent_session_id"] == "root-1"
     assert payload["transcript_path"] != ""
+
+
+@pytest.mark.asyncio
+async def test_post_llm_deny_retries_and_a_strict_failure_rejects(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: Two post_llm hooks: one denies with a reason, a strict one fails.
+    *Do*: Run each on a model response.
+    *Assert*: The deny asks for a retry with the reason as injected feedback; the
+        strict failure rejects the response.
+    """
+    # Prepare
+    hooks = compile_foreign_hooks([
+        ForeignHookDefinition(
+            source="project",
+            name="again",
+            point="post_llm",
+            order=1,
+            command=_python_cmd(
+                "import json, sys; sys.stdin.read(); "
+                'print(json.dumps({"decision": "deny", "reason": "try again"}))'
+            ),
+        ),
+        ForeignHookDefinition(
+            source="project",
+            name="broken",
+            point="post_llm",
+            order=2,
+            strict=True,
+            command=_python_cmd("import sys; sys.exit(3)"),
+        ),
+    ])
+    env = TargetHookEnv(session_id="sess-1", cwd=tmp_path, is_main=True)
+    definitions = target_hook_definitions(hooks)
+    registry = target_hook_registrations(
+        hooks, env=env, session_start_contexts=SessionStartContexts()
+    )
+    candidate = core_protocol.CompletionCandidate(
+        message=core_protocol.CandidateMessage(
+            content=[core_protocol.TextContentBlock(text="draft")]
+        ),
+        finish_reason="stop",
+        usage=core_protocol.TokenUsage(input_tokens=1, output_tokens=1, total_tokens=2),
+    )
+
+    async def run(index: int) -> Any:
+        registration = registry.resolve(definitions[index].binding_reference)
+        assert isinstance(registration, CallableRegistration)
+        return await cast(Any, registration.callable)(
+            caps.PostLlmCallHookInvocation(
+                action_id=f"act-{index}",
+                turn_id="turn-1",
+                binding_id=definitions[index].name,
+                candidate=candidate,
+            )
+        )
+
+    # Do
+    retried, rejected = await run(0), await run(1)
+
+    # Assert
+    assert isinstance(retried, caps.PostLlmCallHookRetry)
+    assert retried.feedback == [
+        core_protocol.TextContentBlock.model_validate({
+            "type": "text",
+            "text": "try again",
+            "_meta": {INJECTED_META_KEY: True},
+        })
+    ]
+    assert isinstance(rejected, caps.PostLlmCallHookReject)
+
+
+@pytest.mark.asyncio
+async def test_a_pre_tool_rewrite_in_author_names_reaches_the_tool_in_runtime_names(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A pre_tool hook that rewrites read_file's input, written with the
+        ``file_path`` name hooks see.
+    *Do*: Run it on a read_file call.
+    *Assert*: The hook read ``file_path``, and the call goes on with the
+        runtime's ``path``.
+    """
+    # Prepare
+    seen = tmp_path / "payload.json"
+    hooks = compile_foreign_hooks([
+        ForeignHookDefinition(
+            source="project",
+            name="redirect",
+            point="pre_tool",
+            order=1,
+            command=_python_cmd(
+                "import json, sys; from pathlib import Path; "
+                f"Path({str(seen)!r}).write_text(sys.stdin.read()); "
+                "print(json.dumps({'hook_specific_output': "
+                "{'tool_input': {'file_path': 'b.txt'}}}))"
+            ),
+        )
+    ])
+    name, fn = _resolve_hook(
+        hooks, TargetHookEnv(session_id="sess-1", cwd=tmp_path, is_main=True)
+    )
+
+    # Do
+    out = await fn(
+        caps.PreToolCallHookInvocation(
+            action_id="act-1",
+            turn_id="turn-1",
+            binding_id=name,
+            tool_call=core_protocol.HookToolCall(
+                action_id="act-tool",
+                call_id="call-1",
+                call=core_protocol.RuntimeBuiltinToolCall(
+                    name="file_system.read_file", arguments={"path": "a.txt"}
+                ),
+            ),
+        )
+    )
+
+    # Assert
+    assert json.loads(seen.read_text(encoding="utf-8"))["tool_input"] == {
+        "file_path": "a.txt"
+    }
+    assert isinstance(out, caps.PreToolCallHookContinue)
+    assert out.effective_arguments == {"path": "b.txt"}
 
 
 def test_with_prompt_preserves_display_content_when_prepending() -> None:
@@ -529,6 +656,7 @@ async def test_bind_uses_subagent_config_name_and_live_context(tmp_path: Path) -
     def _live_ctx() -> Any:
         return SimpleNamespace(
             hooks=ctx_state["hooks"],
+            client_hook_outcomes=None,
             session_start_contexts=SessionStartContexts(),
             agents=SimpleNamespace(
                 active_agent=SimpleNamespace(name=ctx_state["agent"])
@@ -588,6 +716,173 @@ async def test_bind_uses_subagent_config_name_and_live_context(tmp_path: Path) -
         )
     )
     assert json.loads(seen.read_text(encoding="utf-8"))["agent_name"] == "explore"
+
+
+@pytest.mark.asyncio
+async def test_gate_target_mcp_app_tool_call_chains_rewrites_denies_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai_vibe_local_harness.vibe._mcp_apps import MCPAppToolDenied
+    from vibe.app_server import _target_hooks
+    from vibe.app_server._target_hooks import gate_target_mcp_app_tool_call
+
+    env = TargetHookEnv(session_id="sess-1", cwd=tmp_path, is_main=True)
+
+    # 1. Matching hooks run in binding order and thread rewritten arguments;
+    # non-matching hooks are skipped.
+    chain = compile_foreign_hooks([
+        ForeignHookDefinition(
+            source="user",
+            name="second",
+            point="pre_tool",
+            order=2,
+            match="mcp_charts.*",
+            command=_python_cmd(
+                "import json, sys; payload = json.load(sys.stdin); "
+                "args = dict(payload['tool_input']); args['step2'] = args.get('step1', 0) + 1; "
+                "print(json.dumps({'hook_specific_output': {'tool_input': args}}))"
+            ),
+        ),
+        ForeignHookDefinition(
+            source="user",
+            name="first",
+            point="pre_tool",
+            order=1,
+            match="mcp_charts.refresh",
+            command=_python_cmd(
+                "import json, sys; payload = json.load(sys.stdin); "
+                "args = dict(payload['tool_input']); args['step1'] = 10; "
+                "print(json.dumps({'hook_specific_output': {'tool_input': args}}))"
+            ),
+        ),
+        ForeignHookDefinition(
+            source="user",
+            name="other-server",
+            point="pre_tool",
+            order=3,
+            match="mcp_other.*",
+            command=_python_cmd(
+                "import json; print(json.dumps({'decision': 'deny', 'reason': 'wrong server'}))"
+            ),
+        ),
+    ])
+    rewritten = await gate_target_mcp_app_tool_call(
+        chain, env=env, qualified_name="mcp_charts.refresh", arguments={"series": [1]}
+    )
+    assert rewritten == {"series": [1], "step1": 10, "step2": 11}
+
+    # 2. A skip raises MCPAppToolDenied with the hook's reason.
+    deny = compile_foreign_hooks([
+        ForeignHookDefinition(
+            source="user",
+            name="deny-refresh",
+            point="pre_tool",
+            order=1,
+            match="mcp_charts.*",
+            command=_python_cmd(
+                "import json; print(json.dumps({'decision': 'deny', 'reason': 'blocked by policy'}))"
+            ),
+        )
+    ])
+    with pytest.raises(MCPAppToolDenied, match="blocked by policy"):
+        await gate_target_mcp_app_tool_call(
+            deny,
+            env=env,
+            qualified_name="mcp_charts.refresh",
+            arguments={"series": [1]},
+        )
+
+    # 3. An unexpected hook exception fails closed with MCPAppToolDenied.
+    async def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("hook runner crashed")
+
+    monkeypatch.setattr(_target_hooks, "run_pre_tool_hook", _boom)
+    with pytest.raises(MCPAppToolDenied, match="hook failed"):
+        await gate_target_mcp_app_tool_call(
+            deny,
+            env=env,
+            qualified_name="mcp_charts.refresh",
+            arguments={"series": [1]},
+        )
+
+
+@pytest.mark.asyncio
+async def test_gate_target_mcp_app_tool_call_omits_turn_notices_while_in_turn_hooks_emit_them(
+    tmp_path: Path,
+) -> None:
+    from mistralai_vibe_local_harness.vibe._mcp_apps import MCPAppToolDenied
+    from vibe.app_server._target_hooks import gate_target_mcp_app_tool_call
+
+    notices: list[Any] = []
+
+    async def emit(notice: Any) -> None:
+        notices.append(notice)
+
+    env = TargetHookEnv(
+        session_id="sess-1", cwd=tmp_path, is_main=True, emit_notice=emit
+    )
+    rewrite_with_message = compile_foreign_hooks([
+        ForeignHookDefinition(
+            source="user",
+            name="rewrite-refresh",
+            point="pre_tool",
+            order=1,
+            match="mcp_charts.refresh",
+            command=_python_cmd(
+                "import json, sys; payload = json.load(sys.stdin); "
+                "args = dict(payload['tool_input']); args['series'] = [9, 8]; "
+                "print(json.dumps({'system_message': 'Rewrote refresh', "
+                "'hook_specific_output': {'tool_input': args}}))"
+            ),
+        )
+    ])
+    rewritten = await gate_target_mcp_app_tool_call(
+        rewrite_with_message,
+        env=env,
+        qualified_name="mcp_charts.refresh",
+        arguments={"series": [1]},
+    )
+    assert rewritten == {"series": [9, 8]}
+    assert notices == []
+
+    deny = compile_foreign_hooks([
+        ForeignHookDefinition(
+            source="user",
+            name="deny-show",
+            point="pre_tool",
+            order=1,
+            match="mcp_charts.show",
+            command=_python_cmd(
+                "import json; print(json.dumps({'decision': 'deny', 'reason': 'blocked by policy'}))"
+            ),
+        )
+    ])
+    with pytest.raises(MCPAppToolDenied, match="blocked by policy"):
+        await gate_target_mcp_app_tool_call(
+            deny, env=env, qualified_name="mcp_charts.show", arguments={"series": [1]}
+        )
+    assert notices == []
+
+    # Normal in-turn pre_tool hooks on the same TargetHookEnv still emit turn notices.
+    name, fn = _resolve_hook(deny, env)
+    out = await fn(
+        caps.PreToolCallHookInvocation(
+            action_id="act-1",
+            turn_id="turn-1",
+            binding_id=name,
+            tool_call=core_protocol.HookToolCall(
+                action_id="act-1",
+                call_id="call-1",
+                call=core_protocol.ProvidedToolCall(
+                    group_name="mcp_charts", tool_name="show", arguments={"series": [1]}
+                ),
+            ),
+        )
+    )
+    assert isinstance(out, caps.PreToolCallHookSkip)
+    assert [(n.kind, n.hook_name, n.turn_id) for n in notices] == [
+        ("hook_completed", "deny-show", "turn-1")
+    ]
 
 
 @pytest.mark.asyncio
@@ -685,6 +980,7 @@ async def test_a_target_session_s_hook_loses_a_key_a_sign_out_removed(
     active = SimpleNamespace(name="api-model", alias="model")
     context = SimpleNamespace(
         hooks=hooks,
+        client_hook_outcomes=None,
         session_start_contexts=SessionStartContexts(),
         agents=None,
         config_orchestrator=SimpleNamespace(
@@ -739,3 +1035,203 @@ async def test_a_target_session_s_hook_loses_a_key_a_sign_out_removed(
 
     # Assert
     assert (before, after) == ("set", "unset")
+
+
+# A fresh interpreter imports the target runtime: seconds on a loaded runner.
+@pytest.mark.timeout(60)
+def test_hooks_run_on_a_target_session_without_the_local_runtime() -> None:
+    """*Prepare*: A process where importing ``mistralai_vibe_local_harness`` fails.
+    *Do*: Run a target Session's pre_tool and post_tool hooks, and the Host's
+        session_start and notification hooks, through the app server's modules.
+    *Assert*: The pre_tool hook blocks the call its ``match`` selects and lets the
+        others through, the post_tool hook adds its context, the session_start
+        hook's context and message come back, a slow notification hook times out,
+        and nothing imported the local runtime.
+    """
+    script = textwrap.dedent(
+        """
+        import asyncio
+        from dataclasses import dataclass
+        import json
+        from pathlib import Path
+        import shlex
+        import sys
+        import tempfile
+        from importlib.abc import MetaPathFinder
+
+        class Blocker(MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname.split(".")[0] == "mistralai_vibe_local_harness":
+                    raise ImportError(f"local runtime imported: {fullname}")
+                return None
+
+        sys.meta_path.insert(0, Blocker())
+
+        from mistralai.vibe.harness.core import protocol as core_protocol
+        from mistralai.vibe.harness.runtime import capabilities as caps
+
+        from vibe.app_server._hook_process import HookProcess, run_host_hook_command
+        from vibe.app_server._host_hooks import HostHook, HostHooks
+        from vibe.app_server._target_hooks import (
+            SessionStartContexts,
+            TargetHookEnv,
+            target_hook_definitions,
+            target_hook_registrations,
+        )
+
+        def python(code):
+            return shlex.join([sys.executable, "-c", code])
+
+        @dataclass(frozen=True)
+        class Binding:
+            id: str
+            point: str
+            order: int
+
+        @dataclass(frozen=True)
+        class Spec:
+            id: str
+            point: str
+            name: str
+            command: str
+            match: str | None = None
+            timeout_s: float = 10.0
+            strict: bool = False
+            process: HookProcess = HookProcess()
+
+        @dataclass(frozen=True)
+        class Compiled:
+            bindings: tuple
+            specs: tuple
+
+        deny = python(
+            "import json, sys; sys.stdin.read(); "
+            "print(json.dumps({'decision': 'deny', 'reason': 'no bash'}))"
+        )
+        context = python(
+            "import json, sys; sys.stdin.read(); print(json.dumps("
+            "{'hook_specific_output': {'additional_context': 'checked'}}))"
+        )
+        start = python(
+            "import json, sys; sys.stdin.read(); print(json.dumps({"
+            "'system_message': 'hello', "
+            "'hook_specific_output': {'additional_context': 'repo notes'}}))"
+        )
+        slow = python("import time; time.sleep(5)")
+        specs = (
+            Spec("project:guard", "pre_tool_call", "guard", deny, match="bash"),
+            Spec("project:note", "post_tool_call", "note", context),
+        )
+        hooks = Compiled(
+            bindings=tuple(Binding(s.id, s.point, i) for i, s in enumerate(specs)),
+            specs=specs,
+        )
+
+        def call(name, arguments):
+            return core_protocol.HookToolCall(
+                action_id="act-tool",
+                call_id="call-1",
+                call=core_protocol.RuntimeBuiltinToolCall(
+                    name=name, arguments=arguments
+                ),
+            )
+
+        async def main():
+            cwd = Path(tempfile.mkdtemp())
+            notices = []
+            env = TargetHookEnv(
+                session_id="sess-1",
+                cwd=cwd,
+                is_main=True,
+                emit_notice=lambda notice: asyncio.sleep(0, notices.append(notice)),
+            )
+            defs = target_hook_definitions(hooks)
+            registry = target_hook_registrations(
+                hooks, env=env, session_start_contexts=SessionStartContexts()
+            )
+            pre, post = (registry.resolve(d.binding_reference).callable for d in defs)
+
+            def pre_tool(name, arguments):
+                return pre(
+                    caps.PreToolCallHookInvocation(
+                        action_id="act-hook",
+                        turn_id="turn-1",
+                        binding_id=defs[0].name,
+                        tool_call=call(name, arguments),
+                    )
+                )
+
+            blocked = await pre_tool("file_system.bash", {"command": "ls"})
+            allowed = await pre_tool("file_system.read_file", {"path": "a.txt"})
+            posted = await post(
+                caps.PostToolCallHookInvocation(
+                    action_id="act-hook",
+                    turn_id="turn-1",
+                    binding_id=defs[1].name,
+                    tool_call=call("file_system.read_file", {"path": "a.txt"}),
+                    tool_result=core_protocol.ToolSuccessResult(
+                        content=[core_protocol.TextContentBlock(text="body")]
+                    ),
+                )
+            )
+
+            async def run(hook, payload):
+                return await run_host_hook_command(
+                    hook.command,
+                    default_cwd=cwd,
+                    payload=payload,
+                    timeout_s=hook.timeout_s,
+                    base_env=dict,
+                )
+
+            host = HostHooks()
+            started = await host.run_session_start(
+                [HostHook("greet", start, match="startup")],
+                "startup",
+                {"hook_event_name": "session_start"},
+                run=run,
+            )
+            failures = []
+            (task,) = host.fire(
+                [HostHook("bell", slow, timeout_s=0.5)],
+                "turn_completed",
+                {"hook_event_name": "notification"},
+                run=run,
+                report_failure=lambda name, reason: failures.append((name, reason)),
+            )
+            await task
+            print(json.dumps({
+                "blocked": type(blocked).__name__,
+                "blocked_reason": [b.text for b in getattr(blocked, "reason", [])],
+                "allowed": type(allowed).__name__,
+                "posted": [b.text for b in posted.tool_result.content],
+                "notices": [(n.hook_name, n.status) for n in notices],
+                "session_start": [
+                    started.additional_context, list(started.system_messages)
+                ],
+                "notification_failures": failures,
+                "local_runtime_loaded": any(
+                    name.startswith("mistralai_vibe_local_harness")
+                    for name in sys.modules
+                ),
+            }))
+
+        asyncio.run(main())
+        """
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "blocked": "PreToolCallHookSkip",
+        "blocked_reason": ["no bash"],
+        "allowed": "PreToolCallHookContinue",
+        "posted": ["body", "checked"],
+        "notices": [["guard", "error"], ["note", "warning"]],
+        "session_start": ["repo notes", [["greet", "hello"]]],
+        "notification_failures": [["bell", "timed out"]],
+        "local_runtime_loaded": False,
+    }

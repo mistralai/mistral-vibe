@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 import os
 from urllib.parse import urlsplit
@@ -173,6 +174,7 @@ async def run_utility_completion(  # noqa: PLR0913 - one concern per keyword, al
     temperature: float | None = None,
     thinking: ThinkingLevel | None = None,
     http_transport_pool: object | None = None,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
 ) -> str | None:
     """Run a single completion for a background nicety.
 
@@ -207,6 +209,8 @@ async def run_utility_completion(  # noqa: PLR0913 - one concern per keyword, al
     - ``thinking`` replaces the model's configured thinking level for this
       request, sent as if the config had written it; pass a level the model
       offers.
+    - ``on_text`` streams the reply: it gets the whole text written so far each
+      time it grows, from the start again after a provider retry.
     """
     call_type = _call_type(feature, call_type)
     model, provider = fixed_model or select_utility_model(
@@ -254,6 +258,7 @@ async def run_utility_completion(  # noqa: PLR0913 - one concern per keyword, al
         credentials=None
         if credentials is None
         else credentials.for_provider(provider.name),
+        on_text=on_text,
     )
     return result.text
 

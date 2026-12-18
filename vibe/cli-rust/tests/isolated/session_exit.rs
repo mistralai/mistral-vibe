@@ -62,7 +62,7 @@ fn resume_lines_carry_richs_sgr_spans() {
         ),
         "\nTotal tokens used this session: input=1,000 output=250 (total=1,250)\n\n\
          To continue this session, run: \u{1b}[1;38;5;208mvibe --continue\u{1b}[0m\n\
-         Or: \u{1b}[1;38;5;208mvibe --resume efgh5678\u{1b}[0m\n"
+         Or: \u{1b}[1;38;5;208mvibe --resume abcd1234efgh5678\u{1b}[0m\n"
     );
 }
 
@@ -75,17 +75,18 @@ fn without_color_the_lines_are_plain() {
         ),
         "\nTotal tokens used this session: input=0 output=0 (total=0)\n\n\
          To continue this session, run: vibe --continue\n\
-         Or: vibe --resume 1234efgh\n"
+         Or: vibe --resume abcd1234efgh\n"
     );
 }
 
 #[test]
-fn a_short_session_id_stays_whole() {
+fn a_fork_sharing_its_parents_suffix_resumes_by_its_own_id() {
+    let fork = "019a6b10-0d22-7e45-9b1e-4f6a2c8d0e17";
     assert!(session_resume_message(
-        Some(&summary(Some("abc"), TokenUsage::default())),
+        Some(&summary(Some(fork), TokenUsage::default())),
         Some(ORANGE)
     )
-    .ends_with(&format!("Or: {ORANGE}vibe --resume abc{RESET}\n")));
+    .ends_with(&format!("Or: {ORANGE}vibe --resume {fork}{RESET}\n")));
 }
 
 #[test]

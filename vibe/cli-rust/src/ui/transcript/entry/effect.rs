@@ -14,15 +14,13 @@ use crate::server::BodyLine;
 use crate::ui::markdown::LinkedLines;
 use crate::utils::{clean::clean_output, text};
 
-pub(super) struct EffectView<'a> {
+pub(super) struct EffectView {
     /// Entry position and revision: the result-body cache key.
     pub index: usize,
     pub rev: u64,
     pub in_progress: bool,
     pub local: bool,
     pub expanded: bool,
-    /// The latest text appended to a running effect's `state.outputText`.
-    pub stream_delta: Option<&'a str>,
 }
 
 /// Gutter width of the edit diff this effect renders, or `None` when it renders
@@ -38,7 +36,7 @@ pub(super) fn diff_gutter(effect: &crate::server::EffectEntry, expanded: bool) -
 pub(super) fn push_effect(
     lines: &mut LinkedLines,
     effect: &crate::server::EffectEntry,
-    view: EffectView<'_>,
+    view: EffectView,
     attached_output: Option<&str>,
     pulse_frame: usize,
     width: u16,
@@ -50,7 +48,6 @@ pub(super) fn push_effect(
         in_progress,
         local,
         expanded,
-        stream_delta,
     } = view;
     let (verb, message, suffix) = effect.summary();
     // Built only when shown: a collapsed row must not format its whole result every frame.
@@ -170,24 +167,10 @@ pub(super) fn push_effect(
         spans.push(Span::styled(suffix.to_string(), theme::muted_style()));
     }
     lines.push(Line::from(spans));
-    // Rows between the header and the body: the wrapped header, then the stream.
+    // Rows between the header and the body: the wrapped header.
     let mut between = LinkedLines::default();
     for (line, fold) in hanging {
         between.push_folded(line, fold);
-    }
-    // The stream widget: a running call's latest `/state/outputText` append,
-    // one gutter in (cleared on settle). It holds
-    // the last patch's own delta, never the accumulated state text.
-    if in_progress && !local {
-        let stream_delta = clean_output(stream_delta.unwrap_or(""));
-        if !stream_delta.is_empty() {
-            for line in format!("→ {stream_delta}").lines() {
-                between.push(Line::from(Span::styled(
-                    text::expand_tabs(line),
-                    theme::muted_style(),
-                )));
-            }
-        }
     }
     let mut result = LinkedLines::default();
     match cache.filter(|_| shown) {

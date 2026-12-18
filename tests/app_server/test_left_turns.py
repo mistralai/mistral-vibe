@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.app_server._loop_errors import own_loop_errors, own_records
 from vibe.app_server import _left_turns
 from vibe.app_server._left_turns import (
     AccountLender,
@@ -1613,7 +1614,7 @@ async def test_a_left_turn_whose_session_was_deleted_is_dropped_quietly(
     resumes.gone = {"a"}
     claim = _Claim()
 
-    with caplog.at_level("WARNING"):
+    with own_loop_errors() as loop_errors, caplog.at_level("WARNING"):
         turns.resume_once(
             OWNER, lambda: _listed("a"), resumes, sessions, lender=_durable, claim=claim
         )
@@ -1624,7 +1625,8 @@ async def test_a_left_turn_whose_session_was_deleted_is_dropped_quietly(
     # Deleted, it is no left turn any longer: nothing to read, stop or warn.
     assert read.turns == []
     assert stopped.turns == []
-    assert caplog.records == []
+    assert loop_errors == []
+    assert own_records(caplog) == []
     assert claim.released
     await turns.close()
 
@@ -1637,7 +1639,7 @@ async def test_a_resume_refused_as_not_found_for_another_reason_still_fails(
     resumes = _Resumes(sessions)
     resumes.refused = {"a"}
 
-    with caplog.at_level("WARNING"):
+    with own_loop_errors() as loop_errors, caplog.at_level("WARNING"):
         turns.resume_once(
             OWNER, lambda: _listed("a"), resumes, sessions, lender=_durable
         )
@@ -1646,7 +1648,8 @@ async def test_a_resume_refused_as_not_found_for_another_reason_still_fails(
 
     # Only a session that is gone ends quietly: this one reads as failed.
     assert read.turns == [LeftTurn("a", "failed")]
-    assert [record.levelname for record in caplog.records] == ["WARNING"]
+    assert loop_errors == []
+    assert [record.levelname for record in own_records(caplog)] == ["WARNING"]
     await turns.close()
 
 

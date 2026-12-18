@@ -26,10 +26,12 @@ from vibe.core.tools.builtins._shell_permission_analysis import (
 from vibe.core.tools.builtins.bash import (
     BashToolConfig,
     _collect_sensitive_files,
+    _expand_guardrail_command_inputs,
     _expand_guardrail_commands,
     _git_repository_permission_pattern,
     _is_working_directory_command,
     _split_command_tokens,
+    _unreadable_wrapper_needs_approval,
     _update_guardrail_cwds,
     command_session_pattern,
     needs_exact_command_scope,
@@ -704,13 +706,16 @@ class _BashPermissionMixin[ConfigT: BashToolConfig]:
         possible_cwds = {command_cwd}
         cwd_is_unknown = False
 
-        for part in _expand_guardrail_commands(command_parts):
+        for part, operands_from_input in _expand_guardrail_command_inputs(
+            command_parts
+        ):
             if matched := self._find_denylist_match(part):
                 return PermissionContext(
                     permission=ToolPermission.NEVER,
                     reason=f"Command denied: '{part}' matches denylist pattern '{matched}'. Do not attempt to run this command.",
                 )
-            if self._is_standalone_denylisted(part):
+            # xargs appends what it reads: its operand never runs standalone.
+            if not operands_from_input and self._is_standalone_denylisted(part):
                 return PermissionContext(
                     permission=ToolPermission.NEVER,
                     reason=f"Command denied: '{part}' is not allowed as a standalone command. Do not attempt to run this command.",
@@ -727,7 +732,13 @@ class _BashPermissionMixin[ConfigT: BashToolConfig]:
                     for cwd in possible_cwds
                 )
             )
-            if not (policy.requires_approval or repository_requires_approval):
+            if not (
+                policy.requires_approval
+                or repository_requires_approval
+                or _unreadable_wrapper_needs_approval(
+                    part, self.config.sensitive_file_patterns
+                )
+            ):
                 continue
             permission_pattern = part
             if policy.inspect_git_repository:

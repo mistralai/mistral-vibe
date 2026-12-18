@@ -16,6 +16,7 @@ impl Chrome {
             Chrome::Thinking => 'i',
             Chrome::Mode => 'a',
             Chrome::Cwd => 'w',
+            Chrome::Usage => 'u',
             Chrome::Context => 'x',
         }
     }

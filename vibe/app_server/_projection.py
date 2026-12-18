@@ -41,7 +41,7 @@ from vibe.core.config import (
     VibeConfigSchema,
 )
 from vibe.core.config._self_hosted import crash_reports_allowed
-from vibe.core.config._shared_app_server import SHARED_APP_SERVER_KEY
+from vibe.core.config._user_config_only import SHARED_APP_SERVER_KEY
 from vibe.core.config.layers.admin import ENFORCED_LAYERS, AdminConfigLayer
 from vibe.core.config.layers.agent_profile import AgentProfileLayer
 from vibe.core.config.layers.default import DefaultConfigLayer

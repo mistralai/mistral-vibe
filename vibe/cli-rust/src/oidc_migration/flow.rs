@@ -1,26 +1,41 @@
-//! Live OIDC sign-in event folding and cancellation for the migration prompt.
+//! Live OIDC sign-in event folding, cancellation, and forced outage bypass.
 
 use std::sync::Arc;
 
-use serde_json::json;
-
-use crate::app::{App, Severity};
-use crate::clipboard;
-use crate::external_url;
+use crate::app::App;
 use crate::server::{CliAuthMechanism, Client};
 use crate::setup::auth::oidc;
-use crate::setup::auth::sign_in_flow::{SignInEvent, SignInStatus, StoredApiKeyRemoval};
-use crate::telemetry;
+use crate::setup::auth::sign_in_flow::{SignInEvent, StoredApiKeyRemoval};
 use crate::transcript::local;
 
-use super::{cache, close, tenant, Event, Phase, SignInView};
+use super::outcome::{
+    finish_completed, finish_rolled_back, is_unavailable_failure,
+    record_forced_unavailable_and_maybe_bypass, record_outcome, status_label,
+    MISMATCH_BYPASS_THRESHOLD,
+};
+use super::{cache, close, reconcile, tenant, Event, Phase, SignInView, DEFAULT_CHOICE};
 
-const COMPLETED_NOTICE_SECS: u64 = 4;
+fn return_to_forced_prompt(app: &mut App, message: String) {
+    app.oidc_migration.cancel = None;
+    app.oidc_migration.phase = Phase::Prompt;
+    app.oidc_migration.list.select(DEFAULT_CHOICE);
+    app.oidc_migration.deferred_open = false;
+    app.oidc_migration.opened_at = None;
+    app.oidc_migration.retry_message = Some(message);
+}
 
 /// Start the OIDC migration flow inside the bottom app.
 pub(super) fn start_sign_in(app: &mut App, client: &Arc<Client>) {
+    app.oidc_migration.retry_message = None;
     let Some(tx) = app.events.clone() else {
-        close(app);
+        if app.oidc_migration.mode.is_forced() {
+            return_to_forced_prompt(
+                app,
+                "Sign-in unavailable. Press Enter to retry, or Ctrl+C to quit.".to_owned(),
+            );
+        } else {
+            close(app);
+        }
         return;
     };
     app.oidc_migration.generation = app.oidc_migration.generation.wrapping_add(1);
@@ -32,9 +47,16 @@ pub(super) fn start_sign_in(app: &mut App, client: &Arc<Client>) {
     app.oidc_migration.cancel = Some(oidc::spawn_migration(client.clone(), tx, generation));
 }
 
-/// Cancel an in-flight sign-in, record a 7-day cooldown, and keep using the API key.
+/// Cancel an in-flight sign-in: soft mode snoozes for 7 days; forced mode returns to the prompt.
 pub(super) fn cancel_sign_in(app: &mut App) {
     record_outcome(app, "cancelled", None, None, None);
+    if app.oidc_migration.mode.is_forced() {
+        return_to_forced_prompt(
+            app,
+            "Sign-in cancelled. Press Enter to retry, or Ctrl+C to quit.".to_owned(),
+        );
+        return;
+    }
     cache::record_cooldown(crate::utils::now_unix());
     close(app);
     let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
@@ -43,6 +65,17 @@ pub(super) fn cancel_sign_in(app: &mut App) {
         &id,
         "Sign-in cancelled. Continuing with your existing API key.",
     );
+}
+
+/// Cancel an in-flight sign-in during process exit, flushing telemetry and signalling server cancel.
+pub(super) fn cancel_for_exit(app: &mut App) {
+    record_outcome(app, "cancelled", None, None, None);
+    if let Some(handle) = app.oidc_migration.cancel.take() {
+        if let Some(done) = handle.cancel_and_take_done() {
+            app.oidc_migration.pending_exit_cancel = Some(reconcile::ExitCancel::SignIn(done));
+        }
+    }
+    app.oidc_migration.phase = Phase::Prompt;
 }
 
 /// Apply one streamed OIDC sign-in event on the main thread.
@@ -55,63 +88,27 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
         cli_auth_mechanism,
         stored_api_key_removal,
         shell_api_key_preserved,
+        storage_notice,
     } = event.event
     {
-        app.oidc_migration.generation = app.oidc_migration.generation.wrapping_add(1);
-        let rolled_back = matches!(
-            stored_api_key_removal,
-            Some(StoredApiKeyRemoval::AccountMismatch)
-        ) && cli_auth_mechanism == Some(CliAuthMechanism::ApiKey);
-        if rolled_back {
-            client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
-            cache::record_cooldown(crate::utils::now_unix());
-            record_outcome(app, "rolled_back", stored_api_key_removal, None, None);
-            close(app);
-            let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
-            let message = "Sign-in resolved a different organization than your API key, so Vibe stayed on your existing API key.";
-            local::add_warning(&mut app.view.transcript, &id, message);
-            crate::ui::notice::show(
-                app,
-                Severity::Warning,
-                "Kept your existing API key (different organization)",
-                COMPLETED_NOTICE_SECS,
-            );
-            return;
-        }
-        client.set_cli_auth_mechanism(cli_auth_mechanism.unwrap_or(CliAuthMechanism::Oidc));
-        record_outcome(app, "completed", stored_api_key_removal, None, None);
-        close(app);
-        app.whoami.clear();
-        crate::post_ready::fetch(app, client);
-        let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
-        let message = completed_message(stored_api_key_removal, shell_api_key_preserved);
-        let is_warning = matches!(
-            stored_api_key_removal,
-            Some(
-                StoredApiKeyRemoval::AccountMismatch
-                    | StoredApiKeyRemoval::Unverified
-                    | StoredApiKeyRemoval::Failed
-                    | StoredApiKeyRemoval::Skipped
-            )
-        );
-        let severity = if is_warning {
-            local::add_warning(&mut app.view.transcript, &id, message);
-            Severity::Warning
-        } else {
-            local::add_command_status(&mut app.view.transcript, &id, message);
-            Severity::Information
-        };
-        crate::ui::notice::show(
+        apply_completed(
             app,
-            severity,
-            "Switched to Mistral account sign-in (OIDC)",
-            COMPLETED_NOTICE_SECS,
+            client,
+            cli_auth_mechanism,
+            stored_api_key_removal,
+            shell_api_key_preserved,
+            storage_notice,
         );
         return;
     }
     if !app.oidc_migration.open {
-        if let SignInEvent::OidcTenantSelectionRequired { attempt_id, .. } = event.event {
-            tenant::reconcile_closed_selection(app, client, attempt_id);
+        if let SignInEvent::OidcTenantSelectionRequired {
+            attempt_id,
+            storage_notice,
+            ..
+        } = event.event
+        {
+            tenant::reconcile_closed_selection(app, client, attempt_id, storage_notice);
         }
         return;
     }
@@ -126,12 +123,14 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
             verification_uri,
             verification_uri_complete,
             user_code,
+            fallback_reason,
         } => {
             if let Phase::SigningIn(view) = &mut app.oidc_migration.phase {
                 view.is_device_flow = true;
                 view.verification_uri = Some(verification_uri);
                 view.verification_uri_complete = verification_uri_complete;
                 view.user_code = Some(user_code);
+                view.fallback_reason = fallback_reason;
                 view.status = "Waiting for authorization...".to_owned();
             }
         }
@@ -151,141 +150,132 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
             message,
             error_type,
             error_reason,
-        } => {
-            record_outcome(
-                app,
-                "failed",
-                None,
-                error_type.as_deref(),
-                error_reason.as_deref().or(error_type.as_deref()),
-            );
-            cache::record_cooldown(crate::utils::now_unix());
-            close(app);
-            let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
-            local::add_warning(
-                &mut app.view.transcript,
-                &id,
-                &format!(
-                    "Sign-in did not complete ({message}). Continuing with your existing API key."
-                ),
-            );
+        } if matches!(app.oidc_migration.phase, Phase::SigningIn(_)) => {
+            apply_failed(app, client, message, error_type, error_reason);
         }
         SignInEvent::OidcTenantSelectionRequired {
             attempt_id,
             tenants,
             current,
             suggested,
-        } => tenant::enter_select_tenant(app, attempt_id, tenants, current, suggested),
-        SignInEvent::OidcTenantSelectionFailed { message } => {
-            tenant::apply_selection_failed(app, message);
+            storage_notice,
+        } if matches!(
+            app.oidc_migration.phase,
+            Phase::SigningIn(_) | Phase::Prompt
+        ) =>
+        {
+            tenant::enter_select_tenant(
+                app,
+                attempt_id,
+                tenants,
+                current,
+                suggested,
+                storage_notice,
+            );
         }
-        SignInEvent::OidcCompleted { .. } | SignInEvent::Completed { .. } => {}
+        SignInEvent::OidcTenantSelectionFailed { message }
+            if matches!(app.oidc_migration.phase, Phase::SelectTenant(_)) =>
+        {
+            tenant::apply_selection_failed(app, client, message);
+        }
+        SignInEvent::Failed { .. }
+        | SignInEvent::OidcTenantSelectionRequired { .. }
+        | SignInEvent::OidcTenantSelectionFailed { .. }
+        | SignInEvent::OidcCompleted { .. }
+        | SignInEvent::Completed { .. } => {}
     }
 }
 
-fn completed_message(
-    removal: Option<StoredApiKeyRemoval>,
+fn apply_completed(
+    app: &mut App,
+    client: &Arc<Client>,
+    cli_auth_mechanism: Option<CliAuthMechanism>,
+    stored_api_key_removal: Option<StoredApiKeyRemoval>,
     shell_api_key_preserved: bool,
-) -> &'static str {
-    match (removal, shell_api_key_preserved) {
-        (None, true) => {
-            "Switched to Mistral account sign-in (OIDC). Your shell MISTRAL_API_KEY was left untouched for other tools."
-        }
-        (Some(StoredApiKeyRemoval::Removed), true) => {
-            "Switched to Mistral account sign-in (OIDC). Removed your local stored API key; your shell MISTRAL_API_KEY was left untouched for other tools."
-        }
-        (Some(StoredApiKeyRemoval::Skipped), true) => {
-            "Switched to Mistral account sign-in (OIDC). Your local API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools."
-        }
-        (None, false) => "Switched to Mistral account sign-in (OIDC).",
-        (Some(StoredApiKeyRemoval::Removed), false) => {
-            "Switched to Mistral account sign-in (OIDC). Removed your local stored API key."
-        }
-        (Some(StoredApiKeyRemoval::Skipped), false) => {
-            "Switched to Mistral account sign-in (OIDC). Your local API key was kept."
-        }
-        (Some(StoredApiKeyRemoval::AccountMismatch), true) => {
-            "Switched to Mistral account sign-in (OIDC). Your API key belongs to a different workspace or account and was kept; your shell MISTRAL_API_KEY was left untouched for other tools."
-        }
-        (Some(StoredApiKeyRemoval::AccountMismatch), false) => {
-            "Switched to Mistral account sign-in (OIDC). Your local API key belongs to a different workspace or account and was kept."
-        }
-        (Some(StoredApiKeyRemoval::Unverified), true) => {
-            "Switched to Mistral account sign-in (OIDC). Could not verify account ownership, so your API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools."
-        }
-        (Some(StoredApiKeyRemoval::Unverified), false) => {
-            "Switched to Mistral account sign-in (OIDC). Could not verify account ownership, so your local API key was kept."
-        }
-        (Some(StoredApiKeyRemoval::Failed), _) => {
-            "Switched to Mistral account sign-in (OIDC). Could not remove your local stored API key; it was kept."
-        }
-    }
-}
-
-fn record_outcome(
-    app: &App,
-    outcome: &str,
-    removal: Option<StoredApiKeyRemoval>,
-    error_type: Option<&str>,
-    error_reason: Option<&str>,
+    storage_notice: Option<String>,
 ) {
-    let mut props = json!({
-        "outcome": outcome,
-        "api_key_removal": removal.map_or("skipped", StoredApiKeyRemoval::as_wire),
-    });
-    if let Some(map) = props.as_object_mut() {
-        if let Some(error_type) = error_type {
-            map.insert("error_type".into(), json!(error_type));
+    app.oidc_migration.generation = app.oidc_migration.generation.wrapping_add(1);
+    let rolled_back = matches!(
+        stored_api_key_removal,
+        Some(StoredApiKeyRemoval::AccountMismatch)
+    ) && cli_auth_mechanism == Some(CliAuthMechanism::ApiKey);
+    if rolled_back {
+        client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
+        app.oidc_migration.consecutive_unavailable_failures = 0;
+        record_outcome(app, "rolled_back", stored_api_key_removal, None, None);
+        let forced = app.oidc_migration.mode.is_forced();
+        if forced {
+            app.oidc_migration.consecutive_account_mismatches = app
+                .oidc_migration
+                .consecutive_account_mismatches
+                .saturating_add(1);
+            if app.oidc_migration.consecutive_account_mismatches < MISMATCH_BYPASS_THRESHOLD {
+                return_to_forced_prompt(
+                    app,
+                    "Sign-in resolved a different organization than your Vibe API key. Press Enter to retry with the Mistral account matching your API key, or Ctrl+C to quit.".to_owned(),
+                );
+                return;
+            }
         }
-        if let Some(error_reason) = error_reason {
-            map.insert("error_reason".into(), json!(error_reason));
-        }
-    }
-    telemetry::record(
-        app,
-        telemetry::event::OIDC_MIGRATION_OUTCOME,
-        telemetry::bmap(props),
-    );
-}
-
-pub(super) fn copy_active_link(app: &mut App) {
-    let target = match &app.oidc_migration.phase {
-        Phase::SigningIn(view) => view
-            .verification_uri_complete
-            .as_deref()
-            .or(view.sign_in_url.as_deref())
-            .or(view.verification_uri.as_deref())
-            .map(str::to_owned),
-        Phase::Prompt | Phase::SelectTenant(_) => None,
-    };
-    let Some(url) = target else {
+        finish_rolled_back(app, client, forced);
         return;
-    };
-    let verified = clipboard::copy_to_clipboard(&url);
-    crate::ui::notice::copied_as(
+    }
+    client.set_cli_auth_mechanism(cli_auth_mechanism.unwrap_or(CliAuthMechanism::Oidc));
+    record_outcome(app, "completed", stored_api_key_removal, None, None);
+    close(app);
+    app.whoami.clear();
+    crate::post_ready::fetch(app, client);
+    finish_completed(
         app,
-        "Sign-in URL copied to clipboard",
-        "Sign-in URL copied",
-        verified,
+        stored_api_key_removal,
+        shell_api_key_preserved,
+        storage_notice,
     );
 }
 
-pub(super) fn reopen_browser(app: &mut App) {
-    let url = match &app.oidc_migration.phase {
-        Phase::SigningIn(view) if !view.is_device_flow => view.sign_in_url.clone(),
-        _ => None,
-    };
-    if let Some(url) = url {
-        external_url::open(&url);
+fn apply_failed(
+    app: &mut App,
+    client: &Arc<Client>,
+    message: String,
+    error_type: Option<String>,
+    error_reason: Option<String>,
+) {
+    let reason = error_reason.as_deref().or(error_type.as_deref());
+    if app.oidc_migration.mode.is_forced() {
+        if is_unavailable_failure(error_type.as_deref(), error_reason.as_deref()) {
+            let warning = format!(
+                "Mistral account sign-in is currently unavailable ({message}). Continuing this session with your existing API key; you will be prompted again next session."
+            );
+            if record_forced_unavailable_and_maybe_bypass(
+                app,
+                error_type.as_deref(),
+                reason,
+                &warning,
+            ) {
+                crate::post_ready::fetch(app, client);
+                return;
+            }
+        } else if matches!(error_type.as_deref(), Some("access_denied"))
+            || matches!(error_reason.as_deref(), Some("access_denied"))
+        {
+            app.oidc_migration.consecutive_unavailable_failures = 0;
+        }
+        record_outcome(app, "failed", None, error_type.as_deref(), reason);
+        return_to_forced_prompt(
+            app,
+            format!(
+                "Sign-in did not complete ({message}). Press Enter to retry, or Ctrl+C to quit."
+            ),
+        );
+        return;
     }
-}
-
-fn status_label(status: &SignInStatus, is_device_flow: bool) -> &'static str {
-    match status {
-        SignInStatus::OpeningBrowser => "Opening your browser...",
-        SignInStatus::Waiting if is_device_flow => "Waiting for authorization...",
-        SignInStatus::Waiting => "Waiting for browser sign-in...",
-        SignInStatus::Exchanging => "Completing sign-in...",
-        SignInStatus::Completed => "Sign-in completed.",
-    }
+    record_outcome(app, "failed", None, error_type.as_deref(), reason);
+    cache::record_cooldown(crate::utils::now_unix());
+    close(app);
+    let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
+    local::add_warning(
+        &mut app.view.transcript,
+        &id,
+        &format!("Sign-in did not complete ({message}). Continuing with your existing API key."),
+    );
 }

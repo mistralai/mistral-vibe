@@ -12,6 +12,7 @@ reaches sessions opened after it.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import hashlib
@@ -57,7 +58,7 @@ from vibe.core.utils.remote_cache import (
     RemoteFetchFailedError,
 )
 from vibe.observability.logging import logger
-from vibe.setup.auth.whoami import SharedAccountGateway
+from vibe.setup.auth.whoami import SharedAccountGateway, WhoAmIResult
 from vibe.utils.io import file_signature
 
 if TYPE_CHECKING:
@@ -91,6 +92,7 @@ class HeldEval:
     response: EvalResponse
     attributes: ExperimentAttributes | None
     user_plan: str | None
+    from_cache: bool = field(default=False, compare=False)
 
 
 class ExperimentsEvalFailedError(Exception):
@@ -250,6 +252,7 @@ def _parse_held_eval(payload: Any) -> HeldEval | None:
                 else None
             ),
             user_plan=user_plan if isinstance(user_plan, str) else None,
+            from_cache=True,
         )
     except (KeyError, ValidationError):
         return None
@@ -315,6 +318,14 @@ class ExperimentsService(RemoteValueService[ExperimentsKey, HeldEval, HeldEval])
             self._held_evicted_all_at, self._held_evicted_at.get(key.principal)
         )
         return cutoff is None or entry.stored_at > int(cutoff)
+
+    def populate_whoami(
+        self, *, base_url: str, principal: str, result: WhoAmIResult
+    ) -> None:
+        """Keep the shared whoami cache aligned with a live account read."""
+        self._account_reads.populate(
+            base_url=base_url, principal=principal, result=result
+        )
 
     def invalidate_principal(self, principal: str | None) -> None:
         super().invalidate_principal(principal)
@@ -399,6 +410,29 @@ class ExperimentsService(RemoteValueService[ExperimentsKey, HeldEval, HeldEval])
         if entry is None:
             raise ExperimentsEvalFailedError("GrowthBook eval timed out")
         return entry.value
+
+    async def confirm_live(
+        self, key: ExperimentsKey, *, timeout_s: float = EXPERIMENTS_FETCH_TIMEOUT_S
+    ) -> HeldEval | None:
+        """Return a live (non-disk-cached) eval for *key*, refreshing once when
+        only a disk copy is held so live-only gates like forced OIDC migration
+        activate promptly without lagging behind a stale cache.
+        """
+        deadline = time.monotonic() + timeout_s
+        waited = await self._cache.settled(key, timeout_s=timeout_s)
+        entry = self._cache.cached(key)
+        if entry is not None and not entry.value.from_cache:
+            return entry.value
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (waited and self._cache.failure(key) is not None):
+            return None
+        try:
+            refreshed = await asyncio.wait_for(
+                self._cache.refresh(key), timeout=remaining
+            )
+        except (TimeoutError, RemoteFetchFailedError):
+            return None
+        return refreshed.value if not refreshed.value.from_cache else None
 
     def persist_cached_eval(
         self,

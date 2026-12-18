@@ -5,15 +5,33 @@
 The accepted prompt queue contains structured user turns only. The app server
 owns it on the Session API path; on the direct path the local runtime still
 does, until that path moves to the app server's queue. App-server modules enforce product command policy.
-The terminal client does not keep a second queue for slash commands, shell
-commands or deferred settings writes.
+The terminal client never puts slash commands, shell commands or settings
+writes into that queue. What cannot run yet waits client-side in one ordered
+waiting list, in the order the user typed it, until one gate lets it run:
+slash commands, a `!` command typed while the session starts, and a queued
+`/compact`. The list is bounded; past its bound a submission is refused and
+stays in the input.
+
+The client tracks at most one session operation in flight (`/compact`,
+`/clear`, `/retry`, a rewind summary): its kind, the session it targets and a
+ticket. The gate holds waiting actions behind it, and its reply applies only
+while that ticket is still in flight, so a session switch in between drops it.
+Every such reply reaches the client, waiting for room in the bounded channel
+rather than being dropped. A request past its deadline is overdue, not
+failed: the server may still be working, so other actions run again while
+`/clear`, `/compact`, `/retry`, `/rewind` and `!` commands keep waiting, and its reply still
+applies when it lands. `/retry` stays in flight until the turn its
+`turn/start` answer names starts, so Escape in between interrupts that turn and
+spares any other one.
 
 Slash commands have two execution policies:
 
 - Commands marked `side_channel` may run immediately while an agent turn or
   shell command is active. Only one such command runs at a time.
 - All other slash commands require an idle session. If the user submits one
-  while busy, the client keeps the text in the input and shows a warning.
+  while busy, it joins the waiting list and runs once the session is idle and
+  everything typed before it ran. Esc cancels it; Tab interrupts the turn and
+  runs it at once, unless it would drop the prompts queued behind that turn.
 
 A paused queue (after an interrupted or failed turn) waits for the user, so the
 session counts as idle for slash commands. Only commands that replace the
@@ -30,17 +48,25 @@ that inject turns on their own, such as goal continuations, keep checking for a
 paused queue first. The target runtime must match this before injected starts
 move to the Session API.
 
-`/compact` is the only command that can be queued behind a running turn: the
-client holds it as a queued row and starts it once the session is idle with no
-accepted prompt ahead of it. Prompts typed after it stay unsent client-side
-until that compaction ends. An interrupt, a failed turn or a running goal drops
+`/compact` typed behind a running turn waits in the list as a queued row and
+starts once the session is idle with no accepted prompt ahead of it. Prompts
+typed after it stay unsent client-side until that compaction ends. An interrupt, a failed turn or a running goal drops
 it and sends those prompts; the client says why unless the user pressed Esc.
-The command never enters the prompt queue, so it and the prompts held behind it
-exist only in that client: unlike accepted prompts, they are lost if the client
+The interrupts the user sends to run something now keep it: an empty Enter,
+once it heads the queue, interrupts the turn to compact, and Tab interrupts it
+to run a waiting command. The `/compact` waits for the server to report that
+turn ended, since the runtime refuses a compaction while a turn is active, then
+runs once nothing accepted is ahead of it. A cut stream ending that turn is not
+retried automatically, and any turn end releases the `/compact`, so it never
+outlives the turns. Neither key interrupts a turn not started yet, which may
+never end.
+Waiting actions never enter the prompt queue, so they and the prompts held
+behind a queued `/compact` exist only in that client: unlike accepted prompts, they are lost if the client
 quits and other clients of the session never see them.
 
 Shell commands also require an idle session. They are rejected while an agent
-turn, another shell command, or accepted queued prompt is active.
+turn, another shell command, or accepted queued prompt is active; one typed
+while the session starts waits in the list.
 
 Settings a turn reads open their picker only while idle; settings no turn reads
 may be side-channel commands. The exception is the model and its thinking level
@@ -55,14 +81,12 @@ There is no deferred client-side persistence queue.
 ## Rationale
 
 One queue owns accepted turn ordering for a Session; the app server enforces
-command policy through its session capabilities. A second client-side queue for
-commands and shell work duplicates scheduling rules and forces the UI to keep a
-drain task, command barriers, discard callbacks, and picker coordination.
-
-Rejecting non-side-channel commands while busy makes the behavior explicit and
-keeps the client small. It also avoids ordering ambiguities such as whether a
-queued `/clear` should discard prompts that the app server has already
-accepted.
+command policy through its session capabilities. Client-side waiting stays one
+ordered list with one gate and one flush, so ordering is the user's and no
+hook decides it; separate one-slot stores each flushed by its own hook lost
+commands and ran them out of order. A command that drops the queue, such as
+`/clear`, waits for the prompts the app server accepted instead of discarding
+them.
 
 Settings writes that a turn reads require the session to be idle because they
 can rebuild model, tool, skill, and prompt state. Since their commands cannot
@@ -110,19 +134,24 @@ queued-message UI.
 - Mark a side-channel command `.after_jobs()` when its server write conflicts
   with a compaction, project request, or agent install.
 - Keep lifecycle commands such as `/clear`, `/rewind`, `/resume`, and `/retry`
-  on the idle-only path; only `/compact` may be queued behind a running turn.
+  on the idle-only path; only `/compact` holds the prompts typed after it.
+- Decide whether an action can run in the one gate, and make it wait in the
+  one waiting list; do not add another deferred slot or flush hook.
+- Start a command that replaces or rewrites the session as the operation in
+  flight, and deliver its reply stamped with that operation.
 - Keep settings commands that a turn reads on the idle-only path and write
   config directly after the user confirms the picker. Model and thinking picks
   are the exception: send them through `config/model/write`, never
   `config/write`, so a running turn parks them.
 - Do not add command, shell, callback, or barrier variants to the prompt queue.
-  New queued work belongs in an explicit app-server API.
+  New queued work the server must see belongs in an explicit app-server API.
 - Preserve the submitted input when rejecting a busy command so the user can
   retry it after the active work finishes.
 
 ## Flag To User When
 
 - A proposed side-channel command mutates state that the active turn can read.
-- A change introduces a client-side deferred queue or local ordering barrier.
+- A change adds a client-side deferred store beside the waiting list, or a
+  second record of the operation in flight.
 - A delivery surface needs a new kind of queued work that the app-server
   protocol does not support.

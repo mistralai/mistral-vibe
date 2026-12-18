@@ -42,6 +42,8 @@ class QueueAdapter(Protocol):
 
     def queue_compacting(self) -> bool: ...
 
+    def queue_running_shell(self) -> bool: ...
+
     async def start_queued_turn_params(self, params: TurnStartParams) -> str:
         """Start a prepared Turn the queue opens; returns its Turn ID."""
         ...
@@ -80,6 +82,9 @@ class QueueBridge:
 
     def compacting(self) -> bool:
         return self.adapter.queue_compacting()
+
+    def running_shell(self) -> bool:
+        return self.adapter.queue_running_shell()
 
     async def start_queued_turn(self, item: QueuedItem, key: str) -> StartedTurn:
         entry = _user_entry(item)

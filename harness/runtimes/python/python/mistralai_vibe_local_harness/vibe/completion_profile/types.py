@@ -14,6 +14,8 @@ from types import MappingProxyType
 from typing import Final, Literal
 
 DEFAULT_IMAGE_TOKENS = 8_192
+# The largest image limit Core reads (a u32).
+MAXIMUM_IMAGE_LIMIT = 2**32 - 1
 
 
 class ProfileError(ValueError):
@@ -53,6 +55,8 @@ class Source(StrEnum):
     EXPLICIT = "explicit"
     CATALOGUE = "catalogue"
     KNOWN_MODEL = "known_model"
+    # The Mistral API's own per-model table, read on Mistral's public API only.
+    MISTRAL_API = "mistral_api"
     DEFAULT = "default"
 
 
@@ -126,16 +130,17 @@ class ModelFacts:
     max_output_tokens: int | None
     # The kinds of input the model and its adapter accept; text is always one.
     input_modalities: tuple[InputModality, ...]
+    # The most images one request may hold: the route's own setting, the model card's,
+    # the known row's, the Mistral API's for the model, or its wire format's default.
+    max_images: int
     image_cost: ImageCostRule = field(default_factory=FixedImageCost)
-    # The most images one request may hold; None when no limit is known.
-    max_images: int | None = None
 
     def __post_init__(self) -> None:
         _require_positive("context_window", self.context_window)
         _require_positive("compaction_threshold", self.compaction_threshold)
         _require_positive("compaction_threshold_max", self.compaction_threshold_max)
         _require_optional_positive("max_output_tokens", self.max_output_tokens)
-        _require_optional_positive("max_images", self.max_images)
+        _require_image_limit(self.max_images)
         _require_modalities(self.input_modalities)
         if not (
             self.compaction_threshold
@@ -158,6 +163,8 @@ class ProviderFormat:
     reasoning_setting: ReasoningSetting | None
     wire_max_tokens: int | None
     structured_output: bool
+    # The model picks its own temperature and top_p, so a request sends neither.
+    picks_own_sampling: bool
 
     def __post_init__(self) -> None:
         _require_optional_positive("wire_max_tokens", self.wire_max_tokens)
@@ -183,6 +190,7 @@ class WarningCode(StrEnum):
     CATALOGUE_UNAVAILABLE = "catalogue_unavailable"
     REASONING_BUDGET_UNAVAILABLE = "reasoning_budget_unavailable"
     IMAGES_REPLACED = "images_replaced"
+    SAMPLING_LEFT_OFF = "sampling_left_off"
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,12 +217,18 @@ class ExplicitFacts:
     reasoning_levels: ReasoningSupport | None = None
     # The `max_tokens` every request sends, where the user pinned one.
     max_tokens: int | None = None
+    # The most images one request may hold, where the user set it; it wins over
+    # the model card, the known-model table and the wire format's default.
+    max_images: int | None = None
+    # Whether the user set a temperature or a top_p.
+    sampling: bool = False
 
     def __post_init__(self) -> None:
         _require_optional_positive("context_window", self.context_window)
         _require_optional_positive("max_output_tokens", self.max_output_tokens)
         _require_optional_positive("compaction_threshold", self.compaction_threshold)
         _require_optional_positive("max_tokens", self.max_tokens)
+        _require_optional_image_limit(self.max_images)
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,8 +257,14 @@ class KnownModel:
     input_modalities: tuple[InputModality, ...] | None = None
     reasoning: ReasoningSupport | None = None
     image_cost: ImageCostRule | None = None
-    # The most images one request may hold on Mistral's public API.
+    # The most images one request may hold: the model's own limit, which holds on
+    # every host and format.
     max_images: int | None = None
+    # The Mistral API picks temperature and top_p for each reasoning effort.
+    picks_own_sampling: bool = False
+
+    def __post_init__(self) -> None:
+        _require_optional_image_limit(self.max_images)
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,3 +298,16 @@ def _require_positive(name: str, value: int) -> None:
 def _require_optional_positive(name: str, value: int | None) -> None:
     if value is not None:
         _require_positive(name, value)
+
+
+def _require_image_limit(value: int) -> None:
+    _require_positive("max_images", value)
+    if value > MAXIMUM_IMAGE_LIMIT:
+        raise ProfileError(
+            f"max_images must be at most {MAXIMUM_IMAGE_LIMIT}, got {value!r}"
+        )
+
+
+def _require_optional_image_limit(value: int | None) -> None:
+    if value is not None:
+        _require_image_limit(value)

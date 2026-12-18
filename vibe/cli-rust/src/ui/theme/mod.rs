@@ -177,11 +177,6 @@ pub fn block_hover_bg(base: Color) -> Color {
         false => blend(base, auto_contrast(), 0.1),
     }
 }
-/// A text field's block caret (and its selection) over `base`, in block-cursor colors.
-pub fn block_caret(base: Style) -> Style {
-    base.fg(block_cursor_fg()).bg(block_cursor_bg())
-}
-
 /// Input caret block, including the light-theme `$foreground 70%` rule.
 pub fn input_cursor_bg() -> Color {
     if !is_ansi() && !is_dark() {

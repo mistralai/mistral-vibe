@@ -139,19 +139,22 @@ fn compaction_action_id(compaction_id: &str, projection_attempt: u32) -> String 
     }
 }
 
-impl CompactionContinuation {
-    fn into_resolution(self, outcome: Outcome, input_reduced: bool) -> CompactionResolution {
-        match self {
-            Self::InTurn { .. } => CompactionResolution::ContinueTurn {
-                outcome,
-                input_reduced,
-            },
-            Self::BetweenTurns { .. } => CompactionResolution::ReturnIdle { outcome },
-        }
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AcceptedCompaction {
+    pub action_id: String,
+    pub compaction_id: String,
+    pub attempt: u32,
+    pub trigger: CompactionTrigger,
+    pub summary: String,
+    pub usage: Option<TokenUsage>,
 }
 
 pub(crate) enum CompactionResolution {
+    RunHooks {
+        pending: Box<crate::core::hooks::PendingPostCompaction>,
+        outcome: Outcome,
+        input_reduced: bool,
+    },
     ContinueTurn {
         outcome: Outcome,
         /// The rebuild showed the Turn's input only inside its reduced view, not as a
@@ -170,11 +173,10 @@ pub(crate) enum CompactionResolution {
 
 pub(crate) enum CompactionAttemptResolution {
     Retry(PendingCompaction),
-    /// The summary replaced the history. `usage` is that of the call that
-    /// wrote the summary kept, which can be an earlier attempt's.
     Compacted {
-        resolution: Box<CompactionResolution>,
-        usage: Option<TokenUsage>,
+        completed: Box<AcceptedCompaction>,
+        outcome: Outcome,
+        input_reduced: bool,
     },
     Resolve(Box<CompactionResolution>),
 }
@@ -232,14 +234,13 @@ fn compacted(
         .as_ref()
         .is_some_and(|reduction| reduction.turn_message_reduced);
     context.replace_with_compacted(rebuilt.messages);
-    outcome.observe(Observation::ContextCompacted {
-        turn_id: pending.observed_turn_id(),
+    let completed = Box::new(AcceptedCompaction {
         action_id: pending.action_id().to_string(),
         compaction_id: pending.compaction_id().to_string(),
         attempt: pending.attempt(),
         trigger: pending.trigger(),
         summary: rebuilt.summary,
-        usage: usage.clone(),
+        usage,
     });
     if let Some(cut) = rebuilt.summary_cut {
         outcome.observe(summary_cut_off_warning(pending.observed_turn_id(), &cut));
@@ -251,12 +252,9 @@ fn compacted(
         ));
     }
     CompactionAttemptResolution::Compacted {
-        resolution: Box::new(
-            pending
-                .into_continuation()
-                .into_resolution(outcome, input_reduced),
-        ),
-        usage,
+        completed,
+        outcome,
+        input_reduced,
     }
 }
 

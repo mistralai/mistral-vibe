@@ -1,19 +1,20 @@
 //! Crash reporting. Mirrors `vibe/observability/sentry.py`.
 //!
 //! The config gate (`crashReportsEnabled`: telemetry on and a deployment that is
-//! not self-hosted) only arrives over the wire at Ready, so
-//! the startup window before it — spawn, handshake, startup failure — is
-//! covered by an explicit operator opt-in: `init_pre_ready` binds a client only
-//! when `SENTRY_DSN` is set, so default runs (compiled-in DSN `None`) stay
-//! silent. `init_sentry` at Ready then rebinds or drops that client according
-//! to the config gate, and `flush` ships on every exit path.
+//! not self-hosted) only arrives over the wire at Ready, so the startup window
+//! before it (spawn, handshake, startup failure, `--setup`) holds its reports
+//! on disk (`held_reports`), whatever the DSN, the operator's `SENTRY_DSN` too.
+//! `apply_ready_gate` then rebinds or drops the client, and sends or deletes
+//! what was held, also by earlier launches that never reached Ready. `flush`
+//! ships on every exit path.
 
 use std::collections::BTreeMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use sentry::protocol::{Event, Value};
-use sentry::ClientOptions;
+use sentry::{ClientOptions, TransportFactory};
 
+use crate::observability::held_reports::{self, HoldTransport};
 use crate::observability::scrub::scrub_paths;
 
 /// Compiled-in DSN, injected at release time.
@@ -34,29 +35,6 @@ static LAUNCH_ID: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_st
 /// the payload is still valid, and flush-on-panic matters most.
 fn lock() -> std::sync::MutexGuard<'static, Option<sentry::ClientInitGuard>> {
     GUARD.lock().unwrap_or_else(|err| err.into_inner())
-}
-
-/// The bind verdict for one startup phase; `bind_decision` maps the inputs.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Decision {
-    /// Bind (or rebind) a client.
-    Bind,
-    /// Unbind the bound client: the config gate arrived disabled.
-    Drop,
-    /// Nothing to do: no opt-in and no config verdict yet.
-    Hold,
-}
-
-/// Maps (env `SENTRY_DSN`, config gate) to the bind decision for one phase: a
-/// `None` gate is the pre-ready window where the wire answer is still unknown,
-/// `Some` is Ready, where the gate is authoritative.
-pub fn bind_decision(env_dsn: Option<&str>, config_enabled: Option<bool>) -> Decision {
-    match config_enabled {
-        None if env_dsn.is_some() => Decision::Bind,
-        None => Decision::Hold,
-        Some(true) => Decision::Bind,
-        Some(false) => Decision::Drop,
-    }
 }
 
 /// `SENTRY_DSN` overrides the compiled-in DSN, so a dev build can point at its
@@ -152,28 +130,54 @@ fn scrub_value(value: &mut Value) {
     }
 }
 
-/// Startup-window opt-in: binds a client before the app-server spawns, so
-/// spawn, handshake and startup failures reach Sentry. Only `SENTRY_DSN`
-/// gates this; `init_sentry` at Ready rebinds or drops the client per config.
+/// Binds a client before the app-server spawns, so spawn, handshake and
+/// startup failures are captured, held until Ready.
 pub fn init_pre_ready(headless: bool, tags: BTreeMap<String, String>) -> bool {
-    if bind_decision(env_dsn().as_deref(), None) != Decision::Bind {
+    let Some(dir) = held_reports::dir() else {
         return false;
+    };
+    bind(Some(HoldTransport::factory(dir)), headless, tags)
+}
+
+/// Ready's gate: binds or drops the client, then sends or deletes the held reports.
+pub fn apply_ready_gate(enabled: bool, tags: BTreeMap<String, String>) {
+    // `sentry::init` binds the current hub, so its client is the one just bound.
+    let client = init_sentry(enabled, false, tags)
+        .then(|| sentry::Hub::current().client())
+        .flatten();
+    // A DSN-less build has nothing to send them with: they wait.
+    if enabled && client.is_none() {
+        return;
     }
-    init_sentry(true, headless, tags)
+    held_reports::release(enabled, |envelope| {
+        if let Some(client) = &client {
+            client.send_envelope(envelope);
+        }
+    });
 }
 
 /// Returns whether a client was bound; false when disabled or DSN-less.
 pub fn init_sentry(enabled: bool, headless: bool, tags: BTreeMap<String, String>) -> bool {
     if !enabled {
-        // The config gate is authoritative: a pre-ready opt-in client unbinds.
+        // The config gate is authoritative: a pre-ready client unbinds.
         drop_client();
         return false;
     }
+    bind(None, headless, tags)
+}
+
+/// `transport` overrides the SDK's HTTP one.
+fn bind(
+    transport: Option<Arc<dyn TransportFactory>>,
+    headless: bool,
+    tags: BTreeMap<String, String>,
+) -> bool {
     let Some(dsn) = dsn().and_then(|dsn| dsn.parse().ok()) else {
         return false;
     };
     let mut options = ClientOptions::default();
     options.dsn = Some(dsn);
+    options.transport = transport;
     // `environment` stays unset: the SDK fills it from `SENTRY_ENVIRONMENT`,
     // falling back to development/production by build profile.
     options.release = Some(format!("vibe@{}", env!("CARGO_PKG_VERSION")).into());

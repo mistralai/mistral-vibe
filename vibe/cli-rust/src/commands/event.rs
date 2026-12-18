@@ -1,5 +1,4 @@
-//! Background command events: the enum a completed slash command reports to
-//! the UI reducer, plus the slot claim each dispatch makes.
+//! Background command events: the enum a completed slash command reports to the UI reducer.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -7,7 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::app::{App, QueuedPrompt};
+use crate::app::App;
 use crate::input::deliver;
 use crate::post_ready::AccountReads;
 use crate::server::Client;
@@ -23,6 +22,8 @@ pub enum CommandEvent {
     Skills(Box<crate::skills_browser::Event>),
     /// The `/context` breakdown read, with the generation it was requested at.
     Context(Box<(u64, crate::context_app::Event)>),
+    /// A `/btw` answer, with the number of the question it answers.
+    SideQuestion(u64, Result<String, String>),
     /// `/logout` cleared stored credentials; exit the TUI and print this line.
     LoggedOut(String),
     /// A content command's markdown body.
@@ -74,37 +75,14 @@ pub enum CommandEvent {
     /// The untrusted-config read answered; the warning body, or `None` when the
     /// folders are all acknowledged.
     UntrustedConfig(Option<String>),
-    /// `session/history/clear` answered with the replacement session; the seed
-    /// turn only starts once the new id is live on the main thread.
-    Cleared {
-        state: Box<crate::server::PublicSessionState>,
-        /// The replaced session, when its log can be resumed.
-        previous_session_id: Option<String>,
-        seed: Option<QueuedPrompt>,
-    },
-    /// `session/history/clear` failed; the screen shows the conversation again.
-    ClearFailed(String),
-    /// `session/compact` answered with the replacement state.
-    Compacted {
-        /// The session `session/compact` was sent to.
-        session_id: String,
-        state: Box<crate::server::PublicSessionState>,
-        status_id: String,
-    },
-    /// `session/compact` failed; settle the compact status in place.
-    CompactError {
-        status_id: String,
-        error: String,
-    },
-    /// The injected `/retry` `turn/start` was accepted; busy state clears via `turn/completed`.
-    RetryStarted,
-    /// The `/retry` `turn/start` failed; clear the busy state and mount the error.
-    RetryFailed {
-        error: String,
+    /// A session operation's reply, applied only while that operation is in flight.
+    Operation {
+        operation: crate::operation::Operation,
+        reply: super::reply::Reply,
     },
 }
 
-/// Claim a slot for one background command; the app stays busy until its event lands.
+/// The session and the channel a background command answers on; it claims nothing, unlike `reply::begin`.
 pub(super) fn dispatch(app: &mut App) -> Option<(String, mpsc::Sender<CommandEvent>)> {
     let session_id = app.session.session_id.clone()?;
     let tx = app.command_tx.clone()?;

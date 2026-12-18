@@ -123,6 +123,10 @@ logger = logging.getLogger(__name__)
 # signatures) are round-tripped through a RustReasoningPart's meta, so a resumed
 # assistant turn can send them back for KV-cache reuse.
 _REASONING_PAYLOADS_META_KEY = "vibe_reasoning_payloads"
+# A tool call's provider `extra_content` rides in its part's meta the same way,
+# with the provider that sent it: only that provider is sent it back, as others
+# may reject unknown message fields.
+_TOOL_CALL_EXTRA_CONTENT_META_KEY = "vibe_extra_content"
 
 # The finish reason OpenAI-compatible providers, Mistral among them, report when
 # they abort a generation part way.
@@ -258,7 +262,9 @@ async def execute_generic_completion(
     def prepare() -> PreparedRequest:
         return adapter.prepare_request(
             model_name=route.model,
-            messages=[_to_llm_message(message) for message in sent_messages],
+            messages=[
+                _to_llm_message(message, provider.name) for message in sent_messages
+            ],
             temperature=route.temperature,
             top_p=route.top_p,
             tools=[_to_available_tool(tool) for tool in sent_tools],
@@ -656,7 +662,7 @@ def _to_available_tool(tool: RustToolDefinition) -> AvailableTool:
     )
 
 
-def _to_llm_message(message: RustMessage) -> LLMMessage:
+def _to_llm_message(message: RustMessage, provider_name: str) -> LLMMessage:
     if isinstance(message, RustSystemMessage):
         return LLMMessage(role=Role.system, content=_blocks_text(message.content))
     if isinstance(message, RustUserMessage):
@@ -666,7 +672,7 @@ def _to_llm_message(message: RustMessage) -> LLMMessage:
             images=_blocks_images(message.content) or None,
         )
     if isinstance(message, RustAssistantMessage):
-        return _assistant_to_llm_message(message)
+        return _assistant_to_llm_message(message, provider_name)
     if isinstance(message, RustToolMessage):
         return LLMMessage(
             role=Role.tool,
@@ -678,7 +684,9 @@ def _to_llm_message(message: RustMessage) -> LLMMessage:
     raise TypeError(f"Unsupported message type: {type(message).__name__}")
 
 
-def _assistant_to_llm_message(message: RustAssistantMessage) -> LLMMessage:
+def _assistant_to_llm_message(
+    message: RustAssistantMessage, provider_name: str
+) -> LLMMessage:
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     reasoning_payloads: list[dict[str, Any]] = []
@@ -698,6 +706,12 @@ def _assistant_to_llm_message(message: RustAssistantMessage) -> LLMMessage:
                 if isinstance(stored, list):
                     reasoning_payloads.extend(cast(list[dict[str, Any]], stored))
         elif isinstance(part, RustModelToolCallPart):
+            stored = (part.meta or {}).get(_TOOL_CALL_EXTRA_CONTENT_META_KEY)
+            extra_content = (
+                stored.get("content")
+                if isinstance(stored, dict) and stored.get("provider") == provider_name
+                else None
+            )
             tool_calls.append(
                 ToolCall(
                     id=part.id,
@@ -707,6 +721,9 @@ def _assistant_to_llm_message(message: RustAssistantMessage) -> LLMMessage:
                         name=part.name,
                         arguments=tool_call_wire_arguments(part.arguments),
                     ),
+                    extra_content=extra_content
+                    if isinstance(extra_content, dict)
+                    else None,
                 )
             )
         elif isinstance(part, RustResourceLinkContentBlock):
@@ -773,7 +790,7 @@ def _to_completion_result(
         parts.append(reasoning)
     if message.content:
         parts.append(RustTextContentBlock(text=message.content))
-    tool_call_parts = _tool_call_parts(message.tool_calls)
+    tool_call_parts = _tool_call_parts(message.tool_calls, source.provider)
     parts.extend(tool_call_parts)
 
     if not parts:
@@ -817,19 +834,25 @@ def _reasoning_part(message: LLMMessage) -> RustReasoningPart | None:
 
 
 def _tool_call_parts(
-    tool_calls: list[ToolCall] | None,
+    tool_calls: list[ToolCall] | None, provider_name: str
 ) -> list[RustCompletionResultToolCallPart]:
     parts: list[RustCompletionResultToolCallPart] = []
     for index, tc in enumerate(tool_calls or []):
         if not tc.function.name:
             continue
-        parts.append(
-            RustCompletionResultToolCallPart(
-                id=tc.id or f"tool_call_{tc.index if tc.index is not None else index}",
-                name=tc.function.name,
-                arguments_json=tc.function.arguments or "{}",
-            )
-        )
+        data: dict[str, Any] = {
+            "id": tc.id or f"tool_call_{tc.index if tc.index is not None else index}",
+            "name": tc.function.name,
+            "arguments_json": tc.function.arguments or "{}",
+        }
+        if tc.extra_content is not None:
+            data["_meta"] = {
+                _TOOL_CALL_EXTRA_CONTENT_META_KEY: {
+                    "provider": provider_name,
+                    "content": tc.extra_content,
+                }
+            }
+        parts.append(RustCompletionResultToolCallPart.model_validate(data))
     return parts
 
 

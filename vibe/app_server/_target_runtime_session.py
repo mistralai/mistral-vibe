@@ -9,7 +9,7 @@ prompt queue: a prompt is started if the Session is idle and refused otherwise.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Never
@@ -51,19 +51,15 @@ from mistralai_vibe_local_harness.vibe import (
     MCPRouteSnapshot,
     SessionWorkspace,
 )
+from mistralai_vibe_local_harness.vibe._mcp_apps import MCPAppToolDenied
+from mistralai_vibe_local_harness.vibe._mcp_models import MCPRuntimeFailure
 from mistralai_vibe_local_harness.vibe._projection import first_user_message_preview
 from mistralai_vibe_local_harness.vibe._storage import PluginLockV1, SessionPin
-from vibe.app_server._mcp_app_requests import UNAVAILABLE
 from vibe.app_server._message_source import is_user_message
-from vibe.app_server._runtime_host_port import (
-    TARGET_RUNTIME_UNSUPPORTED,
-    LocalOnlyOperation,
-    target_unsupported,
-)
+from vibe.app_server._runtime_host_port import LocalOnlyOperation, target_unsupported
 from vibe.app_server._session_api_commands import api_blocks, refuse_images_not_inline
 from vibe.app_server._session_api_projection import ApiHistoryProjection
 from vibe.app_server._session_api_session import ApiSessionState
-from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_commands import CommandResult
 from vibe.app_server._session_message import SessionMessageInjectParams
 from vibe.app_server._target_display_content import (
@@ -71,6 +67,7 @@ from vibe.app_server._target_display_content import (
     with_block_meta,
     with_display_content,
 )
+from vibe.app_server._target_hooks import TargetHookEnv, gate_target_mcp_app_tool_call
 from vibe.app_server._target_images import inline_image_files
 from vibe.app_server._target_session_errors import session_refusals
 from vibe.app_server._time import now_ms
@@ -102,6 +99,7 @@ if TYPE_CHECKING:
     )
     from mistralai_vibe_local_harness.vibe._mcp_models import (
         MCPCallAdmit,
+        MCPNormalizedResult,
         MCPReadAdmit,
         MCPToolDescriptor,
     )
@@ -141,16 +139,22 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         on_release_plugins: Callable[[], Awaitable[None]] | None = None,
         attachments_root: Path | None = None,
         workspace_roots: tuple[Path, ...] = (),
+        hook_env: Callable[[], TargetHookEnv | None] | None = None,
+        saved_core_mcps: Iterable[str] | None = None,
     ) -> None:
         self._transport = transport
         self._attachments_root = attachments_root
         self._workspace_roots = workspace_roots
+        self._hook_env = hook_env
         self._widened_roots: tuple[Path, ...] = ()
         self.mcp = mcp
         self.connectors = connectors
         self._on_release_plugins = on_release_plugins
         self._observations = observations
         self._pins = pins
+        self._core_mcp_servers: set[str] = set()
+        if saved_core_mcps:
+            self.note_core_mcps(saved_core_mcps)
         self._derived = derived
         self._context: UnifiedSessionContext | None = None
         self.provider = provider
@@ -165,6 +169,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             Callable[[Mapping[str, ApiMcpSource]], Awaitable[None]] | None
         ) = None
         self._mcps_dirty = False
+        self._mcp_pins_dirty = False
         self.write_connectors: (
             Callable[[ApiConnectorConfig | None], Awaitable[None]] | None
         ) = None
@@ -300,6 +305,12 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         return None
 
     def configure_waiting_turn_steer(self, steered: Callable[[], None]) -> None:
+        return None
+
+    def configure_model_wait_wake_source(self, source: Callable[[], bool]) -> None:
+        # The target runtime still holds every wait to its deadline, so it needs
+        # no wake source yet: a gap in section 5.4 of the migration plan
+        # (agents/harness/harness/docs/vibe-cli-app-server-migration.md).
         return None
 
     async def start_turn(
@@ -621,6 +632,20 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     async def persist_instructions_agent(self, agent: str | None) -> None:
         await self._pins.persist_instructions_agent(agent)
 
+    async def persist_dropped_mcp_namespaces_before_start(
+        self, started_mcps: Mapping[str, object]
+    ) -> None:
+        """Persist pinned MCP namespaces omitted from the initial target config.
+
+        If an MCP App ran before the first Turn and its server was later
+        disabled before start, Harness ``current.mcps`` will not carry its
+        namespace; writing ``target/pins.json`` before ``session/start`` ensures
+        an unwritable pins file aborts start rather than losing the pin.
+        """
+        assigned = self.mcp.assigned_namespaces()
+        if not (assigned.keys() <= started_mcps.keys()):
+            await self._pins.persist_mcp_namespaces(assigned)
+
     async def save_pins(self, started_on: SessionConfig) -> None:
         """Save the pins picked before the Session started, and each later one.
 
@@ -628,7 +653,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         Turn, a ``!`` command or added context.
         """
         await self.pin_model(started_on)
-        await self._pins.save_started()
+        await self._pins.save_started(mcp_namespaces=self.mcp.assigned_namespaces())
 
     async def pin_model(self, config: SessionConfig) -> None:
         """Pin the model ``config`` runs, which the Session runs from now on.
@@ -658,8 +683,49 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     def mcp_servers_failing(self) -> frozenset[str]:
         return self.mcp.failing_servers
 
+    async def _reconcile_mcp_namespaces(self, *, sync: bool = False) -> bool:
+        if self.mcp.namespaces_verified:
+            return True
+        if self._pins.mcp_namespaces_unreadable:
+            try:
+                await self._pins.recover_mcp_namespaces()
+            except OSError:
+                return False
+        if self._pins.mcp_namespaces_unreadable:
+            return False
+        self.mcp.restore_namespaces(
+            saved_pins=self._pins.mcp_namespaces, saved_mcps={}, unreadable=False
+        )
+        if sync:
+            try:
+                await self._sync_mcps()
+            except OSError:
+                self._mark_dirty("_mcps_dirty")
+        return True
+
     async def read_mcp(self) -> MCPRouteSnapshot:
+        if not self.mcp.namespaces_verified:
+            await self._reconcile_mcp_namespaces(sync=True)
         return await self.mcp.read()
+
+    async def _persist_mcp_namespaces_now(self) -> None:
+        """Persist verified MCP namespaces on started Sessions without touching Core."""
+        if not self._transport.started or not self.mcp.namespaces_verified:
+            return
+        namespaces = self.mcp.assigned_namespaces()
+        try:
+            await self._pins.persist_mcp_namespaces(namespaces)
+        except OSError:
+            self._mcp_pins_dirty = True
+            logger.warning(
+                "Could not persist MCP namespaces for target Session %s; "
+                "will retry on next sync",
+                self.session_id,
+                exc_info=True,
+            )
+            return
+        if self.mcp.assigned_namespaces() == namespaces:
+            self._mcp_pins_dirty = False
 
     async def reconfigure_mcp(
         self,
@@ -669,6 +735,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         push_to_core: bool = True,
         cached_only: bool = False,
     ) -> MCPRouteSnapshot:
+        await self._reconcile_mcp_namespaces()
         snapshot = await self.mcp.reconfigure(
             configuration,
             force_remote_discovery=force_remote_discovery,
@@ -677,10 +744,12 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         if push_to_core:
             await self._sync_mcps()
         else:
+            await self._persist_mcp_namespaces_now()
             self._mark_dirty("_mcps_dirty")
         return snapshot
 
     async def discover_pending_mcp(self, *, refresh: bool = True) -> MCPRouteSnapshot:
+        await self._reconcile_mcp_namespaces()
         snapshot = await self.mcp.discover_pending(refresh=refresh)
         await self._sync_mcps()
         return snapshot
@@ -688,6 +757,12 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     def _mark_dirty(self, attr: Literal["_mcps_dirty", "_connectors_dirty"]) -> None:
         self._sync_revisions[attr] += 1
         setattr(self, attr, True)
+
+    def mark_mcp_dirty(self) -> None:
+        self._mark_dirty("_mcps_dirty")
+
+    def mark_mcp_pins_dirty(self) -> None:
+        self._mcp_pins_dirty = True
 
     def mark_capabilities_dirty(self) -> None:
         self._mark_dirty("_mcps_dirty")
@@ -712,8 +787,47 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             if self._sync_revisions[attr] == revision:
                 setattr(self, attr, False)
 
+    def note_core_mcps(self, server_names: Iterable[str]) -> None:
+        self._core_mcp_servers = set(server_names)
+        self.mcp.note_core_servers(self._core_mcp_servers)
+
+    def _is_mcp_namespace_durable(self, server_name: str) -> bool:
+        return (
+            server_name in self._pins.persisted_mcp_namespaces
+            or server_name in self._core_mcp_servers
+        )
+
     async def push_mcp_capabilities(self) -> None:
         if self._mcps_dirty:
+            await self._sync_mcps()
+            return
+        if self._mcp_pins_dirty or not self.mcp.namespaces_verified:
+            await self._retry_mcp_pins()
+
+    async def _retry_mcp_pins(self) -> None:
+        if not self._transport.started or self.active_turn_id is not None:
+            return
+        if not self.mcp.namespaces_verified:
+            if not await self._reconcile_mcp_namespaces():
+                return
+            await self._sync_mcps()
+            return
+        namespaces = self.mcp.assigned_namespaces()
+        try:
+            await self._pins.persist_mcp_namespaces(namespaces)
+        except OSError:
+            logger.warning(
+                "Could not persist MCP namespaces for target Session %s; "
+                "will retry on next sync",
+                self.session_id,
+                exc_info=True,
+            )
+            return
+        if self.mcp.assigned_namespaces() == namespaces:
+            self._mcp_pins_dirty = False
+        # Re-enable/filter edits already mark _mcps_dirty, so key-set drift
+        # detects retained placeholders that can now be dropped from Core.
+        if self._core_mcp_servers != set(self.mcp.api_sources()):
             await self._sync_mcps()
 
     async def _sync_mcps(self) -> None:
@@ -721,7 +835,49 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         if write is None:
             self._mcps_dirty = False
             return
-        await self._try_sync("_mcps_dirty", lambda: write(self.mcp.api_sources()))
+
+        async def _push_core(sources: Mapping[str, ApiMcpSource]) -> None:
+            await write(sources)
+            self.note_core_mcps(sources)
+
+        async def _write() -> None:
+            if not await self._reconcile_mcp_namespaces():
+                api_sources = self.mcp.api_sources(retain=self.mcp.verified_servers)
+                if self.mcp.retains_verified_servers(api_sources):
+                    await _push_core(api_sources)
+                else:
+                    self._mark_dirty("_mcps_dirty")
+                return
+            api_sources = self.mcp.api_sources()
+            namespaces = self.mcp.assigned_namespaces()
+            try:
+                await self._pins.persist_mcp_namespaces(namespaces)
+            except OSError:
+                self._mcp_pins_dirty = True
+                logger.warning(
+                    "Could not persist MCP namespaces for target Session %s; "
+                    "will retry on next sync",
+                    self.session_id,
+                    exc_info=True,
+                )
+                dropped = self._core_mcp_servers - api_sources.keys()
+                unpersisted = dropped - self._pins.persisted_mcp_namespaces.keys()
+                core_sources = self.mcp.api_sources(retain=unpersisted)
+                if (
+                    self._core_mcp_servers - core_sources.keys()
+                    <= self._pins.persisted_mcp_namespaces.keys()
+                ):
+                    await _push_core(core_sources)
+                else:
+                    self._mark_dirty("_mcps_dirty")
+                return
+            if self.mcp.assigned_namespaces() == namespaces:
+                self._mcp_pins_dirty = False
+            await _push_core(api_sources)
+
+        if self.active_turn_id is not None:
+            await self._persist_mcp_namespaces_now()
+        await self._try_sync("_mcps_dirty", _write)
 
     async def authorization_changed(
         self, *, name: str, descriptor_revision: str
@@ -789,15 +945,51 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     async def mcp_server_tools(self, server_name: str) -> tuple[MCPToolDescriptor, ...]:
         return await self.mcp.server_tools(server_name)
 
+    async def _verify_mcp_app_server(self, server_name: str) -> None:
+        if not self.mcp.namespaces_verified:
+            await self._reconcile_mcp_namespaces(sync=True)
+        if not self.mcp.is_namespace_verified(server_name):
+            raise MCPAppToolDenied("Cannot verify hook namespace for this MCP server")
+        if self._transport.started and not self._is_mcp_namespace_durable(server_name):
+            await self._persist_mcp_namespaces_now()
+            if not self._is_mcp_namespace_durable(server_name):
+                raise MCPAppToolDenied(
+                    "Cannot persist hook namespace for this MCP server"
+                )
+
     async def read_mcp_resource(
         self, *, server_name: str, uri: str, admit: MCPReadAdmit
-    ) -> Never:
-        _mcp_apps_unsupported()
+    ) -> JsonObject:
+        await self._verify_mcp_app_server(server_name)
+        return await self.mcp.read_resource(
+            server_name=server_name, uri=uri, admit=admit
+        )
 
     async def gate_mcp_app_tool_call(
         self, *, server_name: str, remote_name: str, arguments: JsonObject
-    ) -> Never:
-        _mcp_apps_unsupported()
+    ) -> JsonObject:
+        await self._verify_mcp_app_server(server_name)
+        context = self._context
+        hooks = None if context is None else context.hooks
+        if hooks is None or not hooks.bindings:
+            return arguments
+        tools = await self.mcp.server_tools(server_name)
+        tool = next((item for item in tools if item.remote_name == remote_name), None)
+        if tool is None:
+            raise MCPRuntimeFailure(
+                "mcp_unknown_tool",
+                f"Tool {remote_name!r} is not listed on MCP server {server_name!r}",
+            )
+        env = None if self._hook_env is None else self._hook_env()
+        if env is None:
+            raise MCPAppToolDenied("Hook environment unavailable for target Session")
+        return await gate_target_mcp_app_tool_call(
+            hooks,
+            env=env,
+            qualified_name=f"{tool.group_name}.{tool.programmatic_name}",
+            arguments=dict(arguments),
+            client_hooks=None if context is None else context.client_hooks,
+        )
 
     async def call_mcp_server_tool(
         self,
@@ -806,8 +998,13 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         remote_name: str,
         arguments: JsonObject,
         admit: MCPCallAdmit,
-    ) -> Never:
-        _mcp_apps_unsupported()
+    ) -> MCPNormalizedResult:
+        return await self.mcp.call_server_tool(
+            server_name=server_name,
+            remote_name=remote_name,
+            arguments=dict(arguments),
+            admit=admit,
+        )
 
     async def read_plugin_info(self) -> PluginInfo:
         if self.read_plugin_info_fn is None:
@@ -1027,15 +1224,6 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
                 f"Target Session {self.session_id} has no adapter to keep its rows"
             )
         await keep(entry)
-
-
-def _mcp_apps_unsupported() -> Never:
-    raise SessionBackendError(
-        ProtocolErrorCode.NOT_IMPLEMENTED,
-        "MCP Apps are not supported on target Sessions yet.",
-        {"code": UNAVAILABLE, "reason": TARGET_RUNTIME_UNSUPPORTED},
-        expected=True,
-    )
 
 
 async def read_snapshot(

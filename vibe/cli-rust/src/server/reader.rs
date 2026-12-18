@@ -224,13 +224,11 @@ async fn route_line(
     match (incoming.id, incoming.method) {
         // Response to one of our requests.
         (Some(id), None) => {
-            if let Some(tx) = pending.take(id) {
-                let result = match incoming.error {
-                    Some(error) => Err(RequestFailure::Rpc(error)),
-                    None => Ok(incoming.result.unwrap_or(Value::Null)),
-                };
-                let _ = tx.send(result);
-            }
+            let result = match incoming.error {
+                Some(error) => Err(RequestFailure::Rpc(error)),
+                None => Ok(incoming.result.unwrap_or(Value::Null)),
+            };
+            pending.deliver(id, result);
         }
         // Server-initiated request (see `callback` for the kinds we answer).
         (Some(id), Some(method)) => {

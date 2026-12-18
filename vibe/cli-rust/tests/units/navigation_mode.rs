@@ -243,13 +243,13 @@ fn entering_navigation_mode_records_one_event_per_stay() {
 #[test]
 fn enter_on_the_model_names_why_the_session_cannot_take_it() {
     let mut app = ready(App::default());
-    app.compacting = true;
+    crate::support::compacting(&mut app);
     send_key(&mut app, ctrl('x'));
     press(&mut app, KeyCode::Enter);
     let notice = crate::feedback_support::notice_text(&app).unwrap_or_default();
     assert!(notice.contains("wait for the current job"), "{notice:?}");
 
-    app.compacting = false;
+    app.operation = None;
     app.set_status(Status::Starting);
     press(&mut app, KeyCode::Enter);
     let notice = crate::feedback_support::notice_text(&app).unwrap_or_default();

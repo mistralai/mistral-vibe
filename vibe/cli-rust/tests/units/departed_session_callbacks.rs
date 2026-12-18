@@ -64,6 +64,11 @@ fn left_app() -> App {
     app
 }
 
+fn departed(app: &App) -> Vec<&str> {
+    let sessions = app.session.departed_sessions.iter();
+    sessions.map(|(id, _)| id.as_str()).collect()
+}
+
 fn open_question(app: &App) -> Option<&str> {
     let source = app
         .question_app
@@ -161,18 +166,12 @@ fn departed_sessions_add_up_until_one_is_opened_again() {
     app.subagents.sessions = vec![child("opened-child")];
 
     drop_departed_callbacks(&mut app, &session("third"));
-    assert_eq!(
-        app.session.departed_sessions,
-        ["left", "opened", "opened-child"]
-    );
+    assert_eq!(departed(&app), ["left", "opened", "opened-child"]);
 
     app.session.session_id = Some("third".into());
     app.subagents.sessions.clear();
     drop_departed_callbacks(&mut app, &session("left"));
-    assert_eq!(
-        app.session.departed_sessions,
-        ["opened", "opened-child", "third"]
-    );
+    assert_eq!(departed(&app), ["opened", "opened-child", "third"]);
 }
 
 #[test]
@@ -243,4 +242,41 @@ async fn a_subagent_the_departed_session_announces_late_is_departed_too() {
 
     assert_eq!(open_question(&wired.app), None);
     assert!(wired.app.question_app.pending.is_empty());
+}
+
+#[tokio::test]
+async fn resuming_a_session_takes_back_a_subagent_its_state_predates() {
+    let mut wired = Wired::ready();
+    wired.app.session.session_id = Some("left".into());
+    drop_departed_callbacks(&mut wired.app, &opened());
+    wired.app.set_session_id("opened".into());
+    let announced = Notification {
+        method: notification::CHILD_SESSION_UPDATED.into(),
+        params: json!({"sessionId": "left", "childSession": {"id": "late-child"}}),
+    };
+    event_handler::apply_notification(&mut wired.app, &wired.client, &announced);
+
+    drop_departed_callbacks(&mut wired.app, &session("left"));
+    wired.app.set_session_id("left".into());
+    let asked = Notification {
+        method: server_method::CALLBACK_CALL.into(),
+        params: callback("user_input", "q1", json!("late-child")),
+    };
+    event_handler::apply_notification(&mut wired.app, &wired.client, &asked);
+
+    assert_eq!(departed(&wired.app), ["opened"]);
+    assert_eq!(open_question(&wired.app), Some("q1"));
+}
+
+#[test]
+fn a_rewind_dropping_a_subagent_drops_its_callbacks() {
+    let mut app = with_status(Status::Ready);
+    app.session.session_id = Some("opened".into());
+    app.subagents.sessions = vec![child("opened-child")];
+    ask(&mut app, "q1", "opened-child");
+
+    drop_departed_callbacks(&mut app, &session("opened"));
+
+    assert_eq!(departed(&app), ["opened-child"]);
+    assert_eq!(open_question(&app), None);
 }

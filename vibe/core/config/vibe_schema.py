@@ -64,14 +64,15 @@ from vibe.core.config._model_aliases import (
 )
 from vibe.core.config._retired_medium_3_5 import medium_3_5_notice
 from vibe.core.config._self_hosted import speech_server, transcription_server
-from vibe.core.config._shared_app_server import (
-    ignored_shared_app_server_warning,
-    without_shared_app_server_outside_user_config,
-)
 from vibe.core.config._telemetry_off_only import (
     ignored_telemetry_opt_in_warning,
     sets_telemetry_on_off_only,
     without_telemetry_opt_ins,
+)
+from vibe.core.config._user_config_only import (
+    SANDBOX_FLAG_KEY,
+    ignored_user_config_only_warnings,
+    without_user_config_only_keys_elsewhere,
 )
 from vibe.core.config.harness_files import get_harness_files_manager
 from vibe.core.config.layers.admin import ENFORCED_LAYERS
@@ -86,6 +87,7 @@ from vibe.core.config.models import (
     OtelRedactionMode,
     ProjectContextConfig,
     ProviderConfig,
+    SandboxConfig,
     SessionLoggingConfig,
     TranscribeModelConfig,
     TranscribeProviderConfig,
@@ -615,6 +617,9 @@ VIBE_BOT_KEYS: frozenset[str] = frozenset({
     VIBE_BOT_LOCAL_TOOLS_KEY,
     VIBE_BOT_LOCAL_TOOL_MAX_BYTES_KEY,
 })
+# The sandbox is behind its flag: these settings stay out of the published
+# schema, and out of the settings screens and exported configs while it is off.
+SANDBOX_KEYS: frozenset[str] = frozenset({"sandbox", SANDBOX_FLAG_KEY})
 # What the bot may call on this machine: only the user's own files set it,
 # never a repository, a session's overrides, a remote layer or an admin.
 _VIBE_BOT_LOCAL_TOOL_KEYS: frozenset[str] = frozenset({
@@ -753,7 +758,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     def prepare_layers(
         cls, layers: list[tuple[str, dict[str, Any]]]
     ) -> list[tuple[str, dict[str, Any]]]:
-        layers = without_shared_app_server_outside_user_config(
+        layers = without_user_config_only_keys_elsewhere(
             without_telemetry_opt_ins([
                 (name, _with_policy_default(data)) for name, data in layers
             ])
@@ -902,7 +907,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
                 warning = ignored_telemetry_opt_in_warning(name)
                 logger.warning(warning)
                 self._validation_warnings.append(warning)
-            if warning := ignored_shared_app_server_warning(name, data):
+            for warning in ignored_user_config_only_warnings(name, data):
                 logger.warning(warning)
                 self._validation_warnings.append(warning)
         check_strict_config_env()
@@ -1254,6 +1259,26 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "(enterprise) config to forbid auto-approving tool calls."
         ),
     )
+    experimental_enable_sandbox: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Experimental: offer the OS sandbox for shell commands and its"
+            " [sandbox] settings. Only your config.toml (or config.d), your"
+            " organization's config or the vibe_cli_sandbox experiment sets it;"
+            " a project's .vibe/config.toml or an agent profile cannot."
+        ),
+    )
+    # Deep: a layer overrides only the switches and filesystem rules it names,
+    # so a lower layer cannot drop or reopen a rule the admin layer sets.
+    sandbox: Annotated[SandboxConfig, WithDeepMerge()] = Field(
+        default_factory=SandboxConfig,
+        description=(
+            "Experimental: OS sandbox for shell commands: whether it is on,"
+            " whether sandboxed commands skip approval, whether the agent may ask"
+            " to run a blocked command outside it, and the filesystem and network"
+            " rules. Needs experimental_enable_sandbox."
+        ),
+    )
 
     # Skills
     skill_paths: Annotated[
@@ -1321,7 +1346,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "List the models of Mistral's model catalog, fetched from the"
             " Mistral provider and cached per account on disk. Requires a"
             " Mistral provider and API key; without them, or when the fetch"
-            " fails, Vibe uses the built-in models."
+            " fails, Vibe uses the built-in models. A server off Mistral's"
+            " public API (self-hosted, private cloud, or the server a sign-in"
+            " moved the session to) that has no catalog (404) gets the chat"
+            " models its /v1/models lists instead."
         ),
     )
     enable_builtin_models: Annotated[bool, WithReplaceMerge()] = Field(
@@ -1581,6 +1609,18 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         description=(
             "Show the subagent status list and read-only transcript views in the "
             "interactive prompt."
+        ),
+    )
+    max_resident_sessions: Annotated[int, WithReplaceMerge()] = Field(
+        default=16,
+        ge=0,
+        description=(
+            "Maximum number of sessions an app server keeps open for clients"
+            " that can reopen them. Beyond it, the least recently used idle"
+            " session nobody views is released, and reopens when it is used"
+            " again. A session that is busy, viewed or used in the last minute"
+            " is kept, so more can stay open. 0 sets no limit. A changed value"
+            " applies when a session is next opened or used."
         ),
     )
     worktree_limit: Annotated[int, WithReplaceMerge()] = Field(
@@ -2452,11 +2492,23 @@ def outside_workdir_denied(config: VibeConfigSchema) -> bool:
     )
 
 
+def sandbox_feature_enabled(config: VibeConfigSchema) -> bool:
+    """Whether shell commands run in the OS sandbox: its flag and ``[sandbox]`` are on."""
+    return config.experimental_enable_sandbox and config.sandbox.enabled
+
+
+def hidden_config_keys(config: VibeConfigSchema | None) -> frozenset[str]:
+    """The flag-gated settings users do not see; ``None`` (sessionless) hides them all."""
+    if config is not None and config.experimental_enable_sandbox:
+        return VIBE_BOT_KEYS
+    return VIBE_BOT_KEYS | SANDBOX_KEYS
+
+
 def create_default_config() -> dict[str, Any]:
     from vibe.core.tools.manager import discover_tool_defaults
 
     config_dict = VibeConfigSchema.model_construct().model_dump(
-        mode="json", exclude_none=True
+        mode="json", exclude_none=True, exclude=set(SANDBOX_KEYS)
     )
     if isinstance(config_dict.get("models"), dict):
         config_dict["models"] = serialize_model_configs(config_dict["models"])

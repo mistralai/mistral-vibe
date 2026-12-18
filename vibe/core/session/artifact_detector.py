@@ -584,25 +584,31 @@ async def resolve_checked_out_pr(
     if cwd is None:
         return None
     viewed = await _view_pr(checkout, cwd, timeout=timeout)
-    return None if viewed is None else viewed[0]
+    return None if viewed is None else viewed.detected
 
 
 async def resolve_own_branch_pr(
     provider: Literal["github", "gitlab"], branch: str, cwd: str
 ) -> DetectedPullRequest | None:
     viewed = await _view_pr(CheckedOutPullRequest(provider=provider, ref=branch), cwd)
-    if viewed is None:
+    if viewed is None or not viewed.is_open or viewed.own_head_branch != branch:
         return None
-    detected, own_head_branch = viewed
-    return detected if own_head_branch == branch else None
+    return viewed.detected
+
+
+@dataclass(frozen=True, slots=True)
+class _ViewedPullRequest:
+    detected: DetectedPullRequest
+    own_head_branch: str | None
+    is_open: bool
 
 
 async def _view_pr(
     checkout: CheckedOutPullRequest, cwd: str, *, timeout: float = 10.0
-) -> tuple[DetectedPullRequest, str | None] | None:
+) -> _ViewedPullRequest | None:
     if checkout.provider == "github":
         cli = "gh"
-        args = ["pr", "view", "--json", "url,headRefName,isCrossRepository"]
+        args = ["pr", "view", "--json", "url,headRefName,isCrossRepository,state"]
     else:
         cli, args = "glab", ["mr", "view", "--output", "json"]
     binary = find_cli_binary(cli)
@@ -619,7 +625,7 @@ async def _view_pr(
 
 def _read_pr_view(
     stdout: bytes, provider: Literal["github", "gitlab"]
-) -> tuple[DetectedPullRequest, str | None] | None:
+) -> _ViewedPullRequest | None:
     try:
         view = json.loads(stdout.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -630,6 +636,7 @@ def _read_pr_view(
         url = view.get("url")
         head_branch = view.get("headRefName")
         same_repository = view.get("isCrossRepository") is False
+        is_open = view.get("state") == "OPEN"
     else:
         url = view.get("web_url")
         head_branch = view.get("source_branch")
@@ -637,13 +644,14 @@ def _read_pr_view(
         same_repository = isinstance(source_project, int) and source_project == (
             view.get("target_project_id")
         )
+        is_open = view.get("state") == "opened"
     detected = _pr_url(url, provider) if isinstance(url, str) else None
     if detected is None:
         return None
     own_head_branch = (
         head_branch if same_repository and isinstance(head_branch, str) else None
     )
-    return detected, own_head_branch
+    return _ViewedPullRequest(detected, own_head_branch, is_open)
 
 
 def _pr_url(

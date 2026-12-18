@@ -21,6 +21,7 @@ from vibe.core.git.worktree.repository import (
     WorktreeReleaseOutcome,
     WorktreeRepository,
     access_roots_at,
+    own_worktrees_root,
     parse_gitdir_pointer,
 )
 
@@ -43,5 +44,6 @@ __all__ = [
     "WorktreeReleaseOutcome",
     "WorktreeRepository",
     "access_roots_at",
+    "own_worktrees_root",
     "parse_gitdir_pointer",
 ]

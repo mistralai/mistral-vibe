@@ -58,7 +58,10 @@ async fn commands_that_drop_the_queue_wait_for_it() {
 
         assert!(!wired.submit(command));
 
-        assert_eq!(wired.app.pending_command.as_deref(), Some(command));
+        assert_eq!(
+            vibe_rs::commands::waiting::next_command(&wired.app),
+            Some(command)
+        );
         assert!(wired.app.chat_input.full_text().is_empty(), "{command}");
         assert_eq!(notice_text(&wired.app), None, "{command}");
         assert!(wired.sent_frames().await.is_empty(), "{command}");
@@ -101,7 +104,10 @@ async fn a_running_turn_still_holds_back_idle_commands() {
 
     assert!(!wired.submit("/retry"));
 
-    assert_eq!(wired.app.pending_command.as_deref(), Some("/retry"));
+    assert_eq!(
+        vibe_rs::commands::waiting::next_command(&wired.app),
+        Some("/retry")
+    );
     assert!(wired.app.chat_input.full_text().is_empty());
     assert_eq!(notice_text(&wired.app), None);
 }

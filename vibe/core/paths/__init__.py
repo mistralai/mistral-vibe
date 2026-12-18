@@ -7,6 +7,7 @@ from vibe.core.paths._local_config_files import (
     find_local_config_dirs,
 )
 from vibe.core.paths._vibe_home import (
+    API_KEY_SCOPE_CACHE_FILE,
     AUTH_MECHANISM_FILE,
     CACHE_FILE,
     CONNECTOR_BOOTSTRAP_CACHE_FILE,
@@ -48,6 +49,7 @@ __all__ = [
     "AGENTS_HOME",
     "AGENTS_MD_FILENAME",
     "AGENTS_MD_MAX_BYTES",
+    "API_KEY_SCOPE_CACHE_FILE",
     "AUTH_MECHANISM_FILE",
     "CACHE_FILE",
     "CONNECTOR_BOOTSTRAP_CACHE_FILE",

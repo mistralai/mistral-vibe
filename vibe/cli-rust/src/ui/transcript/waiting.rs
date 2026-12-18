@@ -16,7 +16,7 @@ const HEADER_LABEL: &str = "Waiting";
 /// The header's note for the deferred slash command: what runs before it. A side-channel
 /// command waits only for startup or a compaction; any other waits for turns and queued prompts too.
 pub(super) fn note(app: &App) -> Option<String> {
-    let value = app.pending_command.as_deref()?;
+    let value = crate::commands::waiting::next_command(app)?;
     let typed = value.split_whitespace().next()?;
     let side_channel = crate::commands::parse(value).is_some_and(crate::commands::is_side_channel);
     let starting = matches!(app.session.status, Status::Starting);
@@ -33,7 +33,7 @@ pub(super) fn note(app: &App) -> Option<String> {
             .initial_prompt
             .as_deref()
             .is_some_and(|p| !p.is_empty());
-    let ahead = if app.compacting {
+    let ahead = if crate::operation::compacting(app) {
         Some("the compaction")
     } else if side_channel {
         None
@@ -41,7 +41,7 @@ pub(super) fn note(app: &App) -> Option<String> {
         Some("these")
     } else if positional {
         Some("your prompt")
-    } else if crate::commands::compact_queue::goal_running(app) {
+    } else if crate::commands::gate::goal_running(app) {
         Some("the goal")
     } else if matches!(app.session.status, Status::Generating { .. }) {
         Some("this turn")
@@ -56,12 +56,14 @@ pub(super) fn note(app: &App) -> Option<String> {
     })
 }
 
-/// Whether a queued prompt shows in the transcript, carrying the queue header.
+/// Whether a queued prompt or `/compact` shows in the transcript, carrying the queue header.
 pub(super) fn queues_prompts(app: &App) -> bool {
-    app.queue
-        .items
-        .iter()
-        .any(|item| app.view.transcript.is_pending(&item.message_id))
+    crate::commands::compact_queue::is_queued(app)
+        || app
+            .queue
+            .items
+            .iter()
+            .any(|item| app.view.transcript.is_pending(&item.message_id))
 }
 
 /// Paint the `Waiting` header at the bottom of `area`, left of `gutter`; returns the area above it.

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import pytest
 
@@ -22,11 +22,12 @@ from vibe.core.agents.manager import AgentManager
 from vibe.core.agents.models import AgentProfile
 from vibe.core.config import VibeConfigSchema
 from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.core.prompts import load_system_prompt
 from vibe.core.tools.models import ToolPermission
 from vibe.core.trusted_folders import trusted_folders_manager
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from mistralai_vibe_local_harness.vibe._permissions import PermissionResolver
 
@@ -49,25 +50,32 @@ def _tools(
     )
 
 
-type ManagerFor = Callable[[Path], AgentManager]
+class ManagerFor(Protocol):
+    def __call__(
+        self, project_root: Path, *, builtins: bool = False
+    ) -> AgentManager: ...
 
 
 @pytest.fixture
 def manager_for(
     build_config: ConfigBuilder, load_orchestrator: OrchestratorLoader[VibeConfigSchema]
 ) -> ManagerFor:
-    """An agent manager that discovers the agent files under a project root."""
+    """An agent manager that discovers the agent files under a project root.
 
-    def build(project_root: Path) -> AgentManager:
+    Vibe's own ``explore`` is turned off unless ``builtins`` is set, the way
+    ``disabled_agents`` lets a user turn it off, so a test about agent files
+    sees only the files it wrote.
+    """
+
+    def build(project_root: Path, *, builtins: bool = False) -> AgentManager:
         # Project agent files are only discovered under a trusted root, which is
         # what a real session has by the time it resolves its agent types.
         trusted_folders_manager.trust_for_session(project_root)
         harness_files = HarnessFilesManager(sources=("user", "project")).for_session(
             project_root
         )
-        return AgentManager(
-            load_orchestrator(build_config()), harness_files=harness_files
-        )
+        config = build_config(disabled_agents=[] if builtins else ["explore"])
+        return AgentManager(load_orchestrator(config), harness_files=harness_files)
 
     return build
 
@@ -132,35 +140,83 @@ def test_a_project_subagent_is_advertised_and_bound(
     assert resolved.issues == ()
 
 
-def test_the_builtin_explore_subagent_is_not_advertised(
+def test_the_builtin_explore_subagent_is_advertised_read_only(
     tmp_path: Path, manager_for: ManagerFor
 ) -> None:
     """*Prepare*: A project defines no agent file at all.
     *Do*: Resolve the workspace's agent types.
-    *Assert*: Nothing is advertised; the generic child already covers explore.
+    *Assert*: ``explore`` is advertised with no file to read, and its child may
+    only read files and load skills, on Vibe's explore prompt. A generic child
+    would get the parent's write and shell tools, which the model cannot remove.
     """
     resolved = resolve_agent_types(
-        workspace_agent_types(manager_for(tmp_path)), _tools()
+        workspace_agent_types(manager_for(tmp_path, builtins=True)), _tools()
     )
 
-    assert resolved.definitions == ()
-    assert resolved.profiles == ()
+    assert [definition.name for definition in resolved.definitions] == ["explore"]
+    assert resolved.definitions[0].path == ""
+    profile = resolved.profiles[0]
+    assert profile.agent_type == "explore"
+    assert {tool for tool, mode in profile.tool_ceiling.items() if mode != "deny"} == {
+        "file_system.read_file",
+        "skill.read",
+    }
+    assert profile.instructions == load_system_prompt("explore")
+    assert resolved.issues == ()
 
 
 def test_an_agent_file_that_shadows_explore_is_advertised(
     tmp_path: Path, manager_for: ManagerFor
 ) -> None:
     """*Prepare*: A project defines its own ``explore.toml``.
-    *Do*: Resolve the workspace's agent types.
-    *Assert*: The user's version is advertised, because they wrote it.
+    *Do*: Resolve the workspace's agent types, Vibe's own ``explore`` included.
+    *Assert*: Only the user's version is advertised and bound, because they
+    wrote it.
     """
-    _write_agent(tmp_path, "explore", REVIEWER)
+    path = _write_agent(tmp_path, "explore", REVIEWER)
 
     resolved = resolve_agent_types(
-        workspace_agent_types(manager_for(tmp_path)), _tools()
+        workspace_agent_types(manager_for(tmp_path, builtins=True)), _tools()
     )
 
     assert [definition.name for definition in resolved.definitions] == ["explore"]
+    assert resolved.definitions[0].path == str(path)
+    assert (
+        resolved.profiles[0].description == "Reviews a diff and reports what it found"
+    )
+
+
+def test_a_file_copying_the_builtin_explore_gets_its_own_authority(
+    tmp_path: Path, manager_for: ManagerFor
+) -> None:
+    """*Prepare*: One project without agent files, and one whose ``explore.toml``
+    copies the built-in's description, tools and prompt.
+    *Do*: Resolve each project's agent types.
+    *Assert*: Both children run on the same tools and prompt, under different
+    authority digests, so a child admitted under one is not taken for the other.
+    """
+    builtin_root = tmp_path / "builtin"
+    copied_root = tmp_path / "copied"
+    builtin_root.mkdir()
+    _write_agent(
+        copied_root,
+        "explore",
+        'description = "Read-only subagent for codebase exploration"\n'
+        'agent_type = "subagent"\n'
+        'enabled_tools = ["grep", "read_file", "skill"]\n'
+        'system_prompt_id = "explore"\n',
+    )
+
+    builtin = resolve_agent_types(
+        workspace_agent_types(manager_for(builtin_root, builtins=True)), _tools()
+    ).profiles[0]
+    copied = resolve_agent_types(
+        workspace_agent_types(manager_for(copied_root, builtins=True)), _tools()
+    ).profiles[0]
+
+    assert builtin.tool_ceiling == copied.tool_ceiling
+    assert builtin.instructions == copied.instructions
+    assert builtin.authority_digest != copied.authority_digest
 
 
 def test_a_mode_is_not_offered_as_a_subagent(

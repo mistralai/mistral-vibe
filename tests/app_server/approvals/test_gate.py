@@ -365,6 +365,52 @@ async def test_a_deny_reaches_the_model_with_the_text_the_headless_cli_reads() -
 
 
 @pytest.mark.asyncio
+async def test_a_deny_with_custom_feedback_reaches_the_model_without_approval_note() -> (
+    None
+):
+    harness = Harness(
+        prompts=FakePrompts(
+            replies=[UserAnswer("deny", feedback="  QA_CUSTOM_DENY_NOTE_7788  ")]
+        )
+    )
+
+    await settle(harness.gate(), approval())
+
+    assert harness.transport.answers == [
+        (ROOT, "callback-1", {"decision": "deny", "reason": "QA_CUSTOM_DENY_NOTE_7788"})
+    ]
+    assert harness.lines == [
+        ApprovalLine(ROOT, "call-1", "skip", "ask", "user", reason="plain_ask")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("feedback", [None, "", "   \t\n  "])
+async def test_a_deny_with_blank_feedback_falls_back_to_user_denial_reason(
+    feedback: str | None,
+) -> None:
+    harness = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("deny", feedback=feedback)])
+    )
+
+    await settle(harness.gate(), approval())
+
+    assert harness.transport.answers == [
+        (
+            ROOT,
+            "callback-1",
+            {
+                "decision": "deny",
+                "reason": "Tool execution denied by approval callback",
+            },
+        )
+    ]
+    assert harness.lines == [
+        ApprovalLine(ROOT, "call-1", "skip", "ask", "user", reason="plain_ask")
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_deny_reason_an_older_runtime_refuses_is_sent_again_without_it() -> (
     None
 ):

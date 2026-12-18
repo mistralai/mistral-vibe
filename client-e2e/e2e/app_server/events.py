@@ -131,9 +131,15 @@ def turn_interrupted() -> AppServerEvent:
 
 
 def turn_failed(
-    code: str = "backend_error", message: str = "Upstream service error"
+    code: str = "backend_error",
+    message: str = "Upstream service error",
+    *,
+    oidc_recovery: str | None = None,
 ) -> AppServerEvent:
     """A turn/completed with status=failed and a retryable error code."""
+    error: dict[str, Any] = {"code": code, "message": message}
+    if oidc_recovery is not None:
+        error["oidcRecovery"] = oidc_recovery
     return _event(
         "turn/completed",
         {
@@ -145,7 +151,7 @@ def turn_failed(
                 "status": "failed",
                 "startedAt": _TIMESTAMP,
                 "completedAt": _TIMESTAMP,
-                "error": {"code": code, "message": message},
+                "error": error,
                 "stopReason": None,
                 "queueItemId": QUEUE_ITEM_ID,
             },

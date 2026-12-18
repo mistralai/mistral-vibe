@@ -259,6 +259,8 @@ fn skill_tool() -> ToolBinding {
     }
 }
 
+/// The built-in top-level tools, each under a name of `reserved_direct_names`. A new built-in is
+/// offered to programs under its namespace, not as a new top-level tool here.
 pub(crate) fn builtin_direct_tools(config: &HarnessConfig) -> Vec<ToolDefinition> {
     let mut tools = Vec::new();
     if crate::core::features::model_wait::is_offered(&config.settings.tools) {
@@ -291,6 +293,14 @@ pub(crate) fn builtin_direct_tools(config: &HarnessConfig) -> Vec<ToolDefinition
     tools
 }
 
+/// The namespaces reserved for built-in tools, which no caller tool group can take.
+///
+/// This list does not grow: a new built-in goes into one of these namespaces, never a new one.
+/// A new feature's program functions can go under `self` or `builtin`, as
+/// `builtin.<feature>_<function>`: program namespaces are one level deep. Later releases restore
+/// a caller's saved configuration, and a namespace added here would refuse every saved
+/// configuration whose tool group took that name. The Python runtime mirrors the fixed part as
+/// `ALWAYS_RESERVED_TOOL_NAMESPACES`.
 pub(crate) const RESERVED_TOOL_NAMESPACES: [&str; 6] = [
     SELF_NAMESPACE,
     sign_in::RESERVED_GROUP_NAME,
@@ -300,26 +310,35 @@ pub(crate) const RESERVED_TOOL_NAMESPACES: [&str; 6] = [
     subagents::NAMESPACE,
 ];
 
-/// Whether a caller tool group cannot take `name`. `sessions` stays free while the session tools
-/// are disabled, so a caller's own `sessions` group keeps working.
-pub(crate) fn is_reserved_namespace(tools: &ToolSettings, name: &str) -> bool {
-    RESERVED_TOOL_NAMESPACES.contains(&name)
-        || (tools.sessions.is_enabled() && name == sessions::NAMESPACE)
+/// The tool group names a caller cannot take. `sessions` stays free while the session tools are
+/// disabled, so a caller's own `sessions` group keeps working. The list does not grow (see
+/// `RESERVED_TOOL_NAMESPACES`).
+pub(crate) fn reserved_namespaces(tools: &ToolSettings) -> impl Iterator<Item = &'static str> {
+    RESERVED_TOOL_NAMESPACES
+        .into_iter()
+        .chain(tools.sessions.is_enabled().then_some(sessions::NAMESPACE))
 }
 
-/// Direct names a caller tool cannot take. `skill` stays free while skills are disabled, so a
-/// caller can declare its own; a Session that may gain skills later keeps it reserved.
-pub(crate) fn is_reserved_direct_name(
+pub(crate) fn is_reserved_namespace(tools: &ToolSettings, name: &str) -> bool {
+    reserved_namespaces(tools).any(|reserved| reserved == name)
+}
+
+/// Direct names a caller tool cannot take, besides those of programs and tool discovery.
+/// `skill` stays free while skills are disabled, so a caller can declare its own; a Session
+/// that may gain skills later keeps it reserved.
+///
+/// This list does not grow: a new built-in takes a namespaced name (`namespace.function` in
+/// programs), never a new bare one. Later releases restore a caller's saved configuration, and
+/// a bare name added here would refuse every saved configuration whose direct tool took it.
+pub(crate) fn reserved_direct_names(
     environment: CommandEnvironment,
     skill_mode: skills::Mode,
-    name: &str,
-) -> bool {
-    file_system::is_direct_name(environment, name)
-        || background_processes::is_sandbox_name(name)
-        || (!skill_mode.is_disabled() && skills::is_direct_name(name))
-        || sign_in::is_direct_name(name)
-        || name == "sleep"
-        || name == "wait"
+) -> impl Iterator<Item = &'static str> {
+    file_system::direct_names(environment)
+        .chain(background_processes::sandbox_names())
+        .chain((!skill_mode.is_disabled()).then_some(skills::ToolName::Read.direct_name()))
+        .chain(sign_in::direct_names())
+        .chain(["sleep", "wait"])
 }
 
 /// Hookable tool identities used by Runtime hook-selector planning.
@@ -559,8 +578,18 @@ Example:
         );
     }
 
+    ///
+    /// *Prepare*: Every built-in tool, and tool settings with every feature that reserves a
+    /// namespace turned on. A new built-in, or a namespace reserved behind a setting, is added
+    /// here.
+    /// *Do*: Collect the namespaces of the built-in tools, and the tool group names a caller
+    /// cannot take.
+    /// *Assert*: Both are the pinned built-in namespaces, so a new built-in cannot take a
+    /// namespace that a caller's saved tool group may hold.
+    ///
     #[test]
-    fn builtin_catalog_should_be_covered_by_reserved_tool_namespaces() {
+    fn built_in_namespaces_stay_closed() {
+        // Prepare
         let bindings = filesystem_tools(
             CommandEnvironment::Unix,
             file_system::BashTimeout::default(),
@@ -597,18 +626,32 @@ Example:
 
         let mut tools = crate::core::testing::config().settings.tools;
         tools.sessions = sessions::Mode::Enabled;
+        let pinned = BTreeSet::from([
+            "agents",
+            "builtin",
+            "file_system",
+            "process",
+            "self",
+            "sessions",
+            "skill",
+        ]);
+
+        // Do
+        let reserved = reserved_namespaces(&tools).collect::<BTreeSet<_>>();
+
+        // Assert
         assert_eq!(
-            namespaces,
-            RESERVED_TOOL_NAMESPACES
-                .into_iter()
-                .chain([sessions::NAMESPACE])
-                .map(str::to_string)
-                .collect()
+            reserved, pinned,
+            "put a new built-in in an existing namespace: a new namespace refuses the saved \
+             configurations of callers whose tool groups took it"
         );
-        assert!(
+        assert_eq!(
             namespaces
                 .iter()
-                .all(|namespace| is_reserved_namespace(&tools, namespace))
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            pinned,
+            "every built-in tool's namespace is reserved"
         );
     }
 
@@ -967,11 +1010,13 @@ Example:
                 .any(|key| key.qualified_name.starts_with("builtin."))
         );
         for config in [&without, &with, &with_list] {
-            assert!(is_reserved_direct_name(
-                config.settings.tools.command_environment,
-                config.settings.tools.skills,
-                "request_sign_in",
-            ));
+            assert!(
+                reserved_direct_names(
+                    config.settings.tools.command_environment,
+                    config.settings.tools.skills,
+                )
+                .any(|name| name == "request_sign_in")
+            );
         }
     }
 

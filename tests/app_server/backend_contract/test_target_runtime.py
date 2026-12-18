@@ -87,6 +87,10 @@ from vibe.app_server._session_backend_port import (
     SessionBackendError,
     SessionBackendHost,
 )
+from vibe.app_server._session_capabilities import (
+    TARGET_SESSION_CAPABILITIES,
+    SessionCapabilities,
+)
 from vibe.app_server._subscription_index import subscription_index
 from vibe.app_server._target_connectors import TargetSessionConnectors
 from vibe.app_server._target_mcp import TargetSessionMCP
@@ -169,6 +173,7 @@ from vibe.app_server.protocol import (
     LoopsListParams,
     LoopsListResponse,
     LoopsRunParams,
+    MCPAddParams,
     MCPReadParams,
     MCPReadResponse,
     MCPToggleParams,
@@ -387,13 +392,15 @@ def _texts(read: SessionReadResponse) -> list[str]:
     ]
 
 
-def _approval(session_id: str, callback_id: str, choice: str) -> CallbackResultParams:
+def _approval(
+    session_id: str, callback_id: str, choice: str, *, feedback: str | None = None
+) -> CallbackResultParams:
+    output: dict[str, Any] = {"type": "approval", "decision": {"type": choice}}
+    if feedback is not None:
+        output["feedback"] = feedback
     return CallbackResultParams(
         session_id=session_id,
-        result=CallbackResult(
-            callback_id=callback_id,
-            output={"type": "approval", "decision": {"type": choice}},
-        ),
+        result=CallbackResult(callback_id=callback_id, output=output),
     )
 
 
@@ -5374,6 +5381,7 @@ async def test_a_session_started_in_a_new_worktree_runs_there(
     session_folder = tmp_path / "sessions" / "unified" / session_id
     assert _meta(session_folder)["environment"]["working_directory"] == cwd
     assert reopened.state.session.cwd == cwd
+    assert _capabilities(read).supports_worktrees
 
 
 @pytest.mark.asyncio
@@ -9137,6 +9145,96 @@ async def test_a_denial_by_the_user_still_reads_as_the_users_denial(
     assert _approval_fields(state) == ("skip", "ask", "user")
 
 
+@pytest.mark.asyncio
+async def test_a_user_denial_with_custom_feedback_reaches_the_model_and_history(
+    vibe_client: AppServerClient,
+    process_services: ProcessServices,
+    session_id: str,
+    session_folder: Path,
+    waiting_turn: tuple[str, str],
+    workspace: Path,
+    target_model: respx.Route,
+) -> None:
+    """Custom denial feedback reaches the model, tool-calls.jsonl, and reopened history."""
+    # Prepare
+    _, callback_id = waiting_turn
+    feedback = "QA_CUSTOM_DENY_NOTE_7788"
+
+    # Do
+    await vibe_client.request(
+        "callback/result", _approval(session_id, callback_id, "deny", feedback=feedback)
+    )
+    await until_idle(vibe_client, session_id)
+
+    # Assert
+    assert not (workspace / "note.txt").exists()
+    assert _tool_result_the_model_read(target_model) == feedback
+
+    history = (await read_session(vibe_client, session_id)).state.history or []
+    [effect] = [entry for entry in history if isinstance(entry, PublicEffectEntry)]
+    assert isinstance(effect.state, FailedEffectState)
+    assert effect.state.error.code == "tool_denied"
+    assert effect.state.error.message == feedback
+    assert effect.state.display.message == feedback
+    assert effect.state.display.approval_note is None
+    assert _approval_fields(effect.state) == ("skip", "ask", "user")
+
+    tool_calls_file = session_folder / "tool-calls.jsonl"
+    records = [json.loads(line) for line in tool_calls_file.read_text().splitlines()]
+    assert any(
+        r.get("approval") == {"decision": "skip", "type": "ask", "source": "user"}
+        for r in records
+    )
+
+    await stop_session(vibe_client, session_id)
+    async with _another_client(process_services) as client:
+        closed = (await read_session(client, session_id)).state.history or []
+        await _resume(client, session_id)
+        reopened = (await read_session(client, session_id)).state.history or []
+    for history_after_stop in (closed, reopened):
+        [persisted_effect] = [
+            entry
+            for entry in history_after_stop
+            if isinstance(entry, PublicEffectEntry)
+        ]
+        assert isinstance(persisted_effect.state, FailedEffectState)
+        assert persisted_effect.state.error.code == "tool_denied"
+        assert persisted_effect.state.error.message == feedback
+        assert persisted_effect.state.display.message == feedback
+        assert persisted_effect.state.display.approval_note is None
+        assert _approval_fields(persisted_effect.state) == ("skip", "ask", "user")
+
+
+@pytest.mark.asyncio
+async def test_a_user_denial_with_blank_feedback_keeps_default_reason(
+    vibe_client: AppServerClient,
+    session_id: str,
+    waiting_turn: tuple[str, str],
+    workspace: Path,
+    target_model: respx.Route,
+) -> None:
+    """Whitespace-only denial feedback falls back to USER_DENIAL_REASON cleanly."""
+    # Prepare
+    _, callback_id = waiting_turn
+
+    # Do
+    await vibe_client.request(
+        "callback/result", _approval(session_id, callback_id, "deny", feedback="   ")
+    )
+    await until_idle(vibe_client, session_id)
+
+    # Assert
+    assert not (workspace / "note.txt").exists()
+    assert _tool_result_the_model_read(target_model) == USER_DENIAL_REASON
+    history = (await read_session(vibe_client, session_id)).state.history or []
+    [effect] = [entry for entry in history if isinstance(entry, PublicEffectEntry)]
+    assert isinstance(effect.state, FailedEffectState)
+    assert effect.state.error.code == "tool_denied"
+    assert effect.state.error.message == USER_DENIAL_REASON
+    assert effect.state.display.approval_note is None
+    assert _approval_fields(effect.state) == ("skip", "ask", "user")
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
     reason="A file the process cannot read needs POSIX permissions and no root.",
@@ -9927,6 +10025,28 @@ def reviewer_agent(config_dir: Path) -> None:
         'display_name = "Reviewer"\ninstructions = "Review the code."\n',
         encoding="utf-8",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_reports_what_it_supports(
+    vibe_client: AppServerClient, session_id: str
+) -> None:
+    # Do
+    read = await read_session(vibe_client, session_id)
+
+    # Assert
+    capabilities = _capabilities(read)
+    assert capabilities == TARGET_SESSION_CAPABILITIES
+    assert capabilities.supports_session_fork
+    assert capabilities.supports_changing_agent_in_session
+
+
+def _capabilities(
+    response: SessionReadResponse | SessionStartResponse,
+) -> SessionCapabilities:
+    capabilities = response.state.session.capabilities
+    assert capabilities is not None
+    return capabilities
 
 
 async def _switch_agent(
@@ -10985,7 +11105,7 @@ async def test_a_fork_that_fails_after_the_target_made_it_is_deleted(
     """No Session is left whose folder the failed fork's cleanup removes."""
 
     # Prepare
-    def failing(*_: object) -> None:
+    def failing(*_: object, **__: object) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(_target_session_store, "copy_target_pins", failing)
@@ -11375,13 +11495,21 @@ async def test_a_closed_target_session_with_an_unfinished_turn_can_be_renamed_or
     # Assert
     if method == "session/rename":
         assert read.state.session.title == "new"
+        assert any(
+            turn.id == turn_id and turn.status is PublicTurnStatus.INTERRUPTED
+            for turn in (read.state.turns or ())
+        )
     else:
         assert read.state.session.archived_at is not None
         assert _meta(session_folder).get("archived_at") is not None
-    assert any(
-        turn.id == turn_id and turn.completed_at is None
-        for turn in (read.state.turns or ())
-    )
+        assert any(
+            turn.id == turn_id and turn.completed_at is None
+            for turn in (read.state.turns or ())
+        )
+    store = process_services.target_runtimes.for_storage_root(
+        str(session_folder.parent.parent)
+    )._loaded()
+    assert await store.saved_running_turn(session_id) == turn_id
 
 
 @pytest.mark.asyncio
@@ -11787,10 +11915,12 @@ async def test_the_model_calls_the_tools_of_the_users_mcp_servers(
         if reopened:
             await _resume(client, session_id)
         await _run_answering(client, session_id, "echo pong", "approve")
+        read = await read_session(client, session_id)
 
     assert "pong" in _last_tool_result(target_model)
     saved = (session_folder / "target").rglob("*.json")
     assert not any(mcp_server in path.read_text() for path in saved)
+    assert _capabilities(read).supports_local_mcp_servers
 
 
 async def _wait_for_mcp_enabled(
@@ -12228,6 +12358,7 @@ async def test_a_process_the_agent_starts_is_listed_followed_and_stopped(
         "stopped"
     ]
     assert _texts(read)[-2:] == ["is it stopped?", "Stopped"]
+    assert _capabilities(read).supports_background_processes
 
 
 @pytest.mark.asyncio
@@ -12496,7 +12627,15 @@ async def test_a_session_saved_before_background_processes_reopens_without_them(
             skills=False, subagents=False, programmatic_tool_calling=False
         )
         return (
-            agent.model_copy(update={"builtins": builtins, "subagent_policy": None}),
+            agent.model_copy(
+                update={
+                    "builtins": builtins,
+                    "subagent_policy": None,
+                    "subagents": {},
+                    "skills": [],
+                    "skill_catalog_fingerprint": None,
+                }
+            ),
             provider,
         )
 
@@ -13558,7 +13697,9 @@ async def test_a_session_saved_before_subagents_reopens_without_them(
         agent, provider = current(*args, **kwargs)
         builtins = agent.builtins.model_copy(update={"subagents": False})
         return (
-            agent.model_copy(update={"builtins": builtins, "subagent_policy": None}),
+            agent.model_copy(
+                update={"builtins": builtins, "subagent_policy": None, "subagents": {}}
+            ),
             provider,
         )
 
@@ -14461,6 +14602,112 @@ async def test_a_resumed_target_session_picks_up_added_and_disabled_skills(
     assert "Review a diff for defects." not in third_sent
 
 
+def _write_user_plugin_skill(
+    config_dir: Path, name: str, description: str, *, extra: str = ""
+) -> None:
+    plugin = config_dir / "plugins" / "acme"
+    skill = plugin / "skills" / name / "SKILL.md"
+    skill.parent.mkdir(parents=True, exist_ok=True)
+    (plugin / "plugin.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+            "name": "acme",
+            "version": "1.0.0",
+            "description": "Acme plugin",
+        }),
+        encoding="utf-8",
+    )
+    skill.write_text(
+        f"---\nname: {name}\ndescription: {description}\n{extra}---\n\nGreet.\n",
+        encoding="utf-8",
+    )
+
+
+def _write_claude_command_plugin(config_dir: Path) -> None:
+    """A Claude-format plugin whose static command resolves to a skill at
+    a ``SKILL.md`` the resolution writes, not at the command's file.
+    """
+    plugin = config_dir / "plugins" / "cmdplug"
+    (plugin / ".claude-plugin").mkdir(parents=True)
+    (plugin / "commands").mkdir()
+    (plugin / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "cmdplug", "version": "1.0.0", "description": "Commands"}),
+        encoding="utf-8",
+    )
+    (plugin / "commands" / "explain.md").write_text(
+        "---\ndescription: Explain the code the cmdplug way.\n---\n\nExplain it.\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_model")
+async def test_a_user_plugins_skills_reach_the_model_on_start_config_write_and_resume(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """As on a local Session, plugins' skills are in the model's skill catalog
+    from the start, and a config write or a resume in another process keeps
+    them; one its SKILL.md keeps from the model, or too large for the skill
+    tool to load, is not offered.
+    """
+    # Prepare
+    _write_user_plugin_skill(config_dir, "greet", "Greet the acme way.")
+    _write_user_plugin_skill(
+        config_dir,
+        "hidden",
+        "Only the user runs this.",
+        extra="disable-model-invocation: true\n",
+    )
+    _write_user_plugin_skill(config_dir, "huge", "Too large to load.")
+    huge = config_dir / "plugins" / "acme" / "skills" / "huge" / "SKILL.md"
+    with huge.open("a", encoding="utf-8") as file:
+        file.write("x" * (512 * 1024))
+    _write_claude_command_plugin(config_dir)
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+    session_id = await _start_auto_approved(vibe_client, workspace)
+
+    # Do
+    await _run_turn(vibe_client, session_id, "first")
+    started_sent = target_model.calls[-1].request.content.decode()
+    written = ConfigWriteResponse.model_validate(
+        await vibe_client.request(
+            "config/write",
+            ConfigWriteParams(
+                session_id=session_id,
+                ops=[
+                    ConfigWriteOpWire(
+                        op="set",
+                        path="/keep_awake",
+                        value=True,
+                        target_layer="overrides",
+                    )
+                ],
+            ),
+        )
+    )
+    await _run_turn(vibe_client, session_id, "second")
+    written_sent = target_model.calls[-1].request.content.decode()
+    await stop_session(vibe_client, session_id)
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        await _run_turn(client, session_id, "third")
+    resumed_sent = target_model.calls[-1].request.content.decode()
+
+    # Assert
+    assert written.status == RuntimeMutationStatus.APPLIED
+    for sent in (started_sent, written_sent, resumed_sent):
+        assert "acme:greet" in sent
+        assert "Greet the acme way." in sent
+        assert "Explain the code the cmdplug way." in sent
+        assert "Only the user runs this." not in sent
+        assert "Too large to load." not in sent
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("alternate_model")
 async def test_an_agent_type_on_settings_the_target_refuses_is_not_offered(
@@ -15210,6 +15457,116 @@ async def test_target_session_reconfigure_connectors_deferred_and_calls_connecto
 
 
 @pytest.mark.asyncio
+async def test_a_target_connector_call_sends_the_session_s_live_attribution(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    tmp_path: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target-runtime Session with one connector, and a gateway
+        transport that records its request headers.
+    *Do*: Run a Turn whose model calls the connector tool.
+    *Assert*: The gateway request sends, in the metadata header, the
+        attribution of the Session's live open without the keys of one model
+        call (``call_type``, ``message_id``).
+    """
+    from mistralai_vibe_local_harness.vibe._connector_gateway import (
+        _PER_CALL_METADATA_KEYS,
+    )
+    from mistralai_vibe_local_harness.vibe._connector_models import (
+        ResolvedConnector,
+        ResolvedConnectorCatalog,
+        ResolvedConnectorSelection,
+        ResolvedConnectorTool,
+    )
+    from mistralai_vibe_local_harness.vibe._mcp_models import MCPNormalizedResult
+    import mistralai_vibe_local_harness.vibe._mcp_transport as mcp_transport
+
+    # Prepare
+    sent: list[tuple[dict[str, str], dict[str, str]]] = []
+    store: TargetSessionStore | None = None
+
+    async def call_http(_server: object, authorization: Any, **_: object) -> Any:
+        assert store is not None
+        sent.append((
+            dict(authorization.headers),
+            store._completion_metadata(session_id),
+        ))
+        return MCPNormalizedResult(content=({"type": "text", "text": "issue-42"},))
+
+    captured: list[TargetRuntimeSession] = []
+    orig_init = TargetRuntimeSession.__init__
+
+    def _capture_init(self: TargetRuntimeSession, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        captured.append(self)
+
+    monkeypatch.setattr(mcp_transport, "call_http", call_http)
+    monkeypatch.setattr(TargetRuntimeSession, "__init__", _capture_init)
+    session_id = await _start_auto_approved(vibe_client, workspace)
+    store = process_services.target_runtimes.for_storage_root(
+        str(tmp_path / "sessions")
+    )._store
+    catalog = ResolvedConnectorCatalog(
+        revision="rev-1",
+        connectors=(
+            ResolvedConnector(
+                raw_id="raw-linear",
+                alias="linear",
+                display_name="Linear",
+                ready=True,
+                auth_action="oauth",
+                tools=(
+                    ResolvedConnectorTool(
+                        raw_name="search",
+                        description="Search issues",
+                        input_schema={"type": "object", "properties": {}},
+                    ),
+                ),
+            ),
+        ),
+    )
+    selection = ResolvedConnectorSelection(
+        selection_revision="sel-1",
+        enable_connectors=True,
+        implicit_source_enabled=True,
+        connector_settings=(),
+        enabled_tools=(),
+        disabled_tools=(),
+    )
+    await captured[0].reconfigure_connectors(catalog, selection, push_to_core=False)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "run_typescript",
+                {"code": "return await tools.connector_linear.search({});"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    await _run_turn(vibe_client, session_id, "search linear")
+
+    # Assert
+    assert "issue-42" in _last_tool_result(target_model)
+    [(headers, attribution)] = sent
+    sent_metadata = json.loads(headers["x-metadata"])
+    assert sent_metadata["call_source"] == "vibe_code"
+    assert "call_type" not in sent_metadata
+    assert "message_id" not in sent_metadata
+    assert sent_metadata == {
+        key: value
+        for key, value in attribution.items()
+        if key not in _PER_CALL_METADATA_KEYS
+    }
+
+
+@pytest.mark.asyncio
 async def test_target_auth_required_signals_deliver_immediately_while_idle(
     vibe_client: AppServerClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -15496,6 +15853,7 @@ async def test_target_pre_tool_blocks_and_post_tool_runs_with_hook_notices(
         and n["details"].get("hookName") == "block-bash"
         for n in notices
     )
+    assert _capabilities(started).supports_user_hooks
 
 
 @pytest.mark.asyncio
@@ -18195,3 +18553,221 @@ async def test_saved_left_turns_walks_unsettled_idle_child(
     d["pending_agent_mutations"] = {"a": "send_command"}
     j.write_text(json.dumps(d), encoding="utf-8")
     assert await t.saved_left_turns(session_id) == [(c["session_id"], c["turn_id"])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("colliding_mcp_servers", ["always"], indirect=True)
+@pytest.mark.parametrize(
+    "lagging_snapshot", [False, True], ids=["current-snapshot", "lagging-snapshot"]
+)
+@pytest.mark.usefixtures("colliding_mcp_servers")
+async def test_restores_saved_mcp_namespaces_and_verification_before_exposing_resumed_host(
+    config_dir: Path,
+    session_id: str,
+    session_folder: Path,
+    vibe_client: AppServerClient,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+    lagging_snapshot: bool,
+) -> None:
+    """Cold resume keeps the MCP host unexposed until reopen binds authoritative committed config."""
+    done = backend_contract_mistral_response("Done")
+    target_model.mock(side_effect=[done, done])
+    await _run_turn(vibe_client, session_id, "hi")
+    pins_path = session_folder / "target" / "pins.json"
+    pinned_ns = json.loads(pins_path.read_text(encoding="utf-8"))["mcp_namespaces"][
+        "my-api"
+    ]
+    assert pinned_ns != "mcp_my_api"
+    await stop_session(vibe_client, session_id)
+
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["mcp_servers"][1]["disabled"] = True
+    config["mcp_servers"].append({**config["mcp_servers"][0], "name": "extra"})
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    pins_path.write_text("{corrupt", encoding="utf-8")
+    if lagging_snapshot:
+        record_path = session_folder / "target" / "session.record.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["agentConfig"]["mcps"] = {}
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    store = process_services.target_runtimes.for_storage_root(
+        str(session_folder.parent.parent)
+    )._store
+    assert store is not None
+    mcp_before_bind: list[object] = []
+    observed: list[tuple[str | None, bool, bool]] = []
+    real_bind = store._manager._contextual_binding_factory
+    assert real_bind is not None
+
+    async def spy_bind(definition: Any, root: Any, binding_context: Any) -> Any:
+        if definition.session_id == session_id and root is None:
+            before = store._runtime.get(session_id)
+            mcp_before_bind.append(None if before is None else before.mcp)
+        binding = await real_bind(definition, root, binding_context)
+        if definition.session_id == session_id and root is None:
+            state = store._runtime.get(session_id)
+            assert state is not None and state.mcp is not None
+            observed.append((
+                state.mcp.assigned_namespaces().get("my-api"),
+                state.mcp.is_namespace_verified("my-api"),
+                state.mcp.is_namespace_verified("extra"),
+            ))
+        return binding
+
+    monkeypatch.setattr(store._manager, "_contextual_binding_factory", spy_bind)
+
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        await _run_turn(client, session_id, "follow up")
+        await stop_session(client, session_id)
+
+    assert mcp_before_bind == [None]
+    assert observed == [(pinned_ns, True, False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("colliding_mcp_servers", ["always"], indirect=True)
+@pytest.mark.usefixtures("colliding_mcp_servers")
+async def test_preserves_prior_live_mcp_host_until_reopened_host_is_restored(
+    config_dir: Path,
+    session_id: str,
+    session_folder: Path,
+    vibe_client: AppServerClient,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same-owner reopen keeps the prior live MCP host active while loading pins and restoring saved namespaces."""
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "hi")
+    pinned_ns = json.loads(
+        (session_folder / "target" / "pins.json").read_text(encoding="utf-8")
+    )["mcp_namespaces"]["my-api"]
+    assert pinned_ns != "mcp_my_api"
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    next(s for s in config["mcp_servers"] if s["name"] == "my_api")["disabled"] = True
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    store = process_services.target_runtimes.for_storage_root(
+        str(session_folder.parent.parent)
+    )._store
+    assert store is not None
+    prior_runtime = store._runtime[session_id]
+
+    runtime_during_load: list[_RuntimeState | None] = []
+    real_load = _target_session_pins.TargetSessionPins.load
+
+    async def spy_load(
+        cls: type[_target_session_pins.TargetSessionPins],
+        session_dir: Path,
+        *,
+        create: bool,
+    ) -> _target_session_pins.TargetSessionPins:
+        if not create and session_dir.name == session_id:
+            runtime_during_load.append(store._runtime.get(session_id))
+        return await real_load(session_dir, create=create)
+
+    monkeypatch.setattr(
+        _target_session_pins.TargetSessionPins, "load", classmethod(spy_load)
+    )
+
+    await _resume(vibe_client, session_id)
+
+    assert runtime_during_load == [prior_runtime]
+    reopened_mcp = store._runtime[session_id].mcp
+    assert reopened_mcp is not None
+    assert reopened_mcp.assigned_namespaces()["my-api"] == pinned_ns
+
+
+@pytest.mark.asyncio
+async def test_preserves_live_only_mcp_namespace_on_resident_reopen_during_pin_write_failure(
+    tmp_path: Path,
+    session_id: str,
+    session_folder: Path,
+    vibe_client: AppServerClient,
+    waiting_turn: tuple[str, str],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resident reopen carries verified live namespaces when pin writes fail, keeping disk precedence and fail-closed."""
+    _, callback_id = waiting_turn
+    pins_path = session_folder / "target" / "pins.json"
+    real_replace = _target_session_pins.atomic_replace
+    fail_writes = True
+
+    async def maybe_fail_replace(path: Path, content: str) -> None:
+        if fail_writes and path == pins_path:
+            raise OSError("disk full")
+        await real_replace(path, content)
+
+    monkeypatch.setattr(_target_session_pins, "atomic_replace", maybe_fail_replace)
+
+    store = process_services.target_runtimes.for_storage_root(
+        str(session_folder.parent.parent)
+    )._store
+    assert store is not None
+
+    for name in ("my_api", "my-api"):
+        await vibe_client.request(
+            "mcp/add",
+            MCPAddParams(
+                session_id=session_id,
+                name=name,
+                transport="stdio",
+                command=sys.executable,
+                args=[fake_mcp_stdio_server.__file__, str(tmp_path / f"{name}.log")],
+            ),
+        )
+    live_mcp = store._runtime[session_id].mcp
+    assert live_mcp is not None
+    pinned_ns = live_mcp.assigned_namespaces()["my-api"]
+    assert pinned_ns != "mcp_my_api"
+
+    await vibe_client.request(
+        "mcp/toggle",
+        MCPToggleParams(
+            session_id=session_id, source="server", name="my_api", disabled=True
+        ),
+    )
+
+    original_pins = pins_path.read_text(encoding="utf-8")
+    assert "my-api" not in json.loads(original_pins).get("mcp_namespaces", {})
+    live_record = store._manager._sessions.records[session_id]
+    assert not getattr(live_record.agent_config, "mcps", {})
+
+    await _resume(vibe_client, session_id)
+    reopened_mcp = store._runtime[session_id].mcp
+    assert reopened_mcp is not None
+    assert reopened_mcp.is_namespace_verified("my-api")
+    assert reopened_mcp.assigned_namespaces()["my-api"] == pinned_ns
+
+    # Disk pin retains precedence over verified live-host carryover.
+    pins_with_override = json.loads(original_pins)
+    pins_with_override["mcp_namespaces"] = {"my-api": "mcp_my_api_disk"}
+    pins_path.write_text(json.dumps(pins_with_override), encoding="utf-8")
+    await _resume(vibe_client, session_id)
+    disk_mcp = store._runtime[session_id].mcp
+    assert disk_mcp is not None
+    assert disk_mcp.is_namespace_verified("my-api")
+    assert disk_mcp.assigned_namespaces()["my-api"] == "mcp_my_api_disk"
+
+    # Unreadable pins.json stays fail-closed even when the prior live host was verified.
+    pins_path.write_text("{corrupt", encoding="utf-8")
+    await _resume(vibe_client, session_id)
+    corrupt_mcp = store._runtime[session_id].mcp
+    assert corrupt_mcp is not None
+    assert not corrupt_mcp.is_namespace_verified("my-api")
+    assert "my-api" not in corrupt_mcp.assigned_namespaces()
+
+    pins_path.write_text(original_pins, encoding="utf-8")
+    fail_writes = False
+    await vibe_client.request(
+        "callback/result", _approval(session_id, callback_id, "cancel_turn")
+    )
+    await until_idle(vibe_client, session_id)

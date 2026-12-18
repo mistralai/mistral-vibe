@@ -246,6 +246,7 @@ mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+    use std::time::Instant;
 
     use serde_json::Value;
     use serde_json::json;
@@ -261,6 +262,7 @@ mod tests {
                 turn: TurnSettings {
                     max_iterations: Some(8),
                     max_identical_tool_failures: None,
+                    post_compaction_context_percent: None,
                     output_limit_recovery: Default::default(),
                 },
                 context: ContextSettings {
@@ -450,6 +452,8 @@ mod tests {
             .collect::<Vec<_>>();
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
+        // A hang guard: overlapping operations meet at once, however slow the machine.
+        let deadline = Instant::now() + Duration::from_secs(10);
 
         std::thread::scope(|scope| {
             for handle in handles {
@@ -461,7 +465,11 @@ mod tests {
                         .with_session(handle, |_| {
                             let count = active.fetch_add(1, Ordering::SeqCst) + 1;
                             maximum.fetch_max(count, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(10));
+                            // Stay in until another operation is in too, rather than for a
+                            // set time another thread may not start within.
+                            while maximum.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                                std::thread::yield_now();
+                            }
                             active.fetch_sub(1, Ordering::SeqCst);
                         })
                         .unwrap();

@@ -7,8 +7,10 @@ from types import UnionType
 from typing import Any, Union, get_args, get_origin
 from urllib.parse import urlsplit, urlunsplit
 
+from pydantic.fields import FieldInfo
 from pydantic_core import to_jsonable_python
 
+from vibe.app_server._config_groups import group_of, label_of
 from vibe.app_server.protocol import (
     ConfigEffectiveReadResponse,
     ConfigFieldKind,
@@ -21,19 +23,29 @@ from vibe.app_server.protocol import (
 )
 from vibe.core.config._catalog_filter import CATALOG_FILTER_KEY, with_remote_models
 from vibe.core.config._external_monitoring import ExternalMonitoringPolicyLayer
-from vibe.core.config._shared_app_server import (
-    without_shared_app_server_outside_user_config,
+from vibe.core.config._telemetry_off_only import (
+    OFF_ONLY_LAYERS,
+    TELEMETRY_KEY,
+    without_telemetry_opt_ins,
 )
-from vibe.core.config._telemetry_off_only import without_telemetry_opt_ins
+from vibe.core.config._user_config_only import (
+    USER_CONFIG_ONLY_KEYS,
+    USER_CONFIG_ONLY_LAYERS,
+    without_user_config_only_keys_elsewhere,
+)
 from vibe.core.config.layer import ConfigLayer, ConfigLayerError, RawConfig
 from vibe.core.config.layers.admin import ENFORCED_LAYERS
+from vibe.core.config.layers.agent_profile import AgentProfileLayer
 from vibe.core.config.layers.environment import EnvironmentLayer
+from vibe.core.config.layers.overrides import OverridesLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.patch import (
     escape_json_pointer_token,
     unescape_json_pointer_token,
 )
-from vibe.core.config.vibe_schema import VIBE_BOT_KEYS, VibeConfigSchema
+from vibe.core.config.schema import MergeFieldMetadata
+from vibe.core.config.vibe_schema import VibeConfigSchema, hidden_config_keys
+from vibe.core.utils.merge import MergeStrategy
 
 DEFAULT_ORIGIN = "default"
 AUTO_COMPACT_THRESHOLD = "auto_compact_threshold"
@@ -58,11 +70,11 @@ _MCP_COMMAND_KEY = "command"
 _CREDENTIAL_COMMAND_KEY = "credential_command"
 
 # Fields never rendered in the settings UI: those a runtime layer populates,
-# tools, Vibebot's ceiling while Vibebot is behind its flag, and a secret the
-# UI would show in clear.
+# tools, a secret the UI would show in clear, and the migration bookkeeping
+# Vibe writes itself. Flag-gated ones are in hidden_config_keys.
 HIDDEN_SETTINGS: frozenset[str] = VibeConfigSchema.RUNTIME_INJECTED_FIELDS | {
     "tools",
-    *VIBE_BOT_KEYS,
+    "applied_migrations",
     CLIENT_KEY_PASSPHRASE,
 }
 
@@ -154,8 +166,10 @@ def shadowed_writes(
     orchestrator: ConfigOrchestrator[VibeConfigSchema],
     writes: Iterable[tuple[str, str | None]],
 ) -> list[ConfigShadowedWrite]:
-    """The written top-level fields a locking layer above their target still
-    decides, from ``(path, target layer)`` pairs.
+    """The written top-level fields whose value another layer still decides,
+    from ``(path, target layer)`` pairs: any higher layer but the session's own
+    choices, or a lower one when the merge drops the target's value (see
+    ``shadowing_layer``).
 
     Only a whole top-level field is checked: ``origin_of`` names the last layer
     that touched a field, which for a nested path may be a sibling's.
@@ -167,10 +181,49 @@ def shadowed_writes(
                 name = unescape_json_pointer_token(token)
             case _:
                 continue
-        origin = field_origin(orchestrator.config, name)
-        if origin in locking_layers(orchestrator, target):
+        origin = shadowing_layer(orchestrator, name, target)
+        if origin is not None:
             shadowed.setdefault(path, ConfigShadowedWrite(path=path, origin=origin))
     return list(shadowed.values())
+
+
+# The session's own choices: a value they hold is not one the user cannot change.
+_SESSION_CHOICE_LAYERS = frozenset({OverridesLayer.NAME, AgentProfileLayer.NAME})
+
+
+def shadowing_layer(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema], name: str, target: str | None
+) -> str | None:
+    """The layer that keeps a top-level field's value when ``target`` holds a
+    write of it, or None when the write takes effect.
+
+    A layer above the target decides, unless the field merges its layers or
+    that layer is the session's own choice; the merge also drops some values
+    from some layers: a project's telemetry opt-in, a user-config-only key
+    (the shared app server, the sandbox flag) outside the user's or the
+    organization's config.
+    """
+    names = [layer.name for layer in orchestrator.layers]
+    target = target or orchestrator.writable_layer_name
+    info = VibeConfigSchema.model_fields.get(name)
+    if target not in names or info is None or _merges(info):
+        return None
+    config = orchestrator.config
+    origin = field_origin(config, name)
+    if origin == target:
+        return None
+    if name in USER_CONFIG_ONLY_KEYS and target not in USER_CONFIG_ONLY_LAYERS:
+        return origin
+    if (
+        name == TELEMETRY_KEY
+        and target in OFF_ONLY_LAYERS
+        and not config.enable_telemetry
+    ):
+        return origin
+    rank = names.index(origin) if origin in names else -1
+    if rank > names.index(target) and origin not in _SESSION_CHOICE_LAYERS:
+        return origin
+    return None
 
 
 _SCALAR_KINDS: tuple[tuple[type, ConfigFieldKind], ...] = (
@@ -225,10 +278,11 @@ async def collect_layer_values(
             continue
     values: dict[str, list[ConfigLayerValueWire]] = {}
     # The models as the merge sees them, without a project config's or agent
-    # profile's telemetry opt-in, nor a shared app server value from a layer
-    # other than the user's or the organization's, which the merge drops too.
+    # profile's telemetry opt-in, nor a shared app server or sandbox flag value
+    # from a layer other than the user's or the organization's, which the merge
+    # drops too.
     shown = with_remote_models(
-        without_shared_app_server_outside_user_config(without_telemetry_opt_ins(loaded))
+        without_user_config_only_keys_elsewhere(without_telemetry_opt_ins(loaded))
     )
     for layer_name, data in reversed(shown):
         for name, value in data.items():
@@ -309,10 +363,11 @@ def build_field_wires(
     ``locking_layers``) is marked ``locked``.
     """
     json_values = config.model_dump(mode="json")
+    hidden = HIDDEN_SETTINGS | hidden_config_keys(config)
     wires: list[ConfigFieldWire] = []
     for name, info in type(config).model_fields.items():
         # A retired setting has no effect, so the UI does not offer it.
-        if name in HIDDEN_SETTINGS or info.deprecated:
+        if name in hidden or info.deprecated:
             continue
         kind, choices = classify_annotation(info.annotation)
         value = json_values.get(name)
@@ -378,9 +433,28 @@ def build_field_wires(
         )
     )
     return [
-        wire.model_copy(update={"locked": wire.origin in locking_layers})
+        wire.model_copy(
+            update={
+                "locked": wire.origin in locking_layers,
+                "label": label_of(wire.name),
+                "group": group_of(wire.name),
+            }
+        )
         for wire in wires
     ]
+
+
+_COMBINING_STRATEGIES = frozenset({
+    MergeStrategy.CONCAT,
+    MergeStrategy.MERGE,
+    MergeStrategy.DEEP_MERGE,
+})
+
+
+def _merges(info: FieldInfo) -> bool:
+    """Whether lower layers still contribute to the field (CONCAT, MERGE, DEEP_MERGE)."""
+    metadata = MergeFieldMetadata.from_field(info)
+    return metadata is not None and metadata.merge_strategy in _COMBINING_STRATEGIES
 
 
 def _model_field_path(alias: str, field: str, *, prefix: str = "") -> str:
@@ -394,7 +468,7 @@ def effective_config_response(
     config: VibeConfigSchema, *, bypass_tool_permissions: bool
 ) -> ConfigEffectiveReadResponse:
     dumped = config.model_dump(mode="json")
-    for key in VIBE_BOT_KEYS:
+    for key in hidden_config_keys(config):
         dumped.pop(key, None)
     # Auto-approve is a session option rather than a config layer, so the
     # session's own decision replaces the configured value.

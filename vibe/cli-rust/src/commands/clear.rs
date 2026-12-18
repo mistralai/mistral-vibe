@@ -4,16 +4,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::event::{dispatch, CommandEvent};
+use super::reply::{self, Reply};
 use super::submission::new_message_id;
 use crate::app::{App, QueuedPrompt, ScrollState};
 use crate::message_queue;
-use crate::server::Client;
-use crate::server::{method, PublicSessionState, SessionHistoryClearParams};
+use crate::operation::Kind;
+use crate::server::deadline::REQUEST_TIMEOUT;
+use crate::server::{method, Client, PublicSessionState};
 use crate::session_exit::is_resumable;
-use crate::sessions_page::short_id;
+use crate::session_state::Adopt;
 use crate::transcript::{local, Snapshot};
 
 /// Bound on the pre-clear `session/log/read`; past it the notice omits the previous session.
@@ -47,6 +48,11 @@ pub fn in_flight(app: &App) -> bool {
     app.clearing.is_some()
 }
 
+/// Whether the `/clear` in flight holds commands and the Sessions page back: past its deadline it no longer does.
+pub fn blocks(app: &App) -> bool {
+    in_flight(app) && crate::operation::blocks(app)
+}
+
 /// Whether a prompt typed now cannot wait in the deferred slot: the seed turn
 /// starts on its own once the clear lands, and a prompt sent beside it could race it.
 pub fn refuses_prompts(app: &App) -> bool {
@@ -65,31 +71,25 @@ pub fn replaces(app: &App, session_id: &str) -> bool {
 
 pub(super) fn clear_history(app: &mut App, client: &Arc<Client>, value: &str) {
     let seed = seed(app, value);
-    let Some((session_id, tx)) = dispatch(app) else {
+    let Some((operation, tx)) = reply::begin(app, Kind::Clear) else {
         return;
     };
+    let session_id = operation.session_id.clone();
     start(app, &session_id, seed.as_ref());
     let client = client.clone();
-    crate::work::spawn(async move {
+    reply::spawn(operation, tx, REQUEST_TIMEOUT, async move {
         // Read before the clear: the server drops the old session once it is replaced.
         let previous_session_id = is_resumable(&client, &session_id, PREVIOUS_SESSION_READ_TIMEOUT)
             .await
             .then(|| session_id.clone());
-        let params = SessionHistoryClearParams { session_id };
-        let event = match serde_json::to_value(params) {
-            Ok(value) => match client
-                .request_err(method::SESSION_HISTORY_CLEAR, value)
-                .await
-            {
-                Ok(result) => cleared(result, previous_session_id, seed),
-                Err(error) => {
-                    CommandEvent::ClearFailed(format!("Failed to clear history: {}", error.message))
-                }
-            },
-            Err(error) => CommandEvent::ClearFailed(format!("Failed to clear history: {error}")),
-        };
-        // Awaited, not tried: the screen already shows the clear and only this event settles it.
-        let _ = tx.send(event).await;
+        let params = json!({ "sessionId": session_id });
+        match client
+            .request_err(method::SESSION_HISTORY_CLEAR, params)
+            .await
+        {
+            Ok(result) => cleared(result, previous_session_id, seed),
+            Err(error) => Reply::ClearFailed(format!("Failed to clear history: {}", error.message)),
+        }
     });
 }
 
@@ -99,20 +99,18 @@ pub fn cleared(
     result: Value,
     previous_session_id: Option<String>,
     seed: Option<QueuedPrompt>,
-) -> CommandEvent {
+) -> Reply {
     match result
         .get("state")
         .cloned()
         .and_then(|state| serde_json::from_value::<PublicSessionState>(state).ok())
     {
-        Some(state) => CommandEvent::Cleared {
+        Some(state) => Reply::Cleared {
             state: Box::new(state),
             previous_session_id,
             seed,
         },
-        None => {
-            CommandEvent::ClearFailed("Clearing the history returned no session state.".to_owned())
-        }
+        None => Reply::ClearFailed("Clearing the history returned no session state.".to_owned()),
     }
 }
 
@@ -122,6 +120,7 @@ pub fn cleared(
 /// goal, subagents) resets when the server confirms, and the replaced session's
 /// events are dropped meanwhile.
 fn start(app: &mut App, session_id: &str, seed: Option<&QueuedPrompt>) {
+    crate::rewind::cancel_older(app);
     let previous = app.view.transcript.snapshot();
     let scroll = app.view.scroll_state();
     app.view.transcript.clear();
@@ -182,12 +181,9 @@ pub fn confirmed(
     state: &PublicSessionState,
     previous_session_id: Option<&str>,
 ) {
-    // The replaced session's approvals and questions, its subagents' too, go with
-    // it, as on a session switch; their late callbacks are dropped.
-    crate::sessions_page::adopt::drop_departed_callbacks(app, state);
     // Resetting the old session's queue must not drop the prompt waiting for the new one.
     let deferred = app.queue.deferred_prompt.take();
-    apply_cleared(app, state);
+    apply_cleared(app, client, state);
     app.queue.deferred_prompt = deferred;
     let Some(clearing) = app.clearing.take() else {
         return;
@@ -212,25 +208,14 @@ fn end_loader(app: &mut App) {
     }
 }
 
-/// Reset the session state the old conversation left; the screen was wiped by `start`.
-fn reset_session_views(app: &mut App) {
+/// Adopt the session `session/history/clear` created, on the main thread; the screen was wiped by `start`.
+pub fn apply_cleared(app: &mut App, client: &Arc<Client>, state: &PublicSessionState) {
     crate::notices::clear(app);
     app.user_hints.clear_working();
-    app.todo_tracker.clear();
-    crate::goal::adopt(app, None, false);
-    app.queue.clear();
-}
-
-/// Adopt the session `session/history/clear` created, on the main thread.
-pub fn apply_cleared(app: &mut App, state: &PublicSessionState) {
-    reset_session_views(app);
     app.terminal_notifier.set_default_title("");
-    crate::background_work::adopt_session(app, state);
+    crate::session_state::adopt(app, client, state, Adopt::Replace);
     app.set_active_turn(None);
     crate::thinking_picker::turn_ended(app);
-    // A cleared context drops the previous session's subagent views.
-    crate::subagents::reset_views(app);
-    crate::subagents::refresh(app);
     // Reset the usage baseline on the clear adopt, falling back to the
     // stats still held when the fresh state carries no usage.
     let usage = state.session.token_usage;
@@ -247,10 +232,9 @@ pub fn new_conversation_text(previous_session_id: Option<&str>) -> String {
     let Some(previous) = previous_session_id else {
         return "New conversation started.".to_owned();
     };
-    let short = short_id(previous);
     format!(
-        "New conversation started.\n\nPrevious session: `{short}`\n\
-         To resume it later, run: `vibe --resume {short}`"
+        "New conversation started.\n\nPrevious session: `{previous}`\n\
+         To resume it later, run: `vibe --resume {previous}`"
     )
 }
 

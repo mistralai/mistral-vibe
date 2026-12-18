@@ -79,10 +79,15 @@ pub(crate) fn reported_context_tokens(usage: &TokenUsage) -> Option<u64> {
 ///
 /// The previous provider-reported size describes the replaced context. It is
 /// cleared only once the history changes, so a failed or interrupted attempt
-/// keeps the over-threshold signal for the next turn.
+/// keeps the over-threshold signal for the next turn. The rebuilt history may
+/// no longer hold the search results that printed a connector's guidance, so
+/// the Turn prints it again.
 pub(crate) fn record_compacted(state: &mut HarnessState) {
     state.last_reported_context_tokens = None;
     state.rebuilt_since_reply = true;
+    if let Some(active) = state.active_mut() {
+        active.connector_guidance_shown.clear();
+    }
 }
 
 /// Records `tokens`, an exact count of the agent request the current context

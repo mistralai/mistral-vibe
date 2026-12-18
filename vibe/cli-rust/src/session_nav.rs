@@ -201,13 +201,18 @@ pub fn child_session(app: &App, item: &Item) -> Option<String> {
     listed.then(|| child.to_owned())
 }
 
-/// Enter: retry an interrupt offering `/retry`, open a subagent's own view, else fold or unfold the item.
+/// Enter: retry an interrupt offering `/retry`, type in a `/btw` thread from its row or box, open a subagent's own view, else fold or unfold the item.
 pub fn activate(app: &mut App, client: &Arc<Client>) {
     let Some(item) = current(app).cloned() else {
         return;
     };
     if retryable(app, &item) {
         return retry(app, client);
+    }
+    let side = crate::side_question::input_thread(&item.entry)
+        .or_else(|| crate::side_question::row_thread(&item.entry));
+    if let Some(thread) = side {
+        return crate::side_question::focus_input(app, thread);
     }
     match child_session(app, &item) {
         Some(child) => crate::subagents::show_subagent_chat(app, &child),

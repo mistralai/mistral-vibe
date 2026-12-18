@@ -4,6 +4,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Leading bytes kept from an oversized line, enough to say what it was.
 const PREFIX_MAX: usize = 256;
+const TAIL_SHRINK_THRESHOLD: usize = 64 * 1024;
+
+#[cfg(test)]
+mod tests;
 
 pub enum Line {
     Frame(Vec<u8>),
@@ -63,16 +67,24 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
             }
             if self.skipped_prefix.is_some() {
                 self.tail.clear();
+                self.shrink_tail();
             }
             self.searched = self.tail.len();
             return None;
         };
         let mut line: Vec<u8> = self.tail.drain(..=self.searched + pos).collect();
         self.searched = 0;
+        self.shrink_tail();
         if let Some(prefix) = self.skipped_prefix.take() {
             return Some(Line::Oversized(prefix));
         }
         line.pop();
         Some(Line::Frame(line))
+    }
+
+    fn shrink_tail(&mut self) {
+        if self.tail.is_empty() && self.tail.capacity() > TAIL_SHRINK_THRESHOLD {
+            self.tail.shrink_to_fit();
+        }
     }
 }

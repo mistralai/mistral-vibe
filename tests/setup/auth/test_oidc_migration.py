@@ -20,10 +20,13 @@ from vibe.setup.auth._auth_mechanism import (
 from vibe.setup.auth._oidc_migration import (
     OIDC_MIGRATION_ENV_VAR,
     OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR,
+    OIDC_MIGRATION_MODE_ENV_VAR,
     evaluate_oidc_migration_eligibility,
+    evaluate_oidc_migration_mode,
     is_ci_env,
     oidc_migration_include_payg_enabled,
     oidc_migration_rollout_enabled,
+    oidc_migration_rollout_mode,
 )
 from vibe.setup.auth.whoami import UNKNOWN_API_KEY_SCOPE, WhoAmIResult
 
@@ -47,6 +50,7 @@ def clean_migration_env(
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv(OIDC_MIGRATION_ENV_VAR, "true")
     monkeypatch.delenv(OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR, raising=False)
+    monkeypatch.delenv(OIDC_MIGRATION_MODE_ENV_VAR, raising=False)
     monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
     monkeypatch.delenv("VIBE_CUSTOM_CONSOLE_URL", raising=False)
     monkeypatch.delenv("VIBE_TOKEN_STORE", raising=False)
@@ -453,30 +457,190 @@ async def test_malformed_non_string_api_key_scope_fails_closed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("is_vibe_api_key", "api_key_scope", "plan_type", "include_payg", "expected"),
+    [
+        # is_vibe_api_key=True is always eligible, taking precedence over scope/plan_type.
+        (True, None, AccountPlanKind.CHAT, False, True),
+        (True, None, AccountPlanKind.API, False, True),
+        (True, None, AccountPlanKind.MISTRAL_CODE, False, True),
+        (True, None, AccountPlanKind.CHAT, True, True),
+        (True, "workspace", AccountPlanKind.API, False, True),
+        (True, "codestral", AccountPlanKind.MISTRAL_CODE, False, True),
+        # is_vibe_api_key=False with include_payg=False always fails closed.
+        (False, None, AccountPlanKind.CHAT, False, False),
+        (False, "vibe", AccountPlanKind.CHAT, False, False),
+        (False, None, AccountPlanKind.API, False, False),
+        (False, "workspace", AccountPlanKind.API, False, False),
+        (False, None, AccountPlanKind.MISTRAL_CODE, False, False),
+        # is_vibe_api_key=False with include_payg=True allows only PAYG workspace keys.
+        (False, None, AccountPlanKind.API, True, True),
+        (False, "workspace", AccountPlanKind.API, True, True),
+        (False, "workspace", AccountPlanKind.CHAT, True, True),
+        (False, None, AccountPlanKind.CHAT, True, False),
+        (False, "vibe", AccountPlanKind.CHAT, True, False),
+        (False, "vibe", AccountPlanKind.API, True, False),
+        (False, None, AccountPlanKind.MISTRAL_CODE, True, False),
+        (False, "codestral", AccountPlanKind.API, True, False),
+        (False, "admin", AccountPlanKind.API, True, False),
+        (False, UNKNOWN_API_KEY_SCOPE, AccountPlanKind.API, True, False),
+        # is_vibe_api_key=None preserves api_key_scope and plan_type fallbacks.
+        (None, "vibe", AccountPlanKind.CHAT, False, True),
+        (None, "workspace", AccountPlanKind.API, False, False),
+        (None, "workspace", AccountPlanKind.API, True, True),
+        (None, None, AccountPlanKind.CHAT, False, True),
+        (None, None, AccountPlanKind.API, False, False),
+        (None, None, AccountPlanKind.API, True, True),
+        (None, None, AccountPlanKind.MISTRAL_CODE, True, False),
+    ],
+)
+async def test_is_vibe_api_key_gating_precedence_and_fallback(
+    clean_migration_env: dict[str, str],
+    is_vibe_api_key: bool | None,
+    api_key_scope: str | None,
+    plan_type: AccountPlanKind,
+    include_payg: bool,
+    expected: bool,
+) -> None:
+    plan_names = {
+        AccountPlanKind.CHAT: "INDIVIDUAL",
+        AccountPlanKind.API: "PAY_AS_YOU_GO",
+        AccountPlanKind.MISTRAL_CODE: "E",
+    }
+    whoami = WhoAmIResult(
+        plan_type=plan_type,
+        plan_name=plan_names[plan_type],
+        organization_kind="I",
+        api_key_scope=api_key_scope,
+        is_vibe_api_key=is_vibe_api_key,
+    )
+    assert (
+        await evaluate_oidc_migration_eligibility(
+            client_entrypoint="cli",
+            config=build_test_vibe_config(),
+            provider=_default_mistral(),
+            whoami=whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            growthbook_variants={
+                ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: include_payg
+            },
+            environ=clean_migration_env,
+        )
+        is expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_value", "plan_type", "include_payg", "expected_mode"),
+    [
+        # Absent / None fall back to plan_type (soft only, never forced).
+        (_OMIT, "CHAT", False, "soft"),
+        (None, "CHAT", False, "soft"),
+        (_OMIT, "API", True, "soft"),
+        (None, "API", True, "soft"),
+        # Present-but-malformed non-bool wire values fail closed across CHAT & API,
+        # both include_payg=False and include_payg=True, and never force migration.
+        ("true", "CHAT", False, None),
+        ("true", "CHAT", True, None),
+        ("true", "API", False, None),
+        ("true", "API", True, None),
+        ("true", "MISTRAL_CODE", False, None),
+        ("true", "MISTRAL_CODE", True, None),
+        ("false", "CHAT", False, None),
+        ("false", "CHAT", True, None),
+        (1, "CHAT", False, None),
+        (1, "API", True, None),
+        (0, "CHAT", False, None),
+        (0, "API", True, None),
+        ([], "CHAT", False, None),
+        ([], "API", True, None),
+        ({}, "CHAT", False, None),
+        ({}, "API", True, None),
+    ],
+)
+async def test_malformed_non_bool_is_vibe_api_key_fails_closed(
+    clean_migration_env: dict[str, str],
+    raw_value: object,
+    plan_type: str,
+    include_payg: bool,
+    expected_mode: str | None,
+) -> None:
+    del clean_migration_env
+    payload: dict[str, object] = {
+        "plan_type": plan_type,
+        "plan_name": "INDIVIDUAL" if plan_type == "CHAT" else "PAY_AS_YOU_GO",
+        "organization_kind": "I",
+    }
+    if raw_value is not _OMIT:
+        payload["is_vibe_api_key"] = raw_value
+    whoami = WhoAmIResult.from_whoami(payload)
+    if raw_value is _OMIT or raw_value is None:
+        assert whoami.is_vibe_api_key is None
+        assert whoami.is_vibe_api_key_malformed is False
+    else:
+        assert whoami.is_vibe_api_key is False
+        assert whoami.is_vibe_api_key_malformed is True
+    mode = await evaluate_oidc_migration_mode(
+        client_entrypoint="cli",
+        config=build_test_vibe_config(),
+        provider=_default_mistral(),
+        whoami=whoami,
+        auth_mechanism=AuthMechanism.API_KEY,
+        credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+        growthbook_variants={
+            ExperimentName.OIDC_MIGRATION_MODE.value: "forced",
+            ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: include_payg,
+        },
+        environ={},
+    )
+    assert mode == expected_mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     (
+        "raw_is_vibe",
         "raw_scope",
         "plan_type",
         "include_payg",
         "expected_source",
+        "expected_is_vibe",
         "expected_scope",
         "expected_eligible",
     ),
     [
-        ("vibe", "CHAT", False, "scope", "vibe", True),
-        ("workspace", "API", True, "scope", "workspace", True),
-        ("codestral", "CHAT", True, "scope", "codestral", False),
-        (123, "CHAT", True, "scope", UNKNOWN_API_KEY_SCOPE, False),
-        (None, "CHAT", False, "plan_type_fallback", "None", True),
-        (None, "API", False, "plan_type_fallback", "None", False),
+        (True, None, "CHAT", False, "is_vibe_api_key", "True", "None", True),
+        (False, None, "CHAT", False, "is_vibe_api_key", "False", "None", False),
+        (False, None, "API", True, "is_vibe_api_key", "False", "None", True),
+        (
+            "true",
+            "vibe",
+            "CHAT",
+            True,
+            "is_vibe_api_key_malformed",
+            "False",
+            "vibe",
+            False,
+        ),
+        (1, None, "API", True, "is_vibe_api_key_malformed", "False", "None", False),
+        (None, "vibe", "CHAT", False, "scope", "None", "vibe", True),
+        (None, "workspace", "API", True, "scope", "None", "workspace", True),
+        (None, "codestral", "CHAT", True, "scope", "None", "codestral", False),
+        (None, 123, "CHAT", True, "scope", "None", UNKNOWN_API_KEY_SCOPE, False),
+        (None, None, "CHAT", False, "plan_type_fallback", "None", "None", True),
+        (None, None, "API", False, "plan_type_fallback", "None", "None", False),
     ],
 )
 async def test_api_key_eligibility_logs_decision_branch_without_leaking_secrets(
     clean_migration_env: dict[str, str],
     caplog: pytest.LogCaptureFixture,
+    raw_is_vibe: object,
     raw_scope: object,
     plan_type: str,
     include_payg: bool,
     expected_source: str,
+    expected_is_vibe: str,
     expected_scope: str,
     expected_eligible: bool,
 ) -> None:
@@ -486,6 +650,7 @@ async def test_api_key_eligibility_logs_decision_branch_without_leaking_secrets(
         "plan_type": plan_type,
         "plan_name": "INDIVIDUAL" if plan_type == "CHAT" else "PAY_AS_YOU_GO",
         "organization_kind": "I",
+        "is_vibe_api_key": raw_is_vibe,
         "api_key_scope": raw_scope,
     })
 
@@ -507,6 +672,7 @@ async def test_api_key_eligibility_logs_decision_branch_without_leaking_secrets(
     expected_msg = (
         "OIDC migration API key eligibility: "
         f"source={expected_source} "
+        f"is_vibe_api_key={expected_is_vibe} "
         f"scope={expected_scope} "
         f"plan_type={plan_type.lower()} "
         f"include_payg={include_payg} "
@@ -976,4 +1142,527 @@ async def test_excludes_memory_or_invalid_token_store(
             environ=clean_migration_env,
         )
         is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("variants", "environ", "expected_mode"),
+    [
+        # Defaults -> off.
+        ({}, {}, "off"),
+        # Existing prod GrowthBook rule (vibe_cli_oidc_migration=True, mode unset or "off") -> soft.
+        ({ExperimentName.OIDC_MIGRATION.value: True}, {}, "soft"),
+        (
+            {
+                ExperimentName.OIDC_MIGRATION.value: True,
+                ExperimentName.OIDC_MIGRATION_MODE.value: "off",
+            },
+            {},
+            "soft",
+        ),
+        # GrowthBook mode flag alone works for soft and forced.
+        ({ExperimentName.OIDC_MIGRATION_MODE.value: "soft"}, {}, "soft"),
+        ({ExperimentName.OIDC_MIGRATION_MODE.value: "forced"}, {}, "forced"),
+        ({ExperimentName.OIDC_MIGRATION_MODE.value: " FORCED "}, {}, "forced"),
+        (
+            {
+                ExperimentName.OIDC_MIGRATION.value: True,
+                ExperimentName.OIDC_MIGRATION_MODE.value: "forced",
+            },
+            {},
+            "forced",
+        ),
+        # Unrecognized GrowthBook mode fails closed (falls back to legacy boolean).
+        ({ExperimentName.OIDC_MIGRATION_MODE.value: "bogus"}, {}, "off"),
+        (
+            {
+                ExperimentName.OIDC_MIGRATION.value: True,
+                ExperimentName.OIDC_MIGRATION_MODE.value: "bogus",
+            },
+            {},
+            "soft",
+        ),
+        # Explicit VIBE_CLI_OIDC_MIGRATION_MODE env var has highest precedence.
+        (
+            {ExperimentName.OIDC_MIGRATION_MODE.value: "off"},
+            {OIDC_MIGRATION_MODE_ENV_VAR: "forced"},
+            "forced",
+        ),
+        (
+            {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+            {OIDC_MIGRATION_MODE_ENV_VAR: "soft"},
+            "soft",
+        ),
+        (
+            {
+                ExperimentName.OIDC_MIGRATION.value: True,
+                ExperimentName.OIDC_MIGRATION_MODE.value: "forced",
+            },
+            {OIDC_MIGRATION_MODE_ENV_VAR: "off", OIDC_MIGRATION_ENV_VAR: "1"},
+            "off",
+        ),
+        (
+            {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+            {OIDC_MIGRATION_MODE_ENV_VAR: "invalid"},
+            "off",
+        ),
+        # Legacy VIBE_CLI_OIDC_MIGRATION_ENABLED=0 kill-switch disables GB forced mode.
+        (
+            {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+            {OIDC_MIGRATION_ENV_VAR: "0"},
+            "off",
+        ),
+        # Legacy VIBE_CLI_OIDC_MIGRATION_ENABLED=1 enables soft when mode is unset/off,
+        # and does not downgrade an explicit GB forced mode.
+        ({}, {OIDC_MIGRATION_ENV_VAR: "1"}, "soft"),
+        (
+            {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+            {OIDC_MIGRATION_ENV_VAR: "1"},
+            "forced",
+        ),
+    ],
+)
+def test_oidc_migration_rollout_mode_precedence(
+    variants: dict[str, object], environ: dict[str, str], expected_mode: str
+) -> None:
+    assert (
+        oidc_migration_rollout_mode(variants=variants, environ=environ) == expected_mode
+    )
+    assert oidc_migration_rollout_enabled(variants=variants, environ=environ) is (
+        expected_mode != "off"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_key_scope", "plan_type", "include_payg", "expected_mode"),
+    [
+        # Explicit api_key_scope == "vibe" activates forced mode.
+        ("vibe", AccountPlanKind.CHAT, False, "forced"),
+        (" VIBE ", AccountPlanKind.CHAT, False, "forced"),
+        ("vibe", AccountPlanKind.CHAT, True, "forced"),
+        ("vibe", AccountPlanKind.API, False, "forced"),
+        # PAYG workspace keys are NEVER forced, even when include_payg is enabled.
+        ("workspace", AccountPlanKind.API, False, None),
+        ("workspace", AccountPlanKind.API, True, "soft"),
+        ("workspace", AccountPlanKind.CHAT, True, "soft"),
+        # Older/MAIS backends omitting api_key_scope are NEVER forced (soft at most).
+        (None, AccountPlanKind.CHAT, False, "soft"),
+        (None, AccountPlanKind.CHAT, True, "soft"),
+        (None, AccountPlanKind.API, False, None),
+        (None, AccountPlanKind.API, True, "soft"),
+        # Non-migratable or unknown scopes always fail closed.
+        ("codestral", AccountPlanKind.MISTRAL_CODE, True, None),
+        ("codestral", AccountPlanKind.CHAT, True, None),
+        ("admin", AccountPlanKind.CHAT, True, None),
+        ("future_unknown", AccountPlanKind.CHAT, True, None),
+    ],
+)
+async def test_forced_mode_requires_explicit_vibe_api_key_scope(
+    clean_migration_env: dict[str, str],
+    api_key_scope: str | None,
+    plan_type: AccountPlanKind,
+    include_payg: bool,
+    expected_mode: str | None,
+) -> None:
+    del clean_migration_env
+    plan_names = {
+        AccountPlanKind.CHAT: "INDIVIDUAL",
+        AccountPlanKind.API: "PAY_AS_YOU_GO",
+        AccountPlanKind.MISTRAL_CODE: "E",
+    }
+    whoami = WhoAmIResult(
+        plan_type=plan_type,
+        plan_name=plan_names[plan_type],
+        organization_kind="I",
+        api_key_scope=api_key_scope,
+    )
+    mode = await evaluate_oidc_migration_mode(
+        client_entrypoint="cli",
+        config=build_test_vibe_config(),
+        provider=_default_mistral(),
+        whoami=whoami,
+        auth_mechanism=AuthMechanism.API_KEY,
+        credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+        growthbook_variants={
+            ExperimentName.OIDC_MIGRATION_MODE.value: "forced",
+            ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: include_payg,
+        },
+        environ={},
+    )
+    assert mode == expected_mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_vibe_api_key", "api_key_scope", "plan_type", "include_payg", "expected_mode"),
+    [
+        # Explicit is_vibe_api_key=True activates forced mode (PR #100731).
+        (True, None, AccountPlanKind.CHAT, False, "forced"),
+        (True, None, AccountPlanKind.CHAT, True, "forced"),
+        (True, None, AccountPlanKind.API, False, "forced"),
+        (True, "workspace", AccountPlanKind.API, False, "forced"),
+        # Explicit is_vibe_api_key=False NEVER forces (even if stale api_key_scope="vibe").
+        (False, "vibe", AccountPlanKind.CHAT, False, None),
+        (False, "vibe", AccountPlanKind.CHAT, True, None),
+        (False, None, AccountPlanKind.CHAT, False, None),
+        (False, None, AccountPlanKind.CHAT, True, None),
+        (False, None, AccountPlanKind.API, False, None),
+        (False, None, AccountPlanKind.API, True, "soft"),
+        (False, None, AccountPlanKind.MISTRAL_CODE, True, None),
+        # Absent is_vibe_api_key falls back to api_key_scope / soft plan_type.
+        (None, "vibe", AccountPlanKind.CHAT, False, "forced"),
+        (None, None, AccountPlanKind.CHAT, False, "soft"),
+    ],
+)
+async def test_forced_mode_honors_is_vibe_api_key_precedence(
+    clean_migration_env: dict[str, str],
+    is_vibe_api_key: bool | None,
+    api_key_scope: str | None,
+    plan_type: AccountPlanKind,
+    include_payg: bool,
+    expected_mode: str | None,
+) -> None:
+    del clean_migration_env
+    plan_names = {
+        AccountPlanKind.CHAT: "INDIVIDUAL",
+        AccountPlanKind.API: "PAY_AS_YOU_GO",
+        AccountPlanKind.MISTRAL_CODE: "E",
+    }
+    whoami = WhoAmIResult(
+        plan_type=plan_type,
+        plan_name=plan_names[plan_type],
+        organization_kind="I",
+        api_key_scope=api_key_scope,
+        is_vibe_api_key=is_vibe_api_key,
+    )
+    mode = await evaluate_oidc_migration_mode(
+        client_entrypoint="cli",
+        config=build_test_vibe_config(),
+        provider=_default_mistral(),
+        whoami=whoami,
+        auth_mechanism=AuthMechanism.API_KEY,
+        credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+        growthbook_variants={
+            ExperimentName.OIDC_MIGRATION_MODE.value: "forced",
+            ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value: include_payg,
+        },
+        environ={},
+    )
+    assert mode == expected_mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ci_env",
+        "oidc_disabled",
+        "auth_mechanism_api_key_override",
+        "non_cli_entrypoint",
+        "private_org",
+        "custom_console",
+        "memory_token_store",
+        "third_party_reusing_mistral_key",
+        "custom_mistral_proxy_reusing_mistral_key",
+    ],
+)
+async def test_forced_mode_never_activates_when_safety_invariants_fail(
+    clean_migration_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    del clean_migration_env
+    config = build_test_vibe_config()
+    provider = _default_mistral()
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        organization_kind="P" if case == "private_org" else "I",
+        api_key_scope="vibe",
+    )
+    environ: dict[str, str] = {OIDC_MIGRATION_MODE_ENV_VAR: "forced"}
+    entrypoint = "programmatic" if case == "non_cli_entrypoint" else "cli"
+
+    if case == "ci_env":
+        environ["CI"] = "1"
+    elif case == "oidc_disabled":
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    elif case == "auth_mechanism_api_key_override":
+        environ[AUTH_MECHANISM_ENV_VAR] = "api_key"
+    elif case == "custom_console":
+        config = build_test_vibe_config(
+            console_base_url="https://console.private.example"
+        )
+    elif case == "memory_token_store":
+        monkeypatch.setenv("VIBE_TOKEN_STORE", "memory")
+    elif case == "third_party_reusing_mistral_key":
+        proxy = ProviderConfig(
+            name="my-proxy",
+            api_base="https://proxy.example.com/v1",
+            api_key_env_var="MISTRAL_API_KEY",
+            backend=Backend.GENERIC,
+        )
+        config = build_test_vibe_config(providers=[provider, proxy])
+    elif case == "custom_mistral_proxy_reusing_mistral_key":
+        mistral_proxy = ProviderConfig(
+            name="mistral-proxy",
+            api_base="https://proxy.corp.example/v1",
+            api_key_env_var="MISTRAL_API_KEY",
+            backend=Backend.MISTRAL,
+        )
+        config = build_test_vibe_config(providers=[provider, mistral_proxy])
+
+    mode = await evaluate_oidc_migration_mode(
+        client_entrypoint=entrypoint,
+        config=config,
+        provider=provider,
+        whoami=whoami,
+        auth_mechanism=AuthMechanism.API_KEY,
+        credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+        environ=environ,
+    )
+    assert mode is None
+
+
+@pytest.mark.asyncio
+async def test_disk_cached_growthbook_forced_downgrades_to_soft_until_live_eval(
+    clean_migration_env: dict[str, str],
+) -> None:
+    del clean_migration_env
+    from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
+    from vibe.core.config.layers.growthbook import GrowthbookLayer
+
+    config = build_test_vibe_config()
+    provider = _default_mistral()
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        organization_kind="I",
+        api_key_scope="vibe",
+    )
+    orchestrator = FakeConfigOrchestrator(config)
+    layer = GrowthbookLayer()
+    layer.set_variants(
+        {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"}, from_cache=True
+    )
+    orchestrator.insert_layer(layer, 0)
+
+    # Disk-cached "forced" downgrades to "soft" so a kill-switch never lags behind a stale cache.
+    assert oidc_migration_rollout_mode(orchestrator, environ={}) == "soft"
+    assert (
+        await evaluate_oidc_migration_mode(
+            client_entrypoint="cli",
+            config=config,
+            provider=provider,
+            whoami=whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            orchestrator=orchestrator,
+            environ={},
+        )
+        == "soft"
+    )
+
+    # Explicit local VIBE_CLI_OIDC_MIGRATION_MODE=forced still returns "forced" for QA/testing.
+    assert (
+        oidc_migration_rollout_mode(
+            orchestrator, environ={OIDC_MIGRATION_MODE_ENV_VAR: "forced"}
+        )
+        == "forced"
+    )
+    assert (
+        await evaluate_oidc_migration_mode(
+            client_entrypoint="cli",
+            config=config,
+            provider=provider,
+            whoami=whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            orchestrator=orchestrator,
+            environ={OIDC_MIGRATION_MODE_ENV_VAR: "forced"},
+        )
+        == "forced"
+    )
+
+    # Once confirmed by a live eval, "forced" activates.
+    layer.mark_live()
+    assert oidc_migration_rollout_mode(orchestrator, environ={}) == "forced"
+    assert (
+        await evaluate_oidc_migration_mode(
+            client_entrypoint="cli",
+            config=config,
+            provider=provider,
+            whoami=whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            orchestrator=orchestrator,
+            environ={},
+        )
+        == "forced"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other_api_base",
+    [
+        "https://api.mistral.ai",
+        "https://api.mistral.ai/",
+        "https://api.mistral.ai/v1",
+        "https://api.mistral.ai/v1/",
+    ],
+)
+@pytest.mark.parametrize("rollout_mode", ["soft", "forced"])
+async def test_second_mistral_provider_with_equivalent_public_base_stays_eligible(
+    clean_migration_env: dict[str, str], other_api_base: str, rollout_mode: str
+) -> None:
+    del clean_migration_env
+    provider = _default_mistral()
+    other = ProviderConfig(
+        name="mistral-alias",
+        api_base=other_api_base,
+        api_key_env_var="MISTRAL_API_KEY",
+        backend=Backend.MISTRAL,
+    )
+    config = build_test_vibe_config(providers=[provider, other])
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        organization_kind="I",
+        api_key_scope="vibe",
+    )
+    mode = await evaluate_oidc_migration_mode(
+        client_entrypoint="cli",
+        config=config,
+        provider=provider,
+        whoami=whoami,
+        auth_mechanism=AuthMechanism.API_KEY,
+        credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+        growthbook_variants={ExperimentName.OIDC_MIGRATION_MODE.value: rollout_mode},
+        environ={},
+    )
+    assert mode == rollout_mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rollout_mode", ["soft", "forced"])
+async def test_corporate_mistral_proxy_reusing_mistral_key_fails_closed_in_soft_and_forced(
+    clean_migration_env: dict[str, str], rollout_mode: str
+) -> None:
+    del clean_migration_env
+    provider = _default_mistral()
+    proxy = ProviderConfig(
+        name="mistral-corp-proxy",
+        api_base="https://proxy.corp.example/v1",
+        api_key_env_var="MISTRAL_API_KEY",
+        backend=Backend.MISTRAL,
+    )
+    config = build_test_vibe_config(providers=[provider, proxy])
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        organization_kind="I",
+        api_key_scope="vibe",
+    )
+    mode = await evaluate_oidc_migration_mode(
+        client_entrypoint="cli",
+        config=config,
+        provider=provider,
+        whoami=whoami,
+        auth_mechanism=AuthMechanism.API_KEY,
+        credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+        growthbook_variants={ExperimentName.OIDC_MIGRATION_MODE.value: rollout_mode},
+        environ={},
+    )
+    assert mode is None
+
+
+def test_should_confirm_live_forced_migration_scopes_to_unmigrated_cli_forced_variant(
+    clean_migration_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del clean_migration_env
+    from vibe.setup.auth._oidc_migration import should_confirm_live_forced_migration
+
+    forced = {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"}
+    soft = {ExperimentName.OIDC_MIGRATION_MODE.value: "soft"}
+    vibe_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT, plan_name="INDIVIDUAL", api_key_scope="vibe"
+    )
+
+    assert should_confirm_live_forced_migration(
+        client_entrypoint="cli", variants=forced, whoami=vibe_whoami, environ={}
+    )
+    assert should_confirm_live_forced_migration(
+        client_entrypoint="cli",
+        variants=forced,
+        whoami=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT, plan_name="INDIVIDUAL", is_vibe_api_key=True
+        ),
+        environ={},
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="cli",
+        variants=forced,
+        whoami=WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="INDIVIDUAL",
+            api_key_scope="vibe",
+            is_vibe_api_key=False,
+        ),
+        environ={},
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="cli",
+        variants=forced,
+        whoami=WhoAmIResult.from_whoami({
+            "plan_type": "CHAT",
+            "plan_name": "INDIVIDUAL",
+            "api_key_scope": "vibe",
+            "is_vibe_api_key": "true",
+        }),
+        environ={},
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="cli", variants=forced, whoami=None, environ={}
+    )
+    for non_vibe_scope in (None, "workspace", "codestral", "admin", "unknown"):
+        assert not should_confirm_live_forced_migration(
+            client_entrypoint="cli",
+            variants=forced,
+            whoami=WhoAmIResult(
+                plan_type=AccountPlanKind.CHAT,
+                plan_name="INDIVIDUAL",
+                api_key_scope=non_vibe_scope,
+            ),
+            environ={},
+        )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="desktop", variants=forced, whoami=vibe_whoami, environ={}
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="cli", variants=soft, whoami=vibe_whoami, environ={}
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="cli",
+        variants=forced,
+        whoami=vibe_whoami,
+        environ={OIDC_MIGRATION_MODE_ENV_VAR: "forced"},
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="cli",
+        variants=forced,
+        whoami=vibe_whoami,
+        environ={OIDC_MIGRATION_ENV_VAR: "0"},
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="cli",
+        variants=forced,
+        whoami=vibe_whoami,
+        environ={"CI": "1"},
+    )
+    monkeypatch.setattr(
+        "vibe.setup.auth._oidc_migration.read_persisted_auth_mechanism",
+        lambda: AuthMechanism.OIDC,
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="cli", variants=forced, whoami=vibe_whoami, environ={}
     )

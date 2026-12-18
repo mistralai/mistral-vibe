@@ -231,3 +231,33 @@ async def test_an_org_config_landing_on_an_idle_session_reaches_the_model_picker
         await agent.close()
 
     assert {"small"} in model_options()
+
+
+@pytest.mark.asyncio
+async def test_model_and_thinking_picks_stay_in_their_session(
+    config_dir: Path, tmp_path: Path
+) -> None:
+    _add_model(config_dir, "small", thinking_levels=["off", "high"])
+    config_file = config_dir / "config.toml"
+    saved_before = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    agent = _connected_agent()
+    picked = await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
+
+    try:
+        await agent.set_config_option(
+            config_id="model", session_id=picked.session_id, value="small"
+        )
+        response = await agent.set_config_option(
+            config_id="thinking", session_id=picked.session_id, value="off"
+        )
+        other = await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
+    finally:
+        await agent.close()
+
+    assert _select(response.config_options, "model").current_value == "small"
+    assert _select(response.config_options, "thinking").current_value == "off"
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == saved_before
+    assert (
+        _select(other.config_options or [], "model").current_value
+        == (saved_before["active_model"])
+    )

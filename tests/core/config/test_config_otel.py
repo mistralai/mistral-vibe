@@ -1,11 +1,26 @@
 from __future__ import annotations
 
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
 import pytest
 
 from tests.constants import ANTHROPIC_BASE_URL
-from vibe.core.config import OtelSpanExporterConfig, ProviderConfig, VibeConfigSchema
+from vibe.core.config import (
+    OtelSpanExporterConfig,
+    ProviderConfig,
+    VibeConfigSchema,
+    managed_config_cache as mcc,
+    otel as otel_cfg,
+)
+from vibe.core.config._external_monitoring import set_external_monitoring_disabled
 from vibe.core.tracing import build_otel_span_exporter_config
 from vibe.core.types import Backend
+from vibe.utils.api_keys import process_keyring_reads
+from vibe.utils.keyring import clear_api_key_keyring_cache
+from vibe.utils.paths import GlobalPath
 
 
 def _exporter_config(config: VibeConfigSchema) -> OtelSpanExporterConfig | None:
@@ -40,9 +55,10 @@ class TestOtelSpanExporterConfig:
         [
             ("https://api.eu.mistral.ai/v1", "EU_KEY", "sk-eu"),
             ("https://api.us.mistral.ai/v1", "US_KEY", "sk-us"),
+            ("https://private.corp", "PC_KEY", "sk-private"),
         ],
     )
-    def test_uses_global_endpoint_for_public_regional_api_host(
+    def test_provider_fallback_to_global_endpoint_uses_default_key(
         self,
         api_base: str,
         api_key_env_var: str,
@@ -50,12 +66,14 @@ class TestOtelSpanExporterConfig:
         vibe_config: VibeConfigSchema,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setenv(api_key_env_var, api_key)
         config = vibe_config.model_copy(
             update={
                 "providers": [
                     ProviderConfig(
-                        name="mistral-regional",
+                        name="mistral-fallback",
                         api_base=api_base,
                         api_key_env_var=api_key_env_var,
                         backend=Backend.MISTRAL,
@@ -63,10 +81,14 @@ class TestOtelSpanExporterConfig:
                 ]
             }
         )
+        assert _exporter_config(config) is None
+
+        global_key = "global-test-key"
+        monkeypatch.setenv("MISTRAL_API_KEY", global_key)
         result = _exporter_config(config)
         assert result is not None
         assert result.endpoint == "https://api.mistral.ai/telemetry/v1/traces"
-        assert result.headers == {"Authorization": f"Bearer {api_key}"}
+        assert result.headers == {"Authorization": f"Bearer {global_key}"}
 
     def test_falls_back_to_default_when_no_mistral_provider(
         self, vibe_config: VibeConfigSchema, monkeypatch: pytest.MonkeyPatch
@@ -170,3 +192,146 @@ class TestOtelSpanExporterConfig:
             endpoint="https://my-collector:4318/api/public/otel/v1/traces"
         )
         assert result.headers is None
+
+
+_MDM = "vibe.core.config.layers.managed.LOCAL_MANAGED_CONFIG_FILE"
+_ck, _store = mcc.managed_config_cache_key, mcc.store_cached_managed_config
+
+
+async def _pair(**kw: Any) -> tuple[bool, str]:
+    c = await otel_cfg.build_process_otel_config(**kw)
+    return c.enable_otel, c.otel_endpoint
+
+
+@pytest.mark.asyncio
+async def test_process_layer_precedence(
+    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (d := config_dir / "config.d").mkdir()
+    frag = 'enable_otel = true\notel_endpoint = "https://f"\notel_redaction = "none"\n'
+    (d / "10-otel.toml").write_text(frag)
+    cfg_file = config_dir / "config.toml"
+    cfg_file.write_text(
+        'otel_endpoint = "https://u.ex"\n'
+        "auto_compact_threshold = -1\n[tools.bash]\ndefault_timeout = 300\n"
+    )
+    monkeypatch.setenv("VIBE_OTEL_REDACTION", "strict")
+    disk = await otel_cfg.build_process_otel_config()
+    assert (disk.enable_otel, disk.otel_endpoint) == (True, "https://u.ex")
+    assert disk.otel_redaction is otel_cfg.OtelRedactionMode.STRICT
+    sup = dict(enable_otel=False, otel_endpoint="https://s", auto_compact_threshold=-1)
+    assert await _pair(user_config=sup) == (False, "https://s")
+    monkeypatch.setenv("VIBE_ENABLE_OTEL", "true")
+    managed = tmp_path / "m.toml"
+    managed.write_text('enable_otel = false\notel_endpoint = "https://m"\n')
+    monkeypatch.setattr(_MDM, GlobalPath(lambda: managed))
+    assert await _pair() == (False, "https://m")
+    k = _ck(otel_cfg.VibeConfigSchema())
+    _store(k, 'enable_otel = true\notel_endpoint = "https://a"\n')
+    assert await _pair() == (True, "https://a")
+    set_external_monitoring_disabled(True)
+    assert not (await _pair())[0]
+
+
+@pytest.mark.asyncio
+async def test_process_otel_config_migrates_legacy_user_config_in_memory(
+    config_dir: Path,
+) -> None:
+    cfg_file = config_dir / "config.toml"
+    cfg_file.write_text(
+        'enable_otel = true\notel_endpoint = "https://u.ex"\n'
+        "auto_compact_threshold = -1\n[tools.bash]\ndefault_timeout = 300\n"
+    )
+    original = cfg_file.read_bytes()
+    cfg_file.chmod(0o444)
+    config_dir.chmod(0o555)
+    try:
+        cfg = await otel_cfg.build_process_otel_config()
+    finally:
+        config_dir.chmod(0o755)
+        cfg_file.chmod(0o644)
+    assert (cfg.enable_otel, cfg.otel_endpoint) == (True, "https://u.ex")
+    assert cfg_file.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_project_cache_and_keyring(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    kr = process_keyring_reads()
+    with monkeypatch.context() as mp:
+        proj_dir = tmp_path / ".vibe"
+        proj_dir.mkdir()
+        (proj_dir / "config.toml").write_text(
+            'enable_otel = true\notel_endpoint = "https://e"\n'
+        )
+        mp.chdir(tmp_path)
+        mp.setattr(kr, "read_entry", lambda *_a, **_k: pytest.fail("keyring"))
+        assert await _pair() == (False, "")
+        _store(_ck(otel_cfg.VibeConfigSchema()), "enable_otel = [\n")
+        with caplog.at_level("WARNING"):
+            assert not (await _pair())[0]
+        assert "Could not parse cached admin config" in caplog.text
+    (config_dir / "managed_config_cache.json").write_text("{}")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_ENABLE_OTEL", "true")
+    entered, release = threading.Event(), threading.Event()
+    fill = "vibe.utils.keyring_reads.fill_api_key_cache"
+
+    def slow_fill(_k: str) -> bool:
+        entered.set()
+        release.wait(timeout=5.0)
+        return False
+
+    monkeypatch.setattr(fill, slow_fill)
+    monkeypatch.setattr(otel_cfg, "_STARTUP_KEYRING_TIMEOUT_SECONDS", 0.05)
+    caplog.clear()
+    started = time.monotonic()
+    try:
+        with caplog.at_level("WARNING"), kr.off_loop(on_read=lambda: None):
+            enabled, _ = await _pair()
+        elapsed = time.monotonic() - started
+        entered.wait(timeout=1.0)
+    finally:
+        release.set()
+        kr.wait_for_reads(timeout=2.0)
+    assert entered.is_set()
+    assert not enabled and elapsed < 1.0
+    assert "Could not resolve cached admin config" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cached_admin_unavailable_key_fails_closed(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_ENABLE_OTEL", "true")
+    assert (await _pair())[0]
+
+    (config_dir / "managed_config_cache.json").write_text("{}")
+    kr = process_keyring_reads()
+    with caplog.at_level("WARNING"):
+        assert not (await _pair())[0]
+    assert "Could not resolve cached admin config" in caplog.text
+
+    caplog.clear()
+    clear_api_key_keyring_cache()
+    monkeypatch.setattr(
+        "keyring.get_password",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("keychain locked")),
+    )
+    with caplog.at_level("WARNING"):
+        assert not (await _pair())[0]
+    assert "Could not resolve cached admin config" in caplog.text
+
+    caplog.clear()
+    clear_api_key_keyring_cache()
+    monkeypatch.setattr("keyring.get_password", lambda *_a, **_k: None)
+    with caplog.at_level("WARNING"), kr.off_loop(on_read=lambda: None):
+        assert not (await _pair())[0]
+    assert "Could not resolve cached admin config" in caplog.text

@@ -8,6 +8,7 @@ use ratatui::Frame;
 use super::browser_sign_in;
 use super::panel::{render, Hint, Row, Subtitle, PANEL_WIDTH};
 use crate::app::App;
+use crate::setup::auth::sign_in_flow::OidcFallbackReason;
 use crate::setup::wizard::sign_in::{BrowserSignInState, DeviceCodeInfo, SignInVariant};
 use crate::setup::wizard::OnboardingState;
 use crate::ui::theme;
@@ -49,8 +50,11 @@ pub(super) fn draw(
         rows.push(Row::Blank(2));
     }
     rows.push(Row::Hint(Hint::for_sign_in(&state)));
-    let subtitle = if device.is_some() {
-        "Open the link below on any device and enter the code"
+    let subtitle = if let Some(device) = device {
+        device
+            .fallback_reason
+            .map(OidcFallbackReason::notice)
+            .unwrap_or("Open the link below on any device and enter the code")
     } else if state.variant == SignInVariant::Error {
         "Device sign-in could not start"
     } else {

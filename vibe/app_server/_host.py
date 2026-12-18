@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from vibe.app_server._cached_layers import apply_cached_layers
+from vibe.app_server._commands import COMMAND_METHODS, CommandsController
 from vibe.app_server._config_changes import ConfigChanges
 from vibe.app_server._config_errors import USER_CONFIG_ERRORS, user_config_error
 from vibe.app_server._config_introspect import (
@@ -89,6 +90,8 @@ from vibe.app_server.protocol import (
     ConfigSchemaReadParams,
     ConfigSchemaReadResponse,
     EmptyResponse,
+    LogLevelReadParams,
+    LogLevelResponse,
     PrAutomationDefaultsReadParams,
     PrAutomationDefaultsReadResponse,
     PrAutomationDefaultsUpdateParams,
@@ -146,7 +149,7 @@ from vibe.core.config.layers.environment import EnvironmentLayer
 from vibe.core.config.layers.managed import LocalManagedConfigLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator, ConfigPatchValidationError
 from vibe.core.config.patch import AddOperationPatch
-from vibe.core.config.vibe_schema import DEFAULT_PROVIDERS, VIBE_BOT_KEYS
+from vibe.core.config.vibe_schema import DEFAULT_PROVIDERS, hidden_config_keys
 from vibe.core.git.errors import (
     GitError,
     GitRepositoryNotFoundError,
@@ -175,7 +178,7 @@ from vibe.core.skills.manager import SkillManager
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.trusted_folders import TrustedFoldersManager
 from vibe.core.types import LLMMessage, SessionMetadata
-from vibe.observability.logging import logger
+from vibe.observability.logging import get_log_level_chain, logger
 from vibe.setup.auth._auth_mechanism import AuthMechanism
 from vibe.utils.session_environment import fallback_cwd
 
@@ -190,9 +193,11 @@ _HOST_METHODS = frozenset({
     "agents/list",
     "config/read",
     "config/schema",
+    "diagnostics/logLevel/read",
     *_SETTING_METHODS,
     *PROJECT_LINK_METHODS,
     *LOCAL_PROJECT_METHODS,
+    *COMMAND_METHODS,
     "session/delete",
     "session/history/list",
     "session/read",
@@ -201,6 +206,8 @@ _HOST_METHODS = frozenset({
     # holding it, so the move is the record and nothing else.
     "session/relocate",
     "session/rename",
+    "setup/auth-status",
+    "setup/sign-out",
     "setup/load-credential",
     "setup/status",
     "setup/store-credential",
@@ -220,6 +227,17 @@ _HOST_METHODS = frozenset({
     "workspace/git/worktrees/prune",
     "workspace/git/worktrees/remove",
 })
+
+
+def _log_level_response() -> LogLevelResponse:
+    """This process's log-level chain, projected to the settings wire."""
+    chain = get_log_level_chain()
+    return LogLevelResponse(
+        session=chain.session,
+        env=chain.env,
+        config=chain.config,
+        effective=chain.effective,
+    )
 
 
 class HostRequestHandler:
@@ -256,6 +274,7 @@ class HostRequestHandler:
         self._builtin_plugin_roots = builtin_plugin_roots
         self._project_links = ProjectLinksController()
         self._local_projects = LocalProjectsController()
+        self._commands = CommandsController()
         self._setup = SetupRequestHandler(
             harness_files, lambda cwd: self._load_orchestrator(self._session_files(cwd))
         )
@@ -349,7 +368,7 @@ class HostRequestHandler:
             raise RequestFailure(ProtocolErrorCode.NOT_FOUND, str(exc)) from exc
         return DispatchResult(response)
 
-    async def _dispatch(
+    async def _dispatch(  # noqa: PLR0912 - the wire's whole host-method catalogue
         self,
         method: str,
         raw_params: dict[str, Any],
@@ -366,6 +385,11 @@ class HostRequestHandler:
             case "config/schema":
                 validate_params(ConfigSchemaReadParams, raw_params)
                 response: ProtocolModel = config_schema_response()
+            case "diagnostics/logLevel/read":
+                # The chain is process state: no session needed, the Host
+                # answers it for any connection.
+                validate_params(LogLevelReadParams, raw_params)
+                response = _log_level_response()
             case _ if method in _SETTING_METHODS:
                 response = await self._dispatch_setting(method, raw_params)
             case "config/read":
@@ -396,6 +420,8 @@ class HostRequestHandler:
                 response = await self._hooks.dispatch(method, raw_params)
             case _ if method in PROJECT_LINK_METHODS:
                 response = await self._project_links.dispatch(method, raw_params)
+            case _ if method in COMMAND_METHODS:
+                response = await self._commands.dispatch(method, raw_params)
             case _ if method.startswith("setup/"):
                 # The server rejects pre-initialize requests, so a live
                 # setup call always carries the handshake's client info.
@@ -1181,7 +1207,7 @@ _PR_DEFAULT_LOCKED_REASON_FALLBACK = (
 @lru_cache(maxsize=1)
 def config_schema_response() -> ConfigSchemaReadResponse:
     schema = config_json_schema(VibeConfigSchema)
-    for key in VIBE_BOT_KEYS:
+    for key in hidden_config_keys(None):
         schema["properties"].pop(key, None)
     encoded = json.dumps(schema, sort_keys=True, separators=(",", ":")).encode()
     version = hashlib.sha256(encoded, usedforsecurity=False).hexdigest()

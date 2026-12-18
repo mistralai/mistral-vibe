@@ -49,6 +49,29 @@ impl StoredApiKeyRemoval {
     }
 }
 
+/// Closed-vocabulary reason why an OIDC sign-in attempt switched flows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OidcFallbackReason {
+    CallbackBindError,
+}
+
+impl OidcFallbackReason {
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "callback_bind_error" => Some(Self::CallbackBindError),
+            _ => None,
+        }
+    }
+
+    pub fn notice(self) -> &'static str {
+        match self {
+            Self::CallbackBindError => {
+                "Local callback port unavailable — sign in with this code instead"
+            }
+        }
+    }
+}
+
 /// Events from the browser sign-in flow.
 #[derive(Debug, Clone)]
 pub enum SignInEvent {
@@ -60,6 +83,7 @@ pub enum SignInEvent {
         verification_uri: String,
         verification_uri_complete: Option<String>,
         user_code: String,
+        fallback_reason: Option<OidcFallbackReason>,
     },
     StatusChanged(SignInStatus),
     Completed {
@@ -69,12 +93,14 @@ pub enum SignInEvent {
         cli_auth_mechanism: Option<CliAuthMechanism>,
         stored_api_key_removal: Option<StoredApiKeyRemoval>,
         shell_api_key_preserved: bool,
+        storage_notice: Option<String>,
     },
     OidcTenantSelectionRequired {
         attempt_id: String,
         tenants: Vec<super::oidc_tenants::OidcTenantOption>,
         current: Option<super::oidc_tenants::OidcTenantRef>,
         suggested: Option<super::oidc_tenants::OidcTenantRef>,
+        storage_notice: Option<String>,
     },
     OidcTenantSelectionFailed {
         message: String,

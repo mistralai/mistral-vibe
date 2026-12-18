@@ -132,6 +132,7 @@ class ConfigResource:
         *,
         model_alias: str | None = None,
         reasoning_effort: ThinkingLevel | None = None,
+        session_only: bool = False,
     ) -> RuntimeMutationStatus:
         """Pick the model, and how hard it thinks, without waiting for idle.
 
@@ -152,6 +153,7 @@ class ConfigResource:
                     session_id=self._state.session_id,
                     model_alias=model_alias,
                     reasoning_effort=reasoning_effort,
+                    session_only=session_only,
                 ),
             ),
         )
@@ -181,8 +183,10 @@ class ConfigResource:
         )
         _raise_for_write(response)
 
-    async def set_thinking(self, level: ThinkingLevel) -> RuntimeMutationStatus:
-        return await self.write_model(reasoning_effort=level)
+    async def set_thinking(
+        self, level: ThinkingLevel, *, session_only: bool = False
+    ) -> RuntimeMutationStatus:
+        return await self.write_model(reasoning_effort=level, session_only=session_only)
 
     async def reload(self, *, reload_runtime: bool = True) -> int:
         client = await self._connection.connect()

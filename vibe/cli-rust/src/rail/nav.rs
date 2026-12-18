@@ -1,4 +1,4 @@
-//! Navigation mode beyond the chips: the composer title's model, thinking level and mode, and the footer's cwd and context, in rows the arrows walk.
+//! Navigation mode beyond the chips: the composer title's model, thinking level and mode, and the footer's cwd, usage and context, in rows the arrows walk.
 
 use std::sync::Arc;
 
@@ -23,6 +23,7 @@ pub enum Chrome {
     Thinking,
     Mode,
     Cwd,
+    Usage,
     Context,
 }
 
@@ -71,6 +72,7 @@ pub fn area(app: &App, chrome: Chrome) -> Rect {
         Chrome::Thinking => view.thinking_area,
         Chrome::Mode => view.mode_area,
         Chrome::Cwd => view.footer_cwd_area,
+        Chrome::Usage => view.footer_usage_area,
         Chrome::Context => view.footer_tokens_area,
     }
 }
@@ -95,7 +97,7 @@ fn rows(app: &App) -> Vec<Vec<Spot>> {
         true => Vec::new(),
         false => chrome(&[Chrome::Model, Chrome::Thinking, Chrome::Mode]),
     };
-    let footer = chrome(&[Chrome::Cwd, Chrome::Context]);
+    let footer = chrome(&[Chrome::Cwd, Chrome::Usage, Chrome::Context]);
     let mut rows = vec![chips, title, footer];
     rows.retain(|row| !row.is_empty());
     rows
@@ -247,6 +249,10 @@ fn activate(app: &mut App, client: &Arc<Client>) {
             crate::context_app::open(app, client);
             crate::telemetry::slash_command_clicked(app, "/context", "navigation");
         }
+        Spot::Chrome(Chrome::Usage) => {
+            crate::usage_app::open(app, client);
+            crate::telemetry::slash_command_clicked(app, "/usage", "navigation");
+        }
     }
 }
 
@@ -267,7 +273,7 @@ pub fn hints(app: &App) -> Option<Vec<Hint>> {
         return crate::session_nav::hints(app).or(Some(unlisted));
     }
     let verb = match current(app)? {
-        Spot::Item(_) | Spot::Chrome(Chrome::Context) => action::OPEN,
+        Spot::Item(_) | Spot::Chrome(Chrome::Context | Chrome::Usage) => action::OPEN,
         Spot::Chrome(Chrome::Cwd) => action::COPY,
         Spot::Chrome(_) => action::CHANGE,
     };

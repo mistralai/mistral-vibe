@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod bulk;
 mod bulk_result;
+pub mod clean_progress;
 pub mod delete;
 mod keys;
 pub mod leftovers;
@@ -22,6 +23,7 @@ use crate::option_list::{MultiAction, OptionList};
 use crate::server::{Client, StorageRefreshParams, StorageUsage};
 
 pub use bulk::waiting_for_scan;
+pub use clean_progress::on_progress as on_clean_progress;
 pub use keys::handle_key;
 pub use refresh::on_updated;
 pub use refresh::replace;
@@ -138,6 +140,10 @@ pub enum Event {
     Acted(actions::Acted),
     Bulk(Vec<actions::Acted>),
     Cleaned(Result<crate::server::StorageLeftoversCleanResponse, String>),
+    CleanCancelResult {
+        operation_id: String,
+        result: Result<bool, String>,
+    },
     Deleted(Result<crate::server::StorageSessionsDeleteResponse, String>),
     /// A refresh answered with the scan whose `storage/usage/updated` will answer it.
     Refreshed {
@@ -150,6 +156,10 @@ pub enum Event {
 
 pub fn open(app: &mut App, client: &Arc<Client>) {
     if app.storage.open || app.storage.loading {
+        return;
+    }
+    if app.storage.cleanup.is_some() {
+        app.storage.open = true;
         return;
     }
     if pending(app) {
@@ -176,6 +186,10 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
         Event::Acted(acted) => actions::acted(app, client, acted),
         Event::Bulk(acted) => bulk::bulk_done(app, client, acted),
         Event::Cleaned(answer) => leftovers::cleaned(app, answer),
+        Event::CleanCancelResult {
+            operation_id,
+            result,
+        } => clean_progress::cancel_result(app, &operation_id, result),
         Event::Deleted(answer) => delete::deleted(app, answer),
         Event::Refreshed {
             bulk,

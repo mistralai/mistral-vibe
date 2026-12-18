@@ -15,9 +15,9 @@ from mistralai_vibe_local_harness.protocol import (
     RustTextContentBlock,
 )
 from mistralai_vibe_local_harness.vibe import HookContext, LocalRuntimeAdapterConfig
-from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
 from mistralai_vibe_local_harness.vibe._local_actions import HookAgentIdentity
 from mistralai_vibe_local_harness.vibe._projection import displayed_user_content
+from vibe.app_server._hook_process import HostHookResult
 from vibe.app_server._host_hooks import (
     HostHook,
     HostHooks,

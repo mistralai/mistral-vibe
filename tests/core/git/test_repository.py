@@ -151,7 +151,9 @@ class TestGitRepositoryGetMetadata:
         with (
             patch.object(repo, "_repo_or_raise", return_value=mock),
             patch.object(
-                repo, "_get_remote_default_branch", AsyncMock(return_value="origin/dev")
+                repo,
+                "_get_remote_default_branch",
+                AsyncMock(return_value="refs/remotes/origin/dev"),
             ),
         ):
             info = await repo.get_metadata()

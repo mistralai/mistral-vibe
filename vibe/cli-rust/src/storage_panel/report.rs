@@ -106,11 +106,19 @@ pub struct CleanupCounts {
     /// Kept by the server's re-check.
     pub kept: usize,
     pub estimated: u64,
+    pub cancelled: bool,
 }
 
 pub fn leftover_cleanup(app: &App, counts: &CleanupCounts) {
+    let status = if counts.cancelled {
+        "cancelled"
+    } else if counts.removed > 0 {
+        "success"
+    } else {
+        "error"
+    };
     let properties = json!({
-        "status": if counts.removed > 0 { "success" } else { "error" },
+        "status": status,
         "suggested_bucket": count_bucket(counts.offered),
         "selected_bucket": count_bucket(counts.selected),
         "removed_bucket": count_bucket(counts.removed),

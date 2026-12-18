@@ -458,6 +458,8 @@ def _shared_spec(args: argparse.Namespace) -> shared.SharedSpec:
         mcp_servers=args.mcp_servers,
         subagent_counts=shared.parse_counts(args.subagent_counts),
         subagents=args.subagents,
+        resident_sessions=args.resident_sessions,
+        resident_cap=args.resident_cap,
         traced=args.traced,
         subagent_load=shared.SubagentLoadSpec(
             memory_counts=shared.parse_counts(args.subagent_memory_counts),
@@ -469,6 +471,7 @@ def _shared_spec(args: argparse.Namespace) -> shared.SharedSpec:
             relief=args.subagent_relief,
             busy_counts=shared.parse_counts(args.subagent_busy_counts),
             busy_s=args.subagent_busy_s,
+            cycles=args.subagent_cycles,
         ),
         target_memory=shared.TargetMemorySpec(
             shapes_turns=shared.parse_counts(args.tm_shapes_turns),
@@ -602,8 +605,9 @@ def _add_shared_common(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--scenarios",
         default=None,
-        help="comma list from empty,history,stdio_mcp,subagents and the opt-in "
-        "subagent_memory,subagent_busy (default: the first four, as applicable)",
+        help="comma list from empty,history,first_send,stdio_mcp,subagents,resident "
+        "and the opt-in subagent_memory,subagent_busy,subagent_cycles,target_memory "
+        "(default: the first six, as applicable)",
     )
     p.add_argument(
         "--counts",
@@ -649,7 +653,7 @@ def _add_shared_common(p: argparse.ArgumentParser) -> None:
         type=int,
         default=memory_defaults.repeats,
         help="fresh app servers per shape in target_memory; the report holds the median "
-        "(default: 3, what CI runs)",
+        "(the lowest for the 12-turn reopen peak; default: 3, what CI runs)",
     )
     p.add_argument(
         "--tm-work-repeats",
@@ -686,14 +690,16 @@ def _add_shared_common(p: argparse.ArgumentParser) -> None:
         "--subagent-idle-unload-s",
         type=float,
         default=defaults.idle_unload_s,
-        help="seconds a settled subagent stays loaded, in builds that unload idle subagents "
-        "(default: 20; builds without the limit ignore it)",
+        help="seconds a settled subagent stays loaded, in local-runtime builds that unload idle "
+        "subagents (default: 60, the target runtime's own release; builds without the limit "
+        "ignore it)",
     )
     p.add_argument(
         "--subagent-idle-s",
         type=float,
         default=defaults.idle_s,
-        help="seconds subagent_memory waits after the children settle (default: 25)",
+        help="seconds of subagent_memory's idle phase, the same on every runtime (default: 75, "
+        "past the target runtime's 60 s release)",
     )
     p.add_argument(
         "--subagent-relief",
@@ -710,6 +716,25 @@ def _add_shared_common(p: argparse.ArgumentParser) -> None:
         type=float,
         default=defaults.busy_s,
         help="seconds each subagent streams its answer in subagent_busy (default: 20)",
+    )
+    p.add_argument(
+        "--resident-sessions",
+        type=int,
+        default=shared.DEFAULT_RESIDENT_SESSIONS,
+        help="idle sessions started in the resident scenario (default: 4)",
+    )
+    p.add_argument(
+        "--resident-cap",
+        type=int,
+        default=shared.DEFAULT_RESIDENT_CAP,
+        help="max_resident_sessions in the resident scenario (default: 2)",
+    )
+    p.add_argument(
+        "--subagent-cycles",
+        type=int,
+        default=defaults.cycles,
+        help="roots opened and closed one after another in one app server in subagent_cycles "
+        f"(opt-in scenario; at least {shared.MIN_SUBAGENT_CYCLES}, default: {defaults.cycles})",
     )
     p.add_argument(
         "--traced",

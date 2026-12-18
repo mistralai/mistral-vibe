@@ -304,17 +304,22 @@ class LegacyMCPDescriptorCache:
             total -= size
 
 
-def descriptor_cache_key(*, server_fingerprint: str, descriptor_revision: str) -> str:
-    return json.dumps(
-        {
-            "format": _FORMAT,
-            "namingVersion": "legacy-proxy/v1",
-            "serverFingerprint": server_fingerprint,
-            "descriptorRevision": descriptor_revision,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+def descriptor_cache_key(
+    *, server_fingerprint: str, descriptor_revision: str, program: str | None = None
+) -> str:
+    """``program``: the program a stdio server's bare command was looked up as
+    on the session's ``PATH``, so that sessions whose ``PATH``s find different
+    programs keep their own tools. Without a lookup the key is unchanged.
+    """
+    key = {
+        "format": _FORMAT,
+        "namingVersion": "legacy-proxy/v1",
+        "serverFingerprint": server_fingerprint,
+        "descriptorRevision": descriptor_revision,
+    }
+    if program is not None:
+        key["program"] = program
+    return json.dumps(key, sort_keys=True, separators=(",", ":"))
 
 
 def _encode(record: LegacyDescriptorCacheRecord) -> bytes:

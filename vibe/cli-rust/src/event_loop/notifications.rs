@@ -31,6 +31,7 @@ pub(super) fn absorb_notification(
             Err(_) => break,
         }
     }
+    crate::oidc_migration::maybe_open_pending_forced(app);
 }
 
 /// Mark the backend closed; surface the crash notice when it died on us.

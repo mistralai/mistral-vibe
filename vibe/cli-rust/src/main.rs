@@ -219,8 +219,15 @@ async fn run(
     }
 
     // No local config read exists here, so the `crashReportsEnabled` gate is
-    // unknowable before Ready: `SENTRY_DSN` is the operator's opt-in that
-    // covers the spawn/handshake window. Ready reconfigures per config.
+    // unknowable before Ready: the spawn/handshake window holds its reports on
+    // disk until Ready sends or deletes them.
+    observability::held_reports::set_launch_agent(
+        if cli.continue_session || cli.resume.is_some() {
+            observability::held_reports::LaunchAgent::Resumed
+        } else {
+            observability::held_reports::LaunchAgent::Selected(cli.agent.clone())
+        },
+    );
     observability::sentry::init_pre_ready(
         false,
         [("entrypoint".to_owned(), "vibe-rs".to_owned())].into(),

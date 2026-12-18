@@ -131,8 +131,8 @@ the user names the session: left out, the session names itself from its work. \
 It runs like this one, on the same model, thinking level and approval policy; \
 set `model` or `reasoning_effort` only when the user asks for one. When you \
 tell the user, link the new session as in the result's `message`; do not \
-quote its id. A session attached to another session cannot start sessions \
-itself, and one turn starts at most {MAX_TURN_STARTED_SESSIONS} sessions: past \
+quote its id. A subagent, and a session attached to another session, cannot start \
+sessions, and one turn starts at most {MAX_TURN_STARTED_SESSIONS} sessions: past \
 that, do the work here. After {MAX_SESSION_HOPS} messages and starts between \
 sessions in a row without the user writing, this call blocks until \
 {HOP_PACE_SECONDS:g} seconds after the message that started this turn arrived \
@@ -144,8 +144,8 @@ ORCHESTRATION_INSTRUCTIONS = """\
 When a task, or a plan agreed with the user, splits into independent parts \
 that each need their own branch, pull request or testing, start one attached \
 session per part with `start_session` and coordinate them from here rather \
-than doing the parts yourself; a session attached to another session does its \
-part itself. A single coherent change, small edits, questions, searches and \
+than doing the parts yourself; a session attached to another session, or a \
+subagent, does its part itself. A single coherent change, small edits, questions, searches and \
 reviews stay in this session, with `tools.agents` children when you have them."""
 
 SPAWN_TIMEOUT_SECONDS = 120.0
@@ -287,12 +287,15 @@ class SessionSpawnOrigin:
     # wrote.
     hops: int = 0
     started_by: str | None = None
+    subagent: bool = False
     # Sessions the running turn started; `count_turn_start` adds to it.
     turn_starts: int = 0
     count_turn_start: Callable[[int], None] = lambda _delta: None
     # Saves a started session's client id with the caller, so it lists the
     # session before the process running it saves anything.
     remember_started: Callable[[str], Awaitable[None]] | None = None
+    # Notes an attached session, whose report the caller can wait for.
+    report_owed: Callable[[str], None] | None = None
     # Waits out the hop pacing of the running turn's chain.
     pace_hops: Callable[[], Awaitable[None]] | None = None
 
@@ -336,6 +339,12 @@ async def run_start_session(
     a model retry is a new call with a new key.
     """
     origin = origin_of(parent_session_id)
+    if origin.subagent:
+        raise SessionSpawnError(
+            "A subagent cannot start sessions. Do the task here, or tell the "
+            "main agent what should run in a session of its own.",
+            reason=SESSION_LIMIT_DEPTH,
+        )
     if origin.started_by is not None:
         raise SessionSpawnError(
             "Another session started this one, so it cannot start sessions. Do "
@@ -396,6 +405,9 @@ async def run_start_session(
     title = spawned.title or args.title
     # The server's id is the one its peer tools take.
     session_id = spawned.session_id
+    # Before the save: the report can arrive while it runs.
+    if params.attached and origin.report_owed is not None:
+        origin.report_owed(session_id)
     if origin.remember_started is not None:
         try:
             await origin.remember_started(session_id)

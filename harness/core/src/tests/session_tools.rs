@@ -104,7 +104,7 @@ fn session_tools_reach_the_runtime_only_when_enabled() {
     );
 }
 
-fn listed_session(id: &str, status: &str) -> Value {
+fn listed_session(id: &str, status: &str, termination: Value) -> Value {
     json!({
         "id": id,
         "root_session_id": "session-1",
@@ -112,6 +112,7 @@ fn listed_session(id: &str, status: &str) -> Value {
         "title": "Fix the build",
         "preview": "The build fails on CI.",
         "status": status,
+        "termination": termination,
         "created_at": "2024-01-01T00:00:00Z",
         "updated_at": "2024-01-02T00:00:00Z",
         "archived_at": null,
@@ -120,13 +121,28 @@ fn listed_session(id: &str, status: &str) -> Value {
     })
 }
 
+fn with_field(mut value: Value, key: &str, field: Value) -> Value {
+    value[key] = field;
+    value
+}
+
+fn without_field(mut value: Value, key: &str) -> Value {
+    value
+        .as_object_mut()
+        .expect("the value is an object")
+        .remove(key);
+    value
+}
+
 ///
 /// *Prepare*: A Session with the session tools enabled, and one Runtime result for each case: a
-/// `sessions.list` page and a `sessions.read` page that match their output schemas, and a
-/// `sessions.list` page whose second Session has a status the schema does not allow.
+/// `sessions.list` page and a `sessions.read` page (one `text` at its limit) that match their
+/// output schemas, with a status and a termination outcome this Core does not know, and pages
+/// whose `preview` is null, whose `termination` is missing or holds more than its `outcome`,
+/// whose entry `text` is one character over its limit, or that hold 51 Sessions or entries.
 /// *Do*: A program calls the tool, and the Runtime returns the result.
-/// *Assert*: A matching result reaches the program with every field, `title` included. The other
-/// fails with `runtime_builtin_output_schema_mismatch`.
+/// *Assert*: A matching result reaches the program with every field, `title` included. The
+/// others fail with `runtime_builtin_output_schema_mismatch`, naming the refused field.
 ///
 #[test]
 fn runtime_results_are_checked_against_the_session_tool_output_schemas() {
@@ -134,7 +150,12 @@ fn runtime_results_are_checked_against_the_session_tool_output_schemas() {
         (
             "tools.sessions.list({})",
             json!({
-                "sessions": [listed_session("session-1", "waiting"), listed_session("session-2", "terminated")],
+                "sessions": [
+                    listed_session("session-1", "waiting", Value::Null),
+                    listed_session("session-2", "terminated", json!({"outcome": "completed"})),
+                    listed_session("session-3", "paused", Value::Null),
+                    listed_session("session-4", "terminated", json!({"outcome": "expired"})),
+                ],
                 "next_cursor": "page-2",
             }),
             None,
@@ -142,7 +163,7 @@ fn runtime_results_are_checked_against_the_session_tool_output_schemas() {
         (
             "tools.sessions.read({ session_id: 'session-2' })",
             json!({
-                "session": listed_session("session-2", "running"),
+                "session": listed_session("session-2", "running", Value::Null),
                 "entries": [
                     {
                         "turn_id": "turn-1",
@@ -154,7 +175,7 @@ fn runtime_results_are_checked_against_the_session_tool_output_schemas() {
                     {
                         "turn_id": null,
                         "kind": "compaction",
-                        "text": "Summary of earlier turns.",
+                        "text": "s".repeat(3_000),
                         "truncated": true,
                         "created_at": "2024-01-01T00:05:00Z",
                     },
@@ -167,13 +188,80 @@ fn runtime_results_are_checked_against_the_session_tool_output_schemas() {
         (
             "tools.sessions.list({})",
             json!({
-                "sessions": [listed_session("session-1", "waiting"), listed_session("session-2", "Waiting")],
+                "sessions": [with_field(
+                    listed_session("session-1", "waiting", Value::Null),
+                    "preview",
+                    Value::Null,
+                )],
                 "next_cursor": null,
             }),
-            Some("runtime_builtin_output_schema_mismatch"),
+            Some("/sessions/0/preview"),
+        ),
+        (
+            "tools.sessions.list({})",
+            json!({
+                "sessions": vec![listed_session("session-1", "waiting", Value::Null); 51],
+                "next_cursor": null,
+            }),
+            Some("/sessions"),
+        ),
+        (
+            "tools.sessions.list({})",
+            json!({
+                "sessions": [without_field(
+                    listed_session("session-1", "waiting", Value::Null),
+                    "termination",
+                )],
+                "next_cursor": null,
+            }),
+            Some("/sessions/0"),
+        ),
+        (
+            "tools.sessions.list({})",
+            json!({
+                "sessions": [listed_session(
+                    "session-1",
+                    "terminated",
+                    json!({"outcome": "completed", "output": "done"}),
+                )],
+                "next_cursor": null,
+            }),
+            Some("/sessions/0/termination"),
+        ),
+        (
+            "tools.sessions.read({ session_id: 'session-2' })",
+            json!({
+                "session": listed_session("session-2", "running", Value::Null),
+                "entries": [{
+                    "turn_id": "turn-1",
+                    "kind": "assistant_message",
+                    "text": "a".repeat(3_001),
+                    "truncated": false,
+                    "created_at": "2024-01-01T00:00:00Z",
+                }],
+                "omitted": 0,
+                "next_cursor": null,
+            }),
+            Some("/entries/0/text"),
+        ),
+        (
+            "tools.sessions.read({ session_id: 'session-2' })",
+            json!({
+                "session": listed_session("session-2", "running", Value::Null),
+                "entries": vec![json!({
+                    "turn_id": null,
+                    "kind": "user_message",
+                    "text": "Fix the build.",
+                    "truncated": false,
+                    "created_at": "2024-01-01T00:00:00Z",
+                }); 51],
+                "omitted": 0,
+                "next_cursor": null,
+            }),
+            Some("/entries"),
         ),
     ];
-    for (call, runtime_result, error_code) in cases {
+    for (call, runtime_result, refused_at) in cases {
         // Prepare
         let source = format!("async function main() {{ return {call}; }}");
         let (mut session, pending) = run_program(config_with_session_tools("enabled"), &source);
@@ -192,12 +280,22 @@ fn runtime_results_are_checked_against_the_session_tool_output_schemas() {
 
         // Assert
         let program = program_result(&finished);
-        match error_code {
+        match refused_at {
             None => {
                 assert_eq!(program["type"], "success", "{call}: {}", program["error"]);
                 assert_eq!(program["structured_content"], runtime_result, "{call}");
             }
-            Some(code) => assert_eq!(program["error"]["code"], code, "{call}"),
+            Some(location) => {
+                assert_eq!(
+                    program["error"]["code"], "runtime_builtin_output_schema_mismatch",
+                    "{call}"
+                );
+                let message = program["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.contains(&format!("at {location}: ")),
+                    "{call}: {message}"
+                );
+            }
         }
     }
 }

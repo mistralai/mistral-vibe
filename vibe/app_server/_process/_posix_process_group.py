@@ -25,7 +25,7 @@ recycled PID for an unreaped zombie.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from functools import partial
 import os
@@ -517,6 +517,7 @@ async def spawn_posix_process_group(
     command: str | Sequence[str],
     *,
     cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
     stdin: int | IO[bytes] | None = subprocess.DEVNULL,
     stdout: int | IO[bytes] | None = None,
     stderr: int | IO[bytes] | None = None,
@@ -533,6 +534,7 @@ async def spawn_posix_process_group(
             command,
             shell=isinstance(command, str),
             cwd=cwd,
+            env=None if env is None else dict(env),
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,

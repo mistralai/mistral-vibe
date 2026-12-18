@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::core::capabilities::HookBindingIndex;
 use crate::core::error::CoreError;
 use crate::core::features::large_output;
@@ -30,6 +32,8 @@ pub(crate) struct ToolContext<'a> {
     pub(crate) message_count: usize,
     permission_policy: Option<&'a PermissionPolicy>,
     program_limit: Option<ProgramLimit<'a>>,
+    /// The connectors whose guidance an earlier tool search of the Turn printed.
+    connector_guidance_shown: &'a BTreeSet<String>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -40,6 +44,7 @@ impl<'a> ToolContext<'a> {
         message_count: usize,
         permission_policy: Option<&'a PermissionPolicy>,
         program_limit: Option<ProgramLimit<'a>>,
+        connector_guidance_shown: &'a BTreeSet<String>,
     ) -> Self {
         Self {
             tools,
@@ -48,6 +53,7 @@ impl<'a> ToolContext<'a> {
             message_count,
             permission_policy,
             program_limit,
+            connector_guidance_shown,
         }
     }
 
@@ -63,8 +69,21 @@ impl<'a> ToolContext<'a> {
             .map(|tool| tool.name.as_str())
     }
 
-    pub(crate) fn search(&self, request: SearchRequest) -> ToolDiscoveryResult {
-        self.tools.search_with_summary(request)
+    /// Runs a tool search. `printed` holds the connectors whose guidance an earlier search of the
+    /// same reply printed, and gains those this search prints.
+    pub(crate) fn search(
+        &self,
+        request: SearchRequest,
+        printed: &mut BTreeSet<String>,
+    ) -> ToolDiscoveryResult {
+        let shown = self
+            .connector_guidance_shown
+            .union(printed)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let result = self.tools.search_with_summary(request, &shown);
+        printed.extend(result.connector_guidance_shown.iter().cloned());
+        result
     }
 
     pub(crate) fn programmatic_enabled(&self) -> bool {

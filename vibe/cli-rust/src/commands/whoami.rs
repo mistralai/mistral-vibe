@@ -64,41 +64,15 @@ fn identity_name(identity: &Value, email: Option<&str>) -> Option<String> {
     }
 }
 
-fn is_api_key_source(kind: &str) -> bool {
-    matches!(kind, "process_env" | "vibe_home_env_file" | "os_keyring")
-}
-
-fn is_api_key_account(account: &Value) -> bool {
-    account.get("apiKey").is_some_and(Value::is_object)
-        || matches!(
-            non_empty_str(account, "/plan/kind"),
-            Some("api" | "mistral_code")
-        )
-}
-
-// Trust unverified `/v1/users/me` tenant names only with positive API-key
-// evidence: an in-use API-key source from `providerAuth/read`, or (when the
-// auth read failed/is absent) an API-key `/whoami` payload on `account`.
-// An `unavailable` OIDC source or a failed auth + account read stays closed.
-fn trusts_identity_tenant(account: &Value, auth: Option<&Value>) -> bool {
-    match auth {
-        Some(view) => provider_auth::active_credential_source(view)
-            .is_some_and(|source| is_api_key_source(&source.kind)),
-        None => is_api_key_account(account),
-    }
-}
-
-// Prefer account-context tenant names; fall back to `/v1/users/me` only when
-// `account` confirms the same tenant ID (older backend omitting names) or when
-// `trust_identity_tenant` proves an API-key credential. Never show a
-// mismatched browser-session tenant alongside an OIDC session or failed reads.
+// Prefer account-context tenant names; fall back to the server-gated
+// `identity/read` tenant name when `account` carries no id or confirms the
+// same id (keeping the mismatch guard when ids disagree).
 fn tenant_name<'a>(
     account: &'a Value,
     identity: &'a Value,
     account_name_key: &str,
     account_id_key: &str,
     identity_key: &str,
-    trust_identity_tenant: bool,
 ) -> Option<&'a str> {
     if let Some(name) = account
         .get(account_name_key)
@@ -117,8 +91,7 @@ fn tenant_name<'a>(
             non_empty_str(identity, &format!("/{identity_key}/name"))
         }
         Some(_) => None,
-        None if trust_identity_tenant => non_empty_str(identity, &format!("/{identity_key}/name")),
-        None => None,
+        None => non_empty_str(identity, &format!("/{identity_key}/name")),
     }
 }
 
@@ -126,7 +99,6 @@ fn tenant_name<'a>(
 pub fn whoami_text(reads: &AccountReads, auth: Option<&Value>) -> String {
     let mut lines = vec!["## Who am I".to_owned(), String::new()];
     let auth = auth.or(reads.auth.as_ref());
-    let trust_identity_tenant = trusts_identity_tenant(&reads.account, auth);
     let source = auth.and_then(provider_auth::active_source_line);
     let offer = crate::startup::banners::plan_offer(&reads.account, auth)
         .and_then(|o| o.switch_key.then_some(o.text));
@@ -165,7 +137,6 @@ pub fn whoami_text(reads: &AccountReads, auth: Option<&Value>) -> String {
             account_name_key,
             account_id_key,
             identity_key,
-            trust_identity_tenant,
         ) {
             lines.push(format!("- **{label}**: {name}"));
         }

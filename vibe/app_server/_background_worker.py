@@ -51,6 +51,16 @@ class BackgroundWorkerClosedError(BackgroundWorkerError): ...
 class BackgroundWorkerDiedError(BackgroundWorkerError): ...
 
 
+class BackgroundWorkerOutdatedError(BackgroundWorkerError):
+    """The interpreter this process started with is gone: Vibe was updated."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Vibe was updated while this agent was running: restart it to run "
+            "background jobs again"
+        )
+
+
 class BackgroundJobError(BackgroundWorkerError):
     def __init__(self, job: str, error_type: str, message: str) -> None:
         super().__init__(f"Background job {job} failed: {error_type}: {message}")
@@ -202,7 +212,7 @@ class BackgroundWorker:
             while True:
                 try:
                     running = self._current()
-                except OSError as exc:
+                except (OSError, BackgroundWorkerOutdatedError) as exc:
                     with self._lock:
                         entry = self._pending.pop(request.id, None)
                     if entry is not None:
@@ -257,17 +267,20 @@ class BackgroundWorker:
         command = [*(self._command or _default_command()), *job_sets]
         home = VIBE_HOME.path
         home.mkdir(parents=True, exist_ok=True)
-        return subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            # The worker reads VIBE_HOME as this process does, and stands
-            # outside every worktree: on Windows a working directory cannot be
-            # deleted.
-            env={**environ_snapshot(), "VIBE_HOME": str(home)},
-            cwd=home,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            return subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                # The worker reads VIBE_HOME as this process does, and stands
+                # outside every worktree: on Windows a working directory cannot
+                # be deleted.
+                env={**environ_snapshot(), "VIBE_HOME": str(home)},
+                cwd=home,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except FileNotFoundError as exc:
+            raise BackgroundWorkerOutdatedError() from exc
 
     def _read_loop(self, running: _Running) -> None:
         stdout = running.process.stdout
@@ -445,4 +458,5 @@ __all__ = [
     "BackgroundWorkerClosedError",
     "BackgroundWorkerDiedError",
     "BackgroundWorkerError",
+    "BackgroundWorkerOutdatedError",
 ]

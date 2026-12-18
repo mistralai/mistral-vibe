@@ -1,6 +1,10 @@
 use super::*;
 use crate::input_modes::InputMode;
 
+fn client() -> Arc<Client> {
+    Arc::new(Client::stub())
+}
+
 const REWIND_STOP: Step = Step::StopProcesses(PendingStop::Rewind { inplace: false });
 const SUMMARY_STOP: Step = Step::StopProcesses(PendingStop::Summarize {
     scope: summary::Scope::UpToHere,
@@ -25,6 +29,7 @@ fn selected(app: &mut App, has_file_changes: bool) {
 fn select_message(app: &mut App, has_file_changes: bool, has_earlier: bool) {
     apply_event(
         app,
+        &client(),
         Event::Selected {
             entry_index: 0,
             entry_id: "entry-1".into(),
@@ -77,6 +82,7 @@ fn a_goal_start_offers_no_summary() {
     }}));
     apply_event(
         &mut app,
+        &client(),
         Event::Selected {
             entry_index: 0,
             entry_id: "goal-set-1".into(),
@@ -177,7 +183,7 @@ fn notice_text(app: &App) -> Option<&str> {
 fn a_failure_with_the_panel_still_open_shows_only_a_notice() {
     let mut app = App::default();
     selected(&mut app, false);
-    apply_event(&mut app, Event::Failed("boom".into()));
+    apply_event(&mut app, &client(), Event::Failed("boom".into()));
     assert!(app.rewind.open);
     assert!(roles(&app).is_empty());
     assert_eq!(notice_text(&app), Some("boom"));
@@ -186,7 +192,7 @@ fn a_failure_with_the_panel_still_open_shows_only_a_notice() {
 #[test]
 fn a_failed_read_leaves_rewind_mode_when_nothing_is_highlighted() {
     let mut app = App::default();
-    apply_event(&mut app, Event::Failed("boom".into()));
+    apply_event(&mut app, &client(), Event::Failed("boom".into()));
     assert!(!app.rewind.open);
     assert!(roles(&app).is_empty());
     assert_eq!(notice_text(&app), Some("boom"));
@@ -204,6 +210,7 @@ fn a_done_rewind_restores_the_message_into_the_composer() {
     });
     apply_event(
         &mut app,
+        &client(),
         Event::Done {
             entry_id: "entry-1".into(),
             message: "fix the parser".into(),
@@ -228,6 +235,7 @@ fn done(app: &mut App, message: &str) {
     let state = serde_json::json!({"eventId": 3, "session": {"id": "session-id"}, "history": []});
     apply_event(
         app,
+        &client(),
         Event::Done {
             entry_id: "entry-1".into(),
             message: message.into(),
@@ -277,6 +285,7 @@ fn a_done_rewind_for_a_session_left_meanwhile_is_ignored_but_unlocks_the_panel()
     let state = serde_json::json!({"eventId": 3, "session": {"id": "session-id"}, "history": []});
     apply_event(
         &mut app,
+        &client(),
         Event::Done {
             entry_id: "entry-1".into(),
             message: "hello".into(),
@@ -291,12 +300,24 @@ fn a_done_rewind_for_a_session_left_meanwhile_is_ignored_but_unlocks_the_panel()
     assert!(!app.rewind.sending);
 }
 
+/// The summary in flight on `session_id`, or one no longer in flight.
+fn summarizing(app: &App, session_id: &str) -> crate::operation::Operation {
+    crate::operation::Operation {
+        kind: crate::operation::Kind::Summarize,
+        session_id: session_id.into(),
+        ticket: app.operation.as_ref().map_or(0, |op| op.ticket),
+        turn_id: None,
+        overdue: false,
+    }
+}
+
 fn summarized(app: &mut App, state: Result<serde_json::Value, String>) {
     summarized_with(app, summary::Scope::FromHere, state);
 }
 
 fn summarized_with(app: &mut App, scope: summary::Scope, state: Result<serde_json::Value, String>) {
-    app.compacting = true;
+    let operation = crate::operation::begin(app, crate::operation::Kind::Summarize)
+        .unwrap_or_else(|| summarizing(app, "session-id"));
     local::add_progress_status(
         &mut app.view.transcript,
         "status-1",
@@ -304,9 +325,10 @@ fn summarized_with(app: &mut App, scope: summary::Scope, state: Result<serde_jso
     );
     apply_event(
         app,
+        &client(),
         Event::Summarized {
             status_id: "status-1".into(),
-            old_session_id: "session-id".into(),
+            operation,
             scope,
             state: state.map(|state| Box::new(serde_json::from_value(state).expect("state"))),
         },
@@ -360,7 +382,7 @@ fn a_done_summary_rebuilds_the_history_and_leaves_the_composer_empty() {
         "history": [checkpoint],
     });
     summarized(&mut app, Ok(state));
-    assert!(!app.compacting);
+    assert!(!crate::operation::compacting(&app));
     assert!(app.chat_input.input.is_empty());
     assert!(
         roles(&app).is_empty(),
@@ -374,6 +396,34 @@ fn a_done_summary_rebuilds_the_history_and_leaves_the_composer_empty() {
 }
 
 #[test]
+fn a_stale_summary_reply_neither_rebuilds_nor_ends_the_newer_summary() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    let older = crate::operation::begin(&mut app, crate::operation::Kind::Summarize).expect("free");
+    app.operation = None;
+    let newer = crate::operation::begin(&mut app, crate::operation::Kind::Summarize).expect("free");
+    app.rewind.sending = true;
+    local::add_progress_status(&mut app.view.transcript, "status-2", "Summarizing...");
+    let state = serde_json::from_value(summary_state()).expect("state");
+    apply_event(
+        &mut app,
+        &client(),
+        Event::Summarized {
+            status_id: "status-1".into(),
+            operation: older,
+            scope: summary::Scope::FromHere,
+            state: Ok(Box::new(state)),
+        },
+    );
+    assert_eq!(app.operation, Some(newer));
+    assert!(app.rewind.sending);
+    assert!(
+        app.view.transcript.entry_raw("status-2").is_some(),
+        "no rebuild"
+    );
+}
+
+#[test]
 fn a_failed_summary_settles_its_status_row_on_the_error() {
     let mut app = App::default();
     app.session.session_id = Some("session-id".into());
@@ -381,7 +431,7 @@ fn a_failed_summary_settles_its_status_row_on_the_error() {
         &mut app,
         Err("Could not summarize the conversation: boom".into()),
     );
-    assert!(!app.compacting);
+    assert!(!crate::operation::compacting(&app));
     let raw = app
         .view
         .transcript
@@ -431,6 +481,7 @@ fn only_a_background_processes_refusal_names_its_commands() {
 fn processes_running(app: &mut App, entry_id: &str) {
     apply_event(
         app,
+        &client(),
         Event::ProcessesRunning {
             entry_id: entry_id.into(),
             inplace: false,
@@ -493,6 +544,7 @@ fn a_highlight_answered_while_stopping_keeps_the_stop_step() {
     app.rewind.sending = true;
     apply_event(
         &mut app,
+        &client(),
         Event::Selected {
             entry_index: 0,
             entry_id: "entry-0".into(),
@@ -513,6 +565,7 @@ fn a_highlight_answered_on_the_stop_offer_keeps_the_offer() {
     processes_running(&mut app, "entry-1");
     apply_event(
         &mut app,
+        &client(),
         Event::Selected {
             entry_index: 0,
             entry_id: "entry-0".into(),
@@ -613,7 +666,7 @@ fn a_failed_rewind_unlocks_the_panel() {
     selected(&mut app, false);
     app.rewind.step = Step::Persistence;
     app.rewind.sending = true;
-    apply_event(&mut app, Event::Failed("Cannot rewind.".into()));
+    apply_event(&mut app, &client(), Event::Failed("Cannot rewind.".into()));
     assert!(!app.rewind.sending);
     assert!(app.rewind.open);
     assert_eq!(app.rewind.step, Step::Persistence);
@@ -674,9 +727,10 @@ fn summary_refused(app: &mut App, old_session_id: &str, instructions: &str) {
     );
     apply_event(
         app,
+        &client(),
         Event::SummaryProcessesRunning {
             status_id: "status-1".into(),
-            old_session_id: old_session_id.into(),
+            operation: summarizing(app, old_session_id),
             refused: Box::new(summary::Refused {
                 target: target::Target {
                     entry_id: "entry-1".into(),
@@ -698,11 +752,11 @@ fn a_summary_refused_for_running_processes_reopens_the_panel_on_the_stop_offer()
     let mut app = App::default();
     app.session.session_id = Some("session-id".into());
     app.rewind.sending = true;
-    app.compacting = true;
+    crate::operation::begin(&mut app, crate::operation::Kind::Summarize);
     summary_refused(&mut app, "session-id", "keep the API");
     assert!(app.rewind.open);
     assert!(!app.rewind.sending);
-    assert!(!app.compacting);
+    assert!(!crate::operation::compacting(&app));
     assert_eq!(app.rewind.step, SUMMARY_STOP);
     assert_eq!(app.rewind.entry_id.as_deref(), Some("entry-1"));
     assert_eq!(app.rewind.processes, ["sleep 30"]);
@@ -769,11 +823,11 @@ fn a_summary_refusal_while_a_turn_runs_settles_its_status_row_instead_of_offerin
             });
         }
         app.rewind.sending = true;
-        app.compacting = true;
+        crate::operation::begin(&mut app, crate::operation::Kind::Summarize);
         summary_refused(&mut app, "session-id", "keep the API");
         assert!(!app.rewind.open);
         assert!(!app.rewind.sending);
-        assert!(!app.compacting);
+        assert!(!crate::operation::compacting(&app));
         assert!(!matches!(app.rewind.step, Step::StopProcesses(_)));
         let raw = app
             .view
@@ -950,7 +1004,7 @@ fn a_failed_highlight_read_keeps_the_panel_locked() {
     selected(&mut app, false);
     app.rewind.step = Step::Persistence;
     app.rewind.sending = true;
-    apply_event(&mut app, Event::ReadFailed("read failed".into()));
+    apply_event(&mut app, &client(), Event::ReadFailed("read failed".into()));
     assert!(app.rewind.sending);
     assert_eq!(notice_text(&app), Some("read failed"));
 }

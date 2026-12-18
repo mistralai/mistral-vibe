@@ -57,8 +57,7 @@ pub(crate) fn submission_waiting(app: &App) -> bool {
         .as_deref()
         .is_some_and(|prompt| !prompt.is_empty())
         || !app.queue.is_empty()
-        || app.pending_command.is_some()
-        || app.session.pending_shell.is_some()
+        || !app.waiting.is_empty()
 }
 
 /// Mount every release's notes newer than `seen`; with none, the promo shows alone.

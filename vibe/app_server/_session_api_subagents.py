@@ -54,6 +54,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     TurnInterruptResponse,
 )
 from mistralai_vibe_local_harness.vibe import HarnessStaleTurnError
+from vibe.app_server._client_provided_tools import ClientToolCaller
 from vibe.app_server._session_api_commands import RefusalTranslation
 from vibe.app_server._session_api_projection import SPAWN_TOOL
 from vibe.app_server.protocol import (
@@ -430,6 +431,24 @@ class SessionApiSubagents:
             logger.warning(
                 "Could not list subagents of Session %s", self._root_id, exc_info=exc
             )
+
+    async def client_tool_caller(self, session_id: str) -> ClientToolCaller:
+        """Name ``session_id``, the root or one of its subagents, as the caller
+        of a client tool, as the local runtime's Host names it: the name and
+        agent type the root's listing gives a subagent.
+        """
+        if session_id == self._root_id:
+            return ClientToolCaller(session_id=session_id, root_session_id=session_id)
+        listed = next(
+            (item for item in await self._list() if item.session.id == session_id), None
+        )
+        return ClientToolCaller(
+            session_id=session_id,
+            root_session_id=self._root_id,
+            parent_session_id=self._root_id,
+            name=listed.name if listed is not None else None,
+            agent_type=listed.config_name if listed is not None else None,
+        )
 
     async def _list(self) -> list[SubagentSession]:
         items: list[SubagentSession] = []

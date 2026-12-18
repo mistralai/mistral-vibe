@@ -18,6 +18,10 @@ pub enum LinkKind {
     InlineImage,
     /// One collapsed paste of a sent prompt, named by its `transcript::paste_key`: a click shows or collapses that paste.
     Paste,
+    /// The `/btw` side chat's row in the main chat: a click reopens the side chat.
+    SideChat,
+    /// A `/btw` thread's input box: a click gives it the keyboard.
+    SideInput,
 }
 
 #[derive(Clone)]
@@ -284,8 +288,17 @@ impl Link {
     /// Hovering any row of a wrapped label highlights every row of it; a paste takes the faint hover tint.
     pub fn paint_hover(&self, buffer: &mut Buffer) {
         for &(y, x, w) in &self.rows {
+            // A /btw input box is a field to type in: the hand alone, no tint.
+            if self.kind == LinkKind::SideInput {
+                continue;
+            }
             if self.kind == LinkKind::Paste {
                 crate::ui::list_hover::tint(buffer, Rect::new(x, y, w, 1));
+                continue;
+            }
+            // A side chat's row is a button.
+            if self.kind == LinkKind::SideChat {
+                crate::ui::list_hover::paint_button(buffer, Rect::new(x, y, w, 1));
                 continue;
             }
             for x in x..x + w {

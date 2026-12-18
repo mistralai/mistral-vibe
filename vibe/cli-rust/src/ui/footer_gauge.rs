@@ -100,17 +100,22 @@ pub fn context_forms((current, max): (u64, u64), unmeasured: bool) -> Vec<Form> 
     ]
 }
 
-/// `usage ██▍    40%`, `usage ▃ 40%`, then `usage ▃`; `PAYG` follows when usage past 100% is billed.
-pub fn usage_forms(usage: Option<Usage>) -> Vec<Form> {
-    let Some(Usage { percent, payg }) = usage else {
-        return vec![];
-    };
-    let tone = match percent {
+/// The usage fill's tone: it warns, then alarms, as the allowance runs out without pay-as-you-go.
+pub fn usage_tone(Usage { percent, payg }: Usage) -> Tone {
+    match percent {
         _ if payg => Tone::Gauge,
         p if p >= ALARM_AT => Tone::GaugeAlarm,
         p if p >= WARN_AT => Tone::GaugeWarn,
         _ => Tone::Gauge,
+    }
+}
+
+/// `usage ██▍    40%`, `usage ▃ 40%`, then `usage ▃`; `PAYG` follows when usage past 100% is billed.
+pub fn usage_forms(usage: Option<Usage>) -> Vec<Form> {
+    let Some(usage @ Usage { percent, payg }) = usage else {
+        return vec![];
     };
+    let tone = usage_tone(usage);
     let label = || ("usage ".to_owned(), Tone::Muted);
     let tail = |pct: bool| {
         let parts = [

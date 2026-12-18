@@ -269,7 +269,13 @@ impl Transcript {
         let stored = &self.entries[index];
         let manual = !super::grouping::groups_with_tools(&stored.typed)
             && super::grouping::effect_kind(&stored.typed) == Some("shell");
-        is_user(stored) || manual || super::grouping::is_answered_question(&stored.typed)
+        // A /btw row is the user's own way back into a thread: no folded group hides it or the thread.
+        let side_chat = crate::side_question::row_thread(&stored.id).is_some()
+            || crate::side_question::in_thread(&stored.id);
+        is_user(stored)
+            || manual
+            || side_chat
+            || super::grouping::is_answered_question(&stored.typed)
     }
 
     fn is_answer(&self, index: usize) -> bool {

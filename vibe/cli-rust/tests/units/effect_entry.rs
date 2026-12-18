@@ -21,7 +21,16 @@ fn summary_reads_settled_suffix_and_running_status_text() {
     assert_eq!(running.summary(), ("Running", "tail app.log", ""));
     assert_eq!(running.output_text(), "42%");
     assert_eq!(running.status_text(), "Running command");
-    assert!(!running.has_body());
+    // A running call unfolds what it has streamed so far, and nothing before its first output.
+    assert!(running.has_body());
+    assert_eq!(body(&running), ["42%"]);
+    let silent = effect(
+        json!({"detail": {"kind": "shell"}, "state": {"status": "running", "outputText": " \n"}}),
+    );
+    assert!(!silent.has_body());
+    let indented = effect(json!({"detail": {"kind": "shell"},
+        "state": {"status": "running", "outputText": "\n    Compiling foo\nwarning\n"}}));
+    assert_eq!(body(&indented), ["    Compiling foo", "warning"]);
 
     let settled = effect(json!({
         "detail": {"kind": "web_fetch", "display": {"verb": "Fetching", "message": "url"}},

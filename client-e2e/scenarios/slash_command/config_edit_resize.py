@@ -7,7 +7,7 @@ from scenarios.slash_command._config_fixtures import AUTO_COMPACT_HANDSHAKE
 
 handshake = AUTO_COMPACT_HANDSHAKE
 
-screen_contains = ("240000", "220000", "200000", "180000", "project config")
+screen_contains = ("240000", "220000", "200000", "180000", "Project config")
 timeline: Timeline = [
     "/config\r",
     "\r",

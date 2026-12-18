@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::app::{App, Status};
-use crate::commands::{clear, whoami, CommandEvent};
+use crate::app::App;
+use crate::commands::{whoami, CommandEvent};
 use crate::completion_manager;
 use crate::event_handler;
 use crate::post_ready::{self, AccountReads};
@@ -13,7 +13,7 @@ use anyhow::Result;
 
 pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: CommandEvent) -> bool {
     // A `/clear` keeps its loader until its own event settles it.
-    if app.session.shell_operation_id.is_none() && !clear::in_flight(app) {
+    if app.session.shell_operation_id.is_none() && !crate::commands::clear::in_flight(app) {
         app.view.command_loading = false;
     }
     let id = format!("rs-command-{}", app.view.transcript.revision());
@@ -32,6 +32,9 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
         CommandEvent::Context(event) => {
             let (generation, event) = *event;
             crate::context_app::apply_event(app, generation, event)
+        }
+        CommandEvent::SideQuestion(request, answer) => {
+            crate::side_question::apply(app, request, answer)
         }
         CommandEvent::Result(text) => {
             local::add_command_result(&mut app.view.transcript, &id, &text)
@@ -82,7 +85,11 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
             crate::startup::banners::sync_plan_offer(app);
             app.view.banner.set_account(plan);
             if let Some(account) = account {
-                crate::oidc_migration::maybe_open(app, &account);
+                if crate::oidc_recovery::maybe_open_from_account(app, &account) {
+                    app.oidc_migration.pending_forced = false;
+                } else {
+                    crate::oidc_migration::maybe_open(app, &account);
+                }
             }
         }
         CommandEvent::ArtifactsRead {
@@ -95,54 +102,8 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
                 local::add_warning(&mut app.view.transcript, &id, &text);
             }
         }
-        CommandEvent::Cleared {
-            state,
-            previous_session_id,
-            seed,
-        } => {
-            crate::message_queue::abandon_edit_hold(app, client);
-            clear::confirmed(app, client, &state, previous_session_id.as_deref());
-            if let Some(seed) = seed {
-                clear::start_seed_turn(app, client, state.session.id, seed);
-            }
-        }
-        CommandEvent::ClearFailed(text) => {
-            let text = match clear::failed(app, client) {
-                Some(seed) => format!("{text}\n\nYour prompt was not sent: {seed}"),
-                None => text,
-            };
-            local::add_command_error(&mut app.view.transcript, &id, &text);
-        }
-        CommandEvent::Compacted {
-            session_id,
-            state,
-            status_id,
-        } => {
-            crate::commands::compact::apply_manual_compacted(
-                app,
-                client,
-                &session_id,
-                *state,
-                &status_id,
-            );
-        }
-        CommandEvent::CompactError { status_id, error } => {
-            crate::commands::compact::apply_compact_error(app, client, &status_id, &error);
-        }
-        CommandEvent::RetryStarted => {}
-        CommandEvent::RetryFailed { error } => {
-            // No turn/completed will arrive; clear the busy state.
-            app.set_status(Status::Ready);
-            crate::thinking_picker::turn_ended(app);
-            // The interrupted retry never started, so no later turn inherits its interrupt.
-            app.queue.interrupt_on_start = None;
-            crate::rewind::give_up_take_back(app);
-            local::add_command_error(&mut app.view.transcript, &id, &error);
-            // The rows the failed attempt left survive; re-offer /retry.
-            crate::commands::retry::offer(app, None, Some(id));
-            app.terminal_notifier.set_error_message(&error);
-            app.terminal_notifier
-                .remember_completion(crate::program_status::ProgramState::Error);
+        CommandEvent::Operation { operation, reply } => {
+            crate::commands::reply::apply(app, client, operation, reply)
         }
         CommandEvent::Whoami { model, reads, auth } => {
             let text = whoami::whoami_text(
@@ -222,6 +183,7 @@ pub(super) fn redraw_frame(
     crate::rail::prune(app);
     // Back on the bare rail from what a letter or a click opened: the cursor returns where it was.
     crate::rail::nav::restore(app);
+    crate::oidc_migration::maybe_open_pending_forced(app);
     let mounting = app
         .view
         .transcript_cache

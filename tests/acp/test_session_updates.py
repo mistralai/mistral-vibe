@@ -449,6 +449,74 @@ def test_shell_effect_streams_output_without_a_result_trailer() -> None:
     assert texts == [" second"]
 
 
+def test_shell_effect_whose_result_reorders_its_streams_is_not_shown_twice() -> None:
+    streamed = "out1\nerr1\nout2\n"
+    running = PublicEffectEntry(
+        **_entry_fields("shell-13", PublicEntryGenerationStatus.IN_PROGRESS),
+        title="bash",
+        detail=ShellEffectDetail(
+            tool_name="bash",
+            input=ShellEffectInput(command="build"),
+            display=_display("bash: build"),
+        ),
+        state=RunningEffectState(output_text=streamed),
+    )
+    completed = running.model_copy(
+        update={
+            "generation_status": PublicEntryGenerationStatus.COMPLETED,
+            "updated_at": 3_000,
+            "state": CompletedEffectState(
+                output=ShellEffectOutput(
+                    stdout="out1\nout2\n", stderr="err1\n"
+                ).model_dump(mode="json", by_alias=True),
+                output_text="out1\nout2\nerr1\n",
+                display=EffectResultDisplay(success=True, verb="Ran", message="build"),
+            ),
+        }
+    )
+
+    progress = session_updates_for_event(
+        HistoryEntryUpdated(
+            previous=running,
+            entry=completed,
+            patch=[JsonPatchOperation(op="replace", path="/state", value=None)],
+        )
+    )[0]
+
+    assert isinstance(progress, ToolCallProgress)
+    assert progress.status == "completed"
+    assert _content_texts(progress.content or []) == []
+    assert progress.raw_output is not None
+
+
+def test_running_shell_effect_whose_output_starts_over_is_not_shown_twice() -> None:
+    running = PublicEffectEntry(
+        **_entry_fields("shell-14", PublicEntryGenerationStatus.IN_PROGRESS),
+        title="bash",
+        detail=ShellEffectDetail(
+            tool_name="bash",
+            input=ShellEffectInput(command="build"),
+            display=_display("bash: build"),
+        ),
+        state=RunningEffectState(output_text="attempt 1\n"),
+    )
+    restarted = running.model_copy(
+        update={"updated_at": 3_000, "state": RunningEffectState(output_text="retry\n")}
+    )
+
+    progress = session_updates_for_event(
+        HistoryEntryUpdated(
+            previous=running,
+            entry=restarted,
+            patch=[JsonPatchOperation(op="replace", path="/state", value=None)],
+        )
+    )[0]
+
+    assert isinstance(progress, ToolCallProgress)
+    assert progress.status == "in_progress"
+    assert _content_texts(progress.content or []) == []
+
+
 def test_completed_shell_effect_adds_no_result_trailer() -> None:
     running, completed = _shell_completion(
         "shell-5", streamed="first second", stdout="first second"
@@ -927,6 +995,90 @@ def test_file_search_projects_query_and_result_match_locations() -> None:
         (str(Path("src/a.py").resolve()), 10),
         (str(Path("src/b.py").resolve()), 20),
     ]
+
+
+_INVALID_PATH = "app\x00.py"
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        FileEditEffectDetail(
+            tool_name="edit",
+            input=FileEditEffectInput(
+                file_path=_INVALID_PATH, old_string="old", new_string="new"
+            ),
+            display=_display(),
+        ),
+        FileWriteEffectDetail(
+            tool_name="write_file",
+            input=FileWriteEffectInput(file_path=_INVALID_PATH, content="new"),
+            display=_display(),
+        ),
+        FileReadEffectDetail(
+            tool_name="read_file",
+            input=FileReadEffectInput(file_path=_INVALID_PATH),
+            display=_display(),
+        ),
+    ],
+    ids=["edit", "write_file", "read_file"],
+)
+def test_file_effect_with_an_invalid_path_has_no_location(
+    detail: FileEffectDetail,
+) -> None:
+    running = PublicEffectEntry(
+        **_entry_fields("file-invalid", PublicEntryGenerationStatus.IN_PROGRESS),
+        title=detail.tool_name,
+        detail=detail,
+        state=RunningEffectState(),
+    )
+
+    start = replay_history_entry(running)[0]
+
+    assert isinstance(start, ToolCallStart)
+    assert start.locations is None
+
+
+def test_file_search_with_an_invalid_path_keeps_the_raw_search_path() -> None:
+    running = PublicEffectEntry(
+        **_entry_fields("search-invalid", PublicEntryGenerationStatus.IN_PROGRESS),
+        title="Search",
+        detail=FileSearchEffectDetail(
+            tool_name="grep",
+            input=FileSearchEffectInput(pattern="TODO", path=_INVALID_PATH),
+            display=_display(),
+        ),
+        state=RunningEffectState(),
+    )
+
+    start = replay_history_entry(running)[0]
+
+    assert isinstance(start, ToolCallStart)
+    assert start.field_meta is not None
+    assert start.field_meta["search_path"] == _INVALID_PATH
+
+
+def test_file_effect_inside_a_symlink_loop_has_no_location(tmp_path: Path) -> None:
+    try:
+        (tmp_path / "a").symlink_to(tmp_path / "b")
+        (tmp_path / "b").symlink_to(tmp_path / "a")
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+    running = PublicEffectEntry(
+        **_entry_fields("file-loop", PublicEntryGenerationStatus.IN_PROGRESS),
+        title="read_file",
+        detail=FileReadEffectDetail(
+            tool_name="read_file",
+            input=FileReadEffectInput(file_path=str(tmp_path / "a" / "app.py")),
+            display=_display(),
+        ),
+        state=RunningEffectState(),
+    )
+
+    start = replay_history_entry(running)[0]
+
+    assert isinstance(start, ToolCallStart)
+    assert start.locations is None
 
 
 def test_file_read_locations_describe_the_actual_range() -> None:

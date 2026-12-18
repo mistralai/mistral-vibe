@@ -22,9 +22,10 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field, replace
 import logging
+import posixpath
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeGuard, cast
 from uuid import uuid4
 
@@ -144,6 +145,7 @@ from vibe.app_server._session_projection import (
     event_envelope,
     public_turn,
     retrying_event,
+    snapshot_event,
     turns_from_history,
     with_app_server_entries,
     with_callbacks_in_history,
@@ -166,6 +168,7 @@ from vibe.app_server.models import (
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
     PublicMessageEntry,
+    PublicSession,
     PublicSessionState,
     PublicTurn,
     UserInputCallbackDetail,
@@ -206,6 +209,10 @@ _WINDOW_GROWTH = 4
 _CALL_SEARCH_READS = 2
 _FORWARD_RESULT_READS = 6
 _CALLBACK_READ_ATTEMPTS = 20
+_CHILD_WAKE_TOOLS = frozenset(
+    f"{p}.{t}" for p in ("agents", "subagent") for t in ("send_message", "interrupt")
+)
+CHILD_IDLE_EVICTION_GRACE_S = 5.0
 
 
 def _missing_classifier_route() -> NoReturn:
@@ -574,6 +581,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         self._fanned_out = 0
         self._subscribing = 0
         self._feed: SessionApiFeed | None = None
+        self._dispatching_batch = False
         self._closed = False
 
     def _init_history_state(self) -> None:
@@ -619,6 +627,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         # fanned out meanwhile (``_unsent_events``), behind them.
         self._unsent: _CompactionHold | None = None
         self._unsent_events: list[SessionBackendEvent] = []
+        self._held_batches: _HeldBatches | None = None
         # Reads waiting for their bookmark to be published, by API event ID.
         # Each gets the client event ID current when that event went out, or
         # the state a compaction hold shows if one went up first.
@@ -639,6 +648,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         self._subagents: SessionApiSubagents | None = None
         # Each subagent's ``meta.json``, as ``_read_child_metadata`` last read it.
         self._child_metadata: dict[str, SessionMetadata | None] = {}
+        self._pending_wake_children: set[str] = set()
+        self._child_eviction_tasks: dict[str, asyncio.Task[None]] = {}
 
     async def subagents(self) -> SessionApiSubagents:
         """The waits and stops of the root's subagents, through the Session API."""
@@ -744,7 +755,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
     async def ensure_following(
         self,
         *,
-        history_limit: int = HISTORY_PAGE_WINDOW,
+        history_limit: int | None = None,
         on_ready: Callable[[ApiSessionState], None] | None = None,
         for_subscriber: bool = False,
     ) -> ApiSessionState | None:
@@ -767,7 +778,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             await self.commands.ensure_open()
             read_seq = self._next_read_seq()
             read, extensions = await self._read(
-                adapter.session_id, max(history_limit, HISTORY_PAGE_WINDOW)
+                adapter.session_id, max(history_limit or 0, HISTORY_PAGE_WINDOW)
             )
             had_existing = adapter.session_id in self._states
             return await self._install_root_stream_locked(
@@ -1012,6 +1023,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             include_child_history=include_child_history,
             on_child_error=on_child_error,
             on_listed=self._adapter._observe_listed_children,
+            on_skipped=getattr(self._adapter, "_observe_skipped_children", None),
+            has_pending_child_work=self._has_pending_child_work,
         )
         streams_ref.append(streams)
         return streams, lambda: child_error
@@ -1064,9 +1077,10 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         self._children_without_history.clear()
         child_callbacks: list[tuple[str, tuple[SessionCallback, ...]]] = []
         for child_id, child_state, callbacks, has_history in prepared_children:
-            self._commit_child_state_locked(
+            prev = self._commit_child_state_locked(
                 child_id, child_state, has_history=has_history
             )
+            adapter._absorb_unloaded_child_usage(child_id, prev)
             if not has_history:
                 self._children_without_history.add(child_id)
             child_callbacks.append((child_id, callbacks))
@@ -1098,12 +1112,14 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         old_streams, self._streams = self._streams, new_streams
         if old_streams is not None:
             self._closing_streams.add(old_streams)
+        self._resync_child_evictions_locked()
         if old_streams is not None or options.feed_mode == "recover":
             self._resolve_reads(list(self._pending_reads))
             self._stream_lost_for_hold()
         if (
             had_child_error
             or deferred_children_now_needed
+            or bool(self._pending_wake_children)
             or (old_streams is None and self._child_recovery_needed)
         ):
             self._schedule_child_recovery()
@@ -1151,6 +1167,9 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 read_projections=self._read_projections,
             )
             await asyncio.to_thread(state.reset, read, extensions)
+            adapter._seed_process_effects(
+                adapter.session_id, state.background_processes()
+            )
         new_streams, had_child_error = self._new_streams_with_error_hook(
             for_subscriber=for_subscriber
         )
@@ -1896,16 +1915,20 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         """The cursor that reads before ``first_shown``, the first public entry
         of a window of ``state``; None when it is not an entry of the Runtime.
         An entry that shows as several public entries is read again whole when
-        the window starts inside it.
+        the window starts inside it. When ``first_shown`` is None, reads before
+        the oldest API entry in the window.
         """
-        found = (
-            None
-            if first_shown is None
-            else state.history_projection.index_of(first_shown)
-        )
-        if found is None:
-            return None
-        index, starts_its_entry = found
+        if first_shown is not None:
+            found = state.history_projection.index_of(first_shown)
+            if found is None:
+                return None
+            index, starts_its_entry = found
+            include_anchor = not starts_its_entry
+        else:
+            index = state.history_projection.oldest_index
+            if index is None:
+                return None
+            include_anchor = False
         return before_cursor(
             self._adapter.session_id,
             (
@@ -1914,7 +1937,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 else state.history_epoch
             ),
             index,
-            include_anchor=not starts_its_entry,
+            include_anchor=include_anchor,
         )
 
     async def read_turns(self) -> list[PublicTurn]:
@@ -2382,13 +2405,16 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         self._rewind_reset_for_adapter = None
         self._rewind_reset_for_follower = None
         rewind_resets = list(self._rewind_resets)
+        evictions = [
+            self._cancel_child_eviction(c) for c in list(self._child_eviction_tasks)
+        ]
         self._rewind_resets.clear()
         for task in (*rewind_resets, self._child_recovery, self._pump):
             if task is not None:
                 task.cancel()
         child_recovery, self._child_recovery = self._child_recovery, None
         pump, self._pump = self._pump, None
-        for task in (*rewind_resets, child_recovery, pump):
+        for task in (*rewind_resets, *evictions, child_recovery, pump):
             if task is None:
                 continue
             try:
@@ -2414,6 +2440,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             self._linked_tool_approvals = 0
             self._client_window_anchor = None
             self._root_observed.clear()
+            self._pending_wake_children.clear()
             if self._gate is not None:
                 await self._gate.close()
                 self._gate = None
@@ -2704,10 +2731,165 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
 
     def forget_child(self, child_id: str) -> None:
         """Drop a stopped subagent's state: the Harness has unloaded it."""
+        self._cancel_child_eviction(child_id)
         self._states.pop(child_id, None)
         self._child_telemetry.pop(child_id, None)
         self._child_metadata.pop(child_id, None)
+        self._relist_failures.pop(child_id, None)
         self._children_without_history.discard(child_id)
+
+    def _local_child_execution_metadata(self, child_id: str) -> dict[Any, Any] | None:
+        host = self._adapter._host
+        child = host.live_child(self._adapter.session_id, child_id) if host else None
+        getter = getattr(child, "_runtime_for_host", None)
+        meta = getattr(getter(), "_execution_metadata", None) if getter else None
+        return meta if isinstance(meta, dict) else None
+
+    def _has_unreported_child_work(self, child_id: str) -> bool:
+        if self.commands.on_target:
+            self._adapter._drain_target_observations()
+            return self._adapter._target_facts.has_unreported_for(child_id)
+        return bool(self._local_child_execution_metadata(child_id))
+
+    def _has_pending_child_work(self, child_id: str) -> bool:
+        return (
+            child_id in self._states
+            or child_id in self._adapter._child_states
+            or child_id in self._pending_wake_children
+            or self._has_unreported_child_work(child_id)
+        )
+
+    def _cancel_child_eviction(self, child_id: str) -> asyncio.Task[None] | None:
+        task = self._child_eviction_tasks.get(child_id)
+        if task is None or task is asyncio.current_task():
+            return None
+        self._child_eviction_tasks.pop(child_id, None)
+        task.cancel()
+        return task
+
+    def _resync_child_evictions_locked(self) -> None:
+        for child_id in list(self._child_eviction_tasks):
+            self._cancel_child_eviction(child_id)
+        if self._streams is not None:
+            for child_id in self._states:
+                self._sync_child_eviction_locked(child_id)
+
+    def _is_child_evictable_locked(
+        self, child_id: str, streams: SessionApiStreams
+    ) -> bool:
+        return (
+            not self._closed
+            and streams is self._streams
+            and child_id != self._adapter.session_id
+            and (state := self._states.get(child_id)) is not None
+            and state.is_idle()
+            and child_id not in self._pending_wake_children
+        )
+
+    def _sync_child_eviction_locked(self, child_id: str) -> None:
+        self._cancel_child_eviction(child_id)
+        streams = self._streams
+        if streams is None or not self._is_child_evictable_locked(child_id, streams):
+            return
+        self._child_eviction_tasks[child_id] = asyncio.create_task(
+            self._evict_child_after_grace(child_id, streams),
+            name=f"session-api-child-evict-{child_id}",
+        )
+
+    async def _evict_child_after_grace(
+        self, child_id: str, streams: SessionApiStreams
+    ) -> None:
+        current = asyncio.current_task()
+        retried_unreported = False
+        try:
+            while True:
+                await asyncio.sleep(CHILD_IDLE_EVICTION_GRACE_S)
+                async with self._batch_lock:
+                    if self._child_eviction_tasks.get(
+                        child_id
+                    ) is not current or not self._is_child_evictable_locked(
+                        child_id, streams
+                    ):
+                        return
+                    if (
+                        self._holds_stream()
+                        or self._dispatching_batch
+                        or bool(self._held_batches and self._held_batches.batches)
+                        or streams.has_queued_batches(child_id)
+                    ):
+                        retried_unreported = False
+                        continue
+                    stale_unreported = self._has_unreported_child_work(child_id)
+                    if stale_unreported and not retried_unreported:
+                        retried_unreported = True
+                        continue
+                    finish = streams.detach_child(child_id)
+                    if finish is None:
+                        return
+                    if stale_unreported:
+                        if self.commands.on_target:
+                            self._adapter._target_facts.discard_unreported_for(child_id)
+                        elif (
+                            meta := self._local_child_execution_metadata(child_id)
+                        ) is not None:
+                            meta.clear()
+                    self.forget_child(child_id)
+                    self._adapter._demote_child_to_listing(child_id)
+                    break
+            await finish()
+        finally:
+            if self._child_eviction_tasks.get(child_id) is current:
+                self._child_eviction_tasks.pop(child_id, None)
+
+    async def wake_child(self, child_id: str) -> None:
+        """Re-attach an unfollowed subagent after a host-driven wake-up."""
+        async with self._start_lock, self._batch_lock:
+            if self._closed:
+                return
+            self._cancel_child_eviction(child_id)
+            streams = self._streams
+            if streams is None or not streams.follow_children:
+                self._pending_wake_children.add(child_id)
+            elif child_id in self._states:
+                self._pending_wake_children.discard(child_id)
+                self._sync_child_eviction_locked(child_id)
+            else:
+                self._pending_wake_children.add(child_id)
+                if events := await self._adopt_registered_subagent(streams, child_id):
+                    self._fan_out(events)
+        if not self._closed:
+            await self._adapter._drain_pending_shell_effects()
+
+    async def read_child(self, child_id: str, limit: int) -> SessionReadResponse:
+        """Serve an on-demand read for an unfollowed subagent without pinning a stream."""
+        await self.commands.ensure_open()
+        if limit <= 0:
+            params = ApiSessionReadParams(
+                session_id=child_id, turns=ApiPageRequest(limit=1, direction="backward")
+            )
+            read, ext = await self.commands.transport.read_with_extensions(params)
+        else:
+            read, ext = await self._read(child_id, limit, max_bytes=None)
+        state = await self._prepare_child_state(
+            child_id, read, ext, cache_metadata=False
+        )
+        projected = (
+            ProjectedHistory(
+                entries=state.history[-limit:],
+                has_older=bool(read.state.history and read.state.history.next_cursor)
+                or len(state.history) > limit,
+            )
+            if limit > 0
+            else None
+        )
+        snap = HarnessSessionSnapshot(
+            state=state.runtime_state(), history_limit=limit, watermark=0
+        )
+        public = self._adapter._child_read_state(
+            child_id, snap, projected_history=projected, metadata=None
+        )
+        self._adapter._record_loaded_child_listing(child_id, public.session)
+        return SessionReadResponse(state=public, last_event_id=public.event_id)
 
     def _start_index(self, hold: _CompactionHold, batch: SessionBatch) -> int | None:
         """Where ``batch`` adds the root's new between-Turn checkpoint, generating."""
@@ -3036,8 +3218,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 entries=entries,
                 has_older=has_older,
                 older_cursor=(
-                    self.older_cursor(state, entries[0].id)
-                    if has_older and entries
+                    self.older_cursor(state, entries[0].id if entries else None)
+                    if has_older and (entries or history_limit != 0)
                     else None
                 ),
             )
@@ -3110,6 +3292,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         child_id: str,
         read: ApiSessionReadResponse,
         extensions: VibeSessionReadResponse,
+        *,
+        cache_metadata: bool = True,
     ) -> ApiSessionState:
         state = ApiSessionState(
             child_id,
@@ -3120,7 +3304,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             root=False,
         )
         await asyncio.to_thread(state.reset, read, extensions)
-        await self._read_child_metadata([child_id])
+        if cache_metadata:
+            await self._read_child_metadata([child_id])
         return state
 
     async def _read_child_metadata(self, child_ids: Sequence[str]) -> None:
@@ -3142,25 +3327,35 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
 
     def _commit_child_state_locked(
         self, child_id: str, state: ApiSessionState, *, has_history: bool
-    ) -> None:
+    ) -> PublicSession | None:
         adapter = self._adapter
+        previous_listing = adapter._child_listings.pop(child_id, None)
+        self._pending_wake_children.discard(child_id)
         self._states[child_id] = state
         adapter._child_states[child_id] = self._child_public_state(state)
         from vibe.app_server._unified_harness_backend_adapter import (
             _entry_effect_id,
             _ShellTelemetry,
             _terminal_compaction_effect,
+            _terminal_effect_call_id,
             _terminal_tool_effect,
         )
 
         telemetry = self._child_telemetry.setdefault(
             child_id, _ChildTelemetry(_ShellTelemetry())
         )
+        adapter._read_child_process_effects(
+            child_id,
+            state.background_processes(),
+            created_at=adapter._child_states[child_id].session.created_at,
+        )
         # A read without history says nothing about the child's past effects:
         # the first read that carries it seeds them.
         if has_history:
             adapter._read_child_shell_effects(
-                child_id, state.history_projection.raw_entries
+                child_id,
+                state.history_projection.raw_entries,
+                created_at=adapter._child_states[child_id].session.created_at,
             )
         on_target = self.commands.on_target
         if on_target:
@@ -3199,6 +3394,9 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     telemetry.shell.quality(
                         entry, adapter._context.permissions.command_environment
                     )
+            elif on_target and (call_id := _terminal_effect_call_id(entry)) is not None:
+                adapter._target_facts.take_approval(child_id, call_id)
+        return previous_listing
 
     async def _adopt_child(
         self,
@@ -3322,6 +3520,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         async with self._batch_lock:
             if self._streams is streams:
                 self._streams = None
+                self._resync_child_evictions_locked()
                 self._resolve_reads(list(self._pending_reads))
                 self._stream_lost_for_hold()
                 self._wake_stream_waiters()
@@ -3347,7 +3546,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         while not self._closed:
             self._child_recovery_needed = False
             streams = self._streams
-            if streams is None:
+            if streams is None or not streams.follow_children:
                 return
             outcome = await self._recover_children_once(streams)
             if self._closed:
@@ -3380,13 +3579,18 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         return child_read[0], child_state
 
     def _rollback_child_state_locked(
-        self, child_id: str, previous_child_state: PublicSessionState | None
+        self,
+        child_id: str,
+        previous_child_state: PublicSessionState | None,
+        previous_listing: PublicSession | None = None,
     ) -> None:
         self.forget_child(child_id)
         if previous_child_state is None:
             self._adapter._child_states.pop(child_id, None)
         else:
             self._adapter._child_states[child_id] = previous_child_state
+        if previous_listing is not None and child_id not in self._adapter._child_states:
+            self._adapter._child_listings[child_id] = previous_listing
 
     def _commit_adopted_child_locked(
         self,
@@ -3396,6 +3600,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         child_state: ApiSessionState,
     ) -> list[SessionBackendEvent]:
         previous_child_state = self._adapter._child_states.get(child_id)
+        previous_listing = self._adapter._child_listings.get(child_id)
         try:
             self._commit_child_state_locked(
                 child_id, child_state, has_history=child_read.state.history is not None
@@ -3406,11 +3611,16 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 self._children_without_history.add(child_id)
             streams.mark_baseline(child_id, child_read.last_event_id)
             events = self._emit_adopted_child_events_locked(
-                child_id, child_read, child_state
+                child_id,
+                child_read,
+                child_state,
+                reattached=previous_listing is not None,
             )
             streams.start_child(child_id, child_read.last_event_id)
         except BaseException as exc:
-            self._rollback_child_state_locked(child_id, previous_child_state)
+            self._rollback_child_state_locked(
+                child_id, previous_child_state, previous_listing
+            )
             released = streams.release_child(child_id)
             if (
                 released
@@ -3420,14 +3630,16 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             ):
                 self._schedule_child_recovery()
             raise
+        self._adapter._absorb_unloaded_child_usage(child_id, previous_listing)
         self._gate_open_approvals(child_id, child_read)
+        self._sync_child_eviction_locked(child_id)
         return events
 
     async def _recover_children_once(
         self, streams: SessionApiStreams
     ) -> Literal["ok", "retry", "replaced"]:
         try:
-            child_ids = await streams.list_subagents()
+            child_ids = await streams.active_subagents(include_new=True)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -3439,6 +3651,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 exc_info=True,
             )
             return "retry"
+        async with self._batch_lock:
+            self._fan_out_child_summaries_locked(streams=streams)
         had_failure = False
         adopted_any = False
         for child_id in child_ids:
@@ -3468,6 +3682,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     )
                     if events:
                         self._fan_out(events)
+                await self._adapter._drain_pending_shell_effects()
                 adopted_any = True
             except asyncio.CancelledError:
                 raise
@@ -3559,6 +3774,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 logged = True
                 delay = await self._recover_after_backoff(delay, immediate=False)
         finally:
+            self._held_batches = None
             if self._pump is asyncio.current_task():
                 self._pump = None
             self._resolve_reads(list(self._pending_reads))
@@ -3572,7 +3788,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         progressed = False
         outcome: Literal["ended", "replaced", "gap", "lost"] = "replaced"
         # The batches a compaction hold kept from this stream, in order.
-        held = _HeldBatches()
+        held = self._held_batches = _HeldBatches()
         while not self._closed and self._streams is streams:
             try:
                 async with self.commands.translate_stream_gaps():
@@ -3609,8 +3825,12 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 break
             if self._streams is not streams:
                 break
-            self._feed_tool_bridge_batch(session_batch)
-            await self._dispatch_batch(streams, session_batch, held)
+            self._dispatching_batch = True
+            try:
+                self._feed_tool_bridge_batch(session_batch)
+                await self._dispatch_batch(streams, session_batch, held)
+            finally:
+                self._dispatching_batch = False
             if self._closed:
                 outcome = "ended"
                 break
@@ -3618,6 +3838,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 break
             progressed = True
             logged = False
+        if self._held_batches is held:
+            self._held_batches = None
         return outcome, progressed
 
     async def _prefetch_registered_subagents(
@@ -4008,15 +4230,21 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     already_installed = True
                 else:
                     child_callbacks: list[tuple[str, tuple[SessionCallback, ...]]] = []
+                    reattached: list[str] = []
                     for (
                         child_id,
                         child_state,
                         callbacks,
                         has_history,
                     ) in prepared_children:
-                        self._commit_child_state_locked(
+                        was_unfollowed = child_id not in self._states
+                        was_pending = child_id in self._pending_wake_children
+                        prev = self._commit_child_state_locked(
                             child_id, child_state, has_history=has_history
                         )
+                        if was_unfollowed and (prev is not None or was_pending):
+                            reattached.append(child_id)
+                        adapter._absorb_unloaded_child_usage(child_id, prev)
                         if has_history:
                             self._children_without_history.discard(child_id)
                         else:
@@ -4027,9 +4255,11 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     )
                     self._streams = new_streams
                     self._pending_reset = False
+                    self._resync_child_evictions_locked()
                     if (
                         had_child_error()
                         or deferred_children_now_needed
+                        or bool(self._pending_wake_children)
                         or self._child_recovery_needed
                     ):
                         self._schedule_child_recovery()
@@ -4042,16 +4272,14 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                             )
                         for child_id, callbacks in child_callbacks:
                             bridge.found_open(child_id, callbacks)
+                    self._fan_out_child_summaries_locked(reattached)
                     self._wake_stream_waiters()
         except BaseException:
             await self._close_streams_instance(new_streams)
             raise
-        if closed_mid_resume:
+        if closed_mid_resume or already_installed:
             await self._close_streams_instance(new_streams)
-            return False
-        if already_installed:
-            await self._close_streams_instance(new_streams)
-            return True
+            return not closed_mid_resume
         return True
 
     async def _client_events(
@@ -4257,11 +4485,15 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 state
             )
             await self._detect_artifacts(state, changed)
+        await self._wake_targeted_children(streams, session_batch)
 
     async def _detect_artifacts(
         self, state: ApiSessionState, entries: Sequence[JsonObject]
     ) -> None:
         self._adapter._collect_shell_effects(state.session_id, entries)
+        self._adapter._collect_process_effects(
+            state.session_id, state.background_processes()
+        )
         await self._adapter._drain_pending_shell_effects()
 
     async def _batch_events(
@@ -4271,6 +4503,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         state = self._states.get(session_batch.session_id)
         if state is None:
             return []
+        self._cancel_child_eviction(session_batch.session_id)
         # A move changes the folder paths are shown from: entries shown before
         # it are shown again from the new one, as a read shows them.
         state.history_projection.set_display_roots(adapter._session_display_roots())
@@ -4282,6 +4515,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             await self._apply_unsubscribed_batch(
                 streams, session_batch, state, applied, root=root
             )
+            self._sync_child_eviction_locked(session_batch.session_id)
             return []
         events: list[SessionBackendEvent] = []
         if root:
@@ -4339,6 +4573,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         events.extend(
             await self._closing_events(streams, session_batch, applied.signals)
         )
+        self._sync_child_eviction_locked(session_batch.session_id)
         return events
 
     async def _root_update(
@@ -4368,6 +4603,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 adapter._rewind_snapshots.observe(current, read)
                 current = await adapter._record_unseen_transition(previous, current)
                 current = await adapter._observe_goal_turns(previous, current)
+                current = await adapter._enrich_auth_turn_failure(previous, current)
             current = _with_settled_callbacks_kept(previous, current)
             return adapter._translate_snapshot_update(
                 previous, current, number_held=True
@@ -4397,6 +4633,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
     ) -> None:
         from vibe.app_server._unified_harness_backend_adapter import (
             _terminal_compaction_effect,
+            _terminal_effect_call_id,
             _terminal_tool_effect,
         )
 
@@ -4429,6 +4666,11 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                         entry, self._adapter._context.permissions.command_environment
                     ),
                 ))
+            elif (
+                self.commands.on_target
+                and (call_id := _terminal_effect_call_id(entry)) is not None
+            ):
+                adapter._target_facts.take_approval(state.session_id, call_id)
             compaction = _terminal_compaction_effect(entry)
             if (
                 compaction is not None
@@ -4564,6 +4806,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             and (self._spawn_unlisted or _spawned(session_batch.batch))
         ):
             events.extend(await self._follow_spawned(streams))
+        events.extend(await self._wake_targeted_children(streams, session_batch))
         return events
 
     async def _follow_spawned(
@@ -4688,6 +4931,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             )
         adapter = self._adapter
         previous_child_state = adapter._child_states.get(child_id)
+        previous_listing = adapter._child_listings.get(child_id)
         adopted_in_callback = False
 
         async def adopt(child_read: SessionRead) -> None:
@@ -4698,43 +4942,158 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 adopted_in_callback = True
             except BaseException:
                 # Not followed: a later call reads and adopts it again.
-                self._rollback_child_state_locked(child_id, previous_child_state)
+                self._rollback_child_state_locked(
+                    child_id, previous_child_state, previous_listing
+                )
                 raise
 
         child_read = await streams.add_child(child_id, adopt)
         if child_read is None:
             if adopted_in_callback:
-                self._rollback_child_state_locked(child_id, previous_child_state)
+                self._rollback_child_state_locked(
+                    child_id, previous_child_state, previous_listing
+                )
             return []
         child_state = self._states.get(child_id)
         if child_state is None:
             return []
+        adapter._absorb_unloaded_child_usage(child_id, previous_listing)
         if child_read[0].state.history is not None:
             self._children_without_history.discard(child_id)
         else:
             self._children_without_history.add(child_id)
         streams.mark_baseline(child_id, child_read[0].last_event_id)
         events = self._emit_adopted_child_events_locked(
-            child_id, child_read[0], child_state
+            child_id,
+            child_read[0],
+            child_state,
+            reattached=previous_listing is not None,
         )
+        if (
+            previous_listing is not None
+            and adapter._translated_state is not None
+            and self._has_client_consumers()
+        ):
+            goal_events, adapter._translated_state = await adapter._child_goal_progress(
+                adapter._translated_state
+            )
+            events.extend(goal_events)
         self._gate_open_approvals(child_id, child_read[0])
+        self._sync_child_eviction_locked(child_id)
         return events
 
-    def _emit_adopted_child_events_locked(
-        self,
-        child_id: str,
-        child_read: ApiSessionReadResponse,
-        child_state: ApiSessionState,
+    def _resolve_child_path(self, caller_id: str, target: str) -> str | None:
+        identities = self._adapter._child_identities
+        if not target.startswith("/"):
+            caller = identities.get(caller_id)
+            base = (
+                "/root"
+                if caller_id == self._adapter.session_id
+                else (caller.resolved_path() if caller else None)
+            )
+            if not base:
+                return None
+            target = f"{base}/{target}"
+        path = posixpath.normpath(target)
+        return next(
+            (cid for cid, i in identities.items() if i.resolved_path() == path), None
+        )
+
+    async def _wake_targeted_children(
+        self, streams: SessionApiStreams, session_batch: SessionBatch
+    ) -> list[SessionBackendEvent]:
+        if not getattr(streams, "follow_children", False):
+            return []
+        caller_id, relisted = session_batch.session_id, False
+        events: list[SessionBackendEvent] = []
+        for item in session_batch.batch.events:
+            if not isinstance(item, Event) or not isinstance(
+                item.payload, HistoryEntryAddedEvent | HistoryEntryCompletedEvent
+            ):
+                continue
+            entry = item.payload.entry
+            if (
+                not isinstance(entry, ToolCallHistoryEntry | ToolResultHistoryEntry)
+                or entry.name not in _CHILD_WAKE_TOOLS
+            ):
+                continue
+            from_result = isinstance(entry, ToolResultHistoryEntry)
+            if from_result:
+                if (
+                    not isinstance(item.payload, HistoryEntryCompletedEvent)
+                    or entry.error is not None
+                ):
+                    continue
+                caller = self._states.get(caller_id)
+                call = (
+                    caller.history_projection.tool_call(entry.tool_call_id)
+                    if caller is not None
+                    else None
+                )
+            else:
+                call = entry
+            args = (
+                call.arguments if call and isinstance(call.arguments, Mapping) else {}
+            )
+            raw = args.get("agent_path") or args.get("agentPath") or args.get("name")
+            if isinstance(raw, str) and (target := raw.strip()):
+                child_id = self._resolve_child_path(caller_id, target)
+                if child_id is None and not relisted:
+                    relisted = True
+                    with suppress(Exception):
+                        await streams.list_subagents()
+                    child_id = self._resolve_child_path(caller_id, target)
+                if child_id:
+                    if child_id not in self._states:
+                        events.extend(
+                            await self._adopt_registered_subagent(streams, child_id)
+                        )
+                    else:
+                        self._sync_child_eviction_locked(child_id)
+            if from_result:
+                events.extend(await self._follow_spawned(streams))
+        return events
+
+    def _fan_out_child_summaries_locked(
+        self, reattached: Sequence[str] = (), streams: SessionApiStreams | None = None
+    ) -> None:
+        if self._closed or (streams is not None and self._streams is not streams):
+            return
+        if events := self._refresh_child_summary_events_locked(reattached):
+            self._fan_out(events)
+
+    def _refresh_child_summary_events_locked(
+        self, reattached: Sequence[str] = ()
     ) -> list[SessionBackendEvent]:
         adapter = self._adapter
-        if adapter._tool_bridge is not None:
-            adapter._tool_bridge.found_open(child_id, child_read.state.active_callbacks)
         previous = adapter._translated_state
         if previous is None or not self._has_client_consumers():
             return []
         current = adapter._state_with_child_summaries(previous)
         translated, current = adapter._child_summary_events(previous, current)
         adapter._translated_state = current
+        for child_id in reattached:
+            if (state := adapter._child_states.get(child_id)) is not None:
+                state = state.model_copy(update={"event_id": state.event_id + 1})
+                adapter._child_states[child_id] = state
+                translated.append(replace(snapshot_event(state), child_session=True))
+        return translated
+
+    def _emit_adopted_child_events_locked(
+        self,
+        child_id: str,
+        child_read: ApiSessionReadResponse,
+        child_state: ApiSessionState,
+        *,
+        reattached: bool = False,
+    ) -> list[SessionBackendEvent]:
+        adapter = self._adapter
+        if adapter._tool_bridge is not None:
+            adapter._tool_bridge.found_open(child_id, child_read.state.active_callbacks)
+        if adapter._translated_state is None or not self._has_client_consumers():
+            return []
+        ids = (child_id,) if reattached else ()
+        translated = self._refresh_child_summary_events_locked(ids)
         for callback in child_state.open_callback_entries():
             translated.extend(
                 adapter._callback_events({

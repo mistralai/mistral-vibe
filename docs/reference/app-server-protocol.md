@@ -636,6 +636,119 @@ the `caller` sent with the call.
 Model arguments never select the caller or Code session.
 No HTTP listener, bridge token, MCP marker or capability file is used.
 
+#### Client-callback lifecycle hooks (`hooks/invoke`)
+
+A client connected to a dedicated app server can register out-of-process
+lifecycle hooks at `initialize` by advertising
+`capabilities.clientHooks: ["hooks/invoke"]` and
+`capabilities.clientHookDefinitions: [{id, type, name?, match?, timeoutSeconds?, onError?}]`:
+
+- `id`: unique hook identifier across the connection (`1-128` chars from
+  `[A-Za-z0-9._/-]`). Compiled into an internal `client:<id>:<fingerprint>`
+  Core binding scoped to its id, type, matcher, and error policy.
+- `type`: one of `"pre_tool"`, `"post_tool"`, `"pre_agent"`, `"post_agent"`,
+  `"pre_llm"`, or `"post_llm"`.
+- `name`: optional display label for notices (defaults to `id`).
+- `match`: optional call-time matcher using the same dialect as `hooks.toml`
+  (`*`, case-insensitive `fnmatch` glob, or `re:<regex>`), applied against tool
+  names for `pre_tool`/`post_tool` and agent names (plus `main` for main
+  sessions) for `pre_agent`/`post_agent`/`pre_llm`/`post_llm`.
+- `timeoutSeconds`: optional positive finite timeout capped at `300` seconds
+  (defaults to `60`).
+- `onError`: `"allow"` (default, fail-open with a warning notice) or `"block"`
+  (fail-closed with an error notice; valid only for strict hook types:
+  `pre_tool`, `post_tool`, `pre_agent`, `pre_llm`, `post_llm`).
+
+Registration fails with `invalid_params` when `clientHookDefinitions` is
+non-empty without `"hooks/invoke"` in `capabilities.clientHooks`, when hook IDs
+are not unique, when any definition is invalid, when sessions are already
+active, when `VIBE_DISABLE_CLIENT_HOOKS=1` (`true`/`yes`, a per-process
+environment switch set by whoever launches the app server, not a fleet-wide or
+org-admin kill switch) disables client hooks on the server, or when connected
+to a shared or multi-channel app server (client hooks require a dedicated client
+session host). On success, `InitializeResponse` acknowledges the registered IDs
+in `registeredClientHooks`; clients requiring hook enforcement should verify
+`registeredClientHooks` before calling `session/start` or `session/resume`
+(older servers omit the field because unknown capabilities are ignored).
+Resuming an interrupted session whose saved bindings cannot be rebound cleanly
+with newly registered client hooks fails with `conflict` unless the caller
+interrupts the left turn (`interruptLeftTurn: true`, or an exhausted turn with
+`interruptUnrecoverableLeftTurn: true`). Forking a closed session
+(`session/fork`) that still has unfinished work under saved client hooks also
+fails with `conflict` even if the forking client registered the same hook
+definitions, because the closed source is not open on the connection; resume or
+interrupt the source session before forking it.
+
+When a matching hook point fires (on either the local harness or target
+runtime), the server sends **`hooks/invoke`**
+`{hookId, hookType, sessionId, turnId?, parentSessionId?, cwd, agentName?, input}`
+where `input` matches the point's payload:
+
+- `pre_tool`: `{toolName, toolCallId, toolInput}`
+- `post_tool`: `{toolName, toolCallId, toolInput, toolStatus, toolOutput?, toolOutputText, toolError?, durationMs?}`
+- `pre_agent`: `{inputKind, prompt, context?}`
+- `post_agent`: `{responseText}`
+- `pre_llm`: `{model?}`
+- `post_llm`: `{responseText, toolCalls, finishReason?, usage?}`
+
+The client answers with `{decision?, reason?, systemMessage?, toolInput?, additionalContext?, prompt?, hideMessage?}`
+(unknown keys and any explicitly supplied field inapplicable to `hookType`,
+including `null` or `false`, are rejected as invalid responses). `decision`
+defaults to `"allow"`; `"deny"` skips/blocks (`pre_tool`,
+`pre_agent`, `pre_llm`), replaces the tool result (`post_tool`), or requests a
+model retry with `reason` as feedback (`post_llm`, `post_agent`). Point-specific
+modifications mirror `hooks.toml` semantics: `toolInput` rewrites `pre_tool`
+arguments, `additionalContext` appends to `post_tool` results or `pre_agent`
+turns, `prompt` rewrites `pre_agent` user prompts, and `hideMessage: true` with
+`decision: "deny"` hides a local `pre_agent` user message. On target runtime
+sessions, `hideMessage: true` is silently downgraded to a plain `pre_agent` deny
+with an error notice (matching `hooks.toml` behavior on target sessions).
+
+Runtime semantics:
+
+- **Ordering**: Client hooks run after `hooks.toml` and plugin hooks in their
+  declared order. An earlier hook that denies short-circuits later hooks; a
+  `pre_tool` client hook sees arguments already rewritten by earlier hooks.
+- **Subagents**: Client hooks fire for subagent turns as well, with
+  `parentSessionId` set to the parent session ID. On `pre_agent`, `post_agent`,
+  `pre_llm`, and `post_llm`, `match` selects on the subagent's agent name
+  (main sessions also answer to the `main` alias).
+- **Concurrency**: Parallel tool calls may send concurrent `hooks/invoke`
+  requests over the same connection; clients must correlate replies by JSON-RPC
+  request `id`.
+- **Timeouts and errors**: On timeout, client disconnect, JSON-RPC error, or
+  malformed response, the server stops waiting immediately and applies the
+  hook's `onError` policy (`allow` = fail-open, `block` = fail-closed: skip for
+  `pre_tool`/`pre_agent`/`pre_llm`, clear tool result and sanitize failure
+  errors for `post_tool`, reject for `post_llm`). The server does not send a
+  cancel notification on timeout: the client handler may keep running and any
+  late response is dropped.
+- **Reconnect**: Sessions already open on the dedicated host keep their
+  compiled hook bindings across reconnects. On reconnectable transports
+  (`in_process`), registering `capabilities.clientHookDefinitions` while
+  sessions are still open is rejected (matching `clientToolDefinitions`: close
+  open sessions first before re-registering client hooks). If a reconnecting
+  client omits a hook ID from `capabilities.clientHookDefinitions` (or omits
+  `"hooks/invoke"`), the server does not send `hooks/invoke` for that hook and
+  applies its `onError` policy immediately (so a strict `onError: "block"`
+  `pre_tool` hook denies all matching tool calls until the session is closed and
+  reopened with matching hooks). On local runtime sessions with a non-empty
+  recovery journal, `interruptLeftTurn` / `interruptUnrecoverableLeftTurn` lets
+  a hookless client recover the session, while registering different client
+  hooks still refuses with `CONFLICT` so a newly registered strict hook cannot
+  be silently skipped. On target runtime sessions, if a restored session ever
+  invokes a persisted `client:*` binding that is absent from the active
+  connection (for example, bypassing the normal idle `config/write` rebind or
+  running under `tolerate_unbound`), the server honors the `onError` policy
+  encoded in the binding ID: `onError: "allow"` fails open (continuing or
+  accepting unchanged), `onError: "block"` (and any unparseable or unknown
+  `client:*` binding ID) fails closed on every strict-capable hook point
+  (`pre_tool`, `post_tool`, `pre_agent`, `pre_llm`, `post_llm`), and
+  `post_agent` (which is non-strict in Core) accepts. In every case the server
+  logs a warning naming the binding ID, hook point, and effective policy, and
+  records an `error` outcome on the session's `vibe.hook.triggered` telemetry
+  sink when reachable.
+
 A client that advertises `capabilities.sessionSpawn` in `initialize` hosts
 sessions the model starts: its sessions are offered Vibe's `start_session`
 tool, permission-gated like other Vibe tools (`ask` by default). The tool takes
@@ -945,8 +1058,8 @@ lives in memory only (a restart forgets it, so the first send after one is not
 delayed); a turn the user starts or a loop firing clears it and releases the
 sends waiting. A detached session keeps the hops of its first turn
 too, so detached starts stay paced.
-It also refuses `start_session` from a session attached to the one that started
-it (read from the starter the session saved, so it holds across restarts), and
+It also refuses `start_session` from a subagent, and from a session attached to the one that
+started it (that starter is read from what the session saved, so it holds across restarts), and
 past `MAX_TURN_STARTED_SESSIONS` (32) sessions started in one turn. Each refusal is a tool error whose `details.reason` is
 `session_depth`, `started_sessions` or `reply_pending` (`session_hops`, from
 older servers, no longer occurs). A turn a
@@ -1127,6 +1240,49 @@ lock can be a plugin or a Vibe version to update, or a Vibe or provider fault,
 so the app server logs a warning for it. Older
 app servers sent the same `harnessCode` with `internal_error`: a client matches
 on `harnessCode`, not on the code or the message.
+
+`session/start`, `session/resume`, `session/read` and `session/updated` states
+carry `capabilities` on their `PublicSession`: what the session supports, as
+booleans named like Desktop's session-host flags (`supportsSessionFork`,
+`supportsQueuedMessageSteering`, `supportsChangingModelsInSession`,
+`supportsSmartApprove`, ...). The server decides them from the host that runs
+the session, and a client only maps them to its UI: local and target sessions
+support everything the flags name. A flag the server does not send reads as
+unsupported. A state without the block (a listing row, an older server) tells a
+client nothing, so it gates nothing and lets the server refuse.
+
+The flags, and what each says the session can do (a flag marked * has no counterpart in Desktop's session-host flags):
+
+| Flag | The session supports |
+| --- | --- |
+| `supportsWorktrees` | Starting a session in a git worktree. |
+| `supportsHostSkills` | Skills the host provides. |
+| `supportsHostPlugins` | Plugins the host provides. |
+| `supportsUserHooks`* | The user's hooks run. |
+| `supportsLocalMcpServers`* | MCP servers run on this machine. |
+| `supportsQueuedMessageSteering` | Steering a running turn with a queued message. |
+| `supportsQueuedMessageEditing` | Editing a queued message. |
+| `supportsChangingModelsInSession` | Changing the model and the thinking level. |
+| `supportsChangingApprovalPolicyInSession` | Changing the approval policy. |
+| `supportsSmartApprove`* | Choosing Smart Approve among the policies. |
+| `supportsChangingAgentInSession`* | Switching agents. |
+| `supportsSessionFork` | Forking the session. |
+| `supportsSessionRewind` | Rewinding the session in place. |
+| `supportsSessionRewindFork`* | Rewinding into a new session that leaves this one whole. |
+| `supportsSessionSummarize` | Summarizing from a rewind point. |
+| `supportsSessionCompact` | Compacting the context. |
+| `supportsSessionClear`* | Starting a new conversation in the same session (`/clear`). |
+| `supportsSessionRelocate`* | Moving the session to another folder (`/cd`). |
+| `supportsTurnRetry` | Retrying a turn. |
+| `supportsGoals` | Goals. |
+| `supportsScheduledLoops` | Scheduled loops. |
+| `supportsBackgroundProcesses`* | Background processes. |
+| `supportsStoppingSubagents` | Stopping a subagent. |
+| `supportsFileUpload` | Attachments sent as inline data. |
+| `supportsPullRequestAutoFix` | Pull request subscriptions and actions, as in Desktop. The CLI reads it for `/pr`, which lists the session's pull requests; the server reports it true for local and target sessions whether or not the experimental auto-fix setting is on. |
+| `supportsLocalFolder`* | The session runs in a folder on this machine: its cwd, trust gate, `@` file index and file previews. |
+| `supportsShellCommands`* | Manual `!` shell commands. |
+| `supportsPromptQueue`* | A prompt typed while a turn runs waits in a queue. |
 
 Every `PublicSession` carries its `project` stamp (`{kind, id}`), null while
 unstamped. A listing gives an
@@ -1741,7 +1897,9 @@ A refusal carries its reason in the JSON-RPC error's `data.code`:
   model call's `invalid_pre_hook_arguments`); the message names the failing
   path, never a value.
 - `mcp_app_tool_denied`: the approval policy, the user's tool filters or a
-  `pre_tool` hook refuse the tool.
+  `pre_tool` hook refuse the tool, or (on a target-runtime session) the host
+  cannot verify or persist the server's hook namespace before a
+  `session/mcpApp/callTool` or `session/mcpApp/readResource` request.
 - `mcp_app_resource_too_large`: the resource is over 5 MiB.
 - `mcp_app_server_failed`: the MCP server failed the request; `data.mcpCode`
   names how.
@@ -1822,17 +1980,13 @@ connection) can call them. A client finds support by calling
   `worktreeIds` (healthy managed worktrees no session claims any more),
   `brokenWorktreeIds` (managed worktrees whose Git checkout is broken and
   whose sessions are all deleted or archived — empty from a server before it),
-  and `unknownFolders` (`id`, `path`, `bytes`, `unverified`: folders of a
+  and `unknownFolders` (`id`, `path`, `bytes`: folders of a
   worktree bucket with no claim and no `.git`), with `reclaimableBytes` the
-  total of `worktreeIds` and verified `unknownFolders` (`brokenWorktreeIds`
+  total of `worktreeIds` and `unknownFolders` (`brokenWorktreeIds`
   are excluded from `reclaimableBytes` and left unselected by default in
   clients, because they are deleted as they are without saving to a git ref).
   A folder a saved session, active or archived, works in (its cwd or
-  a worktree its metadata lists) is not listed. A folder a cleanup answered
-  `too_large_to_check` for stays listed with `unverified: true` and is left
-  out of `reclaimableBytes`, until its own modification time changes or the
-  app server restarts; `unverified` is absent (false) from a server before
-  it.
+  a worktree its metadata lists) is not listed.
 - `storage/sessions/delete` takes `sessionIds` and is a plain delete of
   those sessions, archived or not, exactly as `session/delete` deletes one:
   each goes through it, one at a time, unless a live process holds its
@@ -1870,47 +2024,63 @@ connection) can call them. A client finds support by calling
   `session/delete` this is best effort: the answer stays `{}` whether or not
   the worktree went, and a failure is only logged. Clients need not remove a
   deleted session's worktree themselves.
-- `storage/leftovers/clean` takes `worktreeIds`, `brokenWorktreeIds`
-  (optional, defaults to `[]`), and `folderIds` and answers `removed` (ids)
-  and `kept` (`id`, `reason`: `claimed`, `in_use`, `kept_dirty`, `not_found`,
-  `unsafe`, `error` or `too_large_to_check`); one item failing is kept with
-  `error` and never stops the others, and an id no path can hold (a NUL byte,
-  say) is kept as `unsafe`. When the call fails as a whole, what it removed
-  before is still answered in `removed`. Every check runs again at removal
-  time. A worktree sent in `worktreeIds` is kept while a session folder its
-  claim names is on disk, or while its claim names no session and is younger
-  than 10 minutes; then it goes through the plain snapshotted worktree
-  removal: kept while a live process holds it or it is being created, and
-  kept as `error` if its checkout is broken so `worktreeIds` never deletes
-  without a git snapshot. When it has uncommitted changes, untracked files or
-  commits since it was created, they are saved before its folder goes as one
-  commit, on top of its HEAD, at `refs/vibe/reaped/<name>-<sha>` (`<sha>`
-  the first 12 hex digits of that commit), so committed but unpushed work
-  stays reachable from that ref even though the branch Vibe created is
-  deleted; ignored files, and commits no longer reachable from HEAD, are not
-  saved. A later removal of a worktree with the same name gets a ref of its
-  own; a snapshot an older Vibe saved keeps its plain
-  `refs/vibe/reaped/<name>`. A broken managed worktree sent explicitly in
-  `brokenWorktreeIds` (missing `.git`, corrupt/dangling `gitdir`, or broken
-  admin dir) whose sessions are all deleted or archived and that has no live
-  holders is moved to `.trash` and deleted as-is without a git snapshot
-  (keeping its branch and removing only its own admin entry under
-  `<common_dir>/worktrees/` when its source repo is trusted); a broken
-  worktree of an active session is kept `claimed`, and a healthy worktree
-  sent in `brokenWorktreeIds` clears any stale broken mark and falls back to
-  snapshotted removal when no session folder remains on disk (or is kept
-  `claimed` when an archived session folder still exists). Nothing else
-  records the removal. A folder must be a real folder directly in a bucket,
-  strictly inside the worktrees root (no symlink), with no claim, no
-  `.git`, no saved session working in it (kept `claimed`; an open one is
-  `in_use`), and nothing in it, folder or file, at any depth, changed in the
-  last 10 minutes (writes through a memory mapping that have not updated a
-  file's time yet are not seen). That check gives up after 5 seconds or a
-  million entries; a folder it could not finish is kept as
-  `too_large_to_check`, and stays listed in
-  `leftoverCleanup.unknownFolders` with `unverified: true`, out of its
-  `reclaimableBytes`, until the folder's own modification time changes or
-  the app server restarts. A removal starts a refresh.
+- `storage/leftovers/clean` takes required `operationId` (a client-chosen
+  non-empty string echoed on progress notifications and required by
+  `storage/leftovers/clean/cancel`), `worktreeIds`,
+  `brokenWorktreeIds` (optional, defaults to `[]`), and `folderIds` and
+  answers `removed` (ids), `kept` (`id`, `reason`: `claimed`, `in_use`,
+  `kept_dirty`, `not_found`, `unsafe` or `error`), and `cancelled` (boolean,
+  default `false`); one item failing is kept with `error` and never stops
+  the others, and an id no path can hold (a NUL byte, say) is kept as
+  `unsafe`. When the call fails as a whole, what it removed before is still
+  answered in `removed`. Every check runs again at removal time. A worktree
+  sent in `worktreeIds` is kept while a session folder its claim names is on
+  disk, or while its claim names no session and is younger than 10 minutes;
+  then it goes through the plain snapshotted worktree removal: kept while a
+  live process holds it or it is being created, and kept as `error` if its
+  checkout is broken so `worktreeIds` never deletes without a git snapshot.
+  When it has uncommitted changes, untracked files or commits since it was
+  created, they are saved before its folder goes as one commit, on top of
+  its HEAD, at `refs/vibe/reaped/<name>-<sha>` (`<sha>` the first 12 hex
+  digits of that commit), so committed but unpushed work stays reachable
+  from that ref even though the branch Vibe created is deleted; ignored
+  files, and commits no longer reachable from HEAD, are not saved. A later
+  removal of a worktree with the same name gets a ref of its own; a snapshot
+  an older Vibe saved keeps its plain `refs/vibe/reaped/<name>`. A broken
+  managed worktree sent explicitly in `brokenWorktreeIds` (missing `.git`,
+  corrupt/dangling `gitdir`, or broken admin dir) whose sessions are all
+  deleted or archived and that has no live holders is moved to `.trash` and
+  deleted as-is without a git snapshot (keeping its branch and removing only
+  its own admin entry under `<common_dir>/worktrees/` when its source repo
+  is trusted); a broken worktree of an active session is kept `claimed`, and
+  a healthy worktree sent in `brokenWorktreeIds` clears any stale broken
+  mark and falls back to snapshotted removal when no session folder remains
+  on disk (or is kept `claimed` when an archived session folder still
+  exists). Nothing else records the removal. A folder must be a real folder
+  directly in a bucket, strictly inside the worktrees root (no symlink),
+  with no claim, no `.git`, no saved session working in it (kept `claimed`;
+  an open one is `in_use`), and nothing in it, folder or file, at any depth,
+  changed in the last 10 minutes (writes through a memory mapping that have
+  not updated a file's time yet are not seen). That freshness check walks
+  the full tree in chunks on the background worker process (so it does not
+  hold the app server's GIL) with no time or entry limit, and when the first
+  walk takes longer than 2 seconds it runs a warm-cache verification walk
+  before moving the folder (using the first walk's cutoff) so writes into
+  already-visited subtrees during a slow walk are caught; the remaining
+  blind window is the duration of the final walk. While running, the server
+  streams throttled `storage/leftovers/clean/progress` notifications
+  (`operationId`, `phase`: `"checking" | "removing" | "finishing"`,
+  `itemIndex`, `itemCount`, `itemId`, `entriesChecked`, `removedCount`,
+  `keptCount`) to the requesting connection, including sessionless catalogue
+  connections. If the requesting connection detaches or closes, its active
+  and queued cleanups are cancelled. A removal starts a refresh.
+- `storage/leftovers/clean/cancel` takes required `operationId` (matching
+  an active or queued cleanup started by that connection) and answers
+  `cancelled` (boolean). Cancelling a queued cleanup prevents it from
+  starting and returns `cancelled: true` immediately; cancelling an active
+  cleanup mid-walk or between items stops before removing further items,
+  empties `.trash` for any items already moved, and returns `cancelled: true`
+  with what was removed and kept so far.
 - `storage/usage/refresh` takes `maxAgeMs`, `full` and `waitForSessionIds`, all
   optional, and answers `started`, or `started: false` with `reason`
   `fresh`, `already_running` or `running_elsewhere`. A plain refresh while
@@ -2559,17 +2729,33 @@ used throughout: the server's tools are discovered and cached under it, a
 process pooled for other sessions is shared only if it started from it, and it
 is what starts. Sessions whose `PATH`s find different programs for the same
 config each list and run their own, and a session never lists the tools of a
-bare command its `PATH` cannot start. A command written as a path (`./mcp.sh`,
-`/opt/bin/mcp`) is not looked up and is cached by its text. A bare command that
-`PATH` does not find is not started: the server is unavailable, and its error
-in `mcp/read` (and the message of a call to one of its tools) says the command
-"was not found on the session PATH"; one that `PATH` finds but that cannot run
-says it "was found on the session PATH at '<path>', but it cannot run". Such a
-server stays unavailable until the configuration is applied again (a new
-session, a config reload or an `/mcp` refresh): installing the program changes
-nothing before that. One exception remains: Vibe's own `git` (worktrees, fetch,
-the status in the system prompt) is the one the server process finds on its own
-`PATH`.
+bare command its `PATH` cannot start. A command written as a relative path
+(`./mcp.sh`, `bin/mcp`) is not looked up on `PATH`: it names a file under the
+server's working folder (its config's `cwd`, else the session's, else the
+server process's), and that file's absolute path is used the same way, so
+sessions in different folders each list and run their own. On Windows its
+`.cmd`, `.bat` and `.exe` forms count, and its `.ps1` form when `PATHEXT` lists
+it, as for a bare command. A command written
+as an absolute path (`/opt/bin/mcp`) is used as written and cached by its text.
+A bare command that `PATH` does not find is not started: the server is
+unavailable, and its error in `mcp/read` (and the message of a call to one of
+its tools) says the command "was not found on the session PATH"; one that
+`PATH` finds but that cannot run says it "was found on the session PATH at
+'<path>', but it cannot run"; a relative path that names no file says the
+command "was not found in its working folder '<folder>'". Such a server stays
+unavailable until the configuration is applied again (a new session, a config
+reload or an `/mcp` refresh): installing the program changes nothing before
+that. Vibe's own `git` (worktrees, fetch, the status in the
+system prompt) and the `ssh` a fetch runs are looked up the same way, with two
+more rules: a binary inside the work folder (the folder Vibe runs that git
+for, such as the session's folder or a worktree; not a repository root git finds
+above it) or inside the folder the client was started in is skipped, and a
+process-level `GIT_PYTHON_GIT_EXECUTABLE`
+(an absolute path) wins for every session; a client's own value is ignored. A
+session whose `PATH` finds no git gets the error a server started from that
+terminal would give, never the server's git; on Windows, Git for Windows'
+standard install folders are still searched last. The git found is kept until
+its file is gone, then looked up again.
 
 A subprocess gets the session environment only. A provider key that setup holds
 in memory, or that `$VIBE_HOME/.env` or the keyring stores, never reaches a
@@ -2661,10 +2847,11 @@ process-wide settings below:
 - every non-`VIBE_*` variable, such as `PATH`, `HOME` and the proxy and TLS
   variables.
 
-Of the `VIBE_CLI_OIDC_*` variables, only `VIBE_CLI_OIDC_MIGRATION_ENABLED` and
-`VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG` are read per client: the OIDC
-soft-migration offer reads them, `VIBE_AUTH_MECHANISM`, and the CI variables
-(`CI`, `GITHUB_ACTIONS`, ...), from the calling connection's `environment.vars`.
+Of the `VIBE_CLI_OIDC_*` variables, only `VIBE_CLI_OIDC_MIGRATION_MODE`,
+`VIBE_CLI_OIDC_MIGRATION_ENABLED` and `VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG`
+are read per client: the OIDC migration offer reads them,
+`VIBE_AUTH_MECHANISM`, and the CI variables (`CI`, `GITHUB_ACTIONS`, ...), from
+the calling connection's `environment.vars`.
 Every other one is process-wide and comes from the process that started the
 server: `VIBE_CLI_OIDC_ENABLED` and the OIDC configuration
 (`VIBE_CLI_OIDC_ISSUER`, `_CLIENT_ID`, `_REDIRECT_URI`, `_AUDIENCE`, `_SCOPE`,

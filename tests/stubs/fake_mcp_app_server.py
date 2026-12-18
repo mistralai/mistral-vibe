@@ -34,7 +34,9 @@ _TOOLS = [
 ]
 
 
-def _result(method: str, params: dict[str, Any], log: Path) -> Any:
+def _result(
+    method: str, params: dict[str, Any], log: Path, reads_log: Path | None = None
+) -> Any:
     if method == "initialize":
         return {
             "protocolVersion": params["protocolVersion"],
@@ -46,6 +48,9 @@ def _result(method: str, params: dict[str, Any], log: Path) -> Any:
     if method == "tools/list":
         return {"tools": _TOOLS}
     if method == "resources/read":
+        if reads_log is not None:
+            with reads_log.open("a", encoding="utf-8") as stream:
+                stream.write(params["uri"] + "\n")
         return {
             "contents": [
                 {
@@ -64,6 +69,7 @@ def _result(method: str, params: dict[str, Any], log: Path) -> Any:
 
 def main() -> None:
     log = Path(sys.argv[1])
+    reads_log = Path(sys.argv[2]) if len(sys.argv) > 2 else None
     while line := sys.stdin.readline():
         request = json.loads(line)
         if "id" not in request:
@@ -71,7 +77,7 @@ def main() -> None:
         response: dict[str, Any] = {"jsonrpc": "2.0", "id": request["id"]}
         try:
             response["result"] = _result(
-                request["method"], request.get("params") or {}, log
+                request["method"], request.get("params") or {}, log, reads_log
             )
         except LookupError as exc:
             response["error"] = {"code": -32601, "message": f"Method not found: {exc}"}

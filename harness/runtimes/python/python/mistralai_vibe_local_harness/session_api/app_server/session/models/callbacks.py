@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Discriminator,
@@ -148,6 +149,28 @@ class ApprovalCallback(BaseSessionCallback):
         description=(
             "Name of the pre-tool-call Hook that asked for this approval. "
             "Absent when the agent's permission policy asked."
+        ),
+    )
+    resolved_path: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. "
+            "Canonical absolute target path resolved by an unsandboxed local host for a file "
+            "tool approval when outside-default-scope opt-in is supported. Absent when not "
+            "applicable or unavailable."
+        ),
+    )
+    outside_default_scope: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. "
+            "Whether resolved_path is outside the local Session's default file scope "
+            "(so plain allow would not reach it and allowOutsideDefaultScope: true is required). "
+            "Absent when not applicable or unavailable."
         ),
     )
     title: str
@@ -454,6 +477,32 @@ class AllowApproval(_ApprovalAnswerModel):
     """``"once"`` for this call. ``"session"`` also allows the same call with the same input for
     the rest of the session.
     """
+    allow_outside_default_scope: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("allowOutsideDefaultScope", "allow_outside_default_scope"),
+        serialization_alias="allowOutsideDefaultScope",
+        exclude_if=lambda value: not value,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. "
+            "Allow this single local file tool call to reach a path outside the default "
+            'workspace and temporary roots. Valid only with scope "once" on a local host '
+            "file call whose approval request carries a matching resolved_path; legacy "
+            "requests without one can still be answered normally. Omitted on the wire when "
+            "false."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):  # noqa: ANN202 -- a return annotation replaces the model's JSON schema with an empty object.
+        dumped = handler(self)
+        if (
+            isinstance(dumped, dict)
+            and info.by_alias is not False
+            and "allow_outside_default_scope" in dumped
+        ):
+            dumped["allowOutsideDefaultScope"] = dumped.pop("allow_outside_default_scope")
+        return dumped
 
 
 BLANK_DENY_REASON_ERROR = "blank_deny_reason"

@@ -18,6 +18,7 @@ pub fn switching(app: &App) -> bool {
 
 /// Close the page on an empty conversation with a loader; the request is in flight.
 pub(super) fn start(app: &mut App, id: String) {
+    crate::rewind::cancel_older(app);
     let previous = app.view.transcript.snapshot();
     let scroll = app.view.scroll_state();
     // The preview read its history: it paints at once, until the opened session's lands.

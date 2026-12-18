@@ -81,7 +81,7 @@ pub fn suggested_estimate(snapshot: &StorageSnapshot, kind: ReviewKind) -> Estim
     }
 }
 
-/// What a review checks when it opens and on `a`: every offered id except unchecked folders and broken worktrees.
+/// What a review checks when it opens and on `a`: every offered id except broken worktrees.
 pub fn default_selection(
     snapshot: &StorageSnapshot,
     kind: ReviewKind,
@@ -125,11 +125,11 @@ pub fn still_offered(
     }
 }
 
-/// Offered cleanup ids that are unchecked by default (`broken` or `unverified`).
+/// Offered cleanup ids that are unchecked by default (`broken`).
 pub fn unchecked_cleanup_ids(snapshot: &StorageSnapshot) -> HashSet<String> {
     leftovers::items(snapshot)
         .into_iter()
-        .filter(|i| i.unverified || i.broken)
+        .filter(|i| i.broken)
         .map(|i| i.id)
         .collect()
 }

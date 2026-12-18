@@ -93,7 +93,10 @@ from mistralai_vibe_local_harness.vibe._observability import (
     add_uncorrelated_tool_result,
 )
 from mistralai_vibe_local_harness.vibe._public_content import public_content_block
-from mistralai_vibe_local_harness.vibe._runtime_config import CompletionDelta
+from mistralai_vibe_local_harness.vibe._runtime_config import (
+    CompletionDelta,
+    ToolOutputDelta,
+)
 from mistralai_vibe_local_harness.vibe._storage import (
     ProjectionDelta,
     ProjectionStateV1,
@@ -225,10 +228,10 @@ class SessionProjector:
         # ``_durable`` stays the store's snapshot; only the live view gains the
         # entries back.
         stored = rebased._projection.snapshot
-        entries = _restore_live_completion_entries(
-            stored.history.entries, self._projection.snapshot.history.entries
-        )
-        if len(entries) == len(stored.history.entries):
+        live = self._projection.snapshot.history.entries
+        entries = _restore_live_completion_entries(stored.history.entries, live)
+        restored_output = _restore_live_tool_output(entries, live)
+        if not restored_output and len(entries) == len(stored.history.entries):
             return rebased
         rebased._projection = rebased._projection.model_copy(
             update={
@@ -899,6 +902,40 @@ class SessionProjector:
         )
         return self._advance_provisional(public)
 
+    def append_provisional_tool_output(
+        self, delta: ToolOutputDelta
+    ) -> ProjectionUpdate | None:
+        """Show more of what a running tool Action printed.
+
+        The text joins the ``state.outputText`` of the Action's running entry,
+        which only the live view holds (see ``_streamed_output``): the result
+        replaces it, and a Turn that ends first drops it. None once the entry
+        is no longer running, so output that arrives after the result cannot
+        reopen or change it.
+
+        The result is not journaled: see ``ProjectionUpdate.delta``.
+        """
+        state = self._projection.snapshot
+        entries = history_copy(state.history.entries)
+        index = _entry_index(
+            entries, effect_entry_id(entries, delta.action_id, delta.turn_id)
+        )
+        if index is None or not _is_running_effect(entries[index]):
+            return None
+        entry = entries[index]
+        # ``updatedAt`` stays: the journal holds the entry as it started, and
+        # the journalable view must be that entry again once the text is gone.
+        entries[index] = _with_streamed_output(
+            entry, _streamed_output(entry) + delta.text
+        )
+        return self._advance_provisional(
+            state.model_copy(
+                update={
+                    "history": state.history.model_copy(update={"entries": entries})
+                }
+            )
+        )
+
     def apply_model_change(self, model: str, *, observed_at: int) -> ProjectionUpdate:
         """Record that the session moved to a different model."""
         state = self._projection.snapshot
@@ -1386,10 +1423,11 @@ def _from_turn(entries: Sequence[JsonObject], turn_id: str) -> Iterable[JsonObje
 
 
 def _may_hold_streamed_entry(entries: Sequence[JsonObject]) -> bool:
-    """Whether any entry may be streamed content (``_is_provisional``), read in C.
+    """Whether any entry may be streamed content (``_is_provisional``) or hold
+    streamed tool output (``_streamed_output``), read in C.
 
-    Only an in-progress entry can be provisional, so most calls on a long
-    history end here. A stored prefix answers from its skeletons.
+    Only an in-progress entry can be either, so most calls on a long history
+    end here. A stored prefix answers from its skeletons.
     """
     if isinstance(entries, HistoryEntries) and entries.prefix:
         if prefix_facts(entries).streamed:
@@ -1662,14 +1700,82 @@ def _without_provisional(state: PublicSessionState) -> PublicSessionState:
     entries = state.history.entries
     if not _may_hold_streamed_entry(entries):
         return state
-    durable = filter_entries(
-        entries, lambda entry: not _is_provisional(entry), Scope(streamed=True)
+    # Streamed tool output is only ever set on an entry in memory, as changing
+    # one moves it out of a stored prefix, so the scope of streamed completion
+    # content reaches it too.
+    durable = map_entries(
+        filter_entries(
+            entries, lambda entry: not _is_provisional(entry), Scope(streamed=True)
+        ),
+        _without_streamed_output,
+        Scope(streamed=True),
     )
-    if len(durable) == len(entries):
+    if same_history(durable, entries):
         return state
     return state.model_copy(
         update={"history": state.history.model_copy(update={"entries": durable})}
     )
+
+
+def _is_running_effect(entry: JsonObject) -> bool:
+    state = entry.get("state")
+    return (
+        entry.get("type") == "effect"
+        and entry.get("generationStatus") == "in_progress"
+        and isinstance(state, dict)
+        and state.get("status") == "running"
+    )
+
+
+def _streamed_output(entry: JsonObject) -> str:
+    """What a running tool Action printed so far, as the live view shows it.
+
+    A running effect's ``state.outputText`` holds nothing else: its builder
+    (``_running_effect_entry``) leaves it empty, and only
+    ``append_provisional_tool_output`` fills it. The journal never holds it
+    (``_without_provisional``), and the Action's result, or the end of its
+    Turn, replaces it.
+    """
+    if not _is_running_effect(entry):
+        return ""
+    output = cast(JsonObject, entry["state"]).get("outputText")
+    return output if isinstance(output, str) else ""
+
+
+def _with_streamed_output(entry: JsonObject, output: str) -> JsonObject:
+    state = cast(JsonObject, entry["state"])
+    return cast(JsonObject, {**entry, "state": {**state, "outputText": output}})
+
+
+def _without_streamed_output(entry: JsonObject) -> JsonObject:
+    return _with_streamed_output(entry, "") if _streamed_output(entry) else entry
+
+
+def _restore_live_tool_output(
+    entries: EditableHistory, live: Sequence[JsonObject]
+) -> bool:
+    """Put back the output ``live`` shows for calls ``entries`` shows running,
+    and return whether there was any.
+
+    ``entries`` comes from the store, which never holds that output: without
+    this, a resync would blank a running command's output on screen until it
+    printed again.
+    """
+    # Only an entry in memory can hold streamed output; see _without_provisional.
+    in_memory = live.tail if isinstance(live, HistoryEntries) else live
+    if "in_progress" not in map(dict.get, in_memory, repeat("generationStatus")):
+        return False
+    restored = False
+    for entry in in_memory:
+        output = _streamed_output(entry)
+        if not output:
+            continue
+        index = _entry_index(entries, cast(str, entry["id"]))
+        if index is None or not _is_running_effect(entries[index]):
+            continue
+        entries[index] = _with_streamed_output(entries[index], output)
+        restored = True
+    return restored
 
 
 def public_notice_entry(  # noqa: PLR0913 - explicit notice fields
@@ -2347,8 +2453,13 @@ def _settle_open_effects(
 ) -> list[JsonObject] | HistoryEntries:
     def settled(entry: JsonObject) -> JsonObject:
         if _is_open_effect(entry, turn_id):
+            # What a call streamed is no result of it, and the journal never
+            # held it: the settled entry keeps none of it.
             return _settled_open_effect_entry(
-                entry, observed_at, cancelled=cancelled, reason=reason
+                _without_streamed_output(entry),
+                observed_at,
+                cancelled=cancelled,
+                reason=reason,
             )
         if _is_provisional(entry) and entry.get("turnId") == turn_id:
             # Partial assistant text or reasoning from an abandoned or failed

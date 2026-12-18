@@ -9,7 +9,27 @@ use tokio::sync::oneshot;
 use super::process::RequestFailure;
 
 type Reply = Result<Value, RequestFailure>;
-type Waiters = Option<HashMap<u64, oneshot::Sender<Reply>>>;
+type TrackedReply = (Reply, crate::work::Work);
+
+enum Waiter {
+    Plain(oneshot::Sender<Reply>),
+    Tracked(oneshot::Sender<TrackedReply>),
+}
+
+impl Waiter {
+    fn send(self, reply: Reply) {
+        match self {
+            Self::Plain(tx) => {
+                let _ = tx.send(reply);
+            }
+            Self::Tracked(tx) => {
+                let _ = tx.send((reply, crate::work::Work::start()));
+            }
+        }
+    }
+}
+
+type Waiters = Option<HashMap<u64, Waiter>>;
 
 /// `None` once closed: a request can never wait on an app-server that is gone.
 #[derive(Clone)]
@@ -27,7 +47,7 @@ impl Pending {
         let (tx, rx) = oneshot::channel();
         match self.lock().as_mut() {
             Some(waiters) => {
-                waiters.insert(id, tx);
+                waiters.insert(id, Waiter::Plain(tx));
             }
             None => {
                 let _ = tx.send(Err(RequestFailure::AppServerClosed));
@@ -36,14 +56,40 @@ impl Pending {
         rx
     }
 
-    pub fn take(&self, id: u64) -> Option<oneshot::Sender<Reply>> {
-        self.lock().as_mut()?.remove(&id)
+    /// Like `register`, but starts a `Work` guard when the reply lands so daemon waiters settle.
+    pub fn register_tracked(&self, id: u64) -> oneshot::Receiver<TrackedReply> {
+        let (tx, rx) = oneshot::channel();
+        match self.lock().as_mut() {
+            Some(waiters) => {
+                waiters.insert(id, Waiter::Tracked(tx));
+            }
+            None => {
+                let _ = tx.send((
+                    Err(RequestFailure::AppServerClosed),
+                    crate::work::Work::start(),
+                ));
+            }
+        }
+        rx
+    }
+
+    pub fn remove(&self, id: u64) -> bool {
+        self.lock()
+            .as_mut()
+            .and_then(|waiters| waiters.remove(&id))
+            .is_some()
+    }
+
+    pub fn deliver(&self, id: u64, reply: Reply) {
+        if let Some(waiter) = self.lock().as_mut().and_then(|w| w.remove(&id)) {
+            waiter.send(reply);
+        }
     }
 
     /// Fail every waiting request and refuse new ones.
     pub fn close(&self) {
-        for (_, tx) in self.lock().take().into_iter().flatten() {
-            let _ = tx.send(Err(RequestFailure::AppServerClosed));
+        for (_, waiter) in self.lock().take().into_iter().flatten() {
+            waiter.send(Err(RequestFailure::AppServerClosed));
         }
     }
 

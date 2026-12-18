@@ -172,7 +172,7 @@ fn esc_during_the_first_phase_of_a_bulk_archive_writes_its_rows_without_waiting_
 }
 
 #[test]
-fn storage_refuses_to_reopen_while_a_cleanup_is_pending() {
+fn storage_reopens_onto_a_pending_cleanup_without_starting_a_new_read() {
     let client = Arc::new(Client::stub());
     let mut app = panel(json!({"snapshot": {
         "worktrees": [{"id": "r-aaaaaaaaaaaa/w", "path": "/w", "bytes": 5, "sessionIds": []}],
@@ -187,8 +187,9 @@ fn storage_refuses_to_reopen_while_a_cleanup_is_pending() {
     handle_key(&mut app, &client, key(KeyCode::Esc));
     assert!(!app.storage.open);
     open(&mut app, &client);
-    assert!(!app.storage.open);
-    assert!(app.overlays.notice.is_some());
+    assert!(app.storage.open);
+    assert!(app.storage.busy.is_some());
+    assert!(app.overlays.notice.is_none());
 }
 
 #[test]

@@ -189,6 +189,14 @@ class ConnectorGateway(Protocol):
     async def aclose(self) -> None: ...
 
 
+# The usage attribution of one Session, read before each gateway request: the
+# host computes it on each call, as it does for the Session's model calls.
+type ConnectorMetadataSource = Callable[[], Mapping[str, str] | None]
+
+# Builds the gateway of one Session, which attributes its usage with the source.
+type ConnectorGatewayFactory = Callable[[ConnectorMetadataSource], ConnectorGateway]
+
+
 type ConnectorSnapshotAcceptor = Callable[[ConnectorRouteSnapshot], Awaitable[None]]
 
 
@@ -206,6 +214,8 @@ def empty_connector_snapshot() -> ConnectorRouteSnapshot:
 __all__ = [
     "ConnectorAuthorizationRequiredSignal",
     "ConnectorGateway",
+    "ConnectorGatewayFactory",
+    "ConnectorMetadataSource",
     "ConnectorNormalizedResult",
     "ConnectorRouteSnapshot",
     "ConnectorRuntimeEventSink",

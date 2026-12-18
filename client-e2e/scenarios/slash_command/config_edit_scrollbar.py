@@ -24,9 +24,9 @@ screen_excludes = ("Model 29", "default (currently")
 timeline: Timeline = [
     "/config\r",
     "\r",
-    "\x1b[<0;59;11M",
-    "\x1b[<32;59;39M",
-    "\x1b[<0;59;39m",
-    "\x1b[<65;40;18M",
-    "\x1b[<64;40;18M",
+    "\x1b[<0;118;9M",
+    "\x1b[<32;118;30M",
+    "\x1b[<0;118;30m",
+    "\x1b[<65;100;18M",
+    "\x1b[<64;100;18M",
 ]

@@ -95,7 +95,7 @@ impl Wired {
         submission::submit(&mut self.app, &self.client, &self.config_tx)
     }
 
-    /// Apply one server notification and assert the app handled it.
+    /// Apply one server notification and assert the app handled it, then run what waits, as the event loop does.
     pub fn notify(&mut self, method: &str, params: Value) {
         let notification = Notification {
             method: method.into(),
@@ -106,6 +106,7 @@ impl Wired {
             &self.client,
             &notification
         ));
+        vibe_rs::commands::waiting::flush(&mut self.app, &self.client, &self.config_tx);
     }
 
     /// The next frame the client writes, within five seconds.

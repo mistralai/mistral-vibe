@@ -157,13 +157,17 @@ async def _run_turn(client: AppServerClient, session_id: str, text: str) -> None
 
 
 def _tool_call(
-    build: Callable[..., httpx.Response], name: str, arguments: dict[str, Any]
+    build: Callable[..., httpx.Response],
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    call_id: str = "call_1",
 ) -> httpx.Response:
     return build(
         "",
         tool_calls=[
             {
-                "id": "call_1",
+                "id": call_id,
                 "type": "function",
                 "function": {"name": name, "arguments": json.dumps(arguments)},
             }
@@ -512,6 +516,88 @@ async def test_the_step_after_enter_worktree_edits_the_worktree_on_both_runtimes
     assert f"From your next step, commands and relative paths run in {cwd}" in entered
     history = (await read_session(desktop, session_id)).state.history or []
     assert not [entry for entry in history if isinstance(entry, PublicCheckpointEntry)]
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_saved_without_its_folder_enters_a_worktree(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session in a git checkout, saved in the runtime
+    without its folder, whose model enters a worktree and then, at its next
+    step, writes ``note.txt`` by a relative path.
+    *Do*: Run the Turn, then reopen the Session and read the note back.
+    *Assert*: The Session moves into the worktree and runs there, as a Session
+    saved with its folder does, and the move survives the reopen.
+    """
+    # Prepare
+    _git_checkout(workspace)
+    started_with = _target_session_store._agent_config
+
+    def without_folder(*args: Any, **kwargs: Any) -> Any:
+        agent_config, provider = started_with(*args, **kwargs)
+        return agent_config.model_copy(update={"workdir": None}), provider
+
+    monkeypatch.setattr(_target_session_store, "_agent_config", without_folder)
+    session_id = await _start(desktop, workspace, monkeypatch)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response, "enter_worktree", {"name": "note"}
+            ),
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "in the worktree\n"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    await _run_turn(desktop, session_id, "write a note in a worktree")
+
+    # Assert
+    [entered, _written] = _tool_results(target_model.calls[-1].request)
+    assert "From your next step" in entered
+    cwd = Path((await read_session(desktop, session_id)).state.session.cwd or "")
+    assert cwd.resolve() != workspace.resolve()
+    assert (cwd / "note.txt").read_text() == "in the worktree\n"
+    assert not (workspace / "note.txt").exists()
+
+    # The move lands in the runtime's saved configuration, from no folder, and
+    # survives a reopen: the Session still runs in the worktree.
+    await stop_session(desktop, session_id)
+    monkeypatch.setattr(_target_session_store, "_agent_config", started_with)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response, "read_file", {"path": "note.txt"}
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    reopened = await connect_backend_contract_client(
+        session_options=SessionOptions(),
+        capabilities=_DESKTOP,
+        process_services=process_services,
+    )
+    try:
+        await reopened.request(
+            "session/resume", SessionResumeParams(session_id=session_id)
+        )
+        await _run_turn(reopened, session_id, "read the note")
+        reread = await read_session(reopened, session_id)
+    finally:
+        await reopened.close()
+
+    assert Path(reread.state.session.cwd or "").resolve() == cwd.resolve()
+    read = _tool_results(target_model.calls[-1].request)[-1]
+    assert "in the worktree" in read
 
 
 @pytest.mark.asyncio
@@ -938,6 +1024,95 @@ def _is_child_call(request: httpx.Request) -> bool:
         item.get("role") == "user" and "child task" in str(item.get("content"))
         for item in messages
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [True, False], ids=["target", "local"])
+async def test_a_subagent_cannot_start_a_session_on_both_runtimes(
+    desktop: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+    target: bool,
+) -> None:
+    """*Prepare*: A Session whose subagent calls ``start_session``.
+    *Do*: Run the Turn and wait for the subagent.
+    *Assert*: The subagent's call is refused with the ``session_depth`` reason
+    and the client is never asked to start a session, on a target Session as on
+    a local one.
+    """
+    # Prepare
+    session_id = await _start(desktop, workspace, monkeypatch, target=target)
+    child_steps = iter([
+        _tool_call(
+            backend_contract_mistral_response,
+            "start_session",
+            {
+                "title": "nested",
+                "placement": "current_checkout",
+                "link": "attached",
+                "prompt": "Reply with the single word OK.",
+            },
+            call_id="child_call_1",
+        ),
+        backend_contract_mistral_response("child done"),
+    ])
+    root_steps = iter([
+        _tool_call(
+            backend_contract_mistral_response,
+            "run_typescript",
+            {
+                "code": "const h = await tools.agents.spawn("
+                '{instructions:"You help.",name:"helper",message:"child task"});'
+                "return await tools.agents.wait({handles:[h]});"
+            },
+            call_id="root_call_1",
+        ),
+        backend_contract_mistral_response("delegated"),
+    ])
+    child_calls: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            child_calls.append(request)
+            return next(child_steps)
+        return next(root_steps)
+
+    target_model.mock(side_effect=answer)
+    asked: list[SessionSpawnParams] = []
+    incoming = desktop.incoming()
+
+    async def answer_spawn() -> None:
+        async for message in incoming:
+            if (
+                isinstance(message, ServerRequest)
+                and message.method == SESSION_SPAWN_METHOD
+            ):
+                asked.append(SessionSpawnParams.model_validate(message.params))
+                await desktop.respond(
+                    message.id,
+                    SessionSpawnResponse(session_id="worker-1", title="nested"),
+                )
+
+    # Do
+    spawning = asyncio.create_task(answer_spawn())
+    try:
+        await _run_turn(desktop, session_id, "delegate")
+        await desktop.request(
+            "session/subagents/wait", {"sessionId": session_id, "timeoutMs": 10_000}
+        )
+    finally:
+        spawning.cancel()
+        with suppress(asyncio.CancelledError):
+            await spawning
+        await incoming.aclose()
+
+    # Assert
+    [refused] = _tool_results(child_calls[-1])
+    assert "A subagent cannot start sessions" in refused
+    assert "session_depth" in refused
+    assert asked == []
 
 
 @pytest.mark.asyncio

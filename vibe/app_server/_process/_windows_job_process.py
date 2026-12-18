@@ -17,7 +17,7 @@ Windows CI confirms this contract and app-server wiring lands.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 import logging
 from pathlib import Path
@@ -111,6 +111,7 @@ async def spawn_in_windows_job(
     argv: Sequence[str],
     *,
     cwd: Path,
+    env: Mapping[str, str] | None = None,
     stdin: int | IO[bytes] = asyncio.subprocess.DEVNULL,
     stdout: int | IO[bytes] | None = None,
     stderr: int | IO[bytes] | None = None,
@@ -123,6 +124,7 @@ async def spawn_in_windows_job(
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=cwd,
+            env=None if env is None else dict(env),
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,

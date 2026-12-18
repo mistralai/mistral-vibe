@@ -134,6 +134,11 @@ class AcpCommandController:
         session.app_server.resources.telemetry.record(
             "vibe.slash_command_used", {"command": name, "command_type": "builtin"}
         )
+        # A builtin kind without its own dispatcher here (teleport) still
+        # answers explicitly: the command stays discoverable through
+        # commands/list, and the caller never gets a recorded-but-handled
+        # builtin back as a plain turn.
+        response: PromptResponse | RetryTurn | None = None
         match command.kind:
             case AcpCommandKind.HELP:
                 response = await self._help(session)
@@ -151,6 +156,12 @@ class AcpCommandController:
                 response = await self._retry(session, arguments)
             case AcpCommandKind.DATA_RETENTION:
                 response = await self._reply(session, DATA_RETENTION_MESSAGE)
+            case AcpCommandKind.TELEPORT:
+                # The dispatcher for teleporting to Vibe Code Web is still
+                # in flight; the command answers as unavailable until then.
+                response = await self._reply(
+                    session, "Teleport is not available in this build yet."
+                )
             case AcpCommandKind.USAGE:
                 response = await self._usage(session)
         return response

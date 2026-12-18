@@ -47,6 +47,10 @@ from vibe.app_server._session_backend_port import (
     SessionBackendError,
     SessionBackendEvent,
 )
+from vibe.app_server._session_capabilities import (
+    SessionRuntimeType,
+    session_capabilities,
+)
 from vibe.app_server._session_data_store import SessionDataStore
 from vibe.app_server._session_lease_poll import LeaseHolder
 from vibe.app_server._session_message import (
@@ -468,6 +472,7 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
     *,
     event_id: int | None = None,
     metadata: SessionMetadata | None = None,
+    runtime_type: SessionRuntimeType,
     pins: SessionPins = _NO_SESSION_PINS,
     worktree: PublicSessionWorktree | None = None,
     projections: HistoryProjections | None = None,
@@ -544,9 +549,11 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             goal=goal,
             started_by_session_id=started_by_session_id,
             read_only_reason=read_only_reason,
-        ),
+        ).model_copy(update={"capabilities": session_capabilities(runtime_type)}),
         history_before_cursor=(
-            (older_cursor or history[0].id) if history and has_older else None
+            (older_cursor or (history[0].id if history else None))
+            if has_older
+            else None
         ),
         turns=(
             [public_turn(snapshot.state.latest_turn)]

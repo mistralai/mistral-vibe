@@ -287,10 +287,8 @@ pub(crate) fn direct_tools(config: &HarnessConfig) -> Vec<ToolDefinition> {
         .collect()
 }
 
-pub(crate) fn is_direct_name(name: &str) -> bool {
-    ToolName::ALL
-        .into_iter()
-        .any(|tool| tool.direct_name() == name)
+pub(crate) fn direct_names() -> impl Iterator<Item = &'static str> {
+    ToolName::ALL.into_iter().map(ToolName::direct_name)
 }
 
 #[cfg(test)]

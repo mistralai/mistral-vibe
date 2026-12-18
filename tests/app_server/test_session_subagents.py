@@ -39,6 +39,7 @@ from mistralai_vibe_local_harness.vibe._session_api_transport import (
     LocalSessionApiTransport,
 )
 from mistralai_vibe_local_harness.vibe._subagents._controller import SubagentController
+from tests.app_server._loop_errors import error_logs, own_loop_errors
 from tests.stubs.local_sandbox import (
     EXECUTE_COMPLETION,
     Script,
@@ -437,7 +438,7 @@ async def test_every_subagent_that_finishes_during_a_parent_turn_reaches_the_par
     session = await _start(client, project)
 
     # Do
-    with caplog.at_level(logging.ERROR):
+    with own_loop_errors() as loop_errors, caplog.at_level(logging.ERROR):
         await session.run_turn(_SPAWNING_TASK)
         settled = await session.call("session/subagents/wait", timeoutMs=30_000)
         for attempt in range(1, 6):
@@ -449,7 +450,8 @@ async def test_every_subagent_that_finishes_during_a_parent_turn_reaches_the_par
 
     # Assert
     assert settled == {"settled": True, "running": []}
-    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert loop_errors == []
+    assert error_logs(caplog) == []
     assert sorted(received) == sorted(names)
     assert [subagent["status"] for subagent in read["subagents"]] == ["idle"] * len(
         names

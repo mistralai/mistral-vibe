@@ -123,13 +123,13 @@ fn kept_items_are_grouped_by_reason_in_words() {
             {"id": "repo-aaaaaaaaaaaa/target", "reason": "in_use"},
             {"id": "repo-aaaaaaaaaaaa/tmp", "reason": "in_use"},
             {"id": "repo-aaaaaaaaaaaa/new", "reason": "kept_dirty"},
-            {"id": "repo-aaaaaaaaaaaa/old", "reason": "too_large_to_check"}
+            {"id": "repo-aaaaaaaaaaaa/old", "reason": "unsafe"}
         ]
     }))
     .unwrap();
     assert_eq!(
         kept_text(&answer.kept, Some(&snapshot()), ("item", "items")).as_deref(),
-        Some("Kept 4 items: in use (target, tmp), its uncommitted work could not be saved (new), too large to check that nothing uses it (repo/old).")
+        Some("Kept 4 items: in use (target, tmp), its uncommitted work could not be saved (new), not safe to remove (repo/old).")
     );
     assert_eq!(kept_text(&[], None, ("item", "items")), None);
 }
@@ -138,22 +138,24 @@ fn kept_items_are_grouped_by_reason_in_words() {
 fn the_clean_request_and_answer_match_the_app_server_protocol() {
     assert_eq!(method::STORAGE_LEFTOVERS_CLEAN, "storage/leftovers/clean");
     let params = StorageLeftoversCleanParams {
+        operation_id: "op-1".into(),
         worktree_ids: vec!["w".into()],
         broken_worktree_ids: vec![],
         folder_ids: vec![],
     };
     assert_eq!(
         serde_json::to_value(params).unwrap(),
-        json!({"worktreeIds": ["w"], "folderIds": []})
+        json!({"operationId": "op-1", "worktreeIds": ["w"], "folderIds": []})
     );
     let broken_params = StorageLeftoversCleanParams {
+        operation_id: "op-2".into(),
         worktree_ids: vec![],
         broken_worktree_ids: vec!["b".into()],
         folder_ids: vec![],
     };
     assert_eq!(
         serde_json::to_value(broken_params).unwrap(),
-        json!({"worktreeIds": [], "brokenWorktreeIds": ["b"], "folderIds": []})
+        json!({"operationId": "op-2", "worktreeIds": [], "brokenWorktreeIds": ["b"], "folderIds": []})
     );
     let older: StorageLeftoversCleanResponse = vibe_rs::utils::json::read(&json!({}));
     assert!(older.removed.is_empty() && older.kept.is_empty());

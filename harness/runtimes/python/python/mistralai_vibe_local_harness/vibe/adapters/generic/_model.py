@@ -39,6 +39,9 @@ class ToolCall(BaseModel):
     index: int | None = None
     function: FunctionCall = Field(default_factory=FunctionCall)
     type: Literal["function"] = "function"
+    # Provider data a replayed call must carry back unchanged, such as the
+    # `google.thought_signature` Gemini on Vertex requires.
+    extra_content: dict[str, Any] | None = None
 
 
 def _content_before(v: Any) -> str:
@@ -150,6 +153,8 @@ class LLMMessage(BaseModel):
                         tc.function.arguments or ""
                     )
                     tool_calls_map[tc.index].function.arguments = new_args
+                    if tool_calls_map[tc.index].extra_content is None:
+                        tool_calls_map[tc.index].extra_content = tc.extra_content
 
         return LLMMessage(
             role=self.role,

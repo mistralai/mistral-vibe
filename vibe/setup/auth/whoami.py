@@ -14,18 +14,27 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
+import stat
 import time
 from typing import Any, Final, Protocol
 from urllib.parse import urlparse
 
 import httpx2
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from vibe.app_server.models import AccountPlanKind
 from vibe.core.config import ProviderConfig
-from vibe.core.paths import WHOAMI_CACHE_FILE
+from vibe.core.paths import API_KEY_SCOPE_CACHE_FILE, WHOAMI_CACHE_FILE
 from vibe.core.platform_auth import (
     ApiKeyPlatformCredentialProvider,
     AuthTelemetry,
@@ -36,6 +45,7 @@ from vibe.core.platform_auth import (
     PlatformCredentialSnapshot,
     PlatformCredentialUnavailable,
     PrincipalInvalidationTracker,
+    ResolvedCredentialProvider,
     ScopeKey,
     credential_scope,
 )
@@ -46,6 +56,7 @@ from vibe.core.platform_auth._mistral import (
 )
 from vibe.core.utils.keyed_cache import KeyedCache
 from vibe.observability.logging import logger
+from vibe.utils.io import atomic_write_bytes
 
 _PRINCIPAL_TIMEOUT_SECONDS = 5.0
 _WHOAMI_PATH = "/api/vibe/whoami"
@@ -74,6 +85,29 @@ NO_PLAN_DATA = "NO_PLAN_DATA"
 UNKNOWN_API_KEY_SCOPE: Final = "unknown"
 
 
+def _parse_is_vibe_api_key_state(
+    value: object, *, raw_malformed: object = False
+) -> tuple[bool | None, bool]:
+    """Parse optional ``is_vibe_api_key`` strictly without truthy coercions.
+
+    Returns ``(is_vibe_api_key, is_vibe_api_key_malformed)``:
+    - ``None`` stays ``(None, False)`` (absent / older backend /
+      ``/account-context``, per ADR 0014).
+    - Real JSON booleans pass through as ``(True/False, False)``.
+    - Present-but-malformed non-bool wire values (e.g. ``"true"``, ``"false"``,
+      ``1``, ``0``, ``[]``, ``{}``) return ``(False, True)`` so eligibility
+      gates fail closed even for ``plan_type == API`` with ``include_payg=True``
+      instead of coercing or falling back to ``plan_type``.
+    """
+    if raw_malformed is not None and raw_malformed is not False:
+        return False, True
+    if value is None:
+        return None, False
+    if isinstance(value, bool):
+        return value, False
+    return False, True
+
+
 class WhoAmIResult(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
 
@@ -91,6 +125,25 @@ class WhoAmIResult(BaseModel):
     has_paid_vibe_entitlement: bool = False
     can_access_private_resources: bool | None = None
     api_key_scope: str | None = None
+    is_vibe_api_key: bool | None = None
+    is_vibe_api_key_malformed: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_is_vibe_api_key(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        if "is_vibe_api_key" not in data and "is_vibe_api_key_malformed" not in data:
+            return data
+        normalized, malformed = _parse_is_vibe_api_key_state(
+            data.get("is_vibe_api_key"),
+            raw_malformed=data.get("is_vibe_api_key_malformed"),
+        )
+        return {
+            **data,
+            "is_vibe_api_key": normalized,
+            "is_vibe_api_key_malformed": malformed,
+        }
 
     @field_validator("plan_type", mode="before")
     @classmethod
@@ -234,6 +287,13 @@ class SharedAccountGateway:
         self._whoami_evicted_all_at: float | None = None
         self._whoami_refreshed_since_all: set[str] = set()
         self._invalidations = PrincipalInvalidationTracker()
+
+    def populate(self, *, base_url: str, principal: str, result: WhoAmIResult) -> None:
+        """Update the cached ``/whoami`` entry from a live read."""
+        key = (base_url, principal)
+        self._whoami_reads.set(key, result, ttl=_WHOAMI_CACHE_TTL_SECONDS)
+        self._whoami_failed_at.pop(key, None)
+        self._clear_whoami_eviction(principal)
 
     def invalidate_principal(self, principal: str | None) -> None:
         self._invalidations.record(principal)
@@ -427,6 +487,315 @@ async def fetch_whoami(
 _WHOAMI_CACHE_TTL_SECONDS: Final = 6 * 60 * 60
 # Bump when WhoAmIResult gains a field that older entries would silently default.
 _WHOAMI_CACHE_FORMAT: Final = 4
+_API_KEY_SCOPE_FORMAT: Final = 1
+_API_KEY_SCOPE_MAX_ENTRIES: Final = 16
+
+
+@dataclass(frozen=True, slots=True)
+class ApiKeyScopeClassification:
+    """Persistent, non-secret API-key scope classification keyed by principal.
+
+    Updated whenever a live ``/api/vibe/whoami`` succeeds for an API-key
+    principal. Deliberately omits raw API keys, plan names, billing/entitlement
+    data, and org/workspace/customer IDs. Outlives ``_WHOAMI_CACHE_TTL_SECONDS``
+    and survives ``clear_cached_whoami`` on HTTP 401 so ``stored_api_key`` OIDC
+    recovery can still classify a previously seen key across >6h gaps and
+    multiple launches, while stale plan data in ``whoami_cache.json`` is still
+    cleared cleanly. Used exclusively for 401 recovery eligibility — never for
+    ``user_plan``, billing, or UI plan banners.
+    """
+
+    api_key_scope: str | None
+    plan_type: AccountPlanKind
+    organization_kind: str | None = None
+    api_base: str | None = None
+    vibe_base: str | None = None
+    is_vibe_api_key: bool | None = None
+    is_vibe_api_key_malformed: bool = False
+
+
+def _read_regular_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with path.open(encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_api_key_scope_entries() -> dict[str, Any] | None:
+    data = _read_regular_json_dict(API_KEY_SCOPE_CACHE_FILE.path)
+    if (
+        data is None
+        or type(data.get("format")) is not int
+        or data.get("format") != _API_KEY_SCOPE_FORMAT
+    ):
+        return None
+    raw_entries = data.get("entries")
+    return raw_entries if isinstance(raw_entries, dict) else None
+
+
+def _optional_str(value: object) -> tuple[bool, str | None]:
+    if value is None or isinstance(value, str):
+        return True, value
+    return False, None
+
+
+def _parse_api_key_scope_field(raw_scope: object) -> str | None:
+    if raw_scope is None:
+        return None
+    if isinstance(raw_scope, str):
+        return raw_scope.strip().lower() or None
+    return UNKNOWN_API_KEY_SCOPE
+
+
+def _parse_api_key_scope_entry(entry: object) -> ApiKeyScopeClassification | None:
+    if not isinstance(entry, dict):
+        return None
+    raw_plan_type = entry.get("plan_type")
+    if not isinstance(raw_plan_type, str):
+        return None
+    try:
+        plan_type = AccountPlanKind(raw_plan_type.strip().lower())
+    except ValueError:
+        return None
+    org_ok, raw_org_kind = _optional_str(entry.get("organization_kind"))
+    api_ok, raw_api_base = _optional_str(entry.get("api_base"))
+    vibe_ok, raw_vibe_base = _optional_str(entry.get("vibe_base"))
+    if not (org_ok and api_ok and vibe_ok):
+        return None
+    is_vibe_api_key, is_vibe_api_key_malformed = _parse_is_vibe_api_key_state(
+        entry.get("is_vibe_api_key"),
+        raw_malformed=entry.get("is_vibe_api_key_malformed"),
+    )
+    return ApiKeyScopeClassification(
+        api_key_scope=_parse_api_key_scope_field(entry.get("api_key_scope")),
+        plan_type=plan_type,
+        organization_kind=raw_org_kind,
+        api_base=raw_api_base,
+        vibe_base=raw_vibe_base,
+        is_vibe_api_key=is_vibe_api_key,
+        is_vibe_api_key_malformed=is_vibe_api_key_malformed,
+    )
+
+
+def _serialize_api_key_scope_entry(
+    result: WhoAmIResult | ApiKeyScopeClassification,
+) -> dict[str, str | bool | None]:
+    entry: dict[str, str | bool | None] = {
+        "api_key_scope": result.api_key_scope,
+        "is_vibe_api_key": result.is_vibe_api_key,
+        "plan_type": result.plan_type.value,
+        "organization_kind": result.organization_kind,
+        "api_base": result.api_base,
+        "vibe_base": result.vibe_base,
+    }
+    if result.is_vibe_api_key_malformed:
+        entry["is_vibe_api_key_malformed"] = True
+    return entry
+
+
+def _clean_api_key_scope_entries(
+    raw_entries: dict[str, Any], *, exclude: str | None = None
+) -> dict[str, dict[str, str | bool | None]]:
+    cleaned: dict[str, dict[str, str | bool | None]] = {}
+    for entry_principal, raw_entry in raw_entries.items():
+        if (
+            not isinstance(entry_principal, str)
+            or not entry_principal
+            or is_user_principal(entry_principal)
+            or entry_principal == exclude
+        ):
+            continue
+        parsed = _parse_api_key_scope_entry(raw_entry)
+        if parsed is not None:
+            cleaned[entry_principal] = _serialize_api_key_scope_entry(parsed)
+    return cleaned
+
+
+def _write_api_key_scope_entries(
+    entries: dict[str, dict[str, str | bool | None]],
+) -> bool:
+    path = API_KEY_SCOPE_CACHE_FILE.path
+    bounded = (
+        dict(list(entries.items())[-_API_KEY_SCOPE_MAX_ENTRIES:])
+        if len(entries) > _API_KEY_SCOPE_MAX_ENTRIES
+        else entries
+    )
+    payload = {"format": _API_KEY_SCOPE_FORMAT, "entries": bounded}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(
+            path, json.dumps(payload, separators=(",", ":")).encode("utf-8"), mode=0o600
+        )
+    except (OSError, TypeError):
+        logger.debug("Failed to write API key scope cache %s", path, exc_info=True)
+        return False
+    return True
+
+
+def load_api_key_scope(principal: str) -> ApiKeyScopeClassification | None:
+    """Return the persisted API-key scope classification for ``principal``, or ``None``.
+
+    Fails closed (returns ``None``) for OIDC user principals, missing/unreadable/
+    non-regular/corrupt files, unsupported format versions, invalid field types,
+    or an unseen principal. Used exclusively as a fallback for 401
+    ``stored_api_key`` OIDC recovery eligibility.
+    """
+    if not principal or is_user_principal(principal):
+        return None
+    entries = _read_api_key_scope_entries()
+    if entries is None:
+        return None
+    return _parse_api_key_scope_entry(entries.get(principal))
+
+
+def _api_key_scope_allows_stale_whoami_fallback(principal: str) -> bool:
+    try:
+        os.lstat(API_KEY_SCOPE_CACHE_FILE.path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    entries = _read_api_key_scope_entries()
+    return entries is not None and principal not in entries
+
+
+def load_stale_whoami_api_key_scope(principal: str) -> ApiKeyScopeClassification | None:
+    """Extract only key-scope classification fields from an expired pre-upgrade
+    ``whoami_cache.json`` entry when ``principal`` has not been recorded in
+    ``api_key_scope.json`` yet.
+
+    Runs when ``api_key_scope.json`` does not exist yet or is a valid
+    multi-principal map that does not yet contain ``principal`` (so another
+    key creating the file after upgrade does not block pre-upgrade backfill).
+    Fails closed if ``api_key_scope.json`` is corrupt, non-regular, unreadable,
+    or already contains an entry for ``principal``. Never exposes plan names,
+    billing, or tenant IDs.
+    """
+    if (
+        not principal
+        or is_user_principal(principal)
+        or not _api_key_scope_allows_stale_whoami_fallback(principal)
+    ):
+        return None
+    entries = _read_regular_json_dict(WHOAMI_CACHE_FILE.path)
+    entry = entries.get(principal) if entries is not None else None
+    payload = (
+        entry.get("payload")
+        if isinstance(entry, dict)
+        and type(entry.get("format")) is int
+        and entry.get("format") == _WHOAMI_CACHE_FORMAT
+        else None
+    )
+    if not isinstance(payload, dict):
+        return None
+    try:
+        result = WhoAmIResult.model_validate(payload)
+    except (ValueError, ValidationError):
+        return None
+    return ApiKeyScopeClassification(
+        api_key_scope=result.api_key_scope,
+        plan_type=result.plan_type,
+        organization_kind=result.organization_kind,
+        api_base=result.api_base,
+        vibe_base=result.vibe_base,
+        is_vibe_api_key=result.is_vibe_api_key,
+        is_vibe_api_key_malformed=result.is_vibe_api_key_malformed,
+    )
+
+
+def store_api_key_scope(
+    principal: str, result: WhoAmIResult | ApiKeyScopeClassification
+) -> None:
+    """Persist the non-secret scope classification for an API-key principal.
+
+    Maintains a bounded principal-keyed map (up to
+    ``_API_KEY_SCOPE_MAX_ENTRIES`` entries, evicting the oldest-seen principal
+    first) so one-off API keys (such as an exported shell ``MISTRAL_API_KEY``)
+    do not evict the stored credential's remembered scope. Written atomically
+    with ``0600`` permissions. Ignores OIDC user principals. Best-effort:
+    filesystem failures are logged at debug level and never block
+    authentication.
+    """
+    if not principal or is_user_principal(principal):
+        return
+    existing = _read_api_key_scope_entries()
+    entries = (
+        _clean_api_key_scope_entries(existing, exclude=principal)
+        if existing is not None
+        else {}
+    )
+    entries[principal] = _serialize_api_key_scope_entry(result)
+    _write_api_key_scope_entries(entries)
+
+
+def clear_api_key_scope(principal: str | None = None) -> bool:
+    """Remove persisted API-key scope classification(s).
+
+    When ``principal`` is provided, removes only that principal's entry (or
+    unlinks the file if it becomes empty or is unreadable/corrupt); other
+    principals' entries are left untouched. When ``principal`` is ``None``,
+    unlinks the file unconditionally (e.g. on sign-out).
+    """
+    path = API_KEY_SCOPE_CACHE_FILE.path
+    if principal is not None:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+        else:
+            entries = _read_api_key_scope_entries()
+            if entries is not None:
+                if principal not in entries:
+                    return False
+                remaining = _clean_api_key_scope_entries(entries, exclude=principal)
+                if remaining:
+                    return _write_api_key_scope_entries(remaining)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        logger.debug("Failed to remove API key scope cache %s", path, exc_info=True)
+        return False
+    return True
+
+
+def clear_api_key_scope_if_different(principal: str | None) -> bool:
+    """Keep only ``principal``'s persisted API-key scope entry, removing all
+    other principals (or the entire file when ``principal`` is absent or
+    ``None``).
+    """
+    path = API_KEY_SCOPE_CACHE_FILE.path
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return clear_api_key_scope()
+    entries = (
+        _read_api_key_scope_entries()
+        if principal and not is_user_principal(principal)
+        else None
+    )
+    kept = (
+        _parse_api_key_scope_entry(entries.get(principal))
+        if entries is not None and principal is not None
+        else None
+    )
+    if entries is None or kept is None or principal is None:
+        return clear_api_key_scope()
+    if len(entries) == 1 and principal in entries:
+        return False
+    return _write_api_key_scope_entries({
+        principal: _serialize_api_key_scope_entry(kept)
+    })
 
 
 def load_cached_whoami_record(
@@ -473,6 +842,8 @@ def store_cached_whoami(
         "payload": result.model_dump(mode="json"),
     }
     _write_whoami_entries(entries)
+    if not is_user_principal(principal):
+        store_api_key_scope(principal, result)
 
 
 def clear_cached_whoami(principal: str) -> None:
@@ -480,6 +851,8 @@ def clear_cached_whoami(principal: str) -> None:
 
     A rejected credential means any cached plan is untrustworthy, so it must not
     keep being served for the TTL. Best-effort; no-op when nothing is cached.
+    Intentionally leaves ``api_key_scope.json`` intact because an API key's
+    scope never changes and 401 OIDC recovery needs it across launches.
     """
     entries = _read_whoami_entries()
     if entries.pop(principal, None) is not None:
@@ -487,16 +860,18 @@ def clear_cached_whoami(principal: str) -> None:
 
 
 def clear_all_cached_whoami() -> bool:
-    """Remove the on-disk /whoami cache file if present (e.g. on sign-out)."""
+    """Remove the on-disk /whoami and API-key scope cache files if present (e.g. on sign-out)."""
     cache_path = WHOAMI_CACHE_FILE.path
+    removed_whoami = False
     try:
         cache_path.unlink()
+        removed_whoami = True
     except FileNotFoundError:
-        return False
+        pass
     except OSError:
         logger.debug("Failed to remove whoami cache file %s", cache_path, exc_info=True)
-        return False
-    return True
+    removed_scope = clear_api_key_scope()
+    return removed_whoami or removed_scope
 
 
 async def credential_principal(
@@ -663,6 +1038,7 @@ def resolve_user_plan(
         return {
             "FREE": "Free",
             "INDIVIDUAL": "Pro",
+            "MAX": "Max",
             "EDU": "Student",
             "TEAM": "Team",
         }.get(name)
@@ -698,14 +1074,17 @@ async def trusts_identity_tenant(
     API keys are bound to a single org/workspace, so ``/v1/users/me`` reports
     the key's own tenant. OIDC user tokens are not tenant-bound on
     ``/v1/users/me`` (which returns the browser session's org, INC-2085), so
-    OIDC sessions must never fall back to identity tenant IDs.
+    only known API-key credentials may fall back to identity tenant fields;
+    unknown, unrecognized, or unresolved credentials fail closed (``False``).
     """
     if isinstance(credentials, ApiKeyPlatformCredentialProvider):
         return True
+    if isinstance(credentials, ResolvedCredentialProvider):
+        return credentials.snapshot.kind == "api_key"
     if isinstance(credentials, AuthTelemetryProvider):
         telemetry = credentials.auth_telemetry()
         if isinstance(telemetry, AuthTelemetry):
-            return telemetry.auth_mechanism != "oidc"
+            return telemetry.auth_mechanism == "api_key"
     resolved_principal = (
         principal
         if isinstance(principal, str)
@@ -715,16 +1094,14 @@ async def trusts_identity_tenant(
             else None
         )
     )
-    if isinstance(resolved_principal, str):
-        return not is_user_principal(resolved_principal)
+    if isinstance(resolved_principal, str) and is_user_principal(resolved_principal):
+        return False
     try:
         snapshot = await resolve_snapshot(credentials, base_url)
     except Exception:
-        return True
+        return False
     return (
-        snapshot.kind == "api_key"
-        if isinstance(snapshot, PlatformCredentialSnapshot)
-        else True
+        isinstance(snapshot, PlatformCredentialSnapshot) and snapshot.kind == "api_key"
     )
 
 

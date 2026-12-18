@@ -1,11 +1,14 @@
 //! The rewind panel's summarize options and the instructions typed on them.
 
+use std::sync::Arc;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::target::Target;
 use super::{options, Step};
 use crate::app::App;
-use crate::server::PublicSessionState;
+use crate::operation::Operation;
+use crate::server::{Client, PublicSessionState};
 use crate::transcript::local;
 
 /// A summary refused while background processes run: what reopens the panel to stop them.
@@ -114,20 +117,24 @@ pub(super) fn edit_instructions(app: &mut App, key: &KeyEvent) -> bool {
 /// status row `status_id` on why it failed.
 pub(super) fn apply(
     app: &mut App,
+    client: &Arc<Client>,
     status_id: &str,
-    old_session_id: String,
+    operation: &Operation,
     scope: Scope,
     state: Result<Box<PublicSessionState>, String>,
 ) {
-    app.rewind.sending = false;
-    app.compacting = false;
+    let live = crate::operation::finish(app, operation);
+    // A newer summary owns the panel; with none in flight, the session left ended this one.
+    if live || app.operation.is_none() {
+        app.rewind.sending = false;
+    }
     match state {
-        // The user left the session meanwhile: its summary must not pull it back.
-        Ok(_) if !app.is_session(&old_session_id) => {}
+        // A stale reply, or the user left the session meanwhile: it must not rebuild the history.
+        Ok(_) if !live || !app.is_session(&operation.session_id) => {}
         Ok(state) => {
             // Up to here keeps the later turns, and the host their todo list.
             let keeps_todos = scope == Scope::UpToHere;
-            super::done::rebuild(app, old_session_id, true, keeps_todos, *state);
+            super::done::rebuild(app, client, true, keeps_todos, *state);
         }
         Err(message) => {
             let message = crate::utils::text::bounded_message(&message);

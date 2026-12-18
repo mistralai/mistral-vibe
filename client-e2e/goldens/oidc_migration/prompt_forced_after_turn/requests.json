@@ -1,0 +1,31 @@
+[
+ {
+  "method": "turn/interrupt",
+  "params": {
+   "expectedTurnId": "00000000-0000-4000-8000-000000000002",
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.user_cancelled_action",
+   "properties": {
+    "action": "interrupt_agent"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.prompt_shown",
+   "properties": {
+    "mode": "forced"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

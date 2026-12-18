@@ -22,6 +22,7 @@ pub enum Kind {
     ProviderKey,
     Theme,
     Model,
+    Org,
     LogLevel,
     Thinking,
     Mode,
@@ -34,8 +35,10 @@ pub enum Kind {
     Hooks,
     Skills,
     Context,
+    Usage,
     McpOAuth,
     ConnectorAuth,
+    OidcRecovery,
     OidcMigration,
     Goal,
 }

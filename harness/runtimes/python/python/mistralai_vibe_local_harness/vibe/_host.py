@@ -92,7 +92,8 @@ from mistralai_vibe_local_harness.vibe._connector_actions import (
 )
 from mistralai_vibe_local_harness.vibe._connector_models import (
     ConnectorAuthorizationRequiredSignal,
-    ConnectorGateway,
+    ConnectorGatewayFactory,
+    ConnectorMetadataSource,
     ConnectorRouteSnapshot,
     ConnectorRuntimeEventSink,
     ResolvedConnectorCatalog,
@@ -161,6 +162,7 @@ from mistralai_vibe_local_harness.vibe._local_actions import (
     has_hook_handlers,
     merge_hook_handlers,
     streams_provisional_content,
+    streams_tool_output,
 )
 from mistralai_vibe_local_harness.vibe._mcp_actions import McpToolExecutor
 from mistralai_vibe_local_harness.vibe._mcp_models import (
@@ -245,6 +247,7 @@ from mistralai_vibe_local_harness.vibe._session_id import (
     generate_session_id,
     is_canonical_uuid,
 )
+from mistralai_vibe_local_harness.vibe._session_metadata import connector_metadata
 from mistralai_vibe_local_harness.vibe._session_owner import read_owner, write_owner
 from mistralai_vibe_local_harness.vibe._shell_tools import BASH_TIMEOUT
 from mistralai_vibe_local_harness.vibe._storage import (
@@ -1001,7 +1004,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         self._mcp_stdio_pool_lock = threading.Lock()
         self._connector_catalog: ResolvedConnectorCatalog | None = None
         self._connector_selection: ResolvedConnectorSelection | None = None
-        self._connector_gateway_factory: Callable[[], ConnectorGateway] | None = None
+        self._connector_gateway_factory: ConnectorGatewayFactory | None = None
         self._connector_gateway_authority_digest: str | None = None
         self._connector_policy_digest: str | None = None
         self._subagent_configuration_value: ResolvedSubagentConfiguration | None = None
@@ -1236,7 +1239,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         self,
         catalog: ResolvedConnectorCatalog,
         selection: ResolvedConnectorSelection,
-        gateway_factory: Callable[[], ConnectorGateway],
+        gateway_factory: ConnectorGatewayFactory,
         *,
         gateway_authority_digest: str | None = None,
     ) -> None:
@@ -4422,7 +4425,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             event_sink=publish_mcp_event, session_id=session_id
         )
         connector_runtime = self._new_connector_runtime(
-            event_sink=publish_connector_event, session_id=session_id
+            event_sink=publish_connector_event,
+            session_id=session_id,
+            metadata=lambda: connector_metadata(
+                None if session is None else session.adapter_config
+            ),
         )
         mcp_executor = McpToolExecutor(mcp_runtime) if mcp_runtime is not None else None
         connector_executor = (
@@ -4679,6 +4686,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 action_adapter.bind_notice_sink(runtime.append_public_history_entries)
                 action_adapter.bind_classification_sink(publish_event)
                 action_adapter.bind_gate_sink(publish_event, runtime.effect_entry_id)
+                if streams_tool_output(metadata.hook_bindings, foreign_ids):
+                    action_adapter.bind_tool_output_sink(
+                        runtime.append_provisional_tool_output
+                    )
                 if streams_provisional_content(handlers, metadata.hook_bindings):
                     action_adapter.bind_completion_delta_sink(
                         runtime.append_provisional_completion_content
@@ -4963,6 +4974,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             self._new_connector_runtime(
                 event_sink=publish_connector_event,
                 session_id=stored.manifest.session_id,
+                metadata=lambda: connector_metadata(
+                    None if session is None else session.adapter_config
+                ),
             )
             if integrations_enabled
             else None
@@ -5222,6 +5236,12 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             action_adapter.bind_notice_sink(runtime.append_public_history_entries)
             action_adapter.bind_classification_sink(publish_event)
             action_adapter.bind_gate_sink(publish_event, runtime.effect_entry_id)
+            if streams_tool_output(
+                stored.runtime_state.session_metadata.hook_bindings, foreign_ids
+            ):
+                action_adapter.bind_tool_output_sink(
+                    runtime.append_provisional_tool_output
+                )
             if streams_provisional_content(
                 handlers, stored.runtime_state.session_metadata.hook_bindings
             ):
@@ -5481,7 +5501,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         *,
         event_sink: ConnectorRuntimeEventSink | None = None,
         session_id: str | None = None,
+        metadata: ConnectorMetadataSource,
     ) -> ConnectorRuntime | None:
+        """``metadata`` reads the Session's configuration at each call: the
+        Session is built after its connector runtime, and can be reconfigured.
+        """
         gateway_factory = self._connector_gateway_factory
         if gateway_factory is None:
             return None
@@ -5495,7 +5519,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             for group in capability_set.tool_groups
         )
         return ConnectorRuntime(
-            gateway_factory(),
+            gateway_factory(metadata),
             event_sink=event_sink,
             claimed_groups=claimed_groups,
             session_id=session_id,

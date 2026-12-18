@@ -136,6 +136,25 @@ class CompletionDelta:
 # stream itself: keep projection work bounded.
 type CompletionDeltaSink = Callable[[CompletionDelta], Awaitable[None]]
 
+
+@dataclass(frozen=True, slots=True)
+class ToolOutputDelta:
+    """Output a running tool Action printed since its previous delta.
+
+    ``text`` is shown after what the Action's running entry already shows,
+    until the Action's result replaces it. The model never reads it: it reads
+    only the result.
+    """
+
+    action_id: str
+    turn_id: str
+    text: str
+
+
+# Host sink for the output of a running tool Action. Called while the tool
+# runs; best effort: a failing sink must not fail the tool call.
+type ToolOutputSink = Callable[[ToolOutputDelta], Awaitable[None]]
+
 # Host sink for the provider request-correlation id, called once per completion.
 type CorrelationIdSink = Callable[[str | None], None]
 
@@ -251,6 +270,8 @@ class LocalModelRoute:
     output_room: int | None = None
     # The model's reasoning levels; None when nobody knows them.
     reasoning: ReasoningSupport | None = None
+    # The model picks its own temperature and top_p, so a request sends neither.
+    picks_own_sampling: bool = False
     # One request's own setting, such as the lowest for a summary; None keeps
     # ``thinking``.
     request_thinking: RequestReasoning | None = None
@@ -936,5 +957,7 @@ __all__ = [
     "SessionWorkspace",
     "ThinkingLevel",
     "ToolApprovalMode",
+    "ToolOutputDelta",
+    "ToolOutputSink",
     "this_process_environment",
 ]

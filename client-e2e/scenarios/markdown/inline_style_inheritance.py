@@ -8,6 +8,7 @@ _ANSWER = "\n\n".join([
     "## The consequence for `/log-level`",
     "# [Bold heading link](https://example.com)",
     "*Italic `code`* and **bold [link](https://example.com)**.",
+    "| `code` | *italic* | [link](https://example.com) |\n| --- | --- | --- |\n| a | b | c |",
 ])
 
 timeline: Timeline = [

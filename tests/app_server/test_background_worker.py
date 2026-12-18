@@ -15,6 +15,7 @@ from vibe.app_server._background_worker import (
     BackgroundWorker,
     BackgroundWorkerClosedError,
     BackgroundWorkerDiedError,
+    BackgroundWorkerError,
     _default_command,
 )
 from vibe.app_server._background_worker_process import FLAG
@@ -181,6 +182,23 @@ async def test_closing_stops_the_worker_and_fails_what_was_left(
         await worker.run("test.pid")
     assert worker.pid is None
     assert not _alive(pid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_worker_whose_interpreter_was_removed_by_an_update_asks_for_a_restart(
+    tmp_path: Path,
+) -> None:
+    worker = BackgroundWorker(command=[str(tmp_path / "python3.12")])
+    worker.add_jobs(_TEST_JOBS)
+    try:
+        with pytest.raises(BackgroundWorkerError, match="Vibe was updated") as error:
+            await worker.run("test.pid")
+
+        assert isinstance(error.value.__cause__, FileNotFoundError)
+        assert worker.pid is None
+    finally:
+        await worker.close()
 
 
 @pytest.mark.asyncio

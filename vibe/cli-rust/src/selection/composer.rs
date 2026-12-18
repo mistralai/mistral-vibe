@@ -41,6 +41,8 @@ fn clamped_offset(app: &App, at: (u16, u16)) -> usize {
 
 /// Press at `offset`: park the caret there, then widen to the click granularity.
 pub(super) fn press(app: &mut App, offset: usize) {
+    crate::vim::exit_visual(app);
+    crate::vim::clicked(app);
     app.chat_input.scroll = None;
     app.chat_input.vertical_column = None;
     app.chat_input.sync_mentions();

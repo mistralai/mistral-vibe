@@ -10,6 +10,8 @@ pub(crate) use invalid_arguments::{
     INVALID_PRE_TOOL_CALL_ARGUMENTS_CODE, invalid_pre_tool_call_arguments,
     invalid_pre_tool_call_arguments_message,
 };
+#[cfg(feature = "python-binding")]
+pub(crate) use result_consistency::post_tool_call_result_inconsistency;
 pub(crate) use result_consistency::post_tool_call_warning;
 pub(crate) use tool_identity::{HookToolKey, HookToolTarget};
 
@@ -26,6 +28,7 @@ use crate::core::wire::user_message::TurnInputKind;
 pub(crate) enum HookPoint {
     PreAgentTurn,
     PreLlmCall,
+    PostCompaction,
     PostLlmCall,
     PostAgentTurn,
     PreToolCall,
@@ -90,6 +93,7 @@ pub(crate) enum HookCall {
         context_messages: Vec<HookContextMessage>,
     },
     PreLlmCall,
+    PostCompaction(PostCompactionInput),
     PostLlmCall {
         candidate: CompletionCandidate,
         /// Read-only: how full the model's context is with the reply. Core always sets
@@ -177,6 +181,7 @@ impl HookCall {
         match self {
             Self::PreAgentTurn { .. } => HookPoint::PreAgentTurn,
             Self::PreLlmCall => HookPoint::PreLlmCall,
+            Self::PostCompaction(_) => HookPoint::PostCompaction,
             Self::PostLlmCall { .. } => HookPoint::PostLlmCall,
             Self::PostAgentTurn { .. } => HookPoint::PostAgentTurn,
             Self::PreToolCall { .. } => HookPoint::PreToolCall,
@@ -191,6 +196,7 @@ impl HookCall {
 pub(crate) enum HookResult {
     PreAgentTurn(PreAgentTurnOutput),
     PreLlmCall(PreLlmCallOutput),
+    PostCompaction(PostCompactionOutput),
     PostLlmCall(CompletionHookOutput),
     PostAgentTurn(CompletionHookOutput),
     PreToolCall(PreToolCallOutput),
@@ -202,6 +208,7 @@ impl HookResult {
         match self {
             Self::PreAgentTurn(_) => HookPoint::PreAgentTurn,
             Self::PreLlmCall(_) => HookPoint::PreLlmCall,
+            Self::PostCompaction(_) => HookPoint::PostCompaction,
             Self::PostLlmCall(_) => HookPoint::PostLlmCall,
             Self::PostAgentTurn(_) => HookPoint::PostAgentTurn,
             Self::PreToolCall(_) => HookPoint::PreToolCall,
@@ -214,6 +221,7 @@ pub(crate) fn hook_action_id(subject_action_id: &str, point: HookPoint) -> Strin
     let suffix = match point {
         HookPoint::PreAgentTurn => "pre_agent_turn",
         HookPoint::PreLlmCall => "pre_llm_call",
+        HookPoint::PostCompaction => "post_compaction",
         HookPoint::PostLlmCall => "post_llm_call",
         HookPoint::PostAgentTurn => "post_agent_turn",
         HookPoint::PreToolCall => "pre_tool_call",
@@ -261,5 +269,45 @@ pub(crate) fn hook_failure_tool_result(error: ProtocolError) -> ToolResult {
         structured_content: StructuredContent::Absent,
         meta: None,
         error,
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum PostCompactionOutput {
+    Continue { additions: Vec<Option<String>> },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(crate) struct PostCompactionInput {
+    pub compaction_threshold: Option<u64>,
+    pub compaction_id: String,
+    pub trigger: crate::core::features::compaction::CompactionTrigger,
+    pub attempt: u32,
+    pub summary: String,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingPostCompaction {
+    pub input: PostCompactionInput,
+    pub bindings: Vec<String>,
+    pub usage: Option<crate::core::wire::completion::TokenUsage>,
+    pub summary_action_id: String,
+}
+
+impl PendingPostCompaction {
+    pub(crate) fn id(&self) -> String {
+        hook_action_id(&self.input.compaction_id, HookPoint::PostCompaction)
+    }
+
+    pub(crate) fn action(&self, turn_id: Option<&str>) -> crate::core::step_protocol::Action {
+        crate::core::step_protocol::Action::Hook {
+            effect_id: self.id(),
+            turn_id: turn_id.unwrap_or_default().to_owned(),
+            hook_binding_ids: self.bindings.clone(),
+            call: HookCall::PostCompaction(self.input.clone()),
+        }
     }
 }

@@ -7,8 +7,10 @@ from datetime import timedelta
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 from threading import Event, Lock
+import time
 from typing import Any, cast
 
 from git import Git, Repo
@@ -1728,6 +1730,97 @@ def test_restore_recreates_a_pruned_worktree_from_its_snapshot(tmp_path: Path) -
     assert restored_record.branch == worktree.branch
 
 
+def test_restore_keeps_the_snapshot_as_uncommitted_changes(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
+    _finish_starts(worktree)
+    checkout = _track_repo(Repo(worktree.root))
+    (worktree.root / "committed.txt").write_text("committed\n")
+    checkout.index.add(["committed.txt"])
+    committed = checkout.index.commit("real work").hexsha
+    (worktree.root / "file.txt").write_text("edited\n")
+    (worktree.root / "new.txt").write_text("untracked\n")
+    (worktree.root / "committed.txt").unlink()
+    (worktree.root / "staged.txt").write_text("staged\n")
+    checkout.index.add(["staged.txt"])
+
+    assert ManagedWorktree.prune(limit=0) == 1
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    assert managed.restore(worktree.root) is True
+
+    # The unsigned snapshot commit is not on the branch: repositories that
+    # require signed commits would refuse the push.
+    restored = _track_repo(Repo(worktree.root))
+    assert restored.head.commit.hexsha == committed
+    assert restored.active_branch.name == worktree.branch
+    assert (worktree.root / "file.txt").read_text() == "edited\n"
+    assert (worktree.root / "new.txt").read_text() == "untracked\n"
+    # The snapshot does not tell staged from unstaged: everything comes back
+    # unstaged.
+    assert restored.git.status("--porcelain").splitlines() == [
+        " D committed.txt",
+        " M file.txt",
+        "?? new.txt",
+        "?? staged.txt",
+    ]
+    record = _claim(repo, worktree.name).read()
+    assert record is not None
+    assert record.base_commit == committed
+    # The branch no longer carries the snapshot: its ref is the only committed copy.
+    assert repo.git.rev_parse(f"{snapshot_ref(repo, worktree.name)}~1") == committed
+
+
+@pytest.mark.parametrize(
+    "failure", ["reset_fails", "head_is_not_the_snapshot", "submodule_changed"]
+)
+def test_restore_keeps_the_snapshot_commit_when_it_cannot_uncommit_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
+    _finish_starts(worktree)
+    (worktree.root / "file.txt").write_text("edited\n")
+    if failure == "submodule_changed":
+        from vibe.core.trusted_folders import trusted_folders_manager
+
+        trusted_folders_manager.trust_for_session(tmp_path)
+        _init_repo(worktree.root / "sub")
+    assert ManagedWorktree.prune(limit=0) == 1
+    snapshot = repo.git.rev_parse(snapshot_ref(repo, worktree.name))
+    if failure == "reset_fails":
+        execute = Git.execute
+
+        def failing_reset(self: Git, command: Any, **kwargs: Any) -> Any:
+            if "reset" in command:
+                raise GitCommandError(command, 128, stderr="reset failed")
+            return execute(self, command, **kwargs)
+
+        monkeypatch.setattr(Git, "execute", failing_reset)
+    elif failure == "head_is_not_the_snapshot":
+        # Move the snapshot ref after the checkout, so HEAD is not the snapshot.
+        create = WorktreeRepository._create
+
+        def create_then_move_ref(self: Any, *args: Any, **kwargs: Any) -> Any:
+            restored = create(self, *args, **kwargs)
+            repo.git.update_ref(snapshot_ref(repo, worktree.name), worktree.base_commit)
+            return restored
+
+        monkeypatch.setattr(WorktreeRepository, "_create", create_then_move_ref)
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    assert managed.restore(worktree.root) is True
+
+    restored = _track_repo(Repo(worktree.root))
+    assert restored.head.commit.hexsha == snapshot
+    assert restored.head.commit.parents[0].hexsha == worktree.base_commit
+    assert restored.git.status("--porcelain") == ""
+    assert (worktree.root / "file.txt").read_text() == "edited\n"
+    record = _claim(repo, worktree.name).read()
+    assert record is not None
+    assert record.base_commit == snapshot
+
+
 def test_prune_forgets_a_checkout_whose_fsmonitor_socket_vanishes_mid_removal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3364,7 +3457,7 @@ def test_existing_worktree_with_malformed_rev_parse_output_raises_worktree_error
     monkeypatch.setattr(
         worktree_module,
         "_git_python",
-        lambda: git_repo_module._GitPython(
+        lambda _cwd=None: git_repo_module._GitPython(
             repo=cast(type[Repo], repo_factory),
             invalid_git_repository_error=original_git.invalid_git_repository_error,
             git_command_error=original_git.git_command_error,
@@ -4021,6 +4114,27 @@ def test_new_branch_starts_from_the_fetched_remote_default(tmp_path: Path) -> No
     assert worktree.base_commit == ahead
 
 
+@pytest.mark.parametrize("kind", ["branch", "tag"])
+def test_new_branch_starts_from_the_remote_default_beside_a_local_namesake(
+    tmp_path: Path, kind: str
+) -> None:
+    """*Prepare*: A clone behind its remote, with a local branch or tag named
+    ``origin/main`` at its own HEAD.
+    *Do*: Prepare a worktree for a new branch.
+    *Assert*: It starts from the fetched remote default, not the namesake, and
+    git does not reject ``origin/main`` as ambiguous.
+    """
+    clone, ahead = _clone_behind_origin(tmp_path)
+    if kind == "branch":
+        clone.create_head("origin/main")
+    else:
+        clone.create_tag("origin/main")
+
+    worktree = _prepare("feature", Path(clone.working_dir))
+
+    assert worktree.base_commit == ahead
+
+
 def test_a_branch_only_the_remote_has_is_checked_out_from_it(tmp_path: Path) -> None:
     """*Prepare*: A clone whose remote has a branch (a PR's, say) it never
     checked out.
@@ -4040,6 +4154,28 @@ def test_a_branch_only_the_remote_has_is_checked_out_from_it(tmp_path: Path) -> 
     assert worktree.branch == "feat/pr"
     assert _track_repo(Repo(worktree.path)).head.commit.hexsha == pr_tip
     assert worktree.continues_branch is True
+
+
+def test_a_remote_branch_is_checked_out_from_it_beside_a_local_namesake(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A clone whose remote has a PR's branch, and a local branch
+    named ``origin/feat/pr`` at the clone's HEAD.
+    *Do*: Prepare a worktree for that branch.
+    *Assert*: The worktree starts at the remote branch's tip.
+    """
+    clone, _ = _clone_behind_origin(tmp_path)
+    seed = Repo(tmp_path / "seed")
+    seed.git.checkout("-b", "feat/pr")
+    _commit_on_head(seed, "pr work")
+    seed.git.push("origin", "feat/pr")
+    clone.create_head("origin/feat/pr")
+
+    worktree = _prepare("pr-work", Path(clone.working_dir), branch="feat/pr")
+
+    assert _track_repo(Repo(worktree.path)).head.commit.hexsha == (
+        seed.head.commit.hexsha
+    )
 
 
 def test_a_remote_branch_is_continued_from_its_last_known_tip_when_the_fetch_fails(
@@ -4140,6 +4276,26 @@ def test_a_branch_checked_out_elsewhere_is_continued_on_a_branch_of_its_own(
     assert repo.active_branch.name == "feat/x"
 
 
+def test_a_branch_off_starts_from_the_branch_beside_a_tag_of_its_name(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A checkout on ``feat/x``, and a tag ``feat/x`` on its parent.
+    *Do*: Prepare a worktree for ``feat/x``.
+    *Assert*: The new branch starts at the branch's tip, not the tag's commit.
+    """
+    repo = _init_repo(tmp_path)
+    repo.git.checkout("-b", "feat/x")
+    repo.create_tag("feat/x")
+    _commit_on_head(repo, "work")
+
+    with WorktreeRepository.open(tmp_path) as repository:
+        worktree = repository.prepare(
+            "feat-x", branch="feat/x", branch_in_use="branch_off"
+        )
+
+    assert _track_repo(Repo(worktree.path)).head.commit == repo.head.commit
+
+
 def test_a_branch_off_takes_a_free_name_when_the_worktree_name_is_a_branch(
     tmp_path: Path,
 ) -> None:
@@ -4168,16 +4324,11 @@ class _StubProcess:
     def __init__(self, *, hangs: bool) -> None:
         self._hangs = hangs
         self.returncode = 0
-        self.killed = False
 
     def communicate(self, timeout: float | None = None) -> tuple[str, str]:
-        if self._hangs and timeout is not None:
-            raise subprocess.TimeoutExpired("git fetch", timeout)
+        if self._hangs:
+            raise subprocess.TimeoutExpired("git fetch", timeout or 0)
         return "", ""
-
-    def kill(self) -> None:
-        self.killed = True
-        self._hangs = False
 
 
 class _RecordingGit:
@@ -4199,7 +4350,7 @@ class _RecordingGit:
         self.applied_config = config
         return self
 
-    def fetch(self, *_args: Any, **kwargs: Any) -> Any:
+    def execute(self, _command: list[str], **kwargs: Any) -> Any:
         # GitPython consumes the -c overrides after one command; model that,
         # so a stored handle cannot keep reporting itself sanitized.
         self.config_kwargs = {}
@@ -4239,13 +4390,64 @@ def _fetch_with(git: _RecordingGit, git_dir: Path) -> None:
     git_repo_module.GitRepo(repo).fetch_branch("origin", "main")
 
 
-def test_fetch_kills_a_remote_that_never_answers(tmp_path: Path) -> None:
+def test_fetch_kills_a_remote_that_never_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     git = _RecordingGit(hangs=True)
+    killed: list[tuple[object, bool]] = []
+    monkeypatch.setattr(
+        git_repo_module,
+        "kill_process_tree",
+        lambda process, *, process_group: killed.append((process, process_group)),
+    )
 
     with pytest.raises(GitError, match="Timed out"):
         _fetch_with(git, tmp_path)
 
-    assert git.process.killed
+    assert killed == [(git.process, True)]
+    assert git.fetch_kwargs["start_new_session"] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake ssh shell script is POSIX-only")
+def test_fetch_timeout_kills_the_ssh_that_holds_its_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An ssh waiting on its agent, such as one asking the user to approve the
+    # key, holds git's stderr after git itself is killed.
+    ssh_pid = tmp_path / "ssh.pid"
+    fake_ssh = tmp_path / "bin" / "ssh"
+    fake_ssh.parent.mkdir()
+    fake_ssh.write_text(f'#!/bin/sh\necho $$ > "{ssh_pid}"\nexec sleep 30\n')
+    fake_ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_ssh.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(git_repo_module, "_FETCH_TIMEOUT_SECONDS", 0.5)
+    repo = _init_repo(tmp_path / "repo")
+    repo.create_remote("origin", "ssh://git@example.invalid/repo.git")
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(GitError, match="Timed out"):
+            git_repo_module.GitRepo(repo).fetch_branch("origin", "main")
+        elapsed = time.monotonic() - started
+        assert ssh_pid.exists()
+        pid = int(ssh_pid.read_text())
+        deadline = time.monotonic() + 5
+        while _is_running(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _is_running(pid)
+    finally:
+        if ssh_pid.exists() and _is_running(int(ssh_pid.read_text())):
+            os.kill(int(ssh_pid.read_text()), signal.SIGKILL)
+
+    assert elapsed < 5
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def test_fetch_refuses_to_stop_and_ask_for_credentials(tmp_path: Path) -> None:

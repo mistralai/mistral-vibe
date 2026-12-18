@@ -28,6 +28,12 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from mistralai_vibe_local_harness.vibe import store_read_caller
 from vibe import __version__
 from vibe.app_server._account import AccountGateway
+from vibe.app_server._client_hooks import (
+    ClientHookExecutionError,
+    ClientHookMalformedResponseError,
+    ClientHookRunner,
+    validate_client_hook_definitions,
+)
 from vibe.app_server._client_provided_tools import (
     ClientToolCall,
     ClientToolCaller,
@@ -39,6 +45,9 @@ from vibe.app_server._client_provided_tools import (
 from vibe.app_server._config_changes import ConfigChanges
 from vibe.app_server._connection_protocol import (
     AgentPlugin,
+    ClientHookDefinitionParams,
+    ClientHookInvokeParams,
+    ClientHookInvokeResponse,
     ClientToolCallerParams,
     ClientToolCallParams,
     ClientToolCallResponse,
@@ -51,6 +60,7 @@ from vibe.app_server._credential_selection import (
     AuthMechanism,
     ConnectionCredentialSelection,
     ResolvedAuthMechanism,
+    _uses_extension_oidc,
     await_cli_mechanism_reads,
     select_platform_credentials,
 )
@@ -67,7 +77,11 @@ from vibe.app_server._dispatch import (
     validate_params,
 )
 from vibe.app_server._event_replay_buffer import EventReplayBuffer
-from vibe.app_server._execution import cancel_tasks, raise_if_cancelled
+from vibe.app_server._execution import (
+    TaskCancelTimeoutError,
+    cancel_tasks,
+    raise_if_cancelled,
+)
 from vibe.app_server._harness_errors import harness_code
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._identity import IdentityGateway
@@ -121,6 +135,7 @@ from vibe.app_server._platform_credential_lenders import (
 )
 from vibe.app_server._platform_credentials import ConnectionPlatformCredentialProvider
 from vibe.app_server._project_links import PROJECT_LINK_METHODS
+from vibe.app_server._resident_sessions import ResidentSessions
 from vibe.app_server._runtime_host_port import stored_session_id
 from vibe.app_server._scheduled_loop_registry import (
     LoopHandoffProbe,
@@ -145,6 +160,7 @@ from vibe.app_server._session_backend_port import (
     SessionBackendError,
     SessionBackendEvent,
     SessionBackendEventDrain,
+    SessionBackendExperimentsRefresh,
     SessionBackendExtension,
     SessionBackendHeldEvents,
     SessionBackendHistoryClearHost,
@@ -171,6 +187,7 @@ from vibe.app_server._session_backend_port import (
     SessionBackendLoopScheduling,
     SessionBackendNotificationSink,
     SessionBackendOidcMigration,
+    SessionBackendOidcTenantSwitch,
     SessionBackendOpenCallbacks,
     SessionBackendOwnIds,
     SessionBackendQueuedTurnEditing,
@@ -212,8 +229,18 @@ from vibe.app_server._session_states import (
     followed_state,
 )
 from vibe.app_server._settled_callbacks import SettledCallbacksStore
-from vibe.app_server._setup_oidc import SetupOidcHandler
-from vibe.app_server._storage_usage import StorageUsageService, touch_stale_marker
+from vibe.app_server._setup_browser_sign_in import SetupBrowserSignInHandler
+from vibe.app_server._setup_oidc import (
+    OidcSelectTenantParams,
+    OidcSelectTenantResponse,
+    SetupOidcHandler,
+)
+from vibe.app_server._setup_oidc_migration import validate_select_tenant_params
+from vibe.app_server._storage_usage import (
+    DuplicateCleanOperationError,
+    StorageUsageService,
+    touch_stale_marker,
+)
 from vibe.app_server._termination import InputEndingTransport
 from vibe.app_server._turns_in_flight import (
     ProcessView,
@@ -310,6 +337,7 @@ from vibe.app_server.protocol import (
     ImportJobUpdatedParams,
     InitializeParams,
     InitializeResponse,
+    JsonRpcEnvelope,
     JsonRpcErrorResponse,
     JsonRpcProtocolError,
     JsonRpcSuccessResponse,
@@ -396,7 +424,9 @@ from vibe.app_server.protocol import (
     SetupStoreCredentialResponse,
     StoppedLeftTurnEntry,
     StoppedTurnInFlightEntry,
+    StorageLeftoversCleanCancelParams,
     StorageLeftoversCleanParams,
+    StorageLeftoversCleanProgressParams,
     StorageSessionKept,
     StorageSessionKeptReason,
     StorageSessionsDeleteParams,
@@ -677,6 +707,9 @@ class ChannelRuntime:
         ]
         | None
     )
+    configure_client_hooks: (
+        Callable[[list[ClientHookDefinitionParams], ClientHookRunner], None] | None
+    )
     # The hosts of the sessions this process does not run.
     session_hosts: SessionHosts
 
@@ -686,6 +719,10 @@ _STORED_TITLES_PAGE = 500
 
 
 class AppServer:  # noqa: PLR0904 - serves every session request a client and its sessions make
+    _root: SessionBackend | None = None
+    _config_changes: ConfigChanges | None = None
+    _open_sessions: OpenSessions | None = None
+    _refresh_open_experiments: Callable[[], None] | None = None
     # Reset with ``_client_info``: the account the client reported at initialize.
     _client_account: ClientAccount | None = None
     # This connection's lending provider; kept after a close, so a parked
@@ -724,7 +761,12 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             None,
         ]
         | None = None,
+        configure_client_hooks: Callable[
+            [list[ClientHookDefinitionParams], ClientHookRunner], None
+        ]
+        | None = None,
         open_sessions: OpenSessions | None = None,
+        resident_sessions: ResidentSessions | None = None,
         left_turns: LeftTurns | None = None,
         scheduled_loops: ScheduledLoopRegistry | None = None,
         open_left_turn_channel: OpenLeftTurnChannel | None = None,
@@ -737,6 +779,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         settled_callbacks: SettledCallbacksStore | None = None,
         on_initialized: Callable[[], None] | None = None,
         invalidate_account: Callable[[str | None], None] | None = None,
+        refresh_experiments: Callable[[], None] | None = None,
         park_on_close: bool = True,
         client_pid: int | None = None,
     ) -> None:
@@ -754,15 +797,19 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._settled_callbacks = settled_callbacks or SettledCallbacksStore()
         self._on_initialized = on_initialized
         self._invalidate_account = invalidate_account
+        self._refresh_open_experiments = refresh_experiments
         # The connection's ``sessionStates`` changes, until it ends.
         self._stop_session_states: Callable[[], None] | None = None
-        self._setup_oidc = SetupOidcHandler(
-            lambda client: self._host_handler.setup_telemetry(client),
-            on_auth_mechanism_selected=self._select_connection_auth_mechanism,
-            on_credentials_changed=self._on_cli_oidc_credentials_changed,
-            on_api_key_migrated=self._on_api_key_migrated,
-            check_migration_eligibility=self._check_oidc_migration_eligibility,
-            fetch_oidc_customer_id=self._fetch_oidc_customer_id,
+        self._setup_oidc, self._setup_browser_sign_in = (
+            SetupOidcHandler(
+                lambda client: self._host_handler.setup_telemetry(client),
+                on_auth_mechanism_selected=self._select_connection_auth_mechanism,
+                on_credentials_changed=self._on_cli_oidc_credentials_changed,
+                on_api_key_migrated=self._on_api_key_migrated,
+                check_migration_eligibility=self._check_oidc_migration_eligibility,
+                fetch_oidc_customer_id=self._fetch_oidc_customer_id,
+            ),
+            SetupBrowserSignInHandler(),
         )
         self._transport: JsonRpcTransport | None = transport
         self._initialization = InitializationState.UNINITIALIZED
@@ -780,12 +827,15 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._client_requests: dict[int, _ClientRequest] = {}
         # Given up on our side; the client may still answer.
         self._unanswered_client_requests: dict[int, str] = {}
+        self._closing_client_hooks = False
         self._request_tasks: set[asyncio.Task[None]] = set()
         self._last_request_id: int | str | None = None
         self._idle_release = IdleSessionRelease(
             idle=self._idle_for_release,
             release=self._release_idle_session,
             received=lambda: self._last_request_id,
+            residents=resident_sessions,
+            resident_cap=self._read_resident_cap,
         )
         self._crash_reporting_task: asyncio.Task[None] | None = None
         self._crash_reporting_tasks: set[asyncio.Task[None]] = set()
@@ -835,6 +885,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             plugin_catalog_service=plugin_catalog_service,
             imports_service=imports_service,
             configure_agent_plugins=configure_agent_plugins,
+            configure_client_hooks=configure_client_hooks,
             session_hosts=session_hosts,
         )
         if self._runtime.session_backend_host is None:
@@ -922,6 +973,12 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         | None
     ):
         return self._runtime.configure_agent_plugins
+
+    @property
+    def _configure_client_hooks(
+        self,
+    ) -> Callable[[list[ClientHookDefinitionParams], ClientHookRunner], None] | None:
+        return self._runtime.configure_client_hooks
 
     def _require_root(self) -> SessionBackend:
         if self._root is None:
@@ -1253,31 +1310,37 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             raise RuntimeError("App server has no transport to serve")
         await self.serve_connection(transport, close_on_disconnect=True)
 
+    def _bind_transport(self, transport: JsonRpcTransport) -> None:
+        self._transport = transport
+        self._initialization = InitializationState.UNINITIALIZED
+        self._client_info = None
+        self._client_account = None
+        self._client_instance = None
+        self._client_capabilities = ClientCapabilities()
+        self._platform_credentials = None
+        self._credential_selection = None
+        self._connection_attached = False
+        self._attaching = False
+        self._closing_client_hooks = False
+        self._pending_notifications.clear()
+        self._request_error = None
+        self._last_request_id = None
+        self._serve_task = asyncio.current_task()
+        if isinstance(transport, ResyncingTransport):
+            transport.on_resync(self._resend_open_callbacks_after_resync)
+
     async def serve_connection(
         self, transport: JsonRpcTransport, *, close_on_disconnect: bool
     ) -> None:
         async with self._connection_lock:
             if self._closed:
                 raise RuntimeError("App server is closed")
-            self._transport = transport
-            self._initialization = InitializationState.UNINITIALIZED
-            self._client_info = None
-            self._client_account = None
-            self._client_instance = None
-            self._client_capabilities = ClientCapabilities()
-            self._platform_credentials = None
-            self._credential_selection = None
-            self._connection_attached = False
-            self._attaching = False
-            self._pending_notifications.clear()
-            self._request_error = None
-            self._last_request_id = None
-            self._serve_task = asyncio.current_task()
-            if isinstance(transport, ResyncingTransport):
-                transport.on_resync(self._resend_open_callbacks_after_resync)
+            self._bind_transport(transport)
             try:
                 async for raw_message in transport.messages():
-                    message = validate_json_rpc_envelope(raw_message)
+                    message = self._parse_incoming_envelope(raw_message)
+                    if message is None:
+                        continue
                     if isinstance(message, ServerRequest):
                         # On receipt: a release names it for the client to
                         # tell which requests crossed it.
@@ -1292,22 +1355,15 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                     if isinstance(message, Notification):
                         self._handle_notification(message)
                         continue
+                    if self._settle_client_request_response(message):
+                        continue
                     task = asyncio.create_task(self._handle_response(message))
                     self._request_tasks.add(task)
                     task.add_done_callback(self._request_finished)
                 # The stream ended without a session/stop: the client is gone.
-                if (
-                    close_on_disconnect
-                    and not self._closed
-                    and (
-                        not isinstance(transport, ClientLossAwareTransport)
-                        or transport.client_lost
-                    )
-                    and isinstance(
-                        self._session_backend_host, SessionBackendHostClientLoss
-                    )
-                ):
-                    self._session_backend_host.mark_client_disconnected()
+                self._on_stream_ended(
+                    transport, close_on_disconnect=close_on_disconnect
+                )
             except asyncio.CancelledError:
                 if self._request_error is not None:
                     raise self._request_error
@@ -1317,16 +1373,33 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                     return
                 raise
             finally:
+                self._close_client_hooks("The client disconnected")
                 if close_on_disconnect:
                     await self.close()
                 else:
                     await self._detach_connection(transport)
+
+    def _on_stream_ended(
+        self, transport: JsonRpcTransport, *, close_on_disconnect: bool
+    ) -> None:
+        self._close_client_hooks("The client disconnected")
+        if (
+            close_on_disconnect
+            and not self._closed
+            and (
+                not isinstance(transport, ClientLossAwareTransport)
+                or transport.client_lost
+            )
+            and isinstance(self._session_backend_host, SessionBackendHostClientLoss)
+        ):
+            self._session_backend_host.mark_client_disconnected()
 
     async def close(self) -> None:
         async with self._close_lock:
             if self._shutdown_complete:
                 return
             self._closed = True
+            self._close_client_hooks("The app server closed")
             self._idle_release.stop()
             current = asyncio.current_task()
             serve_task = self._serve_task
@@ -1561,6 +1634,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return
         if self._closed:
             return
+        self._close_client_hooks("The client disconnected")
         # Its views left with it.
         self._idle_release.stop()
         # A reconnectable connection also drops its selection below: only a
@@ -1589,6 +1663,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._client_capabilities = ClientCapabilities()
         self._platform_credentials = None
         self._credential_selection = None
+        if self._configure_client_hooks is not None:
+            self._configure_client_hooks([], _ConnectionClientHookRunner(self._link))
         try:
             await transport.close()
         except BaseException as exc:
@@ -1728,9 +1804,24 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         stored inside that handler, so the first request cannot rely on
         ``_client_info`` / ``_platform_credentials`` alone.
 
+        The VS Code extension's app-server is the one desktop process that
+        does read the ambient key: its spawn sets the env pair
+        (``VIBE_CLI_OIDC_ENABLED`` + ``VIBE_EXTENSION_KEY_FALLBACK``) and its
+        sign-in persists a plain key as the credential, so both gates stay
+        open for it. That pair is the interim recognition — the extension
+        declares ``entrypoint: "desktop"`` until VEXT-412 gives it its own
+        ``"vscode"`` entrypoint, after which these gates key on
+        ``clientInfo`` instead of the spawn environment.
+
         It also carries the environment the client sent, which replaces the
         process environment for everything the connection runs.
         """
+        if _uses_extension_oidc(MISTRAL_API_KEY_ENV):
+            return connection_api_key_policy(
+                allow_cli_oidc=True,
+                allow_ambient_mistral_api_key=True,
+                environment=self._environment,
+            )
         if (
             request is not None
             and request.method == "initialize"
@@ -1966,9 +2057,18 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if method not in SERVER_METHODS:
             raise method_not_found(method)
         if method.startswith("setup/oidc-"):
-            return DispatchResult(await self._dispatch_setup_oidc(method, raw_params))
+            result = await self._dispatch_setup_oidc(method, raw_params)
+            runtime_updated = (
+                isinstance(result, OidcSelectTenantResponse)
+                and result.runtime is not None
+            )
+            return DispatchResult(result, runtime_updated=runtime_updated)
         if method == "setup/logout":
             return await self._dispatch_setup_logout(raw_params)
+        if method.startswith("setup/browser-sign-in-"):
+            return DispatchResult(
+                await self._setup_browser_sign_in.dispatch(method, raw_params)
+            )
         if method == "platformCredentials/headers":
             from vibe.app_server._platform_credential_headers import (
                 platform_credential_headers,
@@ -2055,8 +2155,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 method, raw_params, root=self._root
             )
         if method in {
+            "commands/list",
             "config/browser_domains/allow",
             "config/schema",
+            "diagnostics/logLevel/read",
             "config/pr_automations/read",
             "config/pr_automations/update",
             "config/telemetry/read",
@@ -2070,6 +2172,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             *LOCAL_PROJECT_METHODS,
             *PROJECT_LINK_METHODS,
             "session/history/get",
+            "setup/auth-status",
+            "setup/sign-out",
             "setup/load-credential",
             "setup/status",
             "setup/store-credential",
@@ -2172,11 +2276,17 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
 
     async def _close_attached_runtime(self) -> None:
         self._closed = True
+        self._close_client_hooks("The app server closed")
         errors = await self._stop_background_tasks(asyncio.current_task())
         try:
             await self._close_root()
         except BaseException as exc:
             errors.append(exc)
+        for exc in errors:
+            if isinstance(exc, TaskCancelTimeoutError):
+                # The session is closed: only the stuck tasks outlive it.
+                _report_stuck_tasks(exc)
+        errors = [e for e in errors if not isinstance(e, TaskCancelTimeoutError)]
         raise_if_cancelled(errors)
         if len(errors) == 1:
             raise errors[0]
@@ -3364,6 +3474,37 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 )
         raise RequestFailure(ProtocolErrorCode.CONFLICT, _NO_SESSION_MESSAGE)
 
+    def _apply_initialize_registrations(
+        self,
+        plugins: list[AgentPlugin],
+        definitions: list[ClientToolDefinitionParams],
+        hook_definitions: list[ClientHookDefinitionParams],
+    ) -> None:
+        applied_client_hooks = False
+        if self._configure_client_hooks is not None:
+            try:
+                self._configure_client_hooks(
+                    hook_definitions, _ConnectionClientHookRunner(self._link)
+                )
+                applied_client_hooks = bool(hook_definitions)
+            except ValueError as exc:
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS, str(exc)
+                ) from exc
+        if self._configure_agent_plugins is not None:
+            try:
+                self._configure_agent_plugins(
+                    plugins, definitions, _ConnectionClientToolRunner(self._link)
+                )
+            except ValueError as exc:
+                if applied_client_hooks and self._configure_client_hooks is not None:
+                    self._configure_client_hooks(
+                        [], _ConnectionClientHookRunner(self._link)
+                    )
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS, str(exc)
+                ) from exc
+
     async def _initialize(self, raw_params: dict[str, Any]) -> InitializeResponse:
         if self._initialization is not InitializationState.UNINITIALIZED:
             raise RequestFailure(
@@ -3372,16 +3513,42 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         params = validate_params(InitializeParams, raw_params)
         plugins = params.capabilities.agent_plugins
         definitions = params.capabilities.client_tool_definitions
+        hook_definitions = params.capabilities.client_hook_definitions
         if (
             plugins or definitions
         ) and "tools/call" not in params.capabilities.client_tools:
             raise RequestFailure(
                 ProtocolErrorCode.INVALID_PARAMS, "Client plugins require tools/call"
             )
+        if hook_definitions and "hooks/invoke" not in params.capabilities.client_hooks:
+            raise RequestFailure(
+                ProtocolErrorCode.INVALID_PARAMS, "Client hooks require hooks/invoke"
+            )
+        if hook_definitions and self._open_sessions is not None:
+            raise RequestFailure(
+                ProtocolErrorCode.INVALID_PARAMS,
+                "Client hooks require a dedicated client session host",
+            )
         if (plugins or definitions) and self._configure_agent_plugins is None:
             raise RequestFailure(
                 ProtocolErrorCode.NOT_IMPLEMENTED, "Client tools are unavailable"
             )
+        if hook_definitions and self._configure_client_hooks is None:
+            raise RequestFailure(
+                ProtocolErrorCode.NOT_IMPLEMENTED, "Client hooks are unavailable"
+            )
+        if hook_definitions and self._root is not None:
+            raise RequestFailure(
+                ProtocolErrorCode.INVALID_PARAMS,
+                "Client hooks cannot change while sessions are active",
+            )
+        if hook_definitions:
+            try:
+                validate_client_hook_definitions(hook_definitions)
+            except ValueError as exc:
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS, str(exc)
+                ) from exc
         # Before any connection state: a folder that does not resolve leaves
         # the connection as it was, so ``initialize`` can be sent again.
         environment = (
@@ -3391,15 +3558,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 params.environment.vars, params.environment.cwd
             )
         )
-        if self._configure_agent_plugins is not None:
-            try:
-                self._configure_agent_plugins(
-                    plugins, definitions, _ConnectionClientToolRunner(self._link)
-                )
-            except ValueError as exc:
-                raise RequestFailure(
-                    ProtocolErrorCode.INVALID_PARAMS, str(exc)
-                ) from exc
+        self._apply_initialize_registrations(plugins, definitions, hook_definitions)
         self._client_info = params.client_info
         self._client_account = params.account
         self._client_instance = params.client_instance
@@ -3437,6 +3596,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             cli_auth_mechanism=self._credential_selection.cli_mechanism,
             # VIBE-7011: cmd.exe still gets quoted arguments escaped by the spawn.
             shell_command_syntax="posix" if uses_posix_shell() else "cmd",
+            registered_client_hooks=(
+                [hook.id for hook in hook_definitions] if hook_definitions else None
+            ),
         )
 
     @property
@@ -3534,6 +3696,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             root, read.state, loop_handoff_available=loop_handoff
         )
 
+    async def _read_resident_cap(self) -> int:
+        orchestrator = await self._host_handler.user_config_orchestrator()
+        return orchestrator.config.max_resident_sessions
+
     async def _release_idle_session(self, reason: ReleaseReason) -> None:
         root = self._root
         if root is None or self._closed:
@@ -3582,6 +3748,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                         and not self._platform_credential_lenders.has_lenders()
                     ):
                         self._invalidate_account(None)
+                self._refresh_experiments()
                 return
         raise JsonRpcProtocolError(
             f"Unknown or unexpected client notification: {notification.method}"
@@ -3736,7 +3903,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             and self._initialization is InitializationState.INITIALIZED
             and isinstance(
                 params,
-                MCPAuthUrlParams | ImportJobUpdatedParams | StorageUsageUpdatedParams,
+                MCPAuthUrlParams
+                | ImportJobUpdatedParams
+                | StorageUsageUpdatedParams
+                | StorageLeftoversCleanProgressParams,
             )
         )
         if not self._connection_attached and not sessionless_notification:
@@ -3791,6 +3961,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._stop_storage_updates = None
         if stop is not None:
             stop()
+        if self._storage_usage is not None:
+            self._storage_usage.cancel_owner_cleans(self)
 
     async def _dispatch_storage_usage(
         self, method: str, raw_params: dict[str, Any]
@@ -3813,7 +3985,17 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return DispatchResult(await self._delete_stored_sessions(delete))
         if method == "storage/leftovers/clean":
             clean = validate_params(StorageLeftoversCleanParams, raw_params)
-            return DispatchResult(await service.clean_leftovers(clean))
+            try:
+                return DispatchResult(
+                    await service.clean_leftovers(
+                        clean, owner=self, notify=self._route_notification
+                    )
+                )
+            except DuplicateCleanOperationError as exc:
+                raise RequestFailure(ProtocolErrorCode.CONFLICT, str(exc)) from exc
+        if method == "storage/leftovers/clean/cancel":
+            cancel = validate_params(StorageLeftoversCleanCancelParams, raw_params)
+            return DispatchResult(service.cancel_clean_leftovers(cancel, owner=self))
         raise method_not_found(method)
 
     async def _delete_stored_sessions(
@@ -4342,15 +4524,97 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
 
         return LocalTools(read_config=read_config, mcp=mcp)
 
+    def _refresh_experiments(self) -> None:
+        if self._refresh_open_experiments is not None:
+            self._refresh_open_experiments()
+            return
+        if self._open_sessions is not None:
+            self._open_sessions.refresh_experiments_for_auth_change()
+        runtime = getattr(self, "_runtime", None)
+        host = None if runtime is None else runtime.session_backend_host
+        if isinstance(host, SessionBackendExperimentsRefresh):
+            if self._open_sessions is None or not self._open_sessions.has_host(host):
+                host.refresh_experiments_for_auth_change()
+            return
+        if self._root is not None and isinstance(
+            self._root, SessionBackendExperimentsRefresh
+        ):
+            self._root.refresh_experiments_for_auth_change()
+
     def _select_connection_auth_mechanism(
         self, mechanism: AuthMechanism
     ) -> AuthMechanism | None:
         if self._credential_selection is not None:
-            return self._credential_selection.select_mechanism(mechanism)
+            bound = self._credential_selection.select_mechanism(mechanism)
+            if bound is not None:
+                self._refresh_experiments()
+            return bound
         return None
 
     async def _dispatch_setup_oidc(
         self, method: str, raw_params: dict[str, Any]
+    ) -> ProtocolModel:
+        select_params = (
+            validate_params(OidcSelectTenantParams, raw_params)
+            if method == "setup/oidc-select-tenant"
+            else None
+        )
+        session_id = select_params.session_id if select_params is not None else None
+        reservation: AbstractAsyncContextManager[None] = nullcontext()
+        if select_params is not None and session_id is not None:
+            validate_select_tenant_params(select_params)
+            root = self._root
+            if root is None:
+                raise RequestFailure(ProtocolErrorCode.CONFLICT, _NO_SESSION_MESSAGE)
+            if isinstance(root, SessionBackendOidcTenantSwitch):
+                reservation = root.tenant_switch_reservation(session_id)
+        async with reservation:
+            return await self._execute_setup_oidc(
+                method, raw_params, session_id=session_id
+            )
+
+    @functools.cached_property
+    def _tenant_switch_rollbacks(self) -> set[asyncio.Task[None]]:
+        return set()
+
+    async def _rollback_in_session_tenant_switch(
+        self,
+        *,
+        session_id: str,
+        prior: Any,
+        persisted_tenant: Any,
+        generation: int,
+        reload_runtime: bool,
+    ) -> None:
+        rolled_back = False
+        try:
+            with using_session_environment(self._environment):
+                rolled_back = await self._setup_oidc.rollback_tenant_switch(
+                    prior,
+                    persisted_tenant=persisted_tenant,
+                    expected_generation=generation,
+                )
+        except Exception:
+            logger.warning(
+                "Failed to roll back persisted OIDC tenant after switch error",
+                exc_info=True,
+            )
+            return
+        if not rolled_back or not reload_runtime:
+            return
+        root = self._root
+        if root is None:
+            return
+        try:
+            await root.reload_config(ConfigReloadParams(session_id=session_id))
+        except Exception:
+            logger.warning(
+                "Failed to reload session config after OIDC tenant rollback",
+                exc_info=True,
+            )
+
+    async def _execute_setup_oidc(
+        self, method: str, raw_params: dict[str, Any], *, session_id: str | None
     ) -> ProtocolModel:
         invalidates_principals = method in {
             "setup/oidc-clear",
@@ -4361,26 +4625,71 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             if invalidates_principals
             else set()
         )
+        persisted: list[tuple[Any, Any, int]] = []
+        reload_started = False
         snapshot: OidcTenantResolver | None = None
-        if method == "setup/oidc-clear":
+        if invalidates_principals:
             snapshot = self._oidc_tenants.snapshot()
             self._pre_clear_oidc_tenants.append(snapshot)
         try:
-            with using_session_environment(self._environment):
-                result = await self._setup_oidc.dispatch(
-                    method,
-                    raw_params,
-                    client_info=self._initialized_client_info(),
-                    environ=None
-                    if self._environment is None
-                    else self._environment.vars,
+            try:
+                with using_session_environment(self._environment):
+                    result = await self._setup_oidc.dispatch(
+                        method,
+                        raw_params,
+                        client_info=self._initialized_client_info(),
+                        environ=None
+                        if self._environment is None
+                        else self._environment.vars,
+                        on_tenant_persisted=(
+                            lambda tokens, tenant, gen: persisted.append((
+                                tokens,
+                                tenant,
+                                gen,
+                            ))
+                        ),
+                    )
+            finally:
+                if snapshot is not None:
+                    self._pre_clear_oidc_tenants.remove(snapshot)
+            if invalidates_principals and self._invalidate_account is not None:
+                for principal in cleared_principals:
+                    self._invalidate_account(principal)
+            if session_id is not None and isinstance(result, OidcSelectTenantResponse):
+                root = self._root
+                if root is None:
+                    raise RequestFailure(
+                        ProtocolErrorCode.CONFLICT, _NO_SESSION_MESSAGE
+                    )
+                reload_started = True
+                reload_result = await root.reload_config(
+                    ConfigReloadParams(session_id=session_id)
                 )
-        finally:
-            if snapshot is not None:
-                self._pre_clear_oidc_tenants.remove(snapshot)
-        if invalidates_principals and self._invalidate_account is not None:
-            for principal in cleared_principals:
-                self._invalidate_account(principal)
+                runtime = (
+                    root.runtime_updated_params().runtime
+                    if isinstance(root, SessionBackendRuntimeView)
+                    else reload_result.response.runtime
+                )
+                result = result.model_copy(update={"runtime": runtime})
+        except BaseException:
+            if session_id is not None and persisted:
+                prior, persisted_tenant, generation = persisted[-1]
+                rollback = asyncio.create_task(
+                    self._rollback_in_session_tenant_switch(
+                        session_id=session_id,
+                        prior=prior,
+                        persisted_tenant=persisted_tenant,
+                        generation=generation,
+                        reload_runtime=reload_started,
+                    ),
+                    name="vibe-oidc-tenant-rollback",
+                )
+                self._tenant_switch_rollbacks.add(rollback)
+                rollback.add_done_callback(self._tenant_switch_rollbacks.discard)
+                await asyncio.shield(rollback)
+            raise
+        if invalidates_principals:
+            self._refresh_experiments()
         return result
 
     def _cli_oidc_principals_for_invalidation(self) -> set[str]:
@@ -4405,12 +4714,14 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if self._invalidate_account is not None:
             for principal in principals:
                 self._invalidate_account(principal)
+        self._refresh_experiments()
         self._announce_credential_change()
 
     async def _credential_stored(
         self, result: SetupStoreCredentialResponse, *, api_key_selected: bool
     ) -> None:
         if result.outcome != "env_var_error":
+            self._refresh_experiments()
             self._announce_credential_change()
         if not api_key_selected:
             return
@@ -4525,9 +4836,6 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             if snapshot is not None:
                 self._pre_clear_oidc_tenants.remove(snapshot)
             if is_cli_logout and ran_sign_out:
-                if self._invalidate_account is not None:
-                    for principal in cleared_principals:
-                        self._invalidate_account(principal)
                 # Avoid probing the keyring again after sign-out already cleared
                 # persisted credentials and auth_mechanism.json: compute the
                 # post-logout default directly from explicit shell env + flag.
@@ -4540,6 +4848,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                         None if self._environment is None else self._environment.vars
                     )
                 )
+                if self._invalidate_account is not None:
+                    for principal in cleared_principals:
+                        self._invalidate_account(principal)
+                self._refresh_experiments()
                 # Sign-out removed the stored key every connection resolves;
                 # an API-key-only logout never runs the OIDC clear that
                 # announces it, and that one fires before the key goes.
@@ -4861,9 +5173,17 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         client, not an attached session.
         """
         transport = self._transport
-        if transport is None or not (
-            self._connection_attached
-            or (sessionless and self._initialization is InitializationState.INITIALIZED)
+        if (
+            transport is None
+            or self._closed
+            or (method == "hooks/invoke" and self._closing_client_hooks)
+            or not (
+                self._connection_attached
+                or (
+                    sessionless
+                    and self._initialization is InitializationState.INITIALIZED
+                )
+            )
         ):
             raise _ClientRequestFailed("No client is attached")
         request_id = self._next_request_id
@@ -4872,19 +5192,21 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             method=method, answer=asyncio.get_running_loop().create_future()
         )
         self._client_requests[request_id] = pending
+        payload = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            # An option left out is absent rather than null.
+            "params": params.model_dump(mode="json", by_alias=True, exclude_none=True),
+        }
         try:
-            try:
-                await transport.send({
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "method": method,
-                    # An option left out is absent rather than null.
-                    "params": params.model_dump(
-                        mode="json", by_alias=True, exclude_none=True
-                    ),
-                })
-            except Exception as exc:
-                raise _ClientUnreachable(str(exc)) from exc
+            if method == "hooks/invoke":
+                await self._send_hook_request(transport, payload, pending.answer)
+            else:
+                try:
+                    await transport.send(payload)
+                except Exception as exc:
+                    raise _ClientUnreachable(str(exc)) from exc
             response = await pending.answer
         finally:
             self._client_requests.pop(request_id, None)
@@ -4897,8 +5219,11 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         try:
             return validate_wire(response_type, response.result)
         except ValidationError as exc:
-            raise _ClientRequestFailed(
-                f"The client answered {method} invalidly: {exc}"
+            detail = _summarize_validation_error(
+                exc, allowed_fields=_schema_field_names(response_type)
+            )
+            raise _ClientRequestMalformed(
+                f"The client answered {method} invalidly: {detail}"
             ) from exc
 
     async def _resolve_platform_credentials(
@@ -5589,6 +5914,105 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 pending.set_exception(RuntimeError(reason))
         self._platform_credential_requests.clear()
 
+    def _settle_client_request_response(
+        self, response: JsonRpcErrorResponse | JsonRpcSuccessResponse
+    ) -> bool:
+        request_id = response.id
+        if type(request_id) is not int:
+            return False
+        pending = self._client_requests.pop(request_id, None)
+        if pending is not None:
+            if not pending.answer.done():
+                pending.answer.set_result(response)
+            return True
+        method = self._unanswered_client_requests.pop(request_id, None)
+        if method is not None:
+            logger.info(
+                "%s %s answered after the caller gave up on it: %s",
+                method,
+                request_id,
+                "refused" if isinstance(response, JsonRpcErrorResponse) else "answered",
+            )
+            return True
+        return False
+
+    async def _send_hook_request(
+        self,
+        transport: JsonRpcTransport,
+        payload: dict[str, Any],
+        answer: asyncio.Future[JsonRpcErrorResponse | JsonRpcSuccessResponse],
+    ) -> None:
+        send_task = asyncio.create_task(transport.send(payload))
+        try:
+            done, _ = await asyncio.wait(
+                {send_task, answer}, return_when=asyncio.FIRST_COMPLETED
+            )
+        except BaseException:
+            if not send_task.done():
+                send_task.cancel()
+            send_task.add_done_callback(_discard_task_result)
+            raise
+        if send_task in done:
+            try:
+                send_task.result()
+            except Exception as exc:
+                raise _ClientUnreachable(str(exc)) from exc
+            return
+        if not send_task.done():
+            send_task.cancel()
+        send_task.add_done_callback(_discard_task_result)
+        if (exc := answer.exception()) is not None:
+            raise exc
+
+    def _parse_incoming_envelope(self, raw_message: object) -> JsonRpcEnvelope | None:
+        try:
+            return validate_json_rpc_envelope(raw_message)
+        except ValidationError as exc:
+            if self._fail_malformed_hook_response(raw_message, exc):
+                return None
+            raise
+
+    def _fail_malformed_hook_response(
+        self, raw_message: object, exc: ValidationError
+    ) -> bool:
+        if not isinstance(raw_message, dict) or "method" in raw_message:
+            return False
+        request_id = raw_message.get("id")
+        if type(request_id) is not int:
+            return False
+        pending = self._client_requests.get(request_id)
+        if pending is not None and pending.method == "hooks/invoke":
+            self._client_requests.pop(request_id, None)
+            if not pending.answer.done():
+                detail = _summarize_validation_error(
+                    exc, allowed_fields=_ENVELOPE_FIELD_NAMES
+                )
+                pending.answer.set_exception(
+                    _ClientRequestMalformed(
+                        f"The client answered hooks/invoke invalidly: {detail}"
+                    )
+                )
+            return True
+        if self._unanswered_client_requests.get(request_id) == "hooks/invoke":
+            self._unanswered_client_requests.pop(request_id, None)
+            logger.info(
+                "hooks/invoke %s answered invalidly after timing out", request_id
+            )
+            return True
+        return False
+
+    def _close_client_hooks(self, reason: str) -> None:
+        self._closing_client_hooks = True
+        for request_id, pending in list(self._client_requests.items()):
+            if pending.method != "hooks/invoke":
+                continue
+            self._client_requests.pop(request_id, None)
+            if not pending.answer.done():
+                pending.answer.set_exception(_ClientRequestLost(reason))
+        for request_id, method in list(self._unanswered_client_requests.items()):
+            if method == "hooks/invoke":
+                self._unanswered_client_requests.pop(request_id, None)
+
     def _abandon_client_requests(self, reason: str) -> None:
         for pending in self._client_requests.values():
             if not pending.answer.done():
@@ -5647,6 +6071,21 @@ def _stored_loops_of(storage_root: Callable[[], Awaitable[Path]]) -> LoopsOf:
         return {loop.id: loop.next_fire_at for loop in loops or ()}
 
     return loops_of
+
+
+def _report_stuck_tasks(error: TaskCancelTimeoutError) -> None:
+    logger.warning("session/stop left tasks that ignore cancellation: %s", error)
+    import sentry_sdk
+
+    with sentry_sdk.new_scope() as scope:
+        scope.set_level("warning")
+        capture_sentry_exception(
+            error,
+            fatal=False,
+            tags={"vibe_boundary": "session_stop"},
+            extras={"pending_tasks": list(error.pending_tasks)},
+            fingerprint=["app-server-stuck-task", "session/stop"],
+        )
 
 
 def _init_crash_reporting(client: ClientInfo, *, enabled: bool) -> None:
@@ -5783,6 +6222,10 @@ class _ClientRequestFailed(Exception):
         super().__init__(message)
         self.code = code
         self.data = data
+
+
+class _ClientRequestMalformed(_ClientRequestFailed):
+    """The client answered a server request with a malformed envelope or payload."""
 
 
 class _ClientUnreachable(_ClientRequestFailed):
@@ -5962,6 +6405,85 @@ class _ConnectionClientToolRunner:
         except (_ClientRequestLost, _ClientRequestFailed):
             return ClientToolPermissionContext()
         return ClientToolPermissionContext(origin=result.origin, target=result.target)
+
+
+_ENVELOPE_FIELD_NAMES: frozenset[str] = frozenset({
+    "jsonrpc",
+    "id",
+    "method",
+    "params",
+    "result",
+    "error",
+    "code",
+    "message",
+    "data",
+})
+
+
+def _schema_field_names(model: type[Any]) -> frozenset[str]:
+    names: set[str] = set()
+    for name, field_info in getattr(model, "model_fields", {}).items():
+        names.add(name)
+        if field_info.alias:
+            names.add(field_info.alias)
+        if isinstance(field_info.validation_alias, str):
+            names.add(field_info.validation_alias)
+    return frozenset(names)
+
+
+def _summarize_validation_error(
+    exc: ValidationError, *, allowed_fields: frozenset[str] = frozenset()
+) -> str:
+    parts: list[str] = []
+    for err in exc.errors(include_input=False, include_url=False)[:5]:
+        loc = ".".join(
+            str(part)
+            for part in err.get("loc", ())
+            if isinstance(part, int)
+            or (isinstance(part, str) and part in allowed_fields)
+        )
+        err_type = str(err.get("type", "invalid"))
+        parts.append(f"{loc}: {err_type}" if loc else err_type)
+    return "; ".join(parts) or "invalid payload"
+
+
+def _discard_task_result(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+def _declares_client_hook(capabilities: ClientCapabilities, hook_id: str) -> bool:
+    return "hooks/invoke" in capabilities.client_hooks and any(
+        hook.id == hook_id for hook in capabilities.client_hook_definitions
+    )
+
+
+class _ConnectionClientHookRunner:
+    def __init__(self, link: SessionLink) -> None:
+        self._link = link
+
+    @property
+    def _server(self) -> AppServer:
+        return self._link.server
+
+    async def invoke_hook(
+        self, params: ClientHookInvokeParams
+    ) -> ClientHookInvokeResponse:
+        if not _declares_client_hook(
+            self._server.client_capabilities(), params.hook_id
+        ):
+            raise ClientHookExecutionError(
+                f"Client hook {params.hook_id!r} is unavailable: the connected "
+                "client does not offer it"
+            )
+        try:
+            return await self._server._request_client(
+                "hooks/invoke", params, ClientHookInvokeResponse, sessionless=True
+            )
+        except _ClientRequestMalformed as exc:
+            raise ClientHookMalformedResponseError(str(exc)) from exc
+        except _ClientRequestFailed as exc:
+            raise ClientHookExecutionError(str(exc)) from exc
 
 
 async def _local_project_roots() -> list[Path]:

@@ -10,7 +10,9 @@ use crate::server::{
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::{dispatch, drops_queue, is_side_channel, parse, runs, waits_for_jobs};
+use super::gate::{self, Blocker};
+use super::waiting::Waiting;
+use super::{dispatch, is_side_channel, parse, runs};
 use crate::app::{App, QueuedPrompt, Severity, Status};
 use crate::input_modes::{classify_submitted, submitted_value, ClassifiedInput};
 use crate::message_queue::Prompt;
@@ -21,76 +23,8 @@ use crate::{completion_manager, config, message_queue};
 
 pub(super) const NOTICE_TIMEOUT_SECS: u64 = 4;
 
-/// Run the deferred slash command once nothing holds it back; true when it ran. The event loop calls it after every event.
-pub fn flush_pending(
-    app: &mut App,
-    client: &Arc<Client>,
-    config_tx: &mpsc::Sender<config::Loaded>,
-) -> bool {
-    // Nothing was deferred: leave input and completions untouched so a bare
-    // Ready does not reopen a dismissed popup.
-    let Some(command) = app.pending_command.as_deref().map(parse) else {
-        return false;
-    };
-    if command.is_some_and(|command| must_wait(app, command)) {
-        return false;
-    }
-    let (Some(value), Some(command)) = (app.pending_command.take(), command) else {
-        return false;
-    };
-    replay(app, client, config_tx, command, &value);
-    true
-}
-
-/// Tab: run the deferred command now, interrupting the turn it waits for; the server holds the queued prompts.
-pub fn run_pending_now(
-    app: &mut App,
-    client: &Arc<Client>,
-    config_tx: &mpsc::Sender<config::Loaded>,
-) -> bool {
-    if !tab_runs_pending(app) {
-        return false;
-    }
-    let Some(value) = app.pending_command.take() else {
-        return false;
-    };
-    let Some(command) = parse(&value) else {
-        return true;
-    };
-    if matches!(app.session.status, Status::Generating { .. }) {
-        interrupt_turn(app, client);
-    }
-    replay(app, client, config_tx, command, &value);
-    true
-}
-
-/// Whether Tab runs the deferred command, as its `Tab to run it now` hint says: Esc on the composer would
-/// cancel it, and only a turn or queued prompts hold it, not startup, a goal, a compaction or a shell.
-pub fn tab_runs_pending(app: &App) -> bool {
-    app.pending_command.is_some()
-        && crate::input::composer_reachable(app)
-        && crate::input::esc::step(app) == crate::input::esc::Step::CancelCommand
-        && !matches!(app.session.status, Status::Starting | Status::Failed)
-        && !app.compacting
-        && !super::clear::in_flight(app)
-        && !app.session.take_back_sent
-        && !shell_in_flight(app)
-        && !super::compact_queue::goal_running(app)
-}
-
-/// Whether `command` waits: the session is starting, or a turn, a goal, a compaction, queued prompts or a shell come first.
-fn must_wait(app: &App, command: &str) -> bool {
-    let idle_only = !is_side_channel(command);
-    matches!(app.session.status, Status::Starting | Status::Failed)
-        || app.session.take_back_sent
-        || super::clear::in_flight(app)
-        || command_hint(app, command).is_some()
-        // Between a goal's turns the session looks idle for a moment.
-        || (idle_only && (shell_in_flight(app) || super::compact_queue::goal_running(app)))
-}
-
-/// Run a deferred command without touching the draft typed since: no clear, no history entry.
-fn replay(
+/// Run a waiting command without touching the draft typed since: no clear, no history entry.
+pub(super) fn replay(
     app: &mut App,
     client: &Arc<Client>,
     config_tx: &mpsc::Sender<config::Loaded>,
@@ -125,16 +59,24 @@ pub fn submit(
         crate::ui::notice::show(app, Severity::Information, text, NOTICE_TIMEOUT_SECS);
         return false;
     }
+    // The /btw box asks its thread, whatever it holds: no command, no steer, no queue, and a running shell does not hold it.
+    if app.side_question.typing {
+        if !value.is_empty() && crate::side_question::follow_up(app, client, &value) {
+            clear_and_remember(app, &value);
+        }
+        return false;
+    }
     // A held queue takes a bare Enter as "send it now"; an active turn takes it
-    // as "steer the accepted queue into this turn". Neither applies while editing.
+    // as "steer the accepted queue into this turn", or "interrupt it" for a
+    // `/compact` heading the queue. None applies while editing.
     if value.is_empty() {
         if app.queue.paused && app.queue.selected.is_none() {
             // Releasing a held queue with Enter dismisses the what's-new body,
             // as any non-empty submission does.
             banners::dismiss_whats_new(app);
             message_queue::resume(app, client);
-        } else {
-            message_queue::steer_pending(app, client);
+        } else if !message_queue::steer_pending(app, client) {
+            super::compact_queue::run_now(app, client);
         }
         return false;
     }
@@ -160,11 +102,13 @@ pub fn submit(
         }
         classified => classified,
     };
-    if !matches!(
+    // A waiting `!` runs after the prompts sent before it starts, which would miss its output.
+    let prompt = matches!(
         &classified,
-        ClassifiedInput::SlashCommand { .. } | ClassifiedInput::RemovedCommand { .. }
-    ) && reject_while_shell_runs(app, &value)
-    {
+        ClassifiedInput::Prompt { .. } | ClassifiedInput::Skill { .. }
+    );
+    if prompt && super::waiting::has_shell(app) {
+        reject_input(app, &value, SHELL_PENDING.to_owned());
         return false;
     }
     match classified {
@@ -173,27 +117,28 @@ pub fn submit(
             if command == "/exit" {
                 return dispatch::run_command(app, client, config_tx, command, &value);
             }
-            if !is_side_channel(command) && reject_while_shell_runs(app, &value) {
-                return false;
-            }
-            // A busy `/compact` keeps its own queue, a barrier for the prompts typed after it.
+            // A busy `/compact` waits as a queued row, a barrier for the prompts typed after it.
             let starting = matches!(app.session.status, Status::Starting);
-            if let Some(hint) =
-                command_hint(app, command).filter(|_| command == "/compact" && !starting)
+            if let Some(blocker) =
+                gate::job(app, command).filter(|_| command == "/compact" && !starting)
             {
                 if super::compact_queue::queue(app, &value) {
                     clear_and_remember(app, &value);
                     crate::telemetry::slash_command_used(app, command, "builtin");
                 } else {
-                    let message = format!("Slash commands cannot be queued — {hint}");
+                    let message = format!("Slash commands cannot be queued — {}", blocker.hint());
                     reject_input(app, &value, message);
                 }
                 return false;
             }
-            // A command that cannot run yet waits in one slot, replacing the one there, until the session is free.
-            if must_wait(app, command) {
-                clear_and_remember(app, &value);
-                app.pending_command = Some(value);
+            if command == "/btw" && crate::side_question::pastes_image(app, &value) {
+                reject_input(app, &value, crate::side_question::IMAGE_REFUSAL.to_owned());
+                return false;
+            }
+            // A command that cannot run yet waits behind the actions typed before it.
+            let behind = !is_side_channel(command) && !app.waiting.is_empty();
+            if gate::command(app, command).is_some() || behind {
+                wait(app, &value, Waiting::Command(value.clone()));
                 return false;
             }
             return dispatch::run_command(app, client, config_tx, command, &value);
@@ -217,19 +162,16 @@ pub fn submit(
             remember(app, &value);
             crate::telemetry::slash_command_used(app, command, "removed");
         }
-        ClassifiedInput::Bash { command } => {
-            if let Some(hint) = reject_hint(app) {
-                reject_input(
-                    app,
-                    &value,
-                    format!("Shell commands cannot be queued — {hint}"),
-                );
-            } else {
-                super::shell::run(app, client, command, &value);
+        ClassifiedInput::Bash { command } => match shell_blocker(app) {
+            Some(Blocker::Starting) => wait(app, &value, Waiting::Shell(command)),
+            Some(blocker) => {
+                let message = format!("Shell commands cannot be queued — {}", blocker.hint());
+                reject_input(app, &value, message);
             }
-        }
+            None => super::shell::run(app, client, command, &value),
+        },
         ClassifiedInput::EmptyBash => {
-            if reject_hint(app).is_some() {
+            if gate::busy(app, true, false).is_some() {
                 remember(app, &value);
             } else {
                 clear_and_remember(app, &value);
@@ -274,21 +216,25 @@ fn defer_prompt(app: &mut App, prompt: Prompt) -> bool {
     false
 }
 
-/// A `!` shell command is waiting for the session or still running.
-fn shell_in_flight(app: &App) -> bool {
-    app.session.shell_operation_id.is_some() || app.session.pending_shell.is_some()
-}
-
-fn reject_while_shell_runs(app: &mut App, value: &str) -> bool {
-    if !shell_in_flight(app) {
-        return false;
+/// What holds a typed `!` command back: one at a time, including one waiting for the session.
+fn shell_blocker(app: &App) -> Option<Blocker> {
+    if super::waiting::has_shell(app) {
+        return Some(Blocker::Shell);
     }
-    reject_input(app, value, SHELL_REFUSAL.to_owned());
-    true
+    gate::shell(app)
 }
 
-const SHELL_REFUSAL: &str =
-    "Input cannot be queued while a shell command is pending or running — wait for it to finish.";
+const SHELL_PENDING: &str =
+    "Prompts cannot be queued behind a `!` command that has not run yet — wait for it to start.";
+
+/// Queue `action` behind the waiting ones, or keep the input when the list is full.
+fn wait(app: &mut App, value: &str, action: Waiting) {
+    if super::waiting::push(app, action) {
+        clear_and_remember(app, value);
+    } else {
+        reject_input(app, value, super::waiting::FULL.to_owned());
+    }
+}
 
 /// `/loop <schedule> <prompt>` reaches the model as a prompt; `has_args` tells it from the bare `/loop` that opens the manager.
 fn record_loop_usage(app: &App, value: &str) {
@@ -302,62 +248,22 @@ fn reject_input(app: &mut App, value: &str, message: String) {
     remember(app, value);
 }
 
-/// Why this slash command cannot run now.
-fn command_hint(app: &App, command: &str) -> Option<&'static str> {
-    if !is_side_channel(command) {
-        return idle_hint(app, drops_queue(command));
-    }
-    (app.compacting && waits_for_jobs(command)).then_some("wait for the current job to finish.")
-}
-
 /// Why a click or navigation-mode Enter cannot open `/model` or `/thinking` now.
 /// A failed session keeps every typed draft without a word; a click and navigation mode say why.
 pub(crate) fn model_command_refusal(app: &App) -> Option<String> {
     if matches!(app.session.status, Status::Starting | Status::Failed) {
         return Some("The session is not ready yet; try again in a moment.".to_owned());
     }
-    command_hint(app, "/model").map(|hint| format!("Slash commands cannot be queued — {hint}"))
+    let blocker = gate::job(app, "/model")?;
+    Some(format!(
+        "Slash commands cannot be queued — {}",
+        blocker.hint()
+    ))
 }
 
 /// Why rewind mode, which drops the queue, cannot open now: double-Esc follows typed `/rewind`'s gate.
 pub(crate) fn rewind_hint(app: &App) -> Option<&'static str> {
-    idle_hint(app, true)
-}
-
-/// Whether a typed non-side-channel command such as `/config` would run at once: `submit`'s gates, without deferring or rejecting.
-pub(crate) fn accepts_idle_command(app: &App) -> bool {
-    !matches!(app.session.status, Status::Starting | Status::Failed)
-        && !shell_in_flight(app)
-        && idle_hint(app, false).is_none()
-}
-
-/// Why a non-side-channel command cannot run now; a paused queue holds back only those that drop it.
-fn idle_hint(app: &App, drops_queue: bool) -> Option<&'static str> {
-    if app.queue.paused && !drops_queue && !working(app) {
-        return None;
-    }
-    reject_hint(app)
-}
-
-/// Why a non-side-channel command or a shell command cannot run now.
-fn reject_hint(app: &App) -> Option<&'static str> {
-    if super::clear::in_flight(app) {
-        return Some("wait for the new conversation to start.");
-    }
-    if working(app) {
-        return Some("wait for the current job to finish.");
-    }
-    if app.queue.paused {
-        return Some("send the held prompts with Enter or remove them first.");
-    }
-    (!app.queue.is_empty()).then_some("wait for the current job to finish.")
-}
-
-/// A turn, a compaction or a `/clear` is running.
-fn working(app: &App) -> bool {
-    matches!(app.session.status, Status::Generating { .. })
-        || app.compacting
-        || super::clear::in_flight(app)
+    gate::busy(app, true, false).map(Blocker::hint)
 }
 
 pub(super) fn clear_and_remember(app: &mut App, value: &str) {
@@ -378,17 +284,27 @@ fn remember(app: &mut App, value: &str) {
     app.chat_input.history.persist();
 }
 
-/// Escape while a turn runs: cancel the active turn,
-/// drop the loading spinner, and mount the local interrupt marker. A turn the
-/// server has not started yet has no id: interrupt it once it starts.
+/// Escape while a turn runs: cancel the active turn, with the queued `/compact`,
+/// drop the loading spinner, and mount the local interrupt marker. Work the
+/// server has not started yet is interrupted when exactly its turn starts.
 pub fn interrupt_turn(app: &mut App, client: &Arc<Client>) {
+    interrupt(app, client, "interrupt_agent");
+}
+
+/// Interrupt the active turn to run the queued `/compact` or the waiting command now: a queued `/compact` stays.
+pub fn interrupt_to_run_now(app: &mut App, client: &Arc<Client>, action: &str) {
+    super::compact_queue::keep_through_interrupt(app);
+    interrupt(app, client, action);
+}
+
+fn interrupt(app: &mut App, client: &Arc<Client>, action: &str) {
     super::compact_queue::drop_queued(app, client, None);
     let unstarted = app.session.active_turn_id.is_none();
     app.set_status(Status::Ready);
-    if unstarted && crate::message_queue::interrupt_pending(app) {
+    if unstarted && app.queue.cancelled.is_some() {
         return;
     }
-    crate::telemetry::user_cancelled_action(app, "interrupt_agent");
+    crate::telemetry::user_cancelled_action(app, action);
     // Before any answer, the prompt comes back to the input instead of leaving a marker.
     if !crate::rewind::take_back_on_interrupt(app, unstarted) {
         let marker = new_message_id();
@@ -397,7 +313,7 @@ pub fn interrupt_turn(app: &mut App, client: &Arc<Client>) {
         super::retry::track_interrupt(app, marker);
     }
     if unstarted {
-        crate::message_queue::interrupt_on_start(app);
+        crate::message_queue::cancel_unstarted(app);
         return;
     }
     send_interrupt(app, client);
@@ -425,87 +341,68 @@ pub fn send_interrupt(app: &mut App, client: &Arc<Client>) {
     });
 }
 
-/// Prepare the prompt (mentions, auto-title) then start the turn. When
-/// `injected` is true, use `turn/start` with `injected=true` so the projection
-/// suppresses the user-message entry.
+/// Start an injected turn (`/retry`), hidden from the history, returning the id of the turn it started.
+pub(super) async fn start_injected_turn(
+    client: Arc<Client>,
+    session_id: String,
+    prompt: QueuedPrompt,
+) -> anyhow::Result<Option<String>> {
+    let params = TurnStartParams {
+        idempotency_key: Some(prompt.message_id.clone()),
+        session_id,
+        message: vec![ContentBlock::Text { text: prompt.text }],
+        injected: true,
+        client_user_message_id: Some(prompt.message_id),
+        auto_title: None,
+        user_display_content: None,
+        mention_stats: None,
+    };
+    let answer = client
+        .request(method::TURN_START, serde_json::to_value(params)?)
+        .await?;
+    Ok(answer["turn"]["id"].as_str().map(str::to_owned))
+}
+
+/// Prepare the prompt (mentions, auto-title) then enqueue it as a turn.
 pub(super) async fn start_turn(
     client: Arc<Client>,
     session_id: String,
     prompt: QueuedPrompt,
     telemetry: Option<TelemetrySender>,
 ) {
-    let _ = start_turn_with(client, session_id, prompt, false, telemetry).await;
-}
-
-/// Like `start_turn` but marks the prompt as injected (as `/retry` does).
-/// Returns the request outcome so the caller can recover the busy state when
-/// the RPC never reaches the server.
-pub(super) async fn start_injected_turn(
-    client: Arc<Client>,
-    session_id: String,
-    prompt: QueuedPrompt,
-) -> anyhow::Result<()> {
-    start_turn_with(client, session_id, prompt, true, None).await
-}
-
-async fn start_turn_with(
-    client: Arc<Client>,
-    session_id: String,
-    prompt: QueuedPrompt,
-    injected: bool,
-    telemetry: Option<TelemetrySender>,
-) -> anyhow::Result<()> {
-    if injected {
-        let params = TurnStartParams {
-            idempotency_key: Some(prompt.message_id.clone()),
-            session_id,
-            message: vec![ContentBlock::Text {
-                text: prompt.text.clone(),
-            }],
-            injected: true,
-            client_user_message_id: Some(prompt.message_id),
-            auto_title: None,
-            user_display_content: None,
-            mention_stats: None,
-        };
-        let value = serde_json::to_value(params)?;
-        client.request(method::TURN_START, value).await.map(|_| ())
-    } else {
-        let Ok(prepared) = client
-            .request(
-                method::WORKSPACE_PROMPT_PREPARE,
-                json!({
-                    "sessionId": session_id,
-                    "message": &prompt.text,
-                    "titleContent": null,
-                }),
-            )
-            .await
-        else {
-            return Ok(());
-        };
-        let prepared = PreparedPrompt::from_response(&prepared, &prompt.text);
-        crate::telemetry::record_mentions(
-            telemetry.as_ref(),
-            prepared.mentions.as_ref(),
-            &prompt.message_id,
-        );
-        let params = TurnEnqueueParams {
-            idempotency_key: prompt.message_id.clone(),
-            session_id,
-            entries: vec![TurnInputEntry {
-                annotations: Default::default(),
-                content: prepared.content_blocks(&prompt.text),
-                entry_id: prompt.message_id,
-                role: "user",
-            }],
-        };
-        let Ok(value) = serde_json::to_value(params) else {
-            return Ok(());
-        };
-        let _ = client.request(method::TURN_ENQUEUE, value).await;
-        Ok(())
-    }
+    let Ok(prepared) = client
+        .request(
+            method::WORKSPACE_PROMPT_PREPARE,
+            json!({
+                "sessionId": session_id,
+                "message": &prompt.text,
+                "titleContent": null,
+            }),
+        )
+        .await
+    else {
+        return;
+    };
+    let prepared = PreparedPrompt::from_response(&prepared, &prompt.text);
+    crate::telemetry::record_mentions(
+        telemetry.as_ref(),
+        prepared.mentions.as_ref(),
+        &prompt.message_id,
+    );
+    let params = TurnEnqueueParams {
+        idempotency_key: prompt.message_id.clone(),
+        session_id,
+        entries: vec![TurnInputEntry {
+            annotations: Default::default(),
+            content: prepared.content_blocks(&prompt.text),
+            entry_id: prompt.message_id,
+            role: "user",
+        }],
+    };
+    let Ok(value) = serde_json::to_value(params) else {
+        return;
+    };
+    let _ = client.request(method::TURN_ENQUEUE, value).await;
 }
 
 pub fn new_message_id() -> String {

@@ -39,6 +39,12 @@ if TYPE_CHECKING:
 # A child's turn IDs are ``<child session ID>:turn:<generation>``.
 _CHILD_TURN_SEPARATOR = ":turn:"
 
+
+def is_idle_session_status(status: object) -> bool:
+    """Whether a Session API status indicates no Turn is currently running."""
+    return isinstance(status, str) and status in {"waiting", "terminated"}
+
+
 _STATUS: dict[str, SubagentRunStatus] = {
     "reserved": SubagentRunStatus.RUNNING,
     "running": SubagentRunStatus.RUNNING,

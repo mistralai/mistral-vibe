@@ -45,6 +45,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustDeterminismContext,
     RustDispatchActionDirective,
     RustEmbeddedResourceContentBlock,
+    RustEnabledModelWait,
     RustEvent,
     RustFailTurnEvent,
     RustFilesystemAction,
@@ -189,9 +190,11 @@ from mistralai_vibe_local_harness.vibe._recovery_attempts import (
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     CompletionDelta,
     LocalRuntimeAdapterConfig,
+    ToolOutputDelta,
     keeping_creation_agent_tools,
 )
 from mistralai_vibe_local_harness.vibe._self_tools import (
+    NOTHING_TO_WAIT_ON_CODE,
     execute_model_wait,
     execute_self_tool,
 )
@@ -235,6 +238,7 @@ from mistralai_vibe_local_harness.vibe._subagents._models import running_child_t
 from mistralai_vibe_local_harness.vibe._subagents._notifications import (
     ParentInputFullError,
 )
+from mistralai_vibe_local_harness.vibe._subagents._operations import has_unsettled_child
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe._subagents._configuration import (
@@ -581,6 +585,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         self._llm_call_observer: Callable[[RustLLMCallAction], None] | None = None
         self._subagent_controller: SubagentController | None = None
         self._model_wait_action_ids: set[str] = set()
+        self._model_wait_wake_source: Callable[[], bool] | None = None
+        # The Turn whose model already waited once with nothing to wait on.
+        self._nothing_to_wait_on_turn_id: str | None = None
         # A restored pending transition may come either from replaying Core inputs or
         # directly from a stored generation. Both paths lost the Runtime's disposable
         # model-input cache and must refresh it before the next provider call.
@@ -1080,6 +1087,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     def configure_action_applied_sink(self, sink: ActionAppliedSink) -> None:
         self._action_applied_sink = sink
+
+    def configure_model_wait_wake_source(self, source: Callable[[], bool]) -> None:
+        """Register a source of input the Runtime cannot see, such as another
+        Session that owes this one a reply: while it is live, a wait does not fail.
+        """
+        self._model_wait_wake_source = source
 
     def configure_llm_call_observer(
         self, observer: Callable[[RustLLMCallAction], None]
@@ -2925,6 +2938,19 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     delta, observed_at=now
                 )
             )
+
+    async def append_provisional_tool_output(self, delta: ToolOutputDelta) -> None:
+        """Show output a running tool Action printed, until its result replaces it.
+
+        Best effort, as ``append_provisional_completion_content``: a failure
+        surfaces to the caller, which must not fail the tool call over it.
+        """
+        async with self._lock:
+            self._guard_open()
+            await self._catch_up_projection()
+            update = self._projector.append_provisional_tool_output(delta)
+            if update is not None:
+                await self._record_projection_update(update)
 
     async def rename_session(
         self,
@@ -6134,19 +6160,40 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     async def _execute_model_wait(
         self, action: RustRuntimeBuiltinToolCallAction
     ) -> RustEvent:
+        # A failed wait returns at once, so a model that ignores the error would
+        # call the model again and again. Once a wait in this Turn has failed so,
+        # a later wait with still nothing to wait on does not fail: it waits for
+        # its timeout or new input, and the Turn goes on. New input does not
+        # reset this, since it gives the model nothing to wait on and the model
+        # has read the error once; only a wait that had a wake source does.
+        repeated = (
+            self._nothing_to_wait_on_turn_id == action.turn_id
+            and not await self._model_wait_has_wake_source()
+        )
         # The Session steers queued user input into a Turn that only waits, so
         # it learns when such a wait begins and ends.
         self._model_wait_action_ids.add(action.action_id)
         self._notify_work_state_changed()
         try:
-            return await execute_model_wait(
+            event = await execute_model_wait(
                 action,
                 self._model_input_signal,
                 max_wait_ms=self._config.settings.tools.max_wait_ms,
+                has_wake_source=(
+                    _always_wakeable if repeated else self._model_wait_has_wake_source
+                ),
             )
         finally:
             self._model_wait_action_ids.discard(action.action_id)
             self._notify_work_state_changed()
+        if (
+            isinstance(event, RustToolFailedEvent)
+            and event.result.error.code == NOTHING_TO_WAIT_ON_CODE
+        ):
+            self._nothing_to_wait_on_turn_id = action.turn_id
+        elif not repeated:
+            self._nothing_to_wait_on_turn_id = None
+        return event
 
     async def _pre_agent_hook_signal(self, turn_id: str) -> asyncio.Event | None:
         # Under the lock, Core state matches the journal: `_apply` commits there.
@@ -6176,6 +6223,30 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     async def runs_pre_agent_hooks(self, turn_id: str) -> bool:
         """Whether ``turn_id`` is active and still runs its pre_agent hooks."""
         return await self._pre_agent_hook_signal(turn_id) is not None
+
+    async def _model_wait_has_wake_source(self) -> bool:
+        # Under the lock, so input committed by a source that just ended counts.
+        # A subagent's result stays queued until the parent commits it as input.
+        # A user message the Session could steer in does not count: the user can
+        # just as well send it once the Turn ends.
+        async with self._lock:
+            self._guard_open()
+            if self.inspection.has_pending_model_input:
+                return True
+            model_wait = self._config.settings.tools.model_wait
+            if (
+                isinstance(model_wait, RustEnabledModelWait)
+                and model_wait.external_input
+            ):
+                return True
+            if self.has_active_process_work:
+                return True
+            if (source := self._model_wait_wake_source) is not None and source():
+                return True
+            subagents = (await self._loaded_store()).runtime_state.subagents
+            return subagents is not None and (
+                has_unsettled_child(subagents) or bool(subagents.notifications.pending)
+            )
 
     async def _model_input_signal(self) -> asyncio.Event | None:
         # Under the lock, Core state matches the journal: `_apply` commits there.
@@ -7189,6 +7260,10 @@ def build_terminal_notification(
         level=cast(Literal["info", "warning", "error"], level),
         message=message,
     )
+
+
+async def _always_wakeable() -> bool:
+    return True
 
 
 async def read_finished_process_output(

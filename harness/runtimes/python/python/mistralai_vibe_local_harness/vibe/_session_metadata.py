@@ -37,3 +37,11 @@ def provider_metadata(
     if config.backend == "mistral" and isinstance(source, SessionMetadata):
         source = source.source
     return source(purpose, iteration) if source is not None else None
+
+
+def connector_metadata(
+    config: LocalRuntimeAdapterConfig | None,
+) -> Mapping[str, str] | None:
+    """The Host metadata of the Session's agent model calls, for its connector calls."""
+    source = config.completion_metadata if config is not None else None
+    return source("agent", 0) if source is not None else None

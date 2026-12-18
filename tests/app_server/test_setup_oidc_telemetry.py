@@ -74,37 +74,55 @@ def oidc_analytics(monkeypatch):
     sessions: list[httpx2.AsyncClient] = []
     nonce = ""
 
+    enable_device_flow = {"enabled": False}
+
     def issuer_response(request):
         assert request.url.host == "auth.mistral.ai"
         match request.url.path:
             case "/.well-known/openid-configuration":
+                metadata = {
+                    "issuer": _ISSUER,
+                    "authorization_endpoint": _ISSUER + "/authorize",
+                    "token_endpoint": _ISSUER + "/token",
+                    "jwks_uri": _ISSUER + "/jwks",
+                }
+                if enable_device_flow["enabled"]:
+                    metadata["device_authorization_endpoint"] = (
+                        _ISSUER + "/device_authorization"
+                    )
+                return httpx2.Response(200, json=metadata)
+            case "/device_authorization":
                 return httpx2.Response(
                     200,
                     json={
-                        "issuer": _ISSUER,
-                        "authorization_endpoint": _ISSUER + "/authorize",
-                        "token_endpoint": _ISSUER + "/token",
-                        "jwks_uri": _ISSUER + "/jwks",
+                        "device_code": "synthetic-device-code",
+                        "user_code": "WDJB-MJHT",
+                        "verification_uri": _ISSUER + "/device",
+                        "verification_uri_complete": _ISSUER
+                        + "/device?user_code=WDJB-MJHT",
+                        "expires_in": 600,
+                        "interval": 5,
                     },
                 )
             case "/jwks":
                 return httpx2.Response(200, json={"keys": [key.as_dict(private=False)]})
             case "/token":
                 now = int(time.time())
-                token = jwt.encode(
-                    {"alg": "RS256", "kid": "analytics"},
-                    {
-                        "iss": _ISSUER,
-                        "aud": config.client_id,
-                        "sub": "synthetic-user",
-                        "iat": now,
-                        "exp": now + 3600,
-                        "nonce": nonce,
-                        "sid": "synthetic-session",
-                        "email": "synthetic@example.invalid",
-                    },
-                    key,
-                )
+                form = parse_qs(request.content.decode())
+                claims: dict[str, object] = {
+                    "iss": _ISSUER,
+                    "aud": config.client_id,
+                    "sub": "synthetic-user",
+                    "iat": now,
+                    "exp": now + 3600,
+                    "sid": "synthetic-session",
+                    "email": "synthetic@example.invalid",
+                }
+                if form.get("grant_type") != [
+                    "urn:ietf:params:oauth:grant-type:device_code"
+                ]:
+                    claims["nonce"] = nonce
+                token = jwt.encode({"alg": "RS256", "kid": "analytics"}, claims, key)
                 return httpx2.Response(
                     200,
                     json={
@@ -169,6 +187,7 @@ def oidc_analytics(monkeypatch):
         nonce = parse_qs(urlsplit(url).query)["nonce"][0]
 
     set_nonce.allow_api_key_auth = allow_api_key_auth  # type: ignore[attr-defined]
+    set_nonce.enable_device_flow = enable_device_flow  # type: ignore[attr-defined]
     return service, store, callbacks, requests, sessions, set_nonce
 
 
@@ -662,6 +681,210 @@ async def test_callback_bind_failure_emits_callback_bind_error_reason(
         assert done["properties"]["error_type"] == "unexpected_error"
         assert done["properties"]["error_reason"] == "callback_bind_error"
         assert "address already in use" not in json.dumps(payloads)
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_callback_bind_fallback_to_device_emits_device_done_telemetry(
+    oidc_analytics, monkeypatch
+):
+    """Automatic browser-to-device fallback on ``callback_bind_error`` emits
+    ``started`` with ``browser`` and ``done`` with ``device`` and ``success``.
+    """
+    import errno
+
+    service, _, _, requests, _, set_nonce = oidc_analytics
+    set_nonce.enable_device_flow["enabled"] = True
+    monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.delenv("SSH_TTY", raising=False)
+    monkeypatch.delenv("SSH_CLIENT", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+
+    class FailingBindCallback(FakeCallback):
+        async def __aenter__(self):
+            raise OSError(errno.EADDRINUSE, "port already in use")
+
+    monkeypatch.setattr(_oidc_service, "OidcCallback", FailingBindCallback)
+
+    async def fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(_oidc_service.asyncio, "sleep", fast_sleep)
+
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config, launch_context=_launch_context(info)
+        )
+
+    handler = SetupOidcHandler(factory)
+    try:
+        started = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(started, OidcStartResponse)
+        assert started.flow is None
+        assert service._attempt is not None
+        assert service._attempt.task is not None
+        await asyncio.wait_for(service._attempt.task, 2)
+        await handler.close()
+
+        payloads, done = sign_in_events(requests)
+        by_event = {p["event"]: p["properties"] for p in payloads}
+        assert by_event["vibe.onboarding_sign_in.started"]["oidc_flow"] == "browser"
+        assert "flow_fallback" not in by_event["vibe.onboarding_sign_in.started"]
+        assert done["properties"]["attempt_id"] == started.attempt_id
+        assert done["properties"]["oidc_flow"] == "device"
+        assert done["properties"]["flow_fallback"] == "browser_to_device"
+        assert done["properties"]["status"] == "success"
+        assert "error_type" not in done["properties"]
+        assert "error_reason" not in done["properties"]
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_flow_fallback"),
+    [
+        ("missing_endpoint", "skipped_unsupported"),
+        ("unauthorized_client", "skipped_unsupported"),
+        ("explicit_browser", None),
+    ],
+)
+async def test_callback_bind_skipped_vs_explicit_flow_fallback_telemetry(
+    oidc_analytics, monkeypatch, mode: str, expected_flow_fallback: str | None
+):
+    """Auto-mode bind errors whose device fallback is unsupported record
+    ``flow_fallback='skipped_unsupported'`` on ``done``, whereas an explicit
+    ``VIBE_CLI_OIDC_FLOW=browser`` pin omits ``flow_fallback``.
+    """
+    import errno
+
+    service, _, _, requests, _, set_nonce = oidc_analytics
+    set_nonce.allow_api_key_auth["enabled"] = True
+    monkeypatch.setenv("MISTRAL_API_KEY", "synthetic-api-key")
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.delenv("SSH_TTY", raising=False)
+    monkeypatch.delenv("SSH_CLIENT", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+    if mode == "explicit_browser":
+        set_nonce.enable_device_flow["enabled"] = True
+        monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
+    elif mode == "missing_endpoint":
+        set_nonce.enable_device_flow["enabled"] = False
+        monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+    else:
+        set_nonce.enable_device_flow["enabled"] = True
+        monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+        from vibe.setup.auth._oidc_client import DeviceFlowUnsupportedError
+
+        async def reject_device_auth(*_args, **_kwargs):
+            raise DeviceFlowUnsupportedError(
+                "OIDC client is not allowed to use the device authorization flow",
+                reason="provider_error",
+            )
+
+        monkeypatch.setattr(
+            service.client, "request_device_authorization", reject_device_auth
+        )
+
+    class FailingBindCallback(FakeCallback):
+        async def __aenter__(self):
+            raise OSError(errno.EADDRINUSE, "port already in use")
+
+    monkeypatch.setattr(_oidc_service, "OidcCallback", FailingBindCallback)
+
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config, launch_context=_launch_context(info)
+        )
+
+    handler = SetupOidcHandler(factory)
+    try:
+        started = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(started, OidcStartResponse)
+        assert service._attempt is not None
+        assert service._attempt.task is not None
+        await asyncio.wait_for(service._attempt.task, 2)
+        await handler.close()
+
+        payloads, done = sign_in_events(requests)
+        by_event = {p["event"]: p["properties"] for p in payloads}
+        assert "flow_fallback" not in by_event["vibe.onboarding_sign_in.started"]
+        assert done["properties"]["oidc_flow"] == "browser"
+        assert done["properties"]["status"] == "error"
+        assert done["properties"]["error_reason"] == "callback_bind_error"
+        assert done["properties"].get("flow_fallback") == expected_flow_fallback
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_device_to_browser_fallback_emits_flow_fallback_telemetry(
+    oidc_analytics, monkeypatch
+):
+    """Auto-mode device-to-browser fallback emits ``flow_fallback='device_to_browser'``."""
+    service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    set_nonce.enable_device_flow["enabled"] = False
+    monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 1234 10.0.0.2 22")
+
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config, launch_context=_launch_context(info)
+        )
+
+    handler = SetupOidcHandler(factory)
+    try:
+        started = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(started, OidcStartResponse)
+        assert started.flow == "device"
+        assert service._attempt is not None
+        assert service._attempt.task is not None
+        async with asyncio.timeout(2):
+            while service._attempt.authorization_url is None:
+                await asyncio.sleep(0)
+        set_nonce(service._attempt.authorization_url)
+        callback = callbacks[-1]
+        callback.result.set_result(
+            f"{callback.redirect_uri}?code=test-code&state={callback.state}"
+        )
+        await asyncio.wait_for(service._attempt.task, 2)
+        await handler.close()
+
+        payloads, done = sign_in_events(requests)
+        by_event = {p["event"]: p["properties"] for p in payloads}
+        assert by_event["vibe.onboarding_sign_in.started"]["oidc_flow"] == "device"
+        assert "flow_fallback" not in by_event["vibe.onboarding_sign_in.started"]
+        assert done["properties"]["oidc_flow"] == "browser"
+        assert done["properties"]["flow_fallback"] == "device_to_browser"
+        assert done["properties"]["status"] == "success"
     finally:
         await handler.close()
 

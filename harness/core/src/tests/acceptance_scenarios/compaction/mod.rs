@@ -13,6 +13,7 @@ mod cut_off;
 mod hook_context;
 mod image;
 mod instructions;
+mod post_compaction;
 mod rebuild;
 mod refusal;
 mod rejected;

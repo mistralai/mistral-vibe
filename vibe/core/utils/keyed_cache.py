@@ -72,6 +72,21 @@ class KeyedCache[K: Hashable, V]:
                 failed = exc
         raise failed
 
+    def set(self, key: K, value: V, *, ttl: float | None = None) -> None:
+        """Store *value* for *key* immediately (e.g. from a live read)."""
+        effective_ttl = self._ttl if ttl is None else ttl
+        self._fetches.pop(key, None)
+        if effective_ttl <= 0:
+            self._values.pop(key, None)
+            return
+        expires_at = (
+            math.inf if math.isinf(effective_ttl) else self._clock() + effective_ttl
+        )
+        self._values[key] = (value, expires_at)
+        self._values.move_to_end(key)
+        while len(self._values) > self._maxsize:
+            self._values.popitem(last=False)
+
     def invalidate(self, predicate: Callable[[K], bool]) -> None:
         for key in [k for k in list(self._values) if predicate(k)]:
             self._values.pop(key, None)

@@ -80,7 +80,13 @@ fn a_summary_refused_for_running_processes_offers_to_stop_them_only_once() {
         summary_refused(
             processes_refusal(),
             "status".into(),
-            "session".into(),
+            Operation {
+                kind: crate::operation::Kind::Summarize,
+                session_id: "session".into(),
+                ticket: 1,
+                turn_id: None,
+                overdue: false,
+            },
             refused(),
             stop_processes,
         )

@@ -1,22 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::{ScoredSearchDocument, SearchDocument};
 
+/// `guidance`: the documents whose connector guidance this result prints.
 pub(crate) fn format_best_match_results(
     has_more_results: bool,
     related_function_count: usize,
     results: &[ScoredSearchDocument],
+    guidance: &[SearchDocument],
 ) -> String {
     let tool_results = results
         .iter()
         .filter(|result| matches!(result.document, SearchDocument::ToolFunction { .. }))
         .collect::<Vec<_>>();
-    let guidance = connector_guidance_documents(
-        &results
-            .iter()
-            .map(|result| result.document.clone())
-            .collect::<Vec<_>>(),
-    );
     let documents = results
         .iter()
         .map(|result| result.document.clone())
@@ -46,7 +42,7 @@ pub(crate) fn format_best_match_results(
     ));
     if !guidance.is_empty() {
         sections.push(String::new());
-        sections.push(format_connector_guidance_documents(&guidance));
+        sections.push(format_connector_guidance_documents(guidance));
     }
     sections.join("\n")
 }
@@ -357,14 +353,30 @@ pub(crate) fn format_tool_function_declaration(document: &SearchDocument, index:
     )
 }
 
-pub(crate) fn connector_guidance_documents(documents: &[SearchDocument]) -> Vec<SearchDocument> {
+/// One document per connector whose guidance a result prints. A connector notice, such as a
+/// sign-in request, always prints: it is all the result says about a connector with no tools to
+/// call. A callable connector's guidance prints only in the first result of the Turn that holds
+/// one of its tools.
+pub(crate) fn connector_guidance_documents(
+    documents: &[SearchDocument],
+    guidance_shown: &BTreeSet<String>,
+) -> Vec<SearchDocument> {
     let mut seen = HashSet::new();
     documents
         .iter()
         .filter(|document| {
-            (matches!(document, SearchDocument::IntegrationNotice { .. })
-                || !document.integration_description().trim().is_empty())
-                && seen.insert(document.integration_name().to_string())
+            let prints = match document {
+                SearchDocument::IntegrationNotice { .. } => true,
+                SearchDocument::ToolFunction {
+                    integration_name,
+                    integration_description,
+                    ..
+                } => {
+                    !integration_description.trim().is_empty()
+                        && !guidance_shown.contains(integration_name)
+                }
+            };
+            prints && seen.insert(document.integration_name().to_string())
         })
         .cloned()
         .collect()

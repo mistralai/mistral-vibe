@@ -19,6 +19,7 @@ pub(super) fn at(
         MouseTarget::LoopsForm => return loops_form(app, at),
         MouseTarget::ProxySetup => return proxy(app, at),
         MouseTarget::Question => return question_other(app, at),
+        MouseTarget::ConfigInput => return hover(Look::Caret, Vec::new()),
         MouseTarget::RailWindow => {
             let search = &app.tasks_panel.shown()?.search;
             let shown = search.focused || !search.query.is_empty();

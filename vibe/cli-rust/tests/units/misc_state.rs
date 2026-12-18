@@ -216,14 +216,16 @@ fn config_fields_parse_rejects_payloads_without_fields() {
 
 #[test]
 fn config_format_value_renders_each_kind() {
-    assert_eq!(format_value(&json!(true)), "True");
-    assert_eq!(format_value(&json!(false)), "False");
+    assert_eq!(format_value(&json!(true)), "On");
+    assert_eq!(format_value(&json!(false)), "Off");
     assert_eq!(format_value(&json!("")), "\"\"");
     assert_eq!(format_value(&json!("dark")), "dark");
     assert_eq!(format_value(&json!(42)), "42");
     assert_eq!(format_value(&json!(null)), "—");
-    assert_eq!(format_value(&json!([1])), "[1 item]");
-    assert_eq!(format_value(&json!([1, 2])), "[2 items]");
-    assert_eq!(format_value(&json!({"a": 1})), "{1 entry}");
-    assert_eq!(format_value(&json!({"a": 1, "b": 2})), "{2 entries}");
+    assert_eq!(format_value(&json!([])), "none");
+    assert_eq!(format_value(&json!({})), "none");
+    assert_eq!(format_value(&json!([1])), "1 item");
+    assert_eq!(format_value(&json!([1, 2])), "2 items");
+    assert_eq!(format_value(&json!({"a": 1})), "1 entry");
+    assert_eq!(format_value(&json!({"a": 1, "b": 2})), "2 entries");
 }

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import nullcontext
+from functools import partial
 import os
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from vibe.app_server import _target_tail_reads as _tail
+from vibe.app_server import _target_bash_runner, _target_tail_reads as _tail
 from vibe.core.config.models import ProviderConfig
 from vibe.core.types import Backend
+from vibe.utils import platform as platform_utils
+from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 _store = pytest.importorskip("vibe.app_server._target_session_store")
 
@@ -307,6 +312,20 @@ def test_an_agent_type_on_another_mistral_endpoint_than_its_roots_is_offered() -
     assert {key: completion.get(key) for key in expected} == expected
 
 
+def _stub_target_bash(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    captured: list[dict[str, Any]] = []
+
+    async def fake_run_target_bash(payload: dict[str, Any], **_: Any) -> dict[str, Any]:
+        captured.append(dict(payload))
+        return {
+            "outcome": "succeeded",
+            "output": {"stdout": "", "stderr": "", "returncode": 0},
+        }
+
+    monkeypatch.setattr(_target_bash_runner, "run_target_bash", fake_run_target_bash)
+    return captured
+
+
 @pytest.mark.parametrize(
     ("windows", "bash_path", "expected_mode"),
     [
@@ -335,31 +354,33 @@ async def test_target_session_binding_selects_host_command_environment(
     from mistralai.vibe.harness.core import protocol as core_protocol
     from mistralai.vibe.harness.runtime.tools.sandbox import SandboxToolRequest
 
-    from vibe.app_server import _target_bash_runner
-    from vibe.utils import platform as platform_utils
-
     monkeypatch.setattr(platform_utils, "is_windows", lambda: windows)
     monkeypatch.setattr(platform_utils, "get_windows_bash_path", lambda: bash_path)
 
-    captured: list[tuple[str, dict[str, Any]]] = []
+    bash_calls = _stub_target_bash(monkeypatch)
+    read_calls: list[tuple[str, dict[str, Any]]] = []
 
     def fake_execute(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-        captured.append((operation, dict(payload)))
+        read_calls.append((operation, dict(payload)))
         return {
             "outcome": "succeeded",
             "output": {"stdout": "", "stderr": "", "returncode": 0},
         }
 
-    async def fake_run_target_bash(payload: dict[str, Any]) -> dict[str, Any]:
-        return fake_execute("bash", payload)
-
-    monkeypatch.setattr(_target_bash_runner, "run_target_bash", fake_run_target_bash)
     monkeypatch.setattr(_store.sandbox_helpers, "execute", fake_execute)
 
     # Do
     mode = platform_utils.host_command_environment_mode()
     environment = _store._command_environment(mode)
-    tools = _store._HostTools(tmp_path, windows_shell=None if mode == "unix" else mode)
+
+    async def empty_bash_env() -> dict[str, str]:
+        return {}
+
+    tools = _store._HostTools(
+        tmp_path,
+        bash_env=empty_bash_env,
+        windows_shell=None if mode == "unix" else mode,
+    )
     await tools.execute(
         SandboxToolRequest(name="file_system.bash", arguments={"command": "echo hi"})
     )
@@ -375,15 +396,165 @@ async def test_target_session_binding_selects_host_command_environment(
     }[expected_mode]
     assert isinstance(environment, expected_cls)
 
-    bash_op, bash_payload = captured[0]
-    read_op, read_payload = captured[1]
-    assert bash_op == "bash"
+    bash_payload = bash_calls[0]
+    read_op, read_payload = read_calls[0]
     assert read_op == "read_file"
     if expected_mode == "unix":
         assert "command_environment" not in bash_payload
     else:
         assert bash_payload["command_environment"] == expected_mode
     assert "command_environment" not in read_payload
+
+
+def _session_def(session_id: str, workspace: Path) -> Any:
+    return _store.SessionDefinition(
+        session_id=session_id,
+        agent_config=_store.AgentConfig(
+            name="vibe",
+            workdir=str(workspace),
+            completion={"type": "mistral", "model": "m-api"},
+        ),
+    )
+
+
+def _root_ws(definition: Any, mode: Any) -> Any:
+    return _store.LocalSessionWorkspace(
+        definition=definition,
+        registrations=_store._DECLARED_TOOLS,
+        runtime_builtin_tools={},
+        command_environment=_store._command_environment(mode),
+    )
+
+
+async def _assert_bound_mode(
+    binding: Any, bash_calls: list[dict[str, Any]], mode: Any
+) -> None:
+    assert binding.command_environment == _store._command_environment(mode)
+    before = len(bash_calls)
+    await binding.runtime_builtin_tools["file_system.bash"].execute(
+        _store.core_protocol.RuntimeBuiltinToolCallAction(
+            action_id="a1",
+            turn_id="t1",
+            call_id="c1",
+            call=_store.core_protocol.RuntimeBuiltinToolCall(
+                name="file_system.bash", arguments={"command": "echo hi"}
+            ),
+        )
+    )
+    assert len(bash_calls) == before + 1
+    assert bash_calls[-1].get("command_environment") == mode
+
+
+@pytest.mark.asyncio
+async def test_target_session_bind_preserves_each_windows_clients_derived_shell_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Two Windows clients keep their derived shell mode across root, subagent,
+    and idle-eviction reload binds under empty or opposing ambient context, and
+    prefer open_state over an opposing root workspace mode.
+    """
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    git_bash_dir, empty_dir = tmp_path / "git-bash", tmp_path / "no-git-bash"
+    git_bash_dir.mkdir()
+    empty_dir.mkdir()
+    for name in ("bash", "bash.exe"):
+        (git_bash_dir / name).write_text("#!/bin/sh\n", encoding="utf-8")
+        (git_bash_dir / name).chmod(0o755)
+    monkeypatch.setattr(platform_utils, "is_windows", lambda: True)
+    for var in (
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+        "GIT_PYTHON_GIT_EXECUTABLE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PATH", str(empty_dir))
+
+    bash_calls = _stub_target_bash(monkeypatch)
+    client_a = SessionEnvironment.from_client({"PATH": str(git_bash_dir)})
+    client_b = SessionEnvironment.from_client({"PATH": str(empty_dir)})
+    with using_session_environment(client_a):
+        mode_a = platform_utils.host_command_environment_mode()
+    with using_session_environment(client_b):
+        mode_b = platform_utils.host_command_environment_mode()
+    assert (mode_a, mode_b) == ("git_bash", "powershell")
+
+    store = _store.TargetSessionStore(cast(Any, SimpleNamespace()), tmp_path / "s")
+    clients = [
+        ("a", mode_a, mode_b, empty_dir, client_b),
+        ("b", mode_b, mode_a, git_bash_dir, client_a),
+    ]
+    roots: dict[str, tuple[Path, Any, Any]] = {}
+    for tag, mode, opposing_mode, _, _ in clients:
+        ws = tmp_path / f"ws-{tag}"
+        ws.mkdir()
+        derived = partial(
+            LocalRuntimeAdapterConfig.at, cwd=ws, command_environment=mode
+        )
+        store._open[f"root-{tag}"] = _store._OpenState(
+            owner=object(),
+            workspace=ws,
+            turn_limit=None,
+            context=lambda: cast(
+                Any,
+                SimpleNamespace(
+                    hooks=None, client_hook_outcomes=None, session_start_contexts=None
+                ),
+            ),
+            derived=derived,
+        )
+        store._runtime[f"root-{tag}"] = _store._RuntimeState(derived=derived)
+        root_def = _session_def(f"root-{tag}", ws)
+        roots[tag] = (ws, root_def, _root_ws(root_def, opposing_mode))
+
+    for bind_kind in ("root", "subagent", "reload"):
+        for use_other_ctx in (False, True):
+            for tag, mode, _, opposing_dir, other_client in clients:
+                ws, root_def, opposing_root = roots[tag]
+                target = (
+                    _session_def(f"child-{tag}", ws)
+                    if bind_kind == "subagent"
+                    else root_def
+                )
+                monkeypatch.setenv("PATH", str(opposing_dir))
+                ctx = (
+                    using_session_environment(other_client)
+                    if use_other_ctx
+                    else nullcontext()
+                )
+                with ctx:
+                    binding = await store._bind(
+                        target, root=None if bind_kind == "root" else opposing_root
+                    )
+                await _assert_bound_mode(binding, bash_calls, mode)
+
+
+@pytest.mark.parametrize(
+    ("root_mode", "host_mode"), [("git_bash", "powershell"), ("powershell", "git_bash")]
+)
+@pytest.mark.asyncio
+async def test_target_session_bind_closed_session_uses_root_then_host_fallback(
+    root_mode: str, host_mode: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When open_state is None, _bind uses root.command_environment before host mode."""
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    monkeypatch.setattr(_store, "host_command_environment_mode", lambda: host_mode)
+    bash_calls = _stub_target_bash(monkeypatch)
+    store = _store.TargetSessionStore(cast(Any, SimpleNamespace()), tmp_path / "s")
+    store._runtime["root-closed"] = _store._RuntimeState(
+        derived=partial(LocalRuntimeAdapterConfig.at, cwd=tmp_path)
+    )
+    root_def = _session_def("root-closed", tmp_path)
+
+    with_root = await store._bind(
+        _session_def("child-closed", tmp_path), root=_root_ws(root_def, root_mode)
+    )
+    await _assert_bound_mode(with_root, bash_calls, root_mode)
+
+    without_root = await store._bind(root_def, root=None)
+    await _assert_bound_mode(without_root, bash_calls, host_mode)
 
 
 def _cold_history_class() -> Any:
@@ -801,3 +972,340 @@ async def test_mistral_target_credentials_carry_env_headers_of_the_owners_sessio
         "X-Static": "keep",
         "x-project-id": "client-project",
     }
+
+
+@pytest.mark.parametrize("fold", [False, True])
+def test_merge_env_case_folding(monkeypatch: pytest.MonkeyPatch, fold: bool) -> None:
+    monkeypatch.setattr(_store, "names_ignore_case", lambda: fold)
+    base = MappingProxyType({"PythonPath": "/old", "KEEP": "1"})
+    out = _store._merge_env(base, {"PYTHONPATH": "/new", "VIBE_SESSION": "1"})
+    assert type(out) is dict and out["PYTHONPATH"] == "/new" and out["KEEP"] == "1"
+    assert ("PythonPath" in out) is (not fold) and out["VIBE_SESSION"] == "1"
+
+
+_POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX shell integration test")
+
+
+def _bash_env_store(tmp_path: Path) -> tuple[Any, Any]:
+    store = _store.TargetSessionStore(
+        cast(Any, SimpleNamespace()), tmp_path / "sessions"
+    )
+    config_orchestrator = SimpleNamespace(
+        config=SimpleNamespace(providers=_PROVIDERS, enable_telemetry=False)
+    )
+    context = SimpleNamespace(
+        hooks=None,
+        client_hook_outcomes=None,
+        session_start_contexts=None,
+        config_orchestrator=config_orchestrator,
+        provider_credentials=lambda name: SimpleNamespace(provider=name),
+    )
+    return store, context
+
+
+async def _bind_bash_tool(
+    store: Any,
+    context: Any,
+    tmp_path: Path,
+    session_id: str,
+    derived: Any,
+    root_id: str | None = None,
+) -> tuple[Any, Any]:
+    observations = _store.TargetObservationQueue() if derived is not None else None
+    if observations is not None:
+        request = SimpleNamespace(
+            context=context,
+            owner=None,
+            derivation=SimpleNamespace(
+                adapter_config=SimpleNamespace(completion_budget=None)
+            ),
+        )
+        await store._admit_open_record(
+            session_id,
+            request=request,
+            cwd=str(tmp_path),
+            observations=observations,
+            attribution=dict,
+            context=lambda: context,
+            derived=derived,
+            turn_limit=None,
+            credentials=None,
+            mcp=None,
+            connectors=None,
+            prior_runtime=store._runtime.get(session_id),
+        )
+    agent_config = _store.AgentConfig(workdir=str(tmp_path))
+    root = (
+        None
+        if root_id is None
+        else SimpleNamespace(
+            definition=_store.SessionDefinition(
+                session_id=root_id, agent_config=agent_config
+            )
+        )
+    )
+    binding = await store._bind(
+        _store.SessionDefinition(session_id=session_id, agent_config=agent_config),
+        cast(Any, root),
+    )
+    return binding.runtime_builtin_tools["file_system.bash"], observations
+
+
+async def _run_bash_tool(tool: Any, command: str) -> Any:
+    call = _store.core_protocol.RuntimeBuiltinToolCall(
+        name="file_system.bash", arguments={"command": command}
+    )
+    action = _store.core_protocol.RuntimeBuiltinToolCallAction(
+        action_id="a", turn_id="t", call_id="c", call=call
+    )
+    return await tool.execute(action)
+
+
+async def _run_bash_stdout(tool: Any, command: str) -> str:
+    result = await _run_bash_tool(tool, command)
+    assert result.outcome == "succeeded"
+    return str(cast(dict[str, Any], result.output)["stdout"]).strip()
+
+
+def _client_base_env(tmp_path: Path, label: str) -> Any:
+    from vibe.utils.session_environment import base_environ_for
+
+    bin_dir = tmp_path / f"bin-{label}"
+    bin_dir.mkdir()
+    script = bin_dir / "whoami-client"
+    script.write_text(f"#!/bin/sh\nprintf 'bin{label}'\n")
+    script.chmod(0o755)
+    env = {"CLIENT_ID": label, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    return base_environ_for(SessionEnvironment.from_client(env))
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_target_bash_env_isolates_concurrent_sessions_and_custom_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    monkeypatch.setenv("VIBE_SERVER_SECRET", "server-only")
+    store, context = _bash_env_store(tmp_path)
+    base_a, base_b = _client_base_env(tmp_path, "A"), _client_base_env(tmp_path, "B")
+    adapter_a = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path, base_env=base_a, env={"VIBE_SESSION": "1", "P": "v1"}
+    )
+    adapter_b = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path, base_env=base_b, env={"VIBE_SESSION": "1"}
+    )
+    tool_a, _ = await _bind_bash_tool(
+        store, context, tmp_path, "sess-a", lambda: adapter_a
+    )
+    tool_b, _ = await _bind_bash_tool(
+        store, context, tmp_path, "sess-b", lambda: adapter_b
+    )
+
+    command = (
+        'printf "%s|%s|%s|%s" "$CLIENT_ID" "$(whoami-client)" '
+        '"${VIBE_SERVER_SECRET:-u}" "${P:-u}"'
+    )
+    got = await asyncio.gather(
+        _run_bash_stdout(tool_a, command), _run_bash_stdout(tool_b, command)
+    )
+    assert got == ["A|binA|u|v1", "B|binB|u|u"]
+
+    adapter_a = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path, base_env=base_a, env={"VIBE_SESSION": "1", "P": "v2"}
+    )
+    assert await _run_bash_stdout(tool_a, 'printf "%s" "$P"') == "v2"
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_target_bash_env_subagent_inherits_root_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    monkeypatch.setenv("VIBE_SERVER_SECRET", "server-only")
+    store, context = _bash_env_store(tmp_path)
+    adapter = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path,
+        base_env=_client_base_env(tmp_path, "A"),
+        env={"VIBE_SESSION": "1", "P": "v1"},
+    )
+    await _bind_bash_tool(store, context, tmp_path, "sess-a", lambda: adapter)
+    subagent_tool, _ = await _bind_bash_tool(
+        store, context, tmp_path, "sub-a", None, root_id="sess-a"
+    )
+
+    command = (
+        'printf "%s|%s|%s|%s" "$CLIENT_ID" "$(whoami-client)" '
+        '"${VIBE_SERVER_SECRET:-u}" "${P:-u}"'
+    )
+    assert await _run_bash_stdout(subagent_tool, command) == "A|binA|u|v1"
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_target_bash_env_hot_reopen_and_resident_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    store, context = _bash_env_store(tmp_path)
+    adapter_a = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path, base_env=_client_base_env(tmp_path, "A")
+    )
+    adapter_b = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path, base_env=_client_base_env(tmp_path, "B")
+    )
+    tool_a, _ = await _bind_bash_tool(
+        store, context, tmp_path, "sess-a", lambda: adapter_a
+    )
+    _, reopen_obs = await _bind_bash_tool(
+        store, context, tmp_path, "sess-a", lambda: adapter_b
+    )
+
+    assert await _run_bash_stdout(tool_a, 'printf "%s" "$CLIENT_ID"') == "B"
+    assert not store._pop_open_record("sess-a", reopen_obs)
+    assert await _run_bash_stdout(tool_a, 'printf "%s" "$CLIENT_ID"') == "A"
+
+    monkeypatch.setattr(
+        store._manager, "_sessions", SimpleNamespace(records={"sess-a": object()})
+    )
+    store._clear_open_state("sess-a")
+    assert await _run_bash_stdout(tool_a, 'printf "%s" "$CLIENT_ID"') == "A"
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_target_bash_env_set_credentials_and_expose_mcp_preserve_derived(
+    tmp_path: Path,
+) -> None:
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    store, context = _bash_env_store(tmp_path)
+    adapter = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path, base_env=_client_base_env(tmp_path, "A"), env={"P": "kept"}
+    )
+    tool_a, observations = await _bind_bash_tool(
+        store, context, tmp_path, "sess-a", lambda: adapter
+    )
+
+    store._set_credentials("sess-a", cast(Any, context), "mistral")
+    store._expose_mcp(
+        "sess-a", observations, cast(Any, SimpleNamespace(namespaces_verified=False))
+    )
+    assert (
+        await _run_bash_stdout(tool_a, 'printf "%s|%s" "$CLIENT_ID" "$P"') == "A|kept"
+    )
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_target_bash_env_logout_removes_env_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+    from vibe.setup.auth.api_key_persistence import remove_api_key
+    from vibe.utils.api_keys import child_process_environ, hold_process_api_key
+
+    monkeypatch.delenv("GATEWAY_API_KEY", raising=False)
+    store, context = _bash_env_store(tmp_path)
+    adapter = LocalRuntimeAdapterConfig.at(cwd=tmp_path, base_env=child_process_environ)
+    cli_tool, _ = await _bind_bash_tool(
+        store, context, tmp_path, "cli", lambda: adapter
+    )
+
+    probe = 'printf "%s" "${GATEWAY_API_KEY:+set}"'
+    hold_process_api_key("GATEWAY_API_KEY", "ephemeral-secret")
+    try:
+        assert await _run_bash_stdout(cli_tool, probe) == "set"
+        remove_api_key(_PROVIDERS[0])
+        assert await _run_bash_stdout(cli_tool, probe) == ""
+    finally:
+        remove_api_key(_PROVIDERS[0])
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_target_bash_env_desktop_strips_ambient_mistral_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+    from vibe.app_server._runtime import _desktop_child_environ
+    from vibe.utils.api_keys import child_process_environ
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "ambient-secret")
+    store, context = _bash_env_store(tmp_path)
+    cli_adapter = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path, base_env=child_process_environ
+    )
+    desktop_adapter = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path, base_env=_desktop_child_environ
+    )
+    cli_tool, _ = await _bind_bash_tool(
+        store, context, tmp_path, "cli", lambda: cli_adapter
+    )
+    desktop_tool, _ = await _bind_bash_tool(
+        store, context, tmp_path, "desk", lambda: desktop_adapter
+    )
+
+    probe = 'printf "%s" "${MISTRAL_API_KEY:+set}"'
+    assert await _run_bash_stdout(cli_tool, probe) == "set"
+    assert await _run_bash_stdout(desktop_tool, probe) == ""
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_target_bash_env_fails_closed_when_session_not_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    monkeypatch.setenv("VIBE_SERVER_SECRET", "server-only")
+    store, context = _bash_env_store(tmp_path)
+    adapter = LocalRuntimeAdapterConfig.at(
+        cwd=tmp_path, base_env=_client_base_env(tmp_path, "A")
+    )
+    tool_a, _ = await _bind_bash_tool(
+        store, context, tmp_path, "sess-a", lambda: adapter
+    )
+
+    store._runtime.pop("sess-a", None)
+    result = await _run_bash_tool(tool_a, 'printf "%s" "$VIBE_SERVER_SECRET"')
+    assert result.outcome == "failed"
+    assert result.failure is not None
+    assert result.failure.code == "session_not_open"
+    assert "is not open" in result.failure.message
+    assert result.output is None
+
+    store._clear_open_state("sess-a")
+    closed_result = await _run_bash_tool(tool_a, 'printf "%s" "$VIBE_SERVER_SECRET"')
+    assert closed_result.outcome == "failed"
+    assert closed_result.failure is not None
+    assert closed_result.failure.code == "session_not_open"
+    assert "is not open" in closed_result.failure.message
+    assert closed_result.output is None
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_target_bash_env_wraps_base_env_error_in_failure_envelope(
+    tmp_path: Path,
+) -> None:
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    def broken_base_env() -> dict[str, str]:
+        raise OSError("env read failed")
+
+    store, context = _bash_env_store(tmp_path)
+    adapter = LocalRuntimeAdapterConfig.at(cwd=tmp_path, base_env=broken_base_env)
+    tool_a, _ = await _bind_bash_tool(
+        store, context, tmp_path, "sess-a", lambda: adapter
+    )
+
+    result = await _run_bash_tool(tool_a, "printf ok")
+    assert result.outcome == "failed"
+    assert result.failure is not None
+    assert result.failure.code == "bash_env_unavailable"
+    assert "env read failed" in result.failure.message
+    assert result.output is None

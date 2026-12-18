@@ -13,6 +13,7 @@ Tests:
   5. ACP initialize returns the expected agent info, and a new session
      offers the bundled built-in plugin skills
   6. (Linux) No ELF binaries require executable stack (GNU_STACK RWE)
+  7. Frozen background-process helper runs start/output/shutdown
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import runpy
 import struct
 import subprocess
 import sys
@@ -351,6 +353,14 @@ async def test_acp_session(binary: Path) -> None:
             await _terminate(proc)
 
 
+def test_frozen_process_helper(binary: Path) -> None:
+    # almalinux:8 smoke runs this script directly with no `tests` package on PYTHONPATH.
+    app_server_smoke = (
+        Path(__file__).resolve().parents[1] / "app_server" / "smoke_binary.py"
+    )
+    runpy.run_path(str(app_server_smoke))["smoke_frozen_process_helper"](binary)
+
+
 # ---------------------------------------------------------------------------
 # Executable-stack detection (Linux only)
 # ---------------------------------------------------------------------------
@@ -501,6 +511,7 @@ def main() -> None:
     test_setup_renders_onboarding(binary)
     test_no_executable_stack(binary_dir)
     asyncio.run(test_acp_session(binary))
+    test_frozen_process_helper(binary)
 
     print("\nAll smoke tests passed!")
 

@@ -24,6 +24,7 @@ from vibe.core.tools.mcp.descriptor_cache import (
     LegacyMCPDescriptorCache,
     descriptor_cache_key,
 )
+from vibe.core.tools.mcp.stdio_defaults import MCPStdioDefaults
 from vibe.core.tools.mcp.tools import (
     authorization_required_result,
     create_mcp_http_proxy_tool_class,
@@ -60,9 +61,18 @@ class MCPRegistry:
         descriptor_cache_ttl_s: float = 86_400.0,
         user_agent: str | None = None,
         client_info: MCPClientInfo | None = None,
+        stdio_defaults: MCPStdioDefaults | None = None,
     ) -> None:
+        """``stdio_defaults``: for a client's session, what its stdio servers
+        start with when their config does not say. A bare command is then
+        looked up on the ``PATH`` they start with, and their tools are kept
+        under the program it finds there. Without them, this process's.
+        """
         self._user_agent = user_agent
         self._client_info = client_info
+        self._stdio_defaults = stdio_defaults
+        # The program each stdio server's bare command was looked up as.
+        self._programs: dict[str, str] = {}
         self._cache: dict[str, dict[str, type[BaseTool]]] = {}
         self._memory_records: dict[str, _MemoryDescriptorRecord] = {}
         self._cache_keys_by_alias: dict[str, set[str]] = {}
@@ -149,9 +159,10 @@ class MCPRegistry:
                 continue
             authorization, reference = resolved
             self._descriptor_revisions[server.name] = authorization.descriptor_revision
-            key = descriptor_cache_key(
-                server_fingerprint=reference.server_fingerprint,
-                descriptor_revision=authorization.descriptor_revision,
+            if not await self._look_up_program(server):
+                continue
+            key = self._descriptor_key(
+                server, reference, authorization.descriptor_revision
             )
             if server.name not in self._force_refresh:
                 memory = await self._memory_hit(key, server.name, now)
@@ -177,6 +188,7 @@ class MCPRegistry:
             descriptor_cache_ttl_s=self._descriptor_cache_ttl_s,
             user_agent=self._user_agent,
             client_info=self._client_info,
+            stdio_defaults=self._stdio_defaults,
         )
         if self._authorization_provider is not None:
             clone.configure_authorization(
@@ -276,9 +288,8 @@ class MCPRegistry:
             self._descriptor_revisions[server.name] = (
                 effective_authorization.descriptor_revision
             )
-            effective_key = descriptor_cache_key(
-                server_fingerprint=reference.server_fingerprint,
-                descriptor_revision=effective_authorization.descriptor_revision,
+            effective_key = self._descriptor_key(
+                server, reference, effective_authorization.descriptor_revision
             )
             now = _utc_now()
             self._store_cache_entry(
@@ -417,16 +428,66 @@ class MCPRegistry:
         logger.warning("MCP authorization rejected for server %r", server.name)
         return None
 
+    def _descriptor_key(
+        self,
+        server: MCPServer,
+        reference: MCPAuthorizationRef,
+        descriptor_revision: str,
+    ) -> str:
+        return descriptor_cache_key(
+            server_fingerprint=reference.server_fingerprint,
+            descriptor_revision=descriptor_revision,
+            program=self._programs.get(server.name),
+        )
+
+    async def _look_up_program(self, server: MCPServer) -> bool:
+        """Looks a client session's stdio server's bare command up on the
+        ``PATH`` it starts with, as the Runtime does before starting it, so
+        that discovery lists the tools of the program the session runs.
+        Returns ``False``, the failure recorded, when that ``PATH`` does not
+        find it: the server is then never discovered.
+        """
+        self._programs.pop(server.name, None)
+        defaults = self._stdio_defaults
+        if defaults is None or not isinstance(server, MCPStdio):
+            return True
+        command = server.argv()
+        search_path = defaults.search_path_for(server.env)
+        if not command or search_path is None:
+            return True
+        from mistralai_vibe_local_harness.vibe import MCPCommandNotFound, stdio_command
+
+        try:
+            # Reads the file system: off the loop, which a shared server's
+            # other sessions need.
+            program = await asyncio.to_thread(stdio_command, command[0], search_path)
+        except MCPCommandNotFound as exc:
+            logger.warning("MCP stdio discovery skipped %r: %s", server.name, exc)
+            self._failed[server.name] = str(exc)
+            return False
+        if program != command[0]:
+            self._programs[server.name] = program
+        return True
+
     async def _discover_stdio(self, server: MCPStdio) -> tuple[RemoteTool, ...] | None:
         command = server.argv()
         if not command:
             return ()
+        env: dict[str, str] | None = server.env or None
+        cwd = server.cwd
+        defaults = self._stdio_defaults
+        if defaults is not None:
+            # As the session starts it: the program its ``PATH`` finds, with
+            # the client's variables and the session folder by default.
+            command = [self._programs.get(server.name, command[0]), *command[1:]]
+            env = defaults.env_for(server.env)
+            cwd = cwd or str(defaults.cwd)
         try:
             return tuple(
                 await list_tools_stdio(
                     command,
-                    env=server.env or None,
-                    cwd=server.cwd,
+                    env=env,
+                    cwd=cwd,
                     startup_timeout_sec=server.startup_timeout_sec,
                     client_info=self._client_info,
                 )

@@ -4,7 +4,9 @@
   "params": {
    "correlateLastRequest": false,
    "name": "vibe.oidc_migration.prompt_shown",
-   "properties": {},
+   "properties": {
+    "mode": "soft"
+   },
    "sessionId": "00000000-0000-4000-8000-000000000001"
   }
  },
@@ -14,7 +16,8 @@
    "correlateLastRequest": false,
    "name": "vibe.oidc_migration.prompt_action",
    "properties": {
-    "action": "later"
+    "action": "later",
+    "mode": "soft"
    },
    "sessionId": "00000000-0000-4000-8000-000000000001"
   }

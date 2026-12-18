@@ -170,6 +170,8 @@ pub struct ChatInput {
     pub expandable_paste: Option<crate::long_paste::Offer>,
     /// Text removed by the last kill (Ctrl+K, Ctrl+U, Ctrl+W...), which Ctrl+Y yanks back.
     pub kill_buffer: String,
+    /// The kill buffer holds whole lines, from a Vim linewise delete or yank, which `p` puts as lines.
+    pub kill_linewise: bool,
     /// The composer as history recall found it, mentions and mode included,
     /// given back whole when Down leaves the recalled entries.
     pub recall_draft: Option<crate::edit_history::Snapshot>,
@@ -196,10 +198,6 @@ pub struct Session {
     pub taking_back: bool,
     /// That take-back's rewind is sent and not answered yet, so the input holds its submissions.
     pub take_back_sent: bool,
-    /// The promoted prompt whose local enqueue result the idle report waits for.
-    pub deferred_completion: Option<String>,
-    /// A manual shell command submitted before startup became ready.
-    pub pending_shell: Option<crate::commands::shell::PendingShell>,
     /// The in-progress manual shell operation, needed to reject queued input.
     pub shell_operation_id: Option<String>,
     /// When the manual shell operation started, for the loader elapsed time.
@@ -220,8 +218,8 @@ pub struct Session {
     pub previous_cwd: Option<String>,
     /// How the `!` shell reads quotes, from `initialize`; `None` from an older server.
     pub shell_syntax: Option<crate::shell_syntax::ShellSyntax>,
-    /// The session and subagent ids Sessions page switches moved away from: their late callbacks are dropped.
-    pub departed_sessions: Vec<String>,
+    /// The session and subagent ids Sessions page switches moved away from, each with its main session: their late callbacks are dropped.
+    pub departed_sessions: Vec<(String, String)>,
     /// The latest `/cd`'s number: an older one asks no trust and shows no failure.
     pub cd_ticket: u64,
     /// The app-server-prepared worktree the session moved into (`--worktree`),
@@ -367,6 +365,8 @@ pub struct View {
     pub footer_cwd_area: Rect,
     /// The context gauge in the bottom bar painted last frame, which a click opens `/context` on.
     pub footer_tokens_area: Rect,
+    /// The usage gauge in the bottom bar painted last frame, which a click opens `/usage` on.
+    pub footer_usage_area: Rect,
     /// The loading-area row a drag can select, published by whichever screen
     /// paints it.
     pub loading_selection_region: Region,
@@ -433,6 +433,8 @@ pub struct View {
     /// Entry index the next frame must bring to the top of the viewport,
     /// consumed by the render.
     pub scroll_to_entry: Option<usize>,
+    /// Entry index the next frame scrolls just enough to show whole, consumed by the render.
+    pub reveal_entry: Option<usize>,
     /// Entry index and painted rows of the prompt pinned over the transcript top last frame.
     pub sticky_prompt: Option<(usize, u16)>,
     /// Entry index and screen row of the steer pinned under that prompt last frame.
@@ -483,6 +485,7 @@ impl Default for View {
             mode_area: Rect::default(),
             footer_cwd_area: Rect::default(),
             footer_tokens_area: Rect::default(),
+            footer_usage_area: Rect::default(),
             loading_selection_region: Region::default(),
             loading_selection_folds: crate::selection::Folds::default(),
             goal_selection_region: Region::default(),
@@ -513,6 +516,7 @@ impl Default for View {
             cursor_position: None,
             app_focus: true,
             scroll_to_entry: None,
+            reveal_entry: None,
             sticky_prompt: None,
             sticky_steer: None,
             sticky_prompt_enabled: true,
@@ -617,10 +621,10 @@ pub struct Voice {
     pub tracking: crate::voice::tracking::RecordingTracking,
 }
 
-/// `/config` settings screen state (a modal).
+/// `/config` settings screen state (a full-screen page).
 #[derive(Default)]
 pub struct ConfigScreen {
-    /// While set, the settings rows overlay the chat and Esc closes it.
+    /// While set, the settings page covers the chat and Esc closes it.
     pub open: bool,
     /// The initial `config/fields/read` request is in flight.
     pub loading: bool,
@@ -628,6 +632,14 @@ pub struct ConfigScreen {
     pub fields: Vec<ConfigField>,
     /// Writable persistence layers from `config/fields/read`.
     pub targets: Vec<String>,
+    /// Sidebar groups: Common first, then the server's order.
+    pub groups: Vec<crate::config::Group>,
+    /// Highlighted group and the sidebar viewport.
+    pub group_list: crate::option_list::OptionList<crate::option_list::SingleAction>,
+    /// The pane the arrows move in.
+    pub pane: crate::config::Pane,
+    /// The last draw showed one pane at a time (a narrow terminal).
+    pub single_pane: bool,
     /// Highlighted field and the option-list viewport.
     pub list: crate::option_list::OptionList<crate::option_list::MultiAction>,
     /// Search field filtering the settings rows.
@@ -636,6 +648,8 @@ pub struct ConfigScreen {
     pub edit: Option<ConfigEdit>,
     /// A failure or refusal shown in place of the key hints until the next key.
     pub status: Option<Notice>,
+    /// The highlighted setting's details, scrolled on their own.
+    pub details: crate::pane_scroll::PaneScroll,
 }
 
 /// `/theme` picker state (a bottom-app).
@@ -779,6 +793,8 @@ pub struct Rewind {
     pub entry_id: Option<String>,
     /// Walking back waits on an older history page.
     pub older: bool,
+    /// `/rewind` started the wait and should warn if paging finishes with no targets.
+    pub(crate) warn_empty: bool,
     /// Text of the highlighted user message, shown in the panel title.
     pub preview: crate::collapsed_pastes::Collapsed,
     /// Whether rewinding here would restore files (`session/rewind/read`).
@@ -1014,6 +1030,7 @@ pub struct App {
     pub release_notes: crate::release_notes::State,
     pub theme_picker: ThemePicker,
     pub model_picker: ModelPicker,
+    pub org_picker: crate::org_picker::OrgPickerState,
     pub log_level_picker: LogLevelPicker,
     pub thinking_picker: ThinkingPicker,
     pub mode_picker: crate::mode_picker::ModePicker,
@@ -1021,7 +1038,6 @@ pub struct App {
     /// The full-screen Sessions page.
     pub sessions_page: crate::sessions_page::SessionsPage,
     pub loops: crate::loops::LoopsApp,
-    /// The `/storage` panel.
     pub storage: crate::storage_panel::State,
     /// The latest written todo list, never seeded from history.
     pub todo_tracker: crate::todo_tracker::TodoTracker,
@@ -1048,10 +1064,16 @@ pub struct App {
     pub skills_browser: crate::skills_browser::State,
     /// The `/context` bottom app.
     pub context_app: crate::context_app::State,
+    /// The `/usage` bottom app.
+    pub usage_app: crate::usage_app::State,
+    /// The `/btw` side question and its answer.
+    pub side_question: crate::side_question::State,
     pub mcp_oauth: MCPOAuthApp,
     pub connector_auth: ConnectorAuthApp,
     /// Phase 1 soft opt-in prompt to migrate a stored Vibe API key to OIDC.
     pub oidc_migration: crate::oidc_migration::OidcMigrationApp,
+    /// Interactive 401 -> OIDC sign-in recovery prompt.
+    pub oidc_recovery: crate::oidc_recovery::OidcRecoveryApp,
     /// The pre-session workspace-trust gate.
     pub trust: TrustFolders,
     /// The server-gated rating prompt shown beside the loading area.
@@ -1075,14 +1097,14 @@ pub struct App {
     /// Handle to the `/stress` firehose task, or `None` when it is off. A second
     /// `/stress` aborts it.
     pub stress: Option<tokio::task::JoinHandle<()>>,
-    /// Whether a `/compact` request is in flight, so the UI shows the spinner
-    /// and the `session/compacted` notification can settle it.
-    pub compacting: bool,
+    /// The session operation in flight, which gates commands and stamps its reply.
+    pub operation: Option<crate::operation::Operation>,
+    /// The last ticket handed to an operation.
+    pub operation_tickets: u64,
+    /// Actions that cannot run yet, in the order the user typed them.
+    pub waiting: std::collections::VecDeque<crate::commands::waiting::Waiting>,
     /// A `/clear` the screen already shows, until the server answers it.
     pub clearing: Option<crate::commands::clear::Clearing>,
-    /// The slash command submitted while the session is still starting, replayed
-    /// once `apply_ready` settles; a later one replaces it.
-    pub pending_command: Option<String>,
     /// Ctrl+Z requested suspend; the event loop performs the SIGTSTP cycle.
     pub suspend_requested: bool,
     /// Post-exit message printed on stdout after the TUI restores (e.g. `/logout`).
@@ -1119,13 +1141,13 @@ impl App {
 
     pub fn set_session_id(&mut self, session_id: String) {
         if self.session.session_id.as_deref() != Some(session_id.as_str()) {
-            self.session.deferred_completion = None;
             self.terminal_notifier.drop_run_report();
             self.branch_app = Default::default();
             crate::program_status::reset_shell(self);
             self.terminal_notifier.clear_outcome();
             // The retry offer names the previous session's turn and rows.
             crate::commands::retry::cancel(self);
+            crate::rewind::cancel_older(self);
             self.session.resync_settled_turn = None;
             self.session.interrupted_turn = None;
             // A session switch starts a new log: drop the old session's lines
@@ -1142,6 +1164,7 @@ impl App {
             self.session.wait_target = None;
             self.session.loops.clear();
             crate::loops::close(self);
+            crate::side_question::reset(self);
             self.session.taking_back = false;
             self.session.take_back_sent = false;
             self.session.session_persisted = false;
@@ -1167,18 +1190,15 @@ impl App {
 
     /// Transition status; entering `Generating` resets the spinner, re-entering keeps the original start.
     pub fn set_status(&mut self, status: Status) {
-        if !matches!(status, Status::Ready) {
-            self.session.deferred_completion = None;
-        }
         if !matches!(status, Status::Generating { .. }) {
             self.user_hints.clear_working();
         }
         if matches!(status, Status::Generating { .. }) {
             self.terminal_notifier.clear_outcome();
         }
-        // A failed start never replays the deferred command, so the queue header stops naming it.
+        // A failed start never runs the waiting actions, so the queue header stops naming them.
         if matches!(status, Status::Failed) {
-            self.pending_command = None;
+            self.waiting.clear();
         }
         match (self.session.status, status) {
             (Status::Generating { .. }, Status::Generating { .. }) => {}
@@ -1199,7 +1219,12 @@ impl App {
 
     /// Whether a switch moved away from `session_id`: a callback it still sends comes back when it is resumed.
     pub fn departed_session(&self, session_id: Option<&str>) -> bool {
-        session_id.is_some_and(|id| self.session.departed_sessions.iter().any(|gone| gone == id))
+        session_id.is_some_and(|id| {
+            self.session
+                .departed_sessions
+                .iter()
+                .any(|(gone, _)| gone == id)
+        })
     }
 
     /// Restart the spinner and its timer for a new job; a turn takes the line from a slash command's.

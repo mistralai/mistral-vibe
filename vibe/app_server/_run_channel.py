@@ -56,7 +56,10 @@ class RunChannelServer:
                 process_settings=settings,
             )
             server = await create_harness_server(
-                self._channel, transport_kind="stdio", process=process
+                self._channel,
+                transport_kind="stdio",
+                process=process,
+                allow_client_hooks=False,
             )
             await server.serve()
         finally:

@@ -13,9 +13,15 @@ from pydantic import ValidationError
 
 from vibe.core.agents._migration import migrate_agent_profile_files
 from vibe.core.agents.models import (
+    AGENT_THINKING_KEY,
     BUILTIN_AGENTS,
     BUILTIN_APPROVAL_POLICIES,
     AgentProfile,
+    agent_declared_thinking,
+    agent_thinking_invalid,
+    agent_thinking_requires_model,
+    agent_thinking_unavailable,
+    thinking_unavailable_message,
 )
 from vibe.core.config._setting_keys import UnusedConfigKeysError
 from vibe.core.config.builder import InvalidConfigError
@@ -27,6 +33,7 @@ from vibe.core.config.layers.agent_profile import (
     refuse_profile_shell_timeouts,
 )
 from vibe.core.config.layers.project import ProjectConfigLayer
+from vibe.core.config.models import normalize_model_configs
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.paths import dedup_paths
 from vibe.observability.logging import logger
@@ -54,6 +61,8 @@ def apply_profile_overrides(
     previous = _install_profile_layer(orchestrator, overrides, profile_name)
     try:
         orchestrator.rebuild()
+        if _with_agent_level(orchestrator, overrides, profile_name):
+            orchestrator.rebuild()
     except Exception:
         _restore_profile_layer(orchestrator, previous)
         raise
@@ -69,6 +78,8 @@ async def apply_profile_overrides_async(
     previous = _install_profile_layer(orchestrator, overrides, profile_name)
     try:
         await orchestrator.arebuild()
+        if _with_agent_level(orchestrator, overrides, profile_name):
+            await orchestrator.arebuild()
     except BaseException:
         _restore_profile_layer(orchestrator, previous)
         raise
@@ -89,7 +100,7 @@ def _install_profile_layer(
     )
     orchestrator.replace_or_append_layer(
         AgentProfileLayer.NAME,
-        AgentProfileLayer(data=overrides, profile_name=profile_name),
+        AgentProfileLayer(data=agent_layer_data(overrides), profile_name=profile_name),
     )
     return previous
 
@@ -102,6 +113,60 @@ def _restore_profile_layer(
         orchestrator.remove_layer(len(orchestrator.layers) - 1)
     else:
         orchestrator.replace_or_append_layer(AgentProfileLayer.NAME, previous)
+
+
+def agent_layer_data(overrides: Mapping[str, object]) -> dict[str, object]:
+    """An agent's overrides without ``thinking``, which is not a config field:
+    ``agent_level_patch`` applies it once the agent's model is known.
+    """
+    return {k: v for k, v in overrides.items() if k != AGENT_THINKING_KEY}
+
+
+def agent_level_patch(
+    config: VibeConfigSchema, overrides: Mapping[str, object]
+) -> dict[str, object] | None:
+    """The agent's overrides with its ``thinking`` as the level of the model
+    ``config``, built with the agent installed, runs; ``None`` when the agent
+    sets no level. A level the model does not offer is left out with a
+    warning; discovery reports it as an issue.
+    """
+    level = agent_declared_thinking(overrides)
+    if level is None:
+        return None
+    # A level without a declared model would pin the session's current model,
+    # which changes under it. Discovery reports this; refuse here too.
+    if agent_thinking_requires_model(overrides):
+        return None
+    model = config.get_active_model()
+    if agent_thinking_unavailable(overrides, model) is not None:
+        logger.warning(thinking_unavailable_message("An agent", model, level))
+        return None
+    data = agent_layer_data(overrides)
+    models = normalize_model_configs(data.get("models")) or {}
+    if not isinstance(models, dict):
+        return None
+    entry = models.get(model.alias)
+    models[model.alias] = {
+        **(entry if isinstance(entry, dict) else {}),
+        "thinking": level,
+    }
+    data["models"] = models
+    return data
+
+
+def _with_agent_level(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+    overrides: Mapping[str, object],
+    profile_name: str | None,
+) -> bool:
+    """Put the agent's level into its installed layer; whether it changed."""
+    data = agent_level_patch(orchestrator.config, overrides)
+    if data is None:
+        return False
+    orchestrator.replace_or_append_layer(
+        AgentProfileLayer.NAME, AgentProfileLayer(data=data, profile_name=profile_name)
+    )
+    return True
 
 
 def apply_session_layers(
@@ -117,6 +182,10 @@ def apply_session_layers(
     previous = _install_session_layers(orchestrator, agent, policy)
     try:
         orchestrator.rebuild()
+        if _with_agent_level(
+            orchestrator, session_layer_overrides(agent, policy)[0], agent.name
+        ):
+            orchestrator.rebuild()
     except Exception:
         _restore_session_layers(orchestrator, previous)
         raise
@@ -130,6 +199,10 @@ async def apply_session_layers_async(
     previous = _install_session_layers(orchestrator, agent, policy)
     try:
         await orchestrator.arebuild()
+        if _with_agent_level(
+            orchestrator, session_layer_overrides(agent, policy)[0], agent.name
+        ):
+            await orchestrator.arebuild()
     except BaseException:
         _restore_session_layers(orchestrator, previous)
         raise
@@ -144,6 +217,8 @@ def _install_session_layers(
     policy: AgentProfile,
 ) -> _PreviousLayers:
     agent_overrides, policy_overrides = session_layer_overrides(agent, policy)
+    agent_overrides = agent_layer_data(agent_overrides)
+    policy_overrides = agent_layer_data(policy_overrides)
     previous = (
         (AgentProfileLayer.NAME, _layer_named(orchestrator, AgentProfileLayer.NAME)),
         (APPROVAL_POLICY_LAYER, _layer_named(orchestrator, APPROVAL_POLICY_LAYER)),
@@ -262,6 +337,9 @@ def session_layer_overrides(
 
 
 AGENT_SETTING_IGNORED = "agent.setting_ignored"
+AGENT_THINKING_INVALID = "agent.thinking_invalid"
+AGENT_THINKING_REQUIRES_MODEL = "agent.thinking_requires_model"
+AGENT_THINKING_UNAVAILABLE = "agent.thinking_unavailable"
 PROJECT_POLICY_OVERRIDE_IGNORED = "approval_policy.project_override_ignored"
 
 
@@ -269,8 +347,8 @@ PROJECT_POLICY_OVERRIDE_IGNORED = "approval_policy.project_override_ignored"
 class AgentFileIssue:
     """An agent file discovery kept only in part, or ignored, and why.
 
-    ``code`` is machine-readable; ``key`` is the dotted setting an agent may
-    not set, for ``agent.setting_ignored``.
+    ``code`` is machine-readable; ``key`` is the dotted setting the issue is
+    about.
     """
 
     code: str
@@ -468,7 +546,7 @@ class AgentRegistry:
                     continue
                 if candidate is None:
                     candidate = self._orchestrator.copy()
-                agent = self._try_load(agent_file, candidate, failures, agents)
+                agent = self._try_load(agent_file, candidate, failures, issues, agents)
                 if agent is not None and agent.name in BUILTIN_APPROVAL_POLICIES:
                     if base.resolve() in project_dirs:
                         # What runs without asking is the user's or the org's
@@ -503,6 +581,42 @@ class AgentRegistry:
                         )
                         for key in agent.ignored_settings
                     )
+                    written = agent_thinking_invalid(agent.overrides)
+                    if written is not None:
+                        issues.append(
+                            AgentFileIssue(
+                                code=AGENT_THINKING_INVALID,
+                                name=agent.name,
+                                path=agent_file,
+                                key=AGENT_THINKING_KEY,
+                                message=(
+                                    f"Agent '{agent.name}' sets '{AGENT_THINKING_KEY}' "
+                                    f"to {written!r}, which is not a thinking level; "
+                                    "its model's default applies."
+                                ),
+                            )
+                        )
+                        agent = dataclasses.replace(
+                            agent, overrides=agent_layer_data(agent.overrides)
+                        )
+                    elif agent_thinking_requires_model(agent.overrides):
+                        issues.append(
+                            AgentFileIssue(
+                                code=AGENT_THINKING_REQUIRES_MODEL,
+                                name=agent.name,
+                                path=agent_file,
+                                key=AGENT_THINKING_KEY,
+                                message=(
+                                    f"Agent '{agent.name}' sets '{AGENT_THINKING_KEY}' "
+                                    "without 'active_model'; the level needs a model "
+                                    "to pin, so it is ignored. Set 'active_model' "
+                                    "alongside 'thinking'."
+                                ),
+                            )
+                        )
+                        agent = dataclasses.replace(
+                            agent, overrides=agent_layer_data(agent.overrides)
+                        )
                 if agent is not None:
                     if agent.name in BUILTIN_AGENTS and agent.config_error is not None:
                         # A broken override of a builtin mode keeps the builtin,
@@ -569,6 +683,7 @@ class AgentRegistry:
         agent_file: Path,
         candidate: ConfigOrchestrator[VibeConfigSchema],
         failures: list[AgentLoadFailure],
+        issues: list[AgentFileIssue],
         loaded: dict[str, AgentProfile],
     ) -> AgentProfile | None:
         try:
@@ -584,7 +699,7 @@ class AgentRegistry:
             except UnusedConfigKeysError:
                 # Settings the profile does not use are reported when it is in
                 # use, where strict_config refuses them, rather than hiding it.
-                pass
+                return agent
             except ValidationError as error:
                 problems = str(InvalidConfigError.from_validation_error(error))
                 logger.warning("Agent at %s is invalid: %s", agent_file, problems)
@@ -592,6 +707,25 @@ class AgentRegistry:
                 # file that does not load: no surface runs it until it is fixed.
                 _record_failure(failures, loaded, agent_file, problems)
                 return dataclasses.replace(agent, config_error=problems)
+            model = candidate.config.get_active_model()
+            level = (
+                None
+                if agent.name in BUILTIN_APPROVAL_POLICIES
+                or agent_thinking_requires_model(agent.overrides)
+                else agent_thinking_unavailable(agent.overrides, model)
+            )
+            if level is not None:
+                issues.append(
+                    AgentFileIssue(
+                        code=AGENT_THINKING_UNAVAILABLE,
+                        name=agent.name,
+                        path=agent_file,
+                        key=AGENT_THINKING_KEY,
+                        message=thinking_unavailable_message(
+                            f"Agent '{agent.name}'", model, level
+                        ),
+                    )
+                )
             return agent
         except Exception as e:
             if isinstance(e, OSError):

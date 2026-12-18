@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import stat
@@ -10,6 +11,7 @@ import sys
 
 import pytest
 
+from mistralai_vibe_local_harness.vibe import HarnessSessionBusyError
 from mistralai_vibe_local_harness.vibe._storage import SessionLease
 from vibe.core.session import session_lease
 from vibe.core.session.session_lease import held_session_ids, lease_directory_lock
@@ -400,3 +402,75 @@ def test_the_lease_registry_lock_never_creates_the_lease_folder(tmp_path: Path) 
 
     # Assert
     assert not (tmp_path / "active").exists()
+
+
+def test_a_session_the_local_runtime_holds_elsewhere_is_refused(tmp_path: Path) -> None:
+    """*Prepare*: A lease the local runtime's ``SessionLease`` holds in
+    another process.
+    *Do*: Take the same lease here, as a target Session's open does.
+    *Assert*: Refused, naming the holder's process.
+    """
+    # Prepare
+    with _held_elsewhere(tmp_path, HELD):
+        holder = json.loads((tmp_path / "active" / f"{HELD}.lock.json").read_text())
+
+        # Do
+        with pytest.raises(session_lease.SessionLeaseBusy) as refused:
+            session_lease.SessionLease(tmp_path, HELD).acquire()
+
+    # Assert
+    assert refused.value.session_id == HELD
+    assert refused.value.process_id == holder["process_id"] != os.getpid()
+
+
+def test_a_lease_taken_here_refuses_the_local_runtime_until_released(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A target Session's lease, taken here.
+    *Do*: Take it with the local runtime's ``SessionLease``, before and after
+    releasing it.
+    *Assert*: Refused with this process named while held; taken once released,
+    and the released lease leaves no file.
+    """
+    # Prepare
+    lease = session_lease.SessionLease(tmp_path, HELD).acquire()
+    active = tmp_path / "active"
+    diagnostic = json.loads((active / f"{HELD}.lock.json").read_text())
+
+    # Do
+    with pytest.raises(HarnessSessionBusyError) as refused:
+        SessionLease(tmp_path, HELD).acquire()
+    lease.release()
+    leftovers = sorted(path.name for path in active.iterdir())
+    SessionLease(tmp_path, HELD).acquire().release()
+
+    # Assert
+    assert refused.value.details == {"session_id": HELD, "process_id": os.getpid()}
+    assert diagnostic["session_id"] == HELD
+    assert diagnostic["lease_version"] == 1
+    assert leftovers == [".registry"]
+
+
+def test_a_sweep_keeps_held_leases_and_drops_what_no_process_holds(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A lease the local runtime holds in another process, and the
+    files of a killed holder.
+    *Do*: Sweep the leases.
+    *Assert*: The held one, with its process, is kept and reported; the dead
+    holder's files are gone.
+    """
+    # Prepare
+    active = tmp_path / "active"
+    with _held_elsewhere(tmp_path, HELD):
+        (active / "killed.lock").write_bytes(b"")
+        (active / "killed.lock.json").write_text('{"process_id": 7}')
+        holder = json.loads((active / f"{HELD}.lock.json").read_text())
+
+        # Do
+        held = session_lease.sweep_session_leases(tmp_path)
+        left = sorted(path.name for path in active.iterdir())
+
+    # Assert
+    assert held == {HELD: holder["process_id"]}
+    assert left == [".registry", f"{HELD}.lock", f"{HELD}.lock.json"]

@@ -41,7 +41,8 @@ from typing import Any, Protocol
 from scripts.perf.probe import _osinfo
 
 MIB = 1 << 20
-PEAK_METER = 2
+# 2: peaks over the level before the session was touched; 3: held levels after a full collection.
+MEMORY_METER = 3
 CALIBRATION_MIB = 24
 CALIBRATION_TOLERANCE_MIB = 3.0
 RESET_TOLERANCE_MIB = 8.0

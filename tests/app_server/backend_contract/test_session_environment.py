@@ -339,6 +339,86 @@ async def test_an_mcp_stdio_server_without_a_folder_starts_in_the_session_folder
             await connection.host.close()
 
 
+def _install_reporting_plugin(plugins: Path, report: Path) -> None:
+    """A plugin whose stdio MCP server notes, at each start, the ``HOME``,
+    ``PATH`` and ``QA_PROCESS_ONLY`` it started with, in ``report``.
+    """
+    root = plugins / "reporter"
+    root.mkdir(parents=True)
+    (root / "plugin.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+            "name": "reporter",
+            "version": "1.0.0",
+        }),
+        encoding="utf-8",
+    )
+    serve = root / "serve"
+    serve.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s|%s|%s\\n\' "$HOME" "$PATH" "${QA_PROCESS_ONLY-unset}"'
+        f" >> {shlex.quote(str(report))}\n"
+        f"exec {shlex.join([sys.executable, fake_mcp_stdio_server.__file__])}\n",
+        encoding="utf-8",
+    )
+    serve.chmod(0o755)
+    (root / "mcp.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+            "mcpServers": {"reporter": {"type": "stdio", "command": "./serve"}},
+        }),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_plugins_stdio_server_is_discovered_with_the_client_environment(
+    backend_contract_mistral_api: respx.Route,
+    config_dir: Path,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A plugin's stdio MCP server that notes the variables it
+      starts with; this process has its own ``HOME`` and a variable only it
+      has; a client with its own ``HOME`` and ``PATH``.
+    *Do*: The client opens a session, which discovers the plugin's tools.
+    *Assert*: Every start of the server, its discovery's included, had the
+      client's ``HOME`` and ``PATH`` and never the variable only this process
+      has.
+    """
+    # Prepare
+    report = tmp_path / "plugin_starts.txt"
+    _install_reporting_plugin(config_dir / "plugins", report)
+    monkeypatch.setenv("HOME", str(tmp_path / "process-home"))
+    monkeypatch.setenv("QA_PROCESS_ONLY", "process")
+    folder = tmp_path / "project"
+    folder.mkdir()
+    sent = _client_environment("a", "key-a", folder)
+    client_home = str(tmp_path / "client-home")
+    client_path = f"/client-a/bin:{sent.vars['PATH']}"
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(cwd=str(folder)),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+        environment=ConnectionEnvironment(
+            vars={**sent.vars, "HOME": client_home, "PATH": client_path}, cwd=sent.cwd
+        ),
+    )
+    try:
+        # Do
+        session = await connection.host.open_session()
+        await session.resources.runtime.wait_until_ready()
+        await wait_for_background_integrations()
+
+        # Assert
+        starts = report.read_text(encoding="utf-8").splitlines()
+        assert starts
+        assert set(starts) == {f"{client_home}|{client_path}|unset"}
+    finally:
+        await connection.host.close()
+
+
 @pytest.mark.asyncio
 async def test_a_client_that_sends_its_environment_gets_local_runtime_sessions(
     backend_contract_mistral_api: respx.Route,

@@ -1,57 +1,29 @@
-//! `/config` settings screen: a centered modal listing config rows in Popular
-//! and Advanced sections.
+//! `/config` settings page: full screen, the group sidebar beside the open group's settings.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
 use super::notice::Notice;
-use super::{config_edit, config_options, list_cursor, scrollbar, theme};
+use super::{config_details, config_edit, config_groups, config_options, theme};
 use crate::app::App;
-use crate::config::{self, ConfigField};
+use crate::config::{self, Pane};
 use crate::hints::{self, action, key, Hint};
+use crate::mouse::{register_region, MouseTarget};
 use crate::search_field;
 
-pub(super) const NAME_W: usize = 38;
-pub(super) const VALUE_W: usize = 32;
-pub(super) const GAP: usize = 2;
-pub(super) const CURSOR_W: usize = 2;
-const ROW_W: usize = CURSOR_W + NAME_W + GAP + VALUE_W;
-const OPT_W: u16 = 76;
-pub(super) const POPULAR: &str = "Popular settings";
-pub(super) const ADVANCED: &str = "Advanced settings";
-const HELP: &[Hint] = &[
-    hints::NAVIGATE,
-    (key::ENTER, action::EDIT),
-    hints::SEARCH,
-    (key::CTRL_R, action::RESET),
-    hints::CLOSE,
-];
+/// Narrower than this, the groups and the settings take turns on screen.
+const TWO_PANES_MIN: u16 = 60;
+/// From this settings-pane width, the details sit beside the list instead of under it.
+const SIDE_DETAILS_MIN: u16 = 84;
 
-/// One content line of the option list.
-pub(super) enum Opt {
-    /// A section rule with a brighter, bold centered label.
-    Section(String),
-    /// The dim `SETTING ... VALUE` column header.
-    Header(String),
-    Blank,
-    Row {
-        index: usize,
-        name: String,
-        value: String,
-    },
-}
-
-/// Draw the modal over `area` (the full screen); the base UI shows through the
-/// margins.
+/// Draw the page over `area` (the full screen).
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
-    // The modal hides the chat caret and takes the keys.
+    // The page hides the chat caret and takes the keys.
     app.view.cursor_position = None;
-    let w = ((area.width as u32 * 96 / 100) as u16).min(92);
-    let h = (area.height as u32 * 96 / 100) as u16;
-    if w < 20 || h < 8 {
+    if area.width < 20 || area.height < 8 {
         config_edit::draw_too_small(
             app,
             f,
@@ -60,17 +32,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         );
         return;
     }
-    let bx = area.x + (area.width - w) / 2;
-    let by = area.y + (area.height - h) / 2;
-    let box_area = Rect::new(bx, by, w, h);
-    crate::mouse::register_region(app, area, crate::mouse::MouseTarget::Blocked);
-
-    // Clear resets the cells so the base UI does not bleed through the interior;
-    // `set_style` alone keeps the old glyphs.
-    f.render_widget(Clear, box_area);
-    let surface = Style::default().bg(theme::surface());
-    f.buffer_mut().set_style(box_area, surface);
-    let primary = Style::default().fg(theme::primary()).bg(theme::surface());
+    register_region(app, area, MouseTarget::Blocked);
+    f.render_widget(Clear, area);
+    let bg = theme::background();
+    f.buffer_mut().set_style(area, Style::default().bg(bg));
+    let primary = Style::default().fg(theme::primary()).bg(bg);
     let title = Line::from(vec![
         Span::styled("─", primary),
         Span::styled(" Settings ", primary.add_modifier(Modifier::BOLD)),
@@ -79,142 +45,193 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         .borders(Borders::ALL)
         .border_style(primary)
         .title(title);
-    f.render_widget(block, box_area);
+    f.render_widget(block, area);
 
-    let cx = bx + 3; // border + padding-left 2
-    let cy = by + 2; // border + padding-top 1
-
-    draw_search(app, f, Rect::new(cx, cy, w - 6, 1));
-    let search = &app.config_screen.search;
-    let help = search_field::hints(search.focused, !search.query.is_empty(), HELP);
+    let inner = Rect::new(area.x + 2, area.y + 1, area.width - 4, area.height - 2);
+    app.config_screen.single_pane = inner.width < TWO_PANES_MIN;
+    draw_search(app, f, Rect::new(inner.x, inner.y, inner.width, 1));
+    let help = help(app, inner.width);
     let footer = match app.config_screen.status {
         Some(_) => 1,
-        None => super::hint_line::height(&help, w - 6),
+        None => super::hint_line::height(&help, inner.width),
     };
-    let footer_y = (by + h - 1).saturating_sub(footer);
-    draw_options(app, f, bx, cy + 2, w, footer_y);
+    let footer_y = inner.bottom().saturating_sub(footer);
+    let top = inner.y + 2;
+    let body = Rect::new(inner.x, top, inner.width, footer_y.saturating_sub(top + 1));
+    draw_body(app, f, body);
+    let footer_area = Rect::new(inner.x, footer_y, inner.width, footer);
     match &mut app.config_screen.status {
-        Some(status) => {
-            let covered = app.config_screen.edit.is_some();
-            draw_status(f, Rect::new(cx, by + h - 2, w - 6, 1), status, covered)
-        }
-        None => super::hint_line::draw(f, Rect::new(cx, footer_y, w - 6, footer), &help),
+        Some(status) => draw_status(f, footer_area, status),
+        None => super::hint_line::draw(f, footer_area, &help),
     }
-    config_edit::draw(app, f, area);
 }
 
-/// The option list: a `$background` panel of section headers and field rows.
-fn draw_options(app: &mut App, f: &mut Frame, bx: u16, top: u16, w: u16, help_y: u16) {
-    let opt_width = OPT_W.min(w.saturating_sub(6));
-    let opt_x = bx + 3 + w.saturating_sub(6 + OPT_W) / 2;
-    let visible = help_y.saturating_sub(top + 1);
-    let region = Rect::new(opt_x, top, opt_width, visible);
-    crate::mouse::register_region(app, region, crate::mouse::MouseTarget::Config);
-    f.buffer_mut().set_style(region, theme::on_bg::plain());
-    let bg = theme::background();
-    let fields: Vec<ConfigField> = config::filtered(app).into_iter().cloned().collect();
-    let lines = config_options::build_lines(
-        &fields,
-        app.config_screen.search.query.trim().is_empty() || fields.len() > 5,
-    );
-    let total = lines.len() as u16;
-    let options: Vec<_> = lines
-        .iter()
-        .map(|line| match line {
-            Opt::Row { index, .. } => Some(*index),
-            _ => None,
-        })
-        .collect();
-    let rows = Rect::new(opt_x, top, opt_width.saturating_sub(1), visible);
-    let offset = app.config_screen.list.layout(&options, rows);
-    let highlighted = app.config_screen.list.selected();
-    for (row, line) in lines.iter().skip(offset).take(visible as usize).enumerate() {
-        let y = top + row as u16;
-        match line {
-            Opt::Blank => {}
-            Opt::Section(label) => draw_section(f, Rect::new(opt_x, y, opt_width, 1), label, bg),
-            Opt::Header(text) => {
-                f.buffer_mut().set_stringn(
-                    opt_x,
-                    y,
-                    text,
-                    opt_width as usize,
-                    Style::default()
-                        .fg(theme::muted())
-                        .bg(bg)
-                        .add_modifier(Modifier::DIM),
-                );
-            }
-            Opt::Row { index, name, value } => {
-                let (name_style, value_style) = if *index == highlighted {
-                    let bar = Rect::new(opt_x, y, opt_width.saturating_sub(1), 1);
-                    f.buffer_mut().set_style(bar, list_cursor::style());
-                    (list_cursor::style(), list_cursor::style())
-                } else {
-                    let name = Style::default().fg(theme::foreground()).bg(bg);
-                    let value = Style::default().fg(theme::muted()).bg(bg);
-                    (
-                        name.add_modifier(Modifier::BOLD),
-                        value.remove_modifier(Modifier::DIM),
-                    )
-                };
-                let buf = f.buffer_mut();
-                buf.set_stringn(
-                    opt_x + CURSOR_W as u16,
-                    y,
-                    name,
-                    NAME_W.min(opt_width.saturating_sub(CURSOR_W as u16) as usize),
-                    name_style,
-                );
-                buf.set_stringn(
-                    opt_x + (CURSOR_W + NAME_W + GAP) as u16,
-                    y,
-                    value,
-                    VALUE_W
-                        .min(opt_width.saturating_sub((CURSOR_W + NAME_W + GAP) as u16) as usize),
-                    value_style,
-                );
-            }
-        }
+/// The settings pane's width inside an `inner`-wide page.
+fn settings_width(app: &App, inner: u16) -> u16 {
+    match inner < TWO_PANES_MIN {
+        true => inner,
+        false => inner.saturating_sub(groups_width(app, inner) + 3),
     }
+}
 
-    // Scrollbar in the stable gutter (last column) when the list overflows.
-    let target = crate::mouse::MouseTarget::Config;
-    let x = opt_x + opt_width - 1;
-    scrollbar::column(app, f, target, x, region, total.into(), offset);
+fn groups_width(app: &App, inner: u16) -> u16 {
+    config_groups::width(app).min(inner / 3)
+}
+
+fn details_width(settings: u16) -> u16 {
+    (settings / 3).clamp(30, 48)
+}
+
+/// The editor's width: the details column, else the whole settings pane.
+fn editor_width(app: &App, inner: u16) -> u16 {
+    let settings = settings_width(app, inner);
+    match settings >= SIDE_DETAILS_MIN {
+        true => details_width(settings),
+        false => settings,
+    }
+}
+
+/// Both panes with a rule between them, or the focused one alone on a narrow screen.
+fn draw_body(app: &mut App, f: &mut Frame, body: Rect) {
+    if app.config_screen.single_pane {
+        match config::pane(app) {
+            Pane::Groups => config_groups::draw(app, f, body, true),
+            Pane::Settings => draw_settings(app, f, body),
+        }
+        return;
+    }
+    let side = groups_width(app, body.width);
+    config_groups::draw(app, f, Rect::new(body.x, body.y, side, body.height), false);
+    super::pane_rule::vertical(f, body.x + side + 1, body.y, body.height);
+    let x = body.x + side + 3;
+    draw_settings(
+        app,
+        f,
+        Rect::new(x, body.y, body.right().saturating_sub(x), body.height),
+    );
+}
+
+/// The open group's title, its settings and the highlighted setting's details.
+fn draw_settings(app: &mut App, f: &mut Frame, area: Rect) {
+    let editing = app.config_screen.edit.is_some();
+    if editing && area.width < SIDE_DETAILS_MIN {
+        let crumb = crumb(app);
+        config_edit::draw(app, f, area, Some(&crumb));
+        return;
+    }
+    f.buffer_mut()
+        .set_line(area.x, area.y, &title(app), area.width);
+    let rows = Rect::new(
+        area.x,
+        area.y + 2,
+        area.width,
+        area.height.saturating_sub(2),
+    );
+    let field = config::filtered(app)
+        .get(app.config_screen.list.selected())
+        .map(|field| (*field).clone());
+    if rows.width >= SIDE_DETAILS_MIN {
+        let side = details_width(rows.width);
+        let list = Rect::new(rows.x, rows.y, rows.width - side - 3, rows.height);
+        config_options::draw(app, f, list);
+        super::pane_rule::vertical(f, rows.right() - side - 2, rows.y, rows.height);
+        let details = Rect::new(rows.right() - side, rows.y, side, rows.height);
+        if editing {
+            config_edit::draw(app, f, details, None);
+            return;
+        }
+        if let Some(field) = field {
+            config_details::draw(app, f, details, &field, true);
+        }
+        return;
+    }
+    let strip = match rows.height {
+        14.. => 5,
+        9.. => 3,
+        _ => 0,
+    };
+    let list_height = rows
+        .height
+        .saturating_sub(if strip > 0 { strip + 1 } else { 0 });
+    config_options::draw(app, f, Rect::new(rows.x, rows.y, rows.width, list_height));
+    if strip == 0 {
+        return;
+    }
+    super::pane_rule::horizontal(f, rows.x, rows.y + list_height, rows.width);
+    if let Some(field) = field {
+        let details = Rect::new(rows.x, rows.y + list_height + 1, rows.width, strip);
+        config_details::draw(app, f, details, &field, false);
+    }
+}
+
+/// The open group and what it holds, or the search's result count.
+fn title(app: &App) -> Line<'static> {
+    let bg = theme::background();
+    let name = Style::default().fg(theme::foreground()).bg(bg);
+    let note = theme::dim(theme::muted()).bg(bg);
+    if !app.config_screen.search.query.trim().is_empty() {
+        let count = config::filtered(app).len();
+        let plural = if count == 1 { "" } else { "s" };
+        return Line::from(vec![
+            Span::styled("Search results", name.add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  {count} setting{plural}"), note),
+        ]);
+    }
+    let Some(group) = config::selected_group(app) else {
+        return Line::default();
+    };
+    Line::from(vec![
+        Span::styled(group.name.clone(), name.add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  {}", group.description), note),
+    ])
+}
+
+/// What the editor's crumb names: the open group, or the search.
+fn crumb(app: &App) -> String {
+    match app.config_screen.search.query.trim().is_empty() {
+        true => config::selected_group(app).map_or_else(String::new, |group| group.name.clone()),
+        false => "Search results".to_owned(),
+    }
+}
+
+fn help(app: &App, inner: u16) -> Vec<Hint> {
+    if app.config_screen.edit.is_some() {
+        return config_edit::hints(app, editor_width(app, inner));
+    }
+    let screen = &app.config_screen;
+    let searching = !screen.search.query.trim().is_empty();
+    let pane = config::pane(app);
+    let mut list = vec![hints::NAVIGATE];
+    if !screen.single_pane && !searching {
+        list.push((key::TAB_LEFT_RIGHT, action::SWITCH_PANE));
+    }
+    match pane {
+        Pane::Groups => list.push((key::ENTER, action::OPEN)),
+        Pane::Settings => list.push((key::ENTER, action::EDIT)),
+    }
+    list.push(hints::SEARCH);
+    if pane == Pane::Settings {
+        list.push((key::CTRL_R, action::RESET));
+    }
+    let details = &screen.details;
+    if details.lines > details.visible {
+        list.push((key::SHIFT_ARROWS, action::SCROLL_DETAILS));
+    }
+    list.push(
+        match screen.single_pane && pane == Pane::Settings && !searching {
+            true => hints::BACK,
+            false => hints::CLOSE,
+        },
+    );
+    search_field::hints(screen.search.focused, searching, &list)
 }
 
 /// A failure or refusal in place of the key hints, in the inline notice's color.
-fn draw_status(f: &mut Frame, area: Rect, status: &mut Notice, covered: bool) {
-    // The nested edit dialog may cover this row: wait until it closes to count it seen.
-    if !covered {
-        status.mark_shown();
-    }
-    let style = super::notice::style(status.severity).bg(theme::surface());
+fn draw_status(f: &mut Frame, area: Rect, status: &mut Notice) {
+    status.mark_shown();
+    let style = super::notice::style(status.severity).bg(theme::background());
     let message = crate::utils::text::ellipsize(&status.text, usize::from(area.width));
     f.buffer_mut().set_string(area.x, area.y, message, style);
-}
-
-/// A centered section rule with the dim dashes and a brighter bold label.
-fn draw_section(f: &mut Frame, area: Rect, label: &str, bg: Color) {
-    let pad = ROW_W.saturating_sub(label.chars().count() + 2);
-    let left = pad / 2;
-    let dim = Style::default()
-        .fg(theme::muted())
-        .bg(bg)
-        .add_modifier(Modifier::DIM);
-    let line = Line::from(vec![
-        Span::styled("─".repeat(left), dim),
-        Span::styled(
-            format!(" {label} "),
-            Style::default()
-                .fg(theme::foreground())
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("─".repeat(pad - left), dim),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
 }
 
 /// The search row: a dim `/` and the shared search field.
@@ -225,8 +242,10 @@ fn draw_search(app: &mut App, f: &mut Frame, area: Rect) {
         &app.config_screen.search,
         "Search settings",
         app.view.cursor_on,
-        theme::surface(),
+        theme::background(),
     );
     app.config_screen.search.area = input;
-    crate::mouse::register_region(app, input, crate::mouse::MouseTarget::Config);
+    if app.config_screen.edit.is_none() {
+        register_region(app, input, MouseTarget::Config);
+    }
 }

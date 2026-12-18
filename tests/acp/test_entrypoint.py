@@ -1,16 +1,24 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import functools
 import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import IO
+from types import SimpleNamespace
+from typing import IO, Any, cast
 
 import pytest
+import sentry_sdk
+from sentry_sdk.envelope import Envelope
+from sentry_sdk.transport import Transport
 
 from tests.conftest import build_test_vibe_config
+from vibe._experimental_harness import ExperimentalHarnessUnavailableError
 import vibe.acp.entrypoint as entrypoint
+from vibe.core.config import VibeConfigSchema
+from vibe.observability.sentry import _close_sentry
 from vibe.utils.platform import is_windows
 
 _POSIX_ONLY = pytest.mark.skipif(
@@ -79,7 +87,7 @@ def test_crash_reports_follow_telemetry_and_stay_off_self_hosted(
         ],
     )
 
-    entrypoint._start_crash_reporting(config)
+    entrypoint._start_crash_reporting(config, org_config_known=True)
 
     assert calls == [enabled]
 
@@ -303,3 +311,282 @@ def test_acp_starts_over_stdio_pipes(
 
     with pytest.raises(AssertionError, match="ACP startup ran"):
         _start_acp(monkeypatch, reader, writer)
+
+
+def _launch_until_the_harness_check(
+    monkeypatch: pytest.MonkeyPatch,
+    pipe: tuple[IO[str], IO[str]],
+    config: VibeConfigSchema | None,
+    *,
+    config_error: Exception | None = None,
+    org_config_known: bool = True,
+) -> None:
+    async def build_orchestrator() -> object:
+        if config is None:
+            raise config_error or RuntimeError("config broken")
+        return SimpleNamespace(config=config)
+
+    def no_harness() -> None:
+        raise ExperimentalHarnessUnavailableError("no harness")
+
+    monkeypatch.setattr(entrypoint, "bootstrap_vibe_home", lambda: None)
+    monkeypatch.setattr(entrypoint, "init_harness_files_manager", lambda *_: None)
+    monkeypatch.setattr(entrypoint, "init_file_logging", lambda _path: None)
+    monkeypatch.setattr(entrypoint, "build_default_orchestrator", build_orchestrator)
+    monkeypatch.setattr(entrypoint, "require_experimental_harness", no_harness)
+    monkeypatch.setattr(
+        entrypoint, "_apply_held_org_config", lambda _orchestrator: org_config_known
+    )
+    monkeypatch.setattr("sys.stdin", pipe[0])
+    monkeypatch.setattr("sys.stdout", pipe[1])
+    monkeypatch.setattr("sys.argv", ["vibe-acp"])
+    with pytest.raises(SystemExit):
+        entrypoint.main()
+    _close_sentry()
+
+
+@_POSIX_ONLY
+def test_startup_failures_wait_until_a_launch_loads_the_config(
+    pipe: tuple[IO[str], IO[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    class _CapturingTransport(Transport):
+        def capture_envelope(self, envelope: Envelope) -> None:
+            if (event := envelope.get_event()) is not None:
+                exception = cast(dict[str, Any], event)["exception"]
+                events.append(exception["values"][0]["value"])
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "vibe.observability.sentry._ACP_SENTRY_DSN", "http://key@127.0.0.1:9/1"
+    )
+    monkeypatch.setattr(
+        sentry_sdk,
+        "init",
+        functools.partial(sentry_sdk.init, transport=_CapturingTransport),
+    )
+    held = entrypoint._held_crash_reports_dir()
+
+    _launch_until_the_harness_check(monkeypatch, pipe, config=None)
+    assert events == []
+    assert len(list(held.glob("*.envelope"))) == 2
+
+    _launch_until_the_harness_check(
+        monkeypatch, pipe, config=build_test_vibe_config(enable_telemetry=True)
+    )
+    assert events == ["RuntimeError", "no harness", "no harness"]
+    assert list(held.glob("*.envelope")) == []
+
+
+@_POSIX_ONLY
+def test_a_session_without_a_startup_config_holds_only_the_startup_failure(
+    pipe: tuple[IO[str], IO[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vibe.acp.agent as agent
+
+    async def broken_config() -> object:
+        raise RuntimeError("config broken")
+
+    reporting_while_serving: list[bool] = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "vibe.observability.sentry._ACP_SENTRY_DSN", "http://key@127.0.0.1:9/1"
+    )
+    monkeypatch.setattr(entrypoint, "bootstrap_vibe_home", lambda: None)
+    monkeypatch.setattr(entrypoint, "init_harness_files_manager", lambda *_: None)
+    monkeypatch.setattr(entrypoint, "init_file_logging", lambda _path: None)
+    monkeypatch.setattr(entrypoint, "build_default_orchestrator", broken_config)
+    monkeypatch.setattr(entrypoint, "require_experimental_harness", lambda: None)
+    monkeypatch.setattr(
+        agent,
+        "run_acp_server",
+        lambda **_kwargs: reporting_while_serving.append(sentry_sdk.is_initialized()),
+    )
+    monkeypatch.setattr("sys.stdin", pipe[0])
+    monkeypatch.setattr("sys.stdout", pipe[1])
+    monkeypatch.setattr("sys.argv", ["vibe-acp"])
+
+    entrypoint.main()
+
+    assert reporting_while_serving == [False]
+    assert len(list(entrypoint._held_crash_reports_dir().glob("*.envelope"))) == 1
+
+
+@_POSIX_ONLY
+def test_a_launch_never_sends_what_a_launch_with_telemetry_off_in_its_env_held(
+    pipe: tuple[IO[str], IO[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    class _CapturingTransport(Transport):
+        def capture_envelope(self, envelope: Envelope) -> None:
+            if (event := envelope.get_event()) is not None:
+                exception = cast(dict[str, Any], event)["exception"]
+                events.append(exception["values"][0]["value"])
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "vibe.observability.sentry._ACP_SENTRY_DSN", "http://key@127.0.0.1:9/1"
+    )
+    monkeypatch.setattr(
+        sentry_sdk,
+        "init",
+        functools.partial(sentry_sdk.init, transport=_CapturingTransport),
+    )
+    monkeypatch.setenv("VIBE_ENABLE_TELEMETRY", "false")
+    _launch_until_the_harness_check(monkeypatch, pipe, config=None)
+    monkeypatch.delenv("VIBE_ENABLE_TELEMETRY")
+
+    _launch_until_the_harness_check(
+        monkeypatch, pipe, config=build_test_vibe_config(enable_telemetry=True)
+    )
+
+    assert events == ["no harness"]
+
+
+@_POSIX_ONLY
+def test_a_launch_never_sends_what_a_launch_with_telemetry_off_in_its_dotenv_held(
+    pipe: tuple[IO[str], IO[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vibe.core.config as core_config
+
+    monkeypatch.chdir(tmp_path)
+    events = _capture_events(monkeypatch)
+    monkeypatch.setattr(
+        core_config,
+        "load_dotenv_values",
+        lambda: monkeypatch.setenv("VIBE_ENABLE_TELEMETRY", "false"),
+    )
+    _launch_until_the_harness_check(monkeypatch, pipe, config=None)
+    monkeypatch.delenv("VIBE_ENABLE_TELEMETRY")
+    monkeypatch.setattr(core_config, "load_dotenv_values", lambda: None)
+
+    _launch_until_the_harness_check(
+        monkeypatch, pipe, config=build_test_vibe_config(enable_telemetry=True)
+    )
+
+    assert events == ["no harness"]
+
+
+def _capture_events(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    events: list[str] = []
+
+    class _CapturingTransport(Transport):
+        def capture_envelope(self, envelope: Envelope) -> None:
+            if (event := envelope.get_event()) is not None:
+                exception = cast(dict[str, Any], event)["exception"]
+                events.append(exception["values"][0]["value"])
+
+    monkeypatch.setattr(
+        "vibe.observability.sentry._ACP_SENTRY_DSN", "http://key@127.0.0.1:9/1"
+    )
+    monkeypatch.setattr(
+        sentry_sdk,
+        "init",
+        functools.partial(sentry_sdk.init, transport=_CapturingTransport),
+    )
+    return events
+
+
+@_POSIX_ONLY
+def test_a_config_error_is_held_without_the_values_it_quotes(
+    pipe: tuple[IO[str], IO[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import BaseModel, ValidationError
+
+    class _McpServer(BaseModel):
+        command: str
+
+    # Built at runtime: the stack frames quote this file's source lines.
+    secret = "ghp_" + "FAKESECRET0123"
+    with pytest.raises(ValidationError) as caught:
+        _McpServer.model_validate({"env": {"GITHUB_TOKEN": secret}})
+    monkeypatch.chdir(tmp_path)
+    _capture_events(monkeypatch)
+
+    _launch_until_the_harness_check(
+        monkeypatch, pipe, config=None, config_error=caught.value
+    )
+
+    held = b"".join(
+        path.read_bytes()
+        for path in entrypoint._held_crash_reports_dir().glob("*.envelope")
+    )
+    assert secret.encode() not in held
+    assert b"ValidationError: command missing" in held
+
+
+@_POSIX_ONLY
+def test_reports_wait_while_the_org_config_is_unknown(
+    pipe: tuple[IO[str], IO[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    events = _capture_events(monkeypatch)
+    _launch_until_the_harness_check(monkeypatch, pipe, config=None)
+
+    _launch_until_the_harness_check(
+        monkeypatch,
+        pipe,
+        config=build_test_vibe_config(enable_telemetry=True),
+        org_config_known=False,
+    )
+
+    assert events == ["no harness"]
+    assert len(list(entrypoint._held_crash_reports_dir().glob("*.envelope"))) == 2
+
+
+def test_without_a_mistral_provider_no_org_config_can_apply() -> None:
+    config = VibeConfigSchema.model_construct(providers=[], models={})
+
+    assert entrypoint._apply_held_org_config(cast(Any, SimpleNamespace(config=config)))
+
+
+def test_a_mistral_provider_without_a_credential_keeps_the_reports_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from vibe.core.config.default_orchestrator import build_default_orchestrator
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    orchestrator = asyncio.run(build_default_orchestrator())
+
+    assert not entrypoint._apply_held_org_config(orchestrator)
+
+
+def test_a_held_org_opt_out_turns_crash_reports_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from vibe.app_server._org_config_service import OrgConfigService
+    from vibe.core.config._self_hosted import crash_reports_allowed
+    from vibe.core.config.default_orchestrator import build_default_orchestrator
+
+    async def held_opt_out(_self: object, _key: object) -> str:
+        return "enable_telemetry = false\n"
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    monkeypatch.setenv("VIBE_ENABLE_TELEMETRY", "true")
+    monkeypatch.setattr(OrgConfigService, "key_for", lambda _orchestrator: object())
+    monkeypatch.setattr(OrgConfigService, "load", held_opt_out)
+    orchestrator = asyncio.run(build_default_orchestrator())
+    assert crash_reports_allowed(orchestrator.config)
+
+    assert entrypoint._apply_held_org_config(orchestrator)
+
+    assert not crash_reports_allowed(orchestrator.config)
+
+
+def test_a_mistral_account_without_a_held_org_config_is_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from vibe.core.config.default_orchestrator import build_default_orchestrator
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    orchestrator = asyncio.run(build_default_orchestrator())
+
+    assert not entrypoint._apply_held_org_config(orchestrator)

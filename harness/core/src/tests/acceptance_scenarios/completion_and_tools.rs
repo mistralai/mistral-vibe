@@ -783,6 +783,201 @@ fn tool_discovery_reports_the_returned_count_when_matches_exceed_the_limit() {
 }
 
 ///
+/// *Prepare*: A session exposes one connector with guidance and two tools.
+/// *Do*: In one Turn, search twice in one reply, search again in the next reply, restart from the
+/// checkpoint, and search once more; then search in the next Turn.
+/// *Assert*: The Turn's first result prints the guidance and its later results leave it out, also
+/// after the restart; the next Turn's first result prints it again.
+///
+#[test]
+fn connector_guidance_is_printed_once_per_turn() {
+    // Prepare
+    let turn_id = "turn-guidance-once";
+    let next_turn_id = "turn-guidance-next";
+    let mut harness_config = config();
+    harness_config.capabilities.tool_groups = serde_json::from_value(json!([{
+        "name": "github",
+        "description": "Repositories you can reach: alpha, beta.",
+        "tools": [
+            {
+                "name": "search_issues",
+                "description": "Search GitHub issues",
+                "input_schema": {"type": "object"},
+                "exposure": "programmatic",
+            },
+            {
+                "name": "search_pull_requests",
+                "description": "Search GitHub pull requests",
+                "input_schema": {"type": "object"},
+                "exposure": "programmatic",
+            },
+        ],
+    }]))
+    .expect("tool discovery configuration is valid");
+    let issues_with_guidance = "---\nmode: best_match\nrelevantFunctionCount: 2\nrelatedFunctionCount: 2\nrelatedConnectorCount: 1\nrelevantConnectorNoticeCount: 1\n---\n\n# Best Matching Tool Candidates\n\n1. github.search_issues - 16.0\n2. github.search_pull_requests - 6.9\n\n# Connector Guidance\n\n<connector-guidance>\n  <connector>\n    <name>github</name>\n    <status>connected</status>\n    <guidance>Repositories you can reach: alpha, beta.</guidance>\n  </connector>\n</connector-guidance>";
+    let pull_requests_without_guidance = "---\nmode: best_match\nrelevantFunctionCount: 2\nrelatedFunctionCount: 2\nrelatedConnectorCount: 1\nrelevantConnectorNoticeCount: 0\n---\n\n# Best Matching Tool Candidates\n\n1. github.search_pull_requests - 25.0\n2. github.search_issues - 6.9";
+    let issues_without_guidance = "---\nmode: best_match\nrelevantFunctionCount: 2\nrelatedFunctionCount: 2\nrelatedConnectorCount: 1\nrelevantConnectorNoticeCount: 0\n---\n\n# Best Matching Tool Candidates\n\n1. github.search_issues - 16.0\n2. github.search_pull_requests - 6.9";
+    let discovery_finished = |turn_id: &str, call_id: &str| {
+        json!({
+            "type": "tool_discovery_finished",
+            "turn_id": turn_id,
+            "call_id": call_id,
+            "summary": {
+                "kind": "best_match",
+                "tool_count": 2,
+                "connector_notice_count": 0,
+                "group_namespaces": ["github"],
+            },
+        })
+    };
+    let text_result = |text: &str| {
+        json!({
+            "type": "success",
+            "content": [{"type": "text", "text": text}],
+        })
+    };
+    let mut runtime = SynchronousRuntime::new(harness_config.clone());
+    let first_completion = runtime.start_turn(turn_id, "find GitHub work");
+    let parallel_searches = vec![
+        tool_call(
+            "search-issues",
+            "search_tool_functions",
+            json!({"query": "search issues"}),
+        ),
+        tool_call(
+            "search-pull-requests",
+            "search_tool_functions",
+            json!({"query": "search pull requests"}),
+        ),
+    ];
+    let later_search = vec![tool_call(
+        "search-issues-again",
+        "search_tool_functions",
+        json!({"query": "search issues"}),
+    )];
+    let search_after_restart = vec![tool_call(
+        "search-issues-after-restart",
+        "search_tool_functions",
+        json!({"query": "search issues"}),
+    )];
+    let next_turn_search = vec![tool_call(
+        "search-issues-next-turn",
+        "search_tool_functions",
+        json!({"query": "search issues"}),
+    )];
+
+    // Do
+    let second_completion = runtime
+        .apply(
+            tool_call_completion(action_id(&first_completion), parallel_searches.clone()),
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe(assistant_tool_calls_committed(
+                    turn_id,
+                    &first_completion,
+                    &parallel_searches,
+                ))
+                .observe(core_tool_execution_started(turn_id, "search-issues"))
+                .observe(core_tool_execution_started(turn_id, "search-pull-requests"))
+                .observe(discovery_finished(turn_id, "search-issues"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-issues",
+                    text_result(issues_with_guidance),
+                ))
+                .observe(discovery_finished(turn_id, "search-pull-requests"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-pull-requests",
+                    text_result(pull_requests_without_guidance),
+                )),
+        )
+        .only_action();
+    let third_completion = runtime
+        .apply(
+            tool_call_completion(action_id(&second_completion), later_search.clone()),
+            running(turn_id)
+                .dispatch(llm_call(2))
+                .observe(assistant_tool_calls_committed(
+                    turn_id,
+                    &second_completion,
+                    &later_search,
+                ))
+                .observe(core_tool_execution_started(turn_id, "search-issues-again"))
+                .observe(discovery_finished(turn_id, "search-issues-again"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-issues-again",
+                    text_result(issues_without_guidance),
+                )),
+        )
+        .only_action();
+    runtime.restart_from_checkpoint_with_config(harness_config.clone());
+    let fourth_completion = runtime
+        .apply(
+            tool_call_completion(action_id(&third_completion), search_after_restart.clone()),
+            running(turn_id)
+                .dispatch(llm_call(3))
+                .observe(assistant_tool_calls_committed(
+                    turn_id,
+                    &third_completion,
+                    &search_after_restart,
+                ))
+                .observe(core_tool_execution_started(
+                    turn_id,
+                    "search-issues-after-restart",
+                ))
+                .observe(discovery_finished(turn_id, "search-issues-after-restart"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-issues-after-restart",
+                    text_result(issues_without_guidance),
+                )),
+        )
+        .only_action();
+    runtime.finish_turn_with_text(turn_id, &fourth_completion, "GitHub work found");
+    let next_turn_completion = runtime
+        .apply(
+            user_message(next_turn_id, "find more GitHub work", "queue"),
+            running(next_turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(next_turn_id, "find more GitHub work")),
+        )
+        .only_action();
+    let next_turn_second_completion = runtime
+        .apply(
+            tool_call_completion(action_id(&next_turn_completion), next_turn_search.clone()),
+            running(next_turn_id)
+                .dispatch(llm_call(1))
+                .observe(assistant_tool_calls_committed(
+                    next_turn_id,
+                    &next_turn_completion,
+                    &next_turn_search,
+                ))
+                .observe(core_tool_execution_started(
+                    next_turn_id,
+                    "search-issues-next-turn",
+                ))
+                .observe(discovery_finished(next_turn_id, "search-issues-next-turn"))
+                .observe(tool_execution_finished(
+                    next_turn_id,
+                    "search-issues-next-turn",
+                    text_result(issues_with_guidance),
+                )),
+        )
+        .only_action();
+    runtime.finish_turn_with_text(
+        next_turn_id,
+        &next_turn_second_completion,
+        "more GitHub work found",
+    );
+
+    // Assert
+    assert_eq!(fourth_completion["iteration"], 3);
+    assert_eq!(next_turn_second_completion["iteration"], 1);
+}
+
+///
 /// *Prepare*: A Runtime owns one pending completion and then loses both model-input caches.
 /// *Do*: Request a full model-input resynchronization and complete the refreshed Action.
 /// *Assert*: Core refreshes the same Action with complete replacement payloads and does not change the turn.

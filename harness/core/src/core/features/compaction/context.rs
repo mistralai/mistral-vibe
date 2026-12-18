@@ -17,6 +17,15 @@ const USER_CARRY_TOKENS: usize = 20_000;
 /// The carry takes at most the room the system prompt, the tools, the
 /// preamble and the live instructions leave, divided by this.
 const USER_CARRY_ROOM_SHARE: u64 = 4;
+
+/// By default, hook additions get the same fraction as carried user messages.
+pub(super) fn hook_room(room: u64, percent: Option<u8>) -> u64 {
+    match percent {
+        Some(percent) => ((u128::from(room) * u128::from(percent)) / 100) as u64,
+        None => room / USER_CARRY_ROOM_SHARE,
+    }
+}
+
 /// The share of the room, in percent, a cut summary or a new message cut in
 /// place keeps, so that what comes next, such as a steer or a short tool
 /// result, still fits under the threshold.

@@ -245,7 +245,7 @@ pub async fn round(
             verdict,
         } => match verdict {
             SetupVerdict::Continue { outcome } => {
-                let warning = exit::warnings_message(&outcome.warnings);
+                let warning = exit::outcome_warnings(&outcome);
                 let parts = parts_rx
                     .await
                     .expect("the boot sends the child parts first");

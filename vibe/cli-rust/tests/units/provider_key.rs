@@ -62,6 +62,7 @@ pub(crate) fn stored(app: &App, outcome: Result<(), String>, config: Option<Valu
         outcome,
         error_type: None,
         config,
+        cli_auth_mechanism: None,
     }
 }
 

@@ -327,14 +327,11 @@ pub(crate) fn runtime_contracts(
         .collect()
 }
 
-pub(crate) fn direct_tool_name(environment: CommandEnvironment, name: &str) -> Option<ToolName> {
+/// The model-facing names of the tools this feature offers in `environment`.
+pub(crate) fn direct_names(environment: CommandEnvironment) -> impl Iterator<Item = &'static str> {
     ToolName::ALL
         .into_iter()
-        .find(|tool_name| tool_name.direct_name(environment) == Some(name))
-}
-
-pub(crate) fn is_direct_name(environment: CommandEnvironment, name: &str) -> bool {
-    direct_tool_name(environment, name).is_some()
+        .filter_map(move |tool_name| tool_name.direct_name(environment))
 }
 
 #[cfg(test)]

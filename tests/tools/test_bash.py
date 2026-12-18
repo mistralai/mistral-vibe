@@ -27,6 +27,7 @@ from vibe.core.tools.builtins.bash import (
     BashArgs,
     BashToolConfig,
     CapturedShellResult,
+    _builtin_arguments,
     _get_default_denylist,
     _get_default_denylist_standalone,
     default_read_only_commands,
@@ -1630,6 +1631,191 @@ def test_shell_wrappers_do_not_hide_lesskey_options(shell_kind, command):
 
     assert isinstance(permission, PermissionContext)
     assert permission.permission is ToolPermission.ASK
+
+
+def _resolve_allowlisted_permission(
+    shell_kind: str, allowlist: list[str], command: str, **config
+) -> PermissionContext | None:
+    if shell_kind == "legacy":
+        tool = Bash(
+            config_getter=lambda: BashToolConfig(allowlist=allowlist, **config),
+            state=BaseToolState(),
+        )
+        return tool.resolve_permission(BashArgs(command=command))
+    managed = ExperimentalBash(
+        config_getter=lambda: ExperimentalBashToolConfig(allowlist=allowlist, **config),
+        state=BaseToolState(),
+    )
+    return managed.resolve_permission(ExperimentalBashArgs(command=command))
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    ("allowlist", "command", "guarded"),
+    [
+        ("env", "env -i find . -delete", "find . -delete"),
+        ("env", "env -u HOME FOO=1 find . -delete", "find . -delete"),
+        ("env", "env - find . -delete", "find . -delete"),
+        ("env", "env - FOO=1 find . -delete", "find . -delete"),
+        ("env", "env command find . -delete", "find . -delete"),
+        ("env", "env builtin find . -delete", "find . -delete"),
+        ("timeout", "timeout 5 find . -delete", "find . -delete"),
+        ("nohup", "nohup env FOO=1 find . -delete", "find . -delete"),
+        # An unreadable wrapper is approved as written, whatever it runs.
+        ("env", "env -S 'find . -delete'", "env -S 'find . -delete'"),
+        ("env", "env -C . ls", "env -C . ls"),
+        (
+            "timeout",
+            "timeout --sig=KILL 5 find . -delete",
+            "timeout --sig=KILL 5 find . -delete",
+        ),
+    ],
+)
+@pytest.mark.parametrize("config", [{}, {"sensitive_file_patterns": []}])
+def test_allowlisted_wrappers_do_not_hide_guardrailed_commands(
+    shell_kind, allowlist, command, guarded, config, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    permission = _resolve_allowlisted_permission(
+        shell_kind, [allowlist], command, **config
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert guarded in [rp.session_pattern for rp in permission.required_permissions]
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("command", ["env FOO=1 gdb ./a.out", "env - gdb ./a.out"])
+def test_wrapper_guardrail_denylist_applies_to_wrapped_command(shell_kind, command):
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.NEVER
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command", ["env -C . grep gdb file", "env -C gdb ls", "env -C . gdb ./a.out"]
+)
+def test_unreadable_wrapper_is_asked_not_denied(shell_kind, command):
+    permission = _resolve_allowlisted_permission(
+        shell_kind, ["env", "grep", "ls"], command
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert [rp.session_pattern for rp in permission.required_permissions] == [command]
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . -name '*.py' | xargs python3",
+        "ls *.py | xargs -n1 python3",
+        "find . | xargs xargs python3",
+        "find . | xargs -I % xargs -a files.txt python3",
+        "find . | xargs -I % xargs --arg-file=files.txt python3",
+        "xargs -a files.txt python3",
+        "find . -name '*.sh' | xargs sh",
+        "find . | xargs env python3",
+        "find . | xargs command python3",
+        "find . | xargs command xargs python3",
+        "find . | xargs -d , -n1 python3",
+        "find . | xargs -a - python3",
+        # The outer xargs still appends its operands to python3.
+        "find . | xargs xargs -a /dev/null python3",
+    ],
+)
+def test_xargs_operand_is_not_a_standalone_command(shell_kind, command):
+    # xargs appends the operands it reads, so its command never runs bare.
+    permission = _resolve_allowlisted_permission(
+        shell_kind, ["find", "xargs", "ls"], command
+    )
+
+    assert permission is None or permission.permission is not ToolPermission.NEVER
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . | xargs gdb",
+        # The placeholder is absent, so python3 runs bare for each input line.
+        "find . | xargs -I % python3",
+        "find . | xargs -i python3",
+        "find . | xargs --replace python3",
+        # The command gets the terminal.
+        "find . | xargs -o python3",
+        "find . | xargs -0o python3",
+        "find . | xargs --open-tty python3",
+        # eval reads appended words as more script, not as python3's operands.
+        "find . | xargs eval python3",
+        # The inner xargs reads empty input, so python3 gets no operands.
+        "find . | xargs -I % xargs python3",
+        "find . | xargs -I % xargs -a /dev/stdin python3",
+        "find . | xargs -I % xargs --arg-file=- python3",
+        # An empty argument file gives python3 no operands.
+        "xargs -a /dev/null python3",
+        "xargs --arg-file /dev/null python3",
+        "xargs -a files.txt --arg-file=/dev/null python3",
+        "xargs -a //dev/null python3",
+        "xargs -a /dev/./null python3",
+    ],
+)
+def test_xargs_operand_keeps_the_denylist(shell_kind, command):
+    permission = _resolve_allowlisted_permission(shell_kind, ["find", "xargs"], command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.NEVER
+
+
+@pytest.mark.parametrize(
+    ("tokens", "arguments"),
+    [
+        (["builtin", "--", "cd", "x"], ["cd", "x"]),
+        (["builtin", "cd", "x"], ["cd", "x"]),
+        (["command", "-p", "--", "find", "."], ["find", "."]),
+        (["command", "-v", "find"], []),
+        (["command", "-V", "find"], []),
+    ],
+)
+def test_builtin_arguments(tokens, arguments):
+    assert _builtin_arguments(tokens) == arguments
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env python3 < script.py",
+        "env FOO=1 python3 <<'EOF'\nprint(1)\nEOF",
+        "timeout 5 python3 < script.py",
+    ],
+)
+def test_wrapped_redirected_standalone_command_asks(shell_kind, command):
+    permission = _resolve_allowlisted_permission(
+        shell_kind, ["env", "timeout"], command
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_wrapped_command_operands_resolve_before_a_later_cd(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "local.txt").write_text("x")
+    permission = _resolve_allowlisted_permission(
+        shell_kind, ["env", "cat", "cd"], "env cat local.txt && cd /tmp"
+    )
+
+    assert isinstance(permission, PermissionContext)
+    labels = [rp.label for rp in permission.required_permissions]
+    assert not any("local.txt" in label for label in labels)
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])

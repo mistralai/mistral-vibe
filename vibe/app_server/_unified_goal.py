@@ -74,6 +74,7 @@ __all__ = [
     "GoalTurnClock",
     "UnifiedGoalHost",
     "UnifiedSessionGoal",
+    "billable_token_count",
     "billable_tokens",
     "goal_path",
     "goal_turn_outcome",
@@ -948,18 +949,25 @@ class GoalTurnClock:
         waited_ms = int(turn.waited * 1000) if turn is not None else 0
         return used, max(0, min(clocked_ms, duration_ms - waited_ms))
 
+    def add_baseline(self, tokens: int, *, spend: GoalSpend | None = None) -> None:
+        if tokens > 0 or spend is not None:
+            for turn in self.turns.values():
+                turn.start_tokens += max(0, tokens)
+                if spend is not None:
+                    turn.start_spend = turn.start_spend.plus(spend)
+
     def forget(self, turn_id: str) -> None:
         self.turns.pop(turn_id, None)
 
 
 def billable_tokens(root: PublicSessionState, children: Iterable[PublicSession]) -> int:
     """Prompt minus cached plus completion tokens, root and subagents together."""
-    return _billable(root.session.token_usage) + sum(
-        _billable(child.token_usage) for child in children
+    return billable_token_count(root.session.token_usage) + sum(
+        billable_token_count(child.token_usage) for child in children
     )
 
 
-def _billable(usage: TokenUsage | None) -> int:
+def billable_token_count(usage: TokenUsage | None) -> int:
     if usage is None:
         return 0
     return max(0, usage.input_tokens - usage.cached_input_tokens) + usage.output_tokens

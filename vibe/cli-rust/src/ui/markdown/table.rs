@@ -105,7 +105,7 @@ fn render_row(
                 rendered.push((' ', Style::default(), None));
             }
             for &(character, style, link) in cell {
-                rendered.push((character, if header { fill } else { style }, link));
+                rendered.push((character, style, link));
             }
             for _ in cell_width(cell)..region {
                 rendered.push((' ', fill, None));

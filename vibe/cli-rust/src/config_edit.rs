@@ -1,35 +1,61 @@
 //! Typed editor behavior for `/config` fields.
 
+mod history;
 mod input;
+mod reload;
+mod scroll;
+mod text;
+mod value;
+mod warnings;
 
 use std::sync::Arc;
 
 use crate::server::Client;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
-use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::app::App;
 use crate::config::{self, ConfigField};
 use crate::option_list::{OptionList, SingleAction};
+use crate::selection::ClickChain;
+use value::{parse_value, raw_text};
 
-pub const MAX_VISIBLE_CHOICES: usize = 14;
+pub use reload::reloaded;
+pub use scroll::{scroll_to, wheel};
+pub use text::{copy_selection, drag, has_selection, press, release};
+pub use warnings::{leave, shadowed_by};
 
 pub struct ConfigEdit {
     pub field: ConfigField,
     pub draft: String,
+    /// The draft as the editor opened: a click elsewhere leaves only an unchanged one.
+    pub opened: String,
     pub cursor: usize,
+    /// The other end of the text selection, as in the composer.
+    pub anchor: Option<usize>,
+    /// Where the press that started a mouse selection landed.
+    pub press: Option<usize>,
+    /// The box's own click chain: its multi-clicks select here and nowhere else.
+    pub chain: ClickChain,
+    /// The text box's inner area from the last draw, for clicks.
+    pub text_area: ratatui::layout::Rect,
     pub input_width: Option<u16>,
     /// First visible row of the text editor.
     pub scroll: usize,
+    /// The wheel moved the text box away from the caret, until the next key or click.
+    pub free_scroll: bool,
     pub target: usize,
+    /// The save-target rows' highlight and hit map, following `target`.
+    pub targets: OptionList<SingleAction>,
     pub error: Option<String>,
+    /// Undo and redo steps of the draft.
+    pub history: history::DraftHistory,
     /// Highlighted choice and the choice-list viewport.
     pub list: OptionList<SingleAction>,
 }
 
 /// The edit open on a field it may write: a locked field only shows its value and layers.
-fn writable_edit(app: &mut App) -> Option<&mut ConfigEdit> {
+pub(super) fn writable_edit(app: &mut App) -> Option<&mut ConfigEdit> {
     app.config_screen
         .edit
         .as_mut()
@@ -51,12 +77,20 @@ pub fn open(app: &mut App, field: ConfigField) {
     let selected = choices.iter().position(|choice| *choice == draft);
     app.config_screen.edit = Some(ConfigEdit {
         cursor: draft.len(),
+        anchor: None,
+        press: None,
+        chain: Default::default(),
+        text_area: ratatui::layout::Rect::default(),
         input_width: None,
+        opened: draft.clone(),
         draft,
         scroll: 0,
+        free_scroll: false,
         target: default_target(&field, &app.config_screen.targets),
+        targets: OptionList::new(default_target(&field, &app.config_screen.targets)),
         field,
         error: None,
+        history: Default::default(),
         list: OptionList::new(selected.unwrap_or_default()),
     });
 }
@@ -83,8 +117,8 @@ pub fn handle_key(
     }
     if writable_edit(app).is_none() {
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => scroll_read_only(app, -1),
-            KeyCode::Down | KeyCode::Char('j') => scroll_read_only(app, 1),
+            KeyCode::Up | KeyCode::Char('k') => scroll::scroll_read_only(app, -1),
+            KeyCode::Down | KeyCode::Char('j') => scroll::scroll_read_only(app, 1),
             _ => {}
         }
         return;
@@ -112,12 +146,11 @@ pub fn handle_key(
         return;
     }
     match key.code {
-        KeyCode::Tab if !app.config_screen.targets.is_empty() => {
-            edit.target = (edit.target + 1) % app.config_screen.targets.len()
-        }
-        KeyCode::BackTab if !app.config_screen.targets.is_empty() => {
+        KeyCode::Tab | KeyCode::BackTab if !app.config_screen.targets.is_empty() => {
             let len = app.config_screen.targets.len();
-            edit.target = (edit.target + len - 1) % len
+            edit.targets
+                .step(key.code == KeyCode::Tab, len, true, |_| true);
+            edit.target = edit.targets.selected();
         }
         KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j')
             if !choices.is_empty() =>
@@ -137,32 +170,15 @@ pub fn resized(app: &mut App) {
     }
 }
 
-/// Scrolls a locked field's value; drawing clamps it to the last row.
-fn scroll_read_only(app: &mut App, delta: isize) {
-    if let Some(edit) = app.config_screen.edit.as_mut() {
-        edit.scroll = edit.scroll.saturating_add_signed(delta);
-    }
-}
-
-pub fn wheel(app: &mut App, delta: isize) {
+/// A click on a save-target row chooses it.
+pub fn target_mouse(app: &mut App, event: MouseEvent) {
     let Some(edit) = writable_edit(app) else {
-        scroll_read_only(app, delta);
         return;
     };
-    let choices = choices(&edit.field);
-    if choices.is_empty() {
-        return;
+    if let Some(index) = edit.targets.mouse(event) {
+        edit.targets.select(index);
+        edit.target = index;
     }
-    if edit.list.free_scroll() {
-        edit.list.wheel(delta > 0, delta.unsigned_abs());
-        return;
-    }
-    let index = edit
-        .list
-        .selected()
-        .saturating_add_signed(delta)
-        .min(choices.len() - 1);
-    select_choice(edit, &choices, index);
 }
 
 /// A click on a choice picks it; returns whether to commit.
@@ -183,6 +199,11 @@ pub fn paste(app: &mut App, text: String) {
     };
     if choices(&edit.field).is_empty() {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        history::record(edit);
+        if edit.anchor.is_some() {
+            let action = crate::chat_input::Action::DeleteLeft;
+            crate::chat_input::apply(&action, &mut edit.draft, &mut edit.cursor, &mut edit.anchor);
+        }
         crate::utils::input_edit::insert(&mut edit.draft, &mut edit.cursor, &text);
         edit.error = None;
     }
@@ -196,7 +217,7 @@ pub fn choices(field: &ConfigField) -> Vec<String> {
     }
 }
 
-fn select_choice(edit: &mut ConfigEdit, choices: &[String], index: usize) {
+pub(super) fn select_choice(edit: &mut ConfigEdit, choices: &[String], index: usize) {
     if let Some(choice) = choices.get(index) {
         edit.draft.clone_from(choice);
         edit.cursor = edit.draft.len();
@@ -205,11 +226,20 @@ fn select_choice(edit: &mut ConfigEdit, choices: &[String], index: usize) {
 }
 
 pub fn choice_label(field: &ConfigField, choice: &str) -> String {
-    field
-        .value_labels
-        .get(choice)
-        .cloned()
-        .unwrap_or_else(|| choice.to_owned())
+    match (field.kind.as_str(), choice) {
+        ("bool", "True") => "On".to_owned(),
+        ("bool", "False") => "Off".to_owned(),
+        _ => field
+            .value_labels
+            .get(choice)
+            .cloned()
+            .unwrap_or_else(|| choice.to_owned()),
+    }
+}
+
+/// The choice matching the field's value now.
+pub fn current_choice(field: &ConfigField) -> String {
+    raw_text(&field.raw_value, &field.kind)
 }
 
 pub fn is_multiline(field: &ConfigField) -> bool {
@@ -237,68 +267,5 @@ pub(crate) fn commit(app: &mut App, client: &Arc<Client>, tx: &mpsc::Sender<conf
             edit.error = Some(text);
             app.config_screen.edit = Some(edit);
         }
-    }
-}
-
-fn raw_text(value: &Value, kind: &str) -> String {
-    match kind {
-        "bool" => if value.as_bool().unwrap_or(false) {
-            "True"
-        } else {
-            "False"
-        }
-        .to_owned(),
-        "complex" => serde_json::to_string_pretty(value).unwrap_or_default(),
-        "list" => value
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default(),
-        _ => value
-            .as_str()
-            .map(str::to_owned)
-            // A null scalar (an unknown context window) edits from an empty
-            // draft, not from the literal text "null".
-            .unwrap_or_else(|| {
-                if value.is_null() {
-                    String::new()
-                } else {
-                    value.to_string()
-                }
-            }),
-    }
-}
-
-fn parse_value(draft: &str, kind: &str) -> Result<Value, String> {
-    match kind {
-        "bool" => match draft {
-            "True" => Ok(Value::Bool(true)),
-            "False" => Ok(Value::Bool(false)),
-            _ => Err("Expected True or False".to_owned()),
-        },
-        "int" => draft
-            .trim()
-            .parse::<i64>()
-            .map(|value| Value::Number(value.into()))
-            .map_err(|_| "Expected an integer".to_owned()),
-        "float" => serde_json::from_str(draft.trim())
-            .ok()
-            .filter(Value::is_number)
-            .ok_or_else(|| "Expected a number".to_owned()),
-        "list" => Ok(Value::Array(
-            draft
-                .lines()
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(|item| Value::String(item.to_owned()))
-                .collect(),
-        )),
-        "complex" => serde_json::from_str(draft).map_err(|_| "Expected valid JSON".to_owned()),
-        _ => Ok(Value::String(draft.to_owned())),
     }
 }

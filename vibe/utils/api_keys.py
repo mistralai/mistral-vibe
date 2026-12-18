@@ -112,6 +112,18 @@ def connection_api_key_policy(
         _cli_oidc_allowed.reset(oidc_token)
 
 
+def _extension_key_fallback() -> bool:
+    """Whether persisted keys serve despite an enabled-but-empty OIDC session.
+
+    The VS Code extension's spawn opts its app-server in
+    (``VIBE_EXTENSION_KEY_FALLBACK``): a console custom domain's sign-in
+    persists plain keys, and with no stored OIDC session those keys are the
+    credential, not a stale one to refuse. Every other process keeps the
+    CLI's strict refusal contract.
+    """
+    return os.environ.get("VIBE_EXTENSION_KEY_FALLBACK", "").lower() in {"1", "true"}
+
+
 @dataclass(frozen=True, slots=True)
 class ApiKeyPolicy:
     """The ``connection_api_key_policy`` in effect in a context, kept to apply
@@ -543,7 +555,14 @@ def resolve_api_key_with_origin(
     if not env_key:
         return None
     if allow_oidc and uses_cli_oidc_credential(env_key):
-        return None
+        # The CLI's contract refuses every key while the OIDC mechanism is
+        # active: a leftover export is a stale credential. The VS Code
+        # extension's app-server opts its process out of that refusal via the
+        # env pair its spawn sets (``VIBE_EXTENSION_KEY_FALLBACK``): a console
+        # custom domain's sign-in persists a plain key, which is the
+        # credential, not a stale one to refuse.
+        if not _extension_key_fallback():
+            return None
     credentials = _session_credentials.get()
     if credentials is not None and (token := credentials.get(env_key)):
         return token, ApiKeyOrigin(ApiKeySource.SESSION, env_key)

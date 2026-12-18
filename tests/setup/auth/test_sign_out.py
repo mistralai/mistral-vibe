@@ -22,6 +22,7 @@ from vibe.core.config import (
 )
 from vibe.core.paths import AUTH_MECHANISM_FILE, GLOBAL_ENV_FILE, WHOAMI_CACHE_FILE
 from vibe.core.types import Backend
+from vibe.setup.auth import _oidc_credentials
 from vibe.setup.auth._auth_mechanism import (
     AuthMechanism,
     clear_auth_mechanism_cache,
@@ -254,12 +255,88 @@ async def test_windows_sign_out_revokes_the_session_but_fails_while_a_keyring_le
 
     broken.clear()
     clear_oidc_token_cache()
+    assert await store.load() is None
     result = await sign_out_cli()
 
     assert result.cleared_oidc is True
     assert revoke_route.call_count == 2
     assert b"rt-leftover" in revoke_route.calls[1].request.content
     assert await store.reload() is None
+
+
+@pytest.mark.asyncio
+async def test_windows_sign_out_flaky_keyring_read_revokes_primary_keeps_legacy_and_recovers_on_retry(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
+    leftover_slot = ("ai.mistral.vibe.oidc", "cli-oidc:v1:tokens")
+    keyring_data: dict[tuple[str, str], str] = {}
+    failed_once = False
+
+    def _flaky_get(service: str, username: str) -> str | None:
+        nonlocal failed_once
+        if (service, username) == leftover_slot and not failed_once:
+            failed_once = True
+            raise KeyringError("transient Credential Manager read error")
+        return keyring_data.get((service, username))
+
+    def _set(service: str, username: str, secret: str) -> None:
+        keyring_data[(service, username)] = secret
+
+    def _delete(service: str, username: str) -> None:
+        if (service, username) not in keyring_data:
+            raise PasswordDeleteError()
+        del keyring_data[(service, username)]
+
+    monkeypatch.setattr("vibe.utils.keyring._should_use_macos_security", lambda: False)
+    monkeypatch.setattr("vibe.utils.token_store.has_keyring_backend", lambda: True)
+    monkeypatch.setattr(
+        "vibe.setup.auth._oidc_credentials.has_keyring_backend", lambda: True
+    )
+    monkeypatch.setattr("vibe.setup.auth._oidc_credentials.is_windows", lambda: True)
+    monkeypatch.setattr(keyring, "get_password", _flaky_get)
+    monkeypatch.setattr(keyring, "set_password", _set)
+    monkeypatch.setattr(keyring, "delete_password", _delete)
+
+    store = OidcCredentialStore()
+    await store.save(_oidc_tokens(refresh_token="rt1"))
+    legacy = _oidc_tokens(refresh_token="rt2").model_copy(
+        update={"session_id": "sess-2"}
+    )
+    keyring_data[leftover_slot] = legacy.model_dump_json()
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    whoami_file = _seed_whoami_cache()
+    revoke_route = _mock_oidc_revocation(respx_mock)
+
+    with pytest.raises(CliSignOutError):
+        await sign_out_cli()
+
+    marker = _oidc_credentials._sign_out_pending_path()
+    assert revoke_route.call_count == 1
+    assert b"rt1" in revoke_route.calls[0].request.content
+    assert leftover_slot in keyring_data
+    assert marker.is_file()
+    assert not AUTH_MECHANISM_FILE.path.exists()
+    assert not whoami_file.exists()
+
+    clear_oidc_token_cache()
+    assert await store.load() is None
+
+    result = await sign_out_cli()
+
+    assert result.signed_out is True
+    assert result.cleared_oidc is True
+    assert revoke_route.call_count == 2
+    assert b"rt2" in revoke_route.calls[1].request.content
+    assert leftover_slot not in keyring_data
+    assert not marker.exists()
+    clear_oidc_token_cache()
+    assert await store.load() is None
 
 
 @pytest.mark.asyncio

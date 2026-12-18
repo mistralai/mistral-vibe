@@ -23,7 +23,8 @@ pub fn route(app: &mut App, client: &Arc<Client>, text: String) {
         | Focus::LogLevelPicker
         | Focus::ThinkingPicker
         | Focus::ModePicker
-        | Focus::ContextApp => {}
+        | Focus::ContextApp
+        | Focus::UsageApp => {}
         Focus::RailWindow => {
             if !crate::transcript_search::paste(app, &text) {
                 crate::tasks_panel::paste(app, &text);
@@ -39,10 +40,16 @@ pub fn route(app: &mut App, client: &Arc<Client>, text: String) {
         Focus::Mcp => crate::mcp::search::paste(app, &text),
         Focus::SessionsPage => crate::sessions_page::keys::paste(app, &text),
         Focus::ModelPicker => crate::model_picker::paste_search(app, &text),
+        Focus::OrgPicker => crate::org_picker::paste_search(app, &text),
         Focus::Plugins => crate::plugins::paste(app, &text),
         Focus::TrustedFolders => crate::trusted_folders::paste(app, client, &text),
         Focus::Hooks => crate::hooks::paste(app, &text),
         Focus::Skills => crate::skills_browser::paste(app, client, &text),
+        Focus::OidcRecovery => {
+            if !text.is_empty() && crate::oidc_recovery::dismiss_for_paste(app) {
+                route(app, client, text);
+            }
+        }
         Focus::OidcMigration => {
             if !text.is_empty()
                 && !crate::oidc_migration::paste(app, &text)

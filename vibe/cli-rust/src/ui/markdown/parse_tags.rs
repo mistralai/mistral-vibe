@@ -68,6 +68,8 @@ impl Builder {
                 if let Some(t) = &mut self.table {
                     t.start_head();
                 }
+                self.styles
+                    .push(self.style().patch(theme::md_table_header()));
             }
             _ => {}
         }
@@ -126,6 +128,7 @@ impl Builder {
                 if let Some(t) = &mut self.table {
                     t.end_head();
                 }
+                self.styles.pop();
             }
             TagEnd::TableRow => {
                 if let Some(t) = &mut self.table {

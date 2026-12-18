@@ -12,7 +12,17 @@ through the phases of a session's life, and the scenario reports for each phase:
   would otherwise read a bigger peak for the same allocations. The quiet phases (``idle``,
   ``close``, ``reopen_close``) allocate nothing on top of an earlier phase's leftovers and keep
   the rise over their own start, which is what makes a few MiB of transient visible there;
-- ``held``: its steady level after the phase over the level before the session was touched.
+- ``held``: its steady level after the phase and a full garbage collection in the server, over
+  the level before the session was touched (read after one too). The level before the collection
+  is ``held_uncollected_mib``, with ``gc_unreachable`` (what the collection found in reference
+  cycles) and ``gc_objects`` (live objects after it); no limit reads them. Without the collection,
+  one 96-turn repeat in ten read about 60 MiB of garbage the server had not collected yet.
+
+Each figure is the median of the repeats, except for the rows of ``LOWEST_OF_REPEATS``: the lowest
+of them. A 12-turn close keeps about 100 MiB of the heap it freed in about one repeat in six; the
+reopen then runs inside it, so its absolute peak reads what the close kept instead of what the
+reopen reached. The lowest repeat is the reopen's own. Other rows keep the median: their limits
+cover that noise (the 96-turn reopen peak).
 
 Phases: ``attach`` (``session/resume``), ``turn`` (one turn with big tool outputs), ``idle``,
 ``close`` (the client closes its channel), ``reopen`` (attach again), ``reopen_close``.
@@ -62,6 +72,7 @@ WARM_UP_SETTLE_S = 2.0
 GENERATION_SEED = 7
 FLATNESS_FLOOR_MIB = 20.0
 QUIET_PHASES = ("idle", "close", "reopen_close")
+LOWEST_OF_REPEATS = {"t12_reopen_peak_mib"}
 FLAT_NONE = {(phase, "peak") for phase in QUIET_PHASES}
 FLAT_PHASES = tuple(
     (phase, kind)
@@ -83,6 +94,8 @@ class _Run:
     base_mib: float
     phases: dict[str, dict[str, float]]
     cpu: int | None = None
+    # The level before the session was touched, read before the collection that precedes base_mib.
+    base_uncollected_mib: float | None = None
 
 
 def shape_label(turns: int) -> str:
@@ -97,6 +110,7 @@ async def _phase(
     settle_s: float,
     cpu: Callable[[], float] | None = None,
     rise_over_start: bool = False,
+    collect: Callable[[], Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, float]:
     # A quiet phase's baseline is the median of steady samples, not the level the reset starts
     # from: pages the kernel reclaims in between lower a peak by a few MiB at most, which the
@@ -125,15 +139,21 @@ async def _phase(
         if (read := getattr(meter, reading, None)) is not None
     }
     cpu_s = cpu() - cpu_before if cpu else 0.0
-    steady = await memory_probe.steady_mib(meter)
-    held = steady - base_mib
-    return {
-        "peak_mib": round(max(peak, steady - start_mib, 0.0), 1),
-        "held_mib": round(held, 1),
+    uncollected = await memory_probe.steady_mib(meter)
+    collected = await collect() if collect else {}
+    steady = await memory_probe.steady_mib(meter) if collect else uncollected
+    phase = {
+        "peak_mib": round(max(peak, uncollected - start_mib, 0.0), 1),
+        "held_mib": round(steady - base_mib, 1),
+        "held_uncollected_mib": round(uncollected - base_mib, 1),
         "cpu_s": round(max(cpu_s, 0.0), 2),
         "wall_s": round(wall_s, 2),
         **seen,
     }
+    for key in ("gc_objects", "gc_unreachable"):
+        if key in collected:
+            phase[key] = collected[key]
+    return phase
 
 
 async def _resume(driver: shared._SharedDriver, session_id: str, project: Path) -> str:
@@ -187,6 +207,13 @@ def _generation_port(home: Path) -> int:
     return int(found.group(1)) if found else 0
 
 
+def _probe_dir(scratch: Path) -> Path:
+    """Where the server's in-process probe answers: a full collection before each held sample."""
+    control = scratch / "probe"
+    control.mkdir(parents=True, exist_ok=True)
+    return control
+
+
 async def _measure(
     launcher: Launcher,
     spec: shared.TargetMemorySpec,
@@ -197,8 +224,7 @@ async def _measure(
     manifest = json.loads((store / "home" / store_gen.MANIFEST).read_text())
     session_id = str(manifest["big"])
     project = Path(manifest["project"])
-    vibe_home = scratch / "vibe_home"
-    home_mod.clone_tree(store / "home", vibe_home)
+    vibe_home = home_mod.generated_home(store)
     model = await fake_model.serve_on(
         "127.0.0.1",
         _generation_port(store / "home"),
@@ -213,7 +239,7 @@ async def _measure(
             vibe_home,
             project,
             scratch / "server.stderr",
-            control_dir=None,
+            control_dir=_probe_dir(scratch),
             traced=False,
             cpu_pin=cpu_pin,
             extra_env=SERVER_ENV,
@@ -278,6 +304,8 @@ async def _run_phases(
         await driver.init_channel(CATALOGUE_CHANNEL)
         await _warm_up(driver, project)
         await asyncio.sleep(WARM_UP_SETTLE_S)
+        base_uncollected_mib = await memory_probe.steady_mib(meter)
+        await driver.collect()
         base_mib = await memory_probe.steady_mib(meter)
 
         async def run_phase(
@@ -290,13 +318,18 @@ async def _run_phases(
                 settle_s=wait,
                 cpu=lambda: cpu_probe.cpu_seconds(pid),
                 rise_over_start=name in QUIET_PHASES,
+                collect=driver.collect,
             )
 
         phases = await drive_phases(driver, session_id, project, spec, run_phase)
     finally:
         memory_probe.close(meter)
 
-    return _Run(base_mib=round(base_mib, 1), phases=phases)
+    return _Run(
+        base_mib=round(base_mib, 1),
+        phases=phases,
+        base_uncollected_mib=round(base_uncollected_mib, 1),
+    )
 
 
 async def _generate(
@@ -324,6 +357,19 @@ def _median(values: list[float]) -> float:
     return round(statistics.median(values), 1)
 
 
+def _figure(row: str, values: list[float]) -> float:
+    """The summary's figure of a row over the repeats: their median, or their lowest."""
+    if row in LOWEST_OF_REPEATS:
+        return round(min(values), 1)
+    return _median(values)
+
+
+def _worst_figure(row: str, values: list[float]) -> float:
+    """The worst figure 3 of ``values`` can give: the second highest, or the third for a lowest."""
+    rank = 3 if row in LOWEST_OF_REPEATS else 2
+    return round(sorted(values)[-rank], 1)
+
+
 def _work_rows(work: dict[int, list[dict[str, dict[str, float]]]]) -> dict[str, float]:
     """The highest of each work metric over the repeats: a count is exact, so no median.
 
@@ -344,15 +390,14 @@ def summarize(
     runs: dict[int, list[_Run]],
     work: dict[int, list[dict[str, dict[str, float]]]] | None = None,
 ) -> dict[str, float]:
-    """Median over the repeats of each shape's phase metrics, and the flatness ratios."""
+    """Each shape's phase metrics over the repeats (``_figure``), and the flatness ratios."""
     summary: dict[str, float] = _work_rows(work or {})
     for turns, repeats in runs.items():
         for phase in PHASES:
             for kind in ("peak", "held"):
                 key = f"{kind}_mib"
-                summary[f"{shape_label(turns)}_{phase}_{kind}_mib"] = _median([
-                    r.phases[phase][key] for r in repeats
-                ])
+                row = f"{shape_label(turns)}_{phase}_{kind}_mib"
+                summary[row] = _figure(row, [r.phases[phase][key] for r in repeats])
             summary[f"{shape_label(turns)}_{phase}_cpu_s"] = round(
                 statistics.median(r.phases[phase]["cpu_s"] for r in repeats), 2
             )
@@ -396,19 +441,19 @@ def check_store_sizes(sizes: dict[int, float]) -> None:
 
 
 def calibration(scenario: dict[str, Any]) -> dict[str, float]:
-    """The worst median of any 3 repeats of a report of 3 or more: its second highest value.
+    """The worst figure of any 3 repeats of a report of 3 or more (``_worst_figure``).
 
-    A run of the lane is the median of 3 fresh app servers, so a limit has to hold for the worst
-    such median the noise can produce. A report of 3 repeats gives its own summary.
+    A run of the lane is the figure of 3 fresh app servers (``summarize``), so a limit has to hold
+    for the worst such figure the noise can produce. A report of 3 repeats gives its own summary.
     """
-    figures = {
-        f"{shape_label(int(turns))}_{phase}_{kind}_mib": round(
-            sorted(r["phases"][phase][f"{kind}_mib"] for r in repeats)[-2], 1
-        )
-        for turns, repeats in scenario["runs"].items()
-        for phase in PHASES
-        for kind in ("peak", "held")
-    }
+    figures: dict[str, float] = {}
+    for turns, repeats in scenario["runs"].items():
+        for phase in PHASES:
+            for kind in ("peak", "held"):
+                row = f"{shape_label(int(turns))}_{phase}_{kind}_mib"
+                figures[row] = _worst_figure(
+                    row, [r["phases"][phase][f"{kind}_mib"] for r in repeats]
+                )
     for turns, repeats in scenario["runs"].items():
         for phase in PHASES:
             if all("cpu_s" in r["phases"][phase] for r in repeats):
@@ -441,12 +486,15 @@ async def run_scenario(
         turns: [] for turns in tm.shapes_turns
     }
     stores: dict[int, dict[str, Any]] = {}
+    ports: dict[int, int] = {}
     t0 = time.monotonic()
     for turns in tm.shapes_turns:
         t_gen = time.monotonic()
         root = scratch_root / f"store_{turns}"
         stores[turns] = await _generate(launcher, tm, turns, root)
         stores[turns]["generation_wall_s"] = round(time.monotonic() - t_gen, 1)
+        # Read before a run points the store's home at its own fake model.
+        ports[turns] = _generation_port(root / "home")
     check_store_sizes({
         turns: int(manifest["sizes"][manifest["big"]])
         for turns, manifest in stores.items()
@@ -474,7 +522,7 @@ async def run_scenario(
                     warm_up=_warm_up,
                     seed=GENERATION_SEED,
                     settle_s=WARM_UP_SETTLE_S,
-                    port=_generation_port(scratch_root / f"store_{turns}" / "home"),
+                    port=ports[turns],
                 )
             )
     return {
@@ -483,7 +531,7 @@ async def run_scenario(
         "shapes_turns": list(tm.shapes_turns),
         "repeats": tm.repeats,
         "server_env": SERVER_ENV,
-        "peak_meter": memory_probe.PEAK_METER,
+        "memory_meter": memory_probe.MEMORY_METER,
         "method": calibration,
         "cpu_method": cpu_calibration,
         "wall_s": round(time.monotonic() - t0, 1),
@@ -496,7 +544,12 @@ async def run_scenario(
         },
         "runs": {
             str(turns): [
-                {"base_mib": r.base_mib, "cpu": r.cpu, "phases": r.phases}
+                {
+                    "base_mib": r.base_mib,
+                    "base_uncollected_mib": r.base_uncollected_mib,
+                    "cpu": r.cpu,
+                    "phases": r.phases,
+                }
                 for r in repeats
             ]
             for turns, repeats in runs.items()
@@ -518,10 +571,11 @@ def render_section(name: str, sc: dict[str, Any]) -> list[str]:
         f"### Scenario: `{name}`",
         "",
         f"Meter `{sc['method']['method']}`: a {sc['method']['allocated_mib']:g} MiB transient "
-        f"reads {sc['method']['peak_mib']:g} MiB. Median of {sc['repeats']} run(s) per shape, "
+        f"reads {sc['method']['peak_mib']:g} MiB. Median of {sc['repeats']} run(s) per shape "
+        f"(the lowest for {', '.join(sorted(LOWEST_OF_REPEATS))}), "
         "MiB over the level before the session was touched: the highest level of the phase "
         "(peak; over the phase's start for idle, close and reopen_close) and its steady level "
-        "after (held).",
+        "after a full garbage collection (held).",
         "",
         "| phase | "
         + " | ".join(f"{turns}-turn peak | {turns}-turn held" for turns in shapes)
@@ -555,9 +609,41 @@ def render_section(name: str, sc: dict[str, Any]) -> list[str]:
                 for turns in shapes
             )
             lines.append(f"| {phase} | {cells} |")
+    lines += _render_uncollected(sc)
     if sc.get("work"):
         lines += _render_work(sc)
     return [*lines, ""]
+
+
+def _render_uncollected(sc: dict[str, Any]) -> list[str]:
+    """The held level before the collection, which no limit reads: a leak into reference cycles
+    shows here, and in the peak rows.
+    """
+    runs = sc.get("runs") or {}
+    shapes = sc["shapes_turns"]
+
+    def median(turns: int, phase: str) -> float | None:
+        values = [
+            r["phases"][phase]["held_uncollected_mib"]
+            for r in runs.get(str(turns), [])
+            if "held_uncollected_mib" in r["phases"].get(phase, {})
+        ]
+        return round(statistics.median(values), 1) if values else None
+
+    if all(median(turns, "turn") is None for turns in shapes):
+        return []
+    lines = [
+        "",
+        "Held before the collection, median of the same runs: no limit reads it; a leak into "
+        "reference cycles shows here and in the peak rows only.",
+        "",
+        "| phase | " + " | ".join(f"{turns}-turn" for turns in shapes) + " |",
+        "|---|" + "---:|" * len(shapes),
+    ]
+    for phase in PHASES:
+        cells = " | ".join(_cell(median(turns, phase)) for turns in shapes)
+        lines.append(f"| {phase} | {cells} |")
+    return lines
 
 
 WORK_HEADINGS = {

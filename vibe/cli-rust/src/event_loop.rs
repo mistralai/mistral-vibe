@@ -162,14 +162,12 @@ impl EventLoop {
             if let StartupEvent::MissingApiKey { provider, env_key } = event {
                 return Ok(Some(LoopExit::NeedsOnboarding { provider, env_key }));
             }
-            if crate::event_handler::apply_startup_event(
+            crate::event_handler::apply_startup_event(
                 &mut self.app,
                 &self.client,
                 &self.config_tx,
                 event,
-            ) {
-                return Ok(Some(LoopExit::Quit(QuitReason::User)));
-            }
+            );
         }
         crate::terminal::draw(&mut self.terminal, &mut self.app)?;
         crate::program_resume::flush(&mut self.app);
@@ -202,9 +200,8 @@ impl EventLoop {
             }
             Err(error) => (Err(error), None),
         };
-        // Stop narration so the clip ends with the TUI and `read_aloud.ended` is
-        // queued before the session/stop telemetry flush.
         crate::turn_summary::cancel(&mut self.app);
+        crate::oidc_migration::cancel_for_exit(&mut self.app, &self.client);
         let _paused = release_terminal(
             &mut self.app,
             &mut self.input,
@@ -214,6 +211,7 @@ impl EventLoop {
             quit_reason,
         )
         .await;
+        crate::oidc_migration::await_exit(&mut self.app, &self.client, &mut self.shutdown).await;
         // Read the exit summary while the server is still alive, before the
         // session/stop drain; only a clean exit prints the resume block.
         let summary = match &result {

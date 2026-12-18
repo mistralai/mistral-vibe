@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import importlib
+import os
+from pathlib import Path
 import re
 import sys
 from typing import Any
@@ -11,6 +13,22 @@ _MACHINE_ENVIRONMENT_KEY = (
 )
 _USER_ENVIRONMENT_KEY = "Environment"
 _VARIABLE_REFERENCE = re.compile(r"%([^%]+)%")
+
+
+def absolute_path_folders(search_path: str) -> list[str]:
+    """The absolute folders of ``search_path``, unquoted, in order.
+
+    Given a bare name, ``shutil.which`` on Windows searches the process working
+    directory first, and a relative folder would name one under it too, so a
+    lookup that must not reach the working directory searches these one by one.
+    """
+    return [
+        folder
+        for folder in (entry.strip('"') for entry in search_path.split(os.pathsep))
+        # Not ``os.path.isabs``: on Windows a folder with a root but no drive
+        # is on this process's current drive.
+        if Path(folder).is_absolute()
+    ]
 
 
 def with_registry_path(env: Mapping[str, str]) -> dict[str, str]:

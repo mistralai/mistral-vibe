@@ -749,6 +749,21 @@ async def test_maps_storage_usage_experiment_to_config_field() -> None:
     assert data.model_dump() == {"experimental_enable_storage_usage": True}
 
 
+@pytest.mark.parametrize(
+    ("variant", "expected"), [(True, True), ("on", True), (False, None), ("off", None)]
+)
+@pytest.mark.asyncio
+async def test_maps_the_sandbox_experiment_to_its_config_field(
+    variant: object, expected: bool | None
+) -> None:
+    layer = GrowthbookLayer()
+    layer.set_variants({ExperimentName.SANDBOX.value: variant})
+
+    data = await layer.load()
+
+    assert data.model_dump().get("experimental_enable_sandbox") == expected
+
+
 @pytest.mark.asyncio
 async def test_ignores_storage_usage_off_variant() -> None:
     layer = GrowthbookLayer()
@@ -932,3 +947,37 @@ async def test_the_retired_model_flags_keep_the_built_in_models(
     assert list(config.available_models()) == [model.alias for model in DEFAULT_MODELS]
     assert config.get_active_model().alias == DEFAULT_MODELS[0].alias
     assert config.origin_of("enable_model_catalog") != GrowthbookLayer.NAME
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous_from_cache", "incoming_from_cache"), [(True, False), (False, True)]
+)
+async def test_set_variants_and_reload_restores_previous_from_cache_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    previous_from_cache: bool,
+    incoming_from_cache: bool,
+) -> None:
+    from vibe.core.config.layers.growthbook import set_variants_and_reload
+
+    orchestrator = await build_default_orchestrator()
+    layer = _require_growthbook_layer(orchestrator.get_layer(GrowthbookLayer.NAME))
+    previous = {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"}
+    layer.set_variants(previous, from_cache=previous_from_cache)
+    await orchestrator.reload()
+
+    async def _fail_reload(_layer_name: str) -> None:
+        raise RuntimeError("reload boom")
+
+    monkeypatch.setattr(orchestrator, "reload_layer", _fail_reload)
+
+    with pytest.raises(RuntimeError, match="reload boom"):
+        await set_variants_and_reload(
+            orchestrator,
+            layer,
+            {ExperimentName.OIDC_MIGRATION_MODE.value: "soft"},
+            from_cache=incoming_from_cache,
+        )
+
+    assert dict(layer.variants) == previous
+    assert layer.from_cache is previous_from_cache

@@ -371,6 +371,11 @@ class ReasoningAdapter(APIAdapter):
                         "arguments": tc.function.arguments or "",
                     },
                     **({"index": tc.index} if tc.index is not None else {}),
+                    **(
+                        {"extra_content": tc.extra_content}
+                        if tc.extra_content is not None
+                        else {}
+                    ),
                 }
                 for tc in msg.tool_calls
             ]
@@ -428,6 +433,7 @@ class ReasoningAdapter(APIAdapter):
                     name=tc.get("function", {}).get("name"),
                     arguments=tc.get("function", {}).get("arguments", ""),
                 ),
+                extra_content=tc.get("extra_content"),
             )
             for tc in tool_calls
         ]

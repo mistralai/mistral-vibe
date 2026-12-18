@@ -227,6 +227,7 @@ fn picker_close(focus: Focus) -> Option<fn(&mut App, &Arc<Client>)> {
     let close: fn(&mut App, &Arc<Client>) = match focus {
         Focus::ThemePicker => |app, _| crate::theme_picker::cancel(app),
         Focus::ModelPicker => |app, _| crate::model_picker::cancel(app),
+        Focus::OrgPicker => |app, _| crate::org_picker::cancel(app),
         Focus::ThinkingPicker => |app, _| crate::thinking_picker::cancel(app),
         Focus::ModePicker => |app, _| crate::mode_picker::cancel(app),
         Focus::LogLevelPicker => crate::log_level_picker::apply,
@@ -234,6 +235,7 @@ fn picker_close(focus: Focus) -> Option<fn(&mut App, &Arc<Client>)> {
         Focus::Plugins => |app, _| crate::plugins::close(app),
         Focus::Skills => |app, _| crate::skills_browser::close(app),
         Focus::ContextApp => |app, _| crate::context_app::close(app),
+        Focus::UsageApp => |app, _| crate::usage_app::close(app),
         Focus::Rewind => |app, _| crate::rewind::quit(app),
         _ => return None,
     };

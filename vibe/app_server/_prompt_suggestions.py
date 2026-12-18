@@ -7,6 +7,7 @@ import re
 from typing import Literal
 
 from vibe.app_server._untyped_prompts import NOT_TYPED_BY_USER
+from vibe.app_server._utility_call_context import UtilityCallContext
 from vibe.app_server.models import (
     DiscardedGenerationOutcome,
     PublicEntryGenerationStatus,
@@ -20,9 +21,6 @@ from vibe.core.llm.utility_completion import (
     run_utility_completion,
     select_utility_model,
 )
-from vibe.core.llm.utility_credentials import UtilityCredentials
-from vibe.core.telemetry.send import TelemetryClient
-from vibe.core.telemetry.types import LaunchContext
 from vibe.observability.logging import logger
 
 # Predict, don't advise: a suggestion nobody wanted costs a shown-and-ignored
@@ -116,18 +114,8 @@ class SuggestionInput:
     last_reply: str
 
 
-@dataclass(frozen=True, slots=True)
-class PromptSuggestionContext:
-    config: VibeConfigSchema
-    session_id: str
-    launch_context: LaunchContext | None
-    telemetry: TelemetryClient | None
-    credentials: UtilityCredentials | None
-    http_transport_pool: object | None = None
-
-
 class PromptSuggester:
-    def __init__(self, context_getter: Callable[[], PromptSuggestionContext]) -> None:
+    def __init__(self, context_getter: Callable[[], UtilityCallContext]) -> None:
         self._context_getter = context_getter
 
     async def suggest(

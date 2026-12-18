@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import logging
 from typing import Literal
 
+from pydantic import JsonValue
+
 from vibe.app_server._context_turn import ContextTurnStartParams
 from vibe.app_server._session_follower import (
     EndedTurn,
@@ -271,6 +273,7 @@ class ProcessEndWake(SessionFollowerConsumer):
                         "type": SUBSCRIPTION_EVENT_DISPLAY_BLOCK,
                         "externalKey": f"{PROCESS_KEY_PREFIX}{batch[0].process_id}",
                         "eventKind": _EVENT_KIND,
+                        "processes": [_display_process(end) for end in batch],
                     }
                 ],
             ),
@@ -289,10 +292,15 @@ class ProcessEndWake(SessionFollowerConsumer):
             self._failed_in_a_row[command] = self._failed_in_a_row.get(command, 0) + 1
 
 
-def process_end_line(end: ProcessEnd) -> str:
+def _command_preview(end: ProcessEnd) -> str:
     command = end.command.strip().splitlines()[0] if end.command.strip() else ""
     if len(command) > _MAX_COMMAND_CHARS:
-        command = f"{command[: _MAX_COMMAND_CHARS - 1]}…"
+        return f"{command[: _MAX_COMMAND_CHARS - 1]}…"
+    return command
+
+
+def process_end_line(end: ProcessEnd) -> str:
+    command = _command_preview(end)
     result = "failed" if _failed(end) else "completed"
     if end.exit_code is not None:
         result = f"{result}, exit code {end.exit_code}"
@@ -305,6 +313,15 @@ def _held_notice(by_reason: Mapping[str, Sequence[str]]) -> str:
         for reason, lines in by_reason.items()
     )
     return f"{held} Send a message to continue."
+
+
+def _display_process(end: ProcessEnd) -> dict[str, JsonValue]:
+    return {
+        "processId": end.process_id,
+        "command": _command_preview(end),
+        "status": "failed" if _failed(end) else "completed",
+        "exitCode": end.exit_code,
+    }
 
 
 def _failed(end: ProcessEnd) -> bool:

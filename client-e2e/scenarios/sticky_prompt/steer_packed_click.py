@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from e2e.app_server.events import assistant_msg, turn_completed, turn_started, user_msg
 from e2e.app_server.scenario import Timeline
-from scenarios.sticky_prompt._turns import tall_reply
+from scenarios.sticky_prompt._turns import WHEEL_UP, tall_reply
 
 _STEER = user_msg("also check the docs", entry_id="steer-1")
 _STEER["params"]["entry"]["source"] = "turn_steer"
@@ -19,6 +19,7 @@ timeline: Timeline = [
     _STEER,
     assistant_msg(tall_reply("b", 24)),
     turn_completed(),
+    WHEEL_UP * 3,
     _CLICK_STEER,
 ]
 

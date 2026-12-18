@@ -119,6 +119,8 @@ pub mod method {
     pub const SESSION_LOG_READ: &str = "session/log/read";
     /// The `/context` breakdown of what fills the context window.
     pub const SESSION_CONTEXT_READ: &str = "session/context/read";
+    /// A `/btw` side question answered from the conversation.
+    pub const SESSION_SIDE_QUESTION: &str = "session/sideQuestion";
     /// Live session logs paged into the `/debug` console.
     pub const DIAGNOSTICS_LOGS_READ: &str = "diagnostics/logs/read";
     pub const SESSION_RENAME: &str = "session/rename";
@@ -214,6 +216,8 @@ pub mod method {
     pub const STORAGE_USAGE_REFRESH: &str = "storage/usage/refresh";
     /// Remove leftover worktrees and unknown folders; a removal starts a refresh.
     pub const STORAGE_LEFTOVERS_CLEAN: &str = "storage/leftovers/clean";
+    /// Cancel an in-flight leftover cleanup.
+    pub const STORAGE_LEFTOVERS_CLEAN_CANCEL: &str = "storage/leftovers/clean/cancel";
     /// Delete sessions, then the worktrees no session still claims; then a refresh.
     pub const STORAGE_SESSIONS_DELETE: &str = "storage/sessions/delete";
 }
@@ -240,6 +244,8 @@ pub mod notification {
     /// Replay-server only: a harness fence, written after the gated event it follows.
     pub const REPLAY_FENCE: &str = "replay/fence";
     pub const RUNTIME_UPDATED: &str = "runtime/updated";
+    /// A `/btw` answer as written so far, for the request naming it.
+    pub const SESSION_SIDE_QUESTION_DELTA: &str = "session/sideQuestion/delta";
     pub const SESSION_SNAPSHOT: &str = "session/snapshot";
     pub const SESSION_UPDATED: &str = "session/updated";
     pub const HISTORY_ENTRY_ADDED: &str = "history/entryAdded";
@@ -274,6 +280,8 @@ pub mod notification {
     pub const SESSION_LEASE_ENDED: &str = "session/lease/ended";
     /// Sessionless: a storage scan started (`refreshing`) or ended with its result.
     pub const STORAGE_USAGE_UPDATED: &str = "storage/usage/updated";
+    /// Sessionless: progress update of an in-flight leftover cleanup.
+    pub const STORAGE_LEFTOVERS_CLEAN_PROGRESS: &str = "storage/leftovers/clean/progress";
     /// A session artifact (PR/MR) was detected or discovered.
     pub const ARTIFACTS_CREATED: &str = "artifacts/created";
     /// A session artifact changed (markViewed, provider sync).
@@ -635,12 +643,6 @@ pub struct SessionShellCommandParams {
     pub timeout_seconds: Option<f64>,
     pub operation_id: Option<String>,
     pub action: ShellCommandAction,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionHistoryClearParams {
-    pub session_id: String,
 }
 
 #[derive(Debug, Serialize)]

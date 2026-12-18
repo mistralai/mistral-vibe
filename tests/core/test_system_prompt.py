@@ -6,7 +6,6 @@ import re
 import shlex
 import signal
 import subprocess
-import sys
 
 import pytest
 
@@ -251,41 +250,6 @@ def test_run_git_timeout_returns_while_a_git_child_holds_the_output_pipe(
             os.kill(int(child_pid.read_text()), signal.SIGKILL)
 
 
-def test_kill_process_tree_runs_system_taskkill_on_windows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(system_prompt, "is_windows", lambda: True)
-    monkeypatch.setenv("SystemRoot", "C:\\Windows")
-    taskkill_calls: list[list[str]] = []
-
-    def record_run(
-        command: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
-        taskkill_calls.append(command)
-        return subprocess.CompletedProcess(command, 0)
-
-    monkeypatch.setattr(subprocess, "run", record_run)
-    process = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-    system_prompt._kill_process_tree(process)
-
-    assert taskkill_calls == [
-        [
-            str(Path("C:\\Windows") / "System32" / "taskkill.exe"),
-            "/PID",
-            str(process.pid),
-            "/T",
-            "/F",
-        ]
-    ]
-    assert process.returncode is not None
-
-
 @pytest.mark.skipif(os.name == "nt", reason="fake git shell script is POSIX-only")
 def test_run_git_survives_non_utf8_output(tmp_path: Path, monkeypatch) -> None:
     # Fake git that prints bytes 0x80 0x81 (invalid UTF-8, and invalid gbk here)
@@ -429,7 +393,7 @@ def test_get_agents_md_section_renders_given_project_instructions_alone() -> Non
 def test_project_context_never_executes_repository_signature_verifier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    git = system_prompt.resolve_git_executable(cwd=tmp_path)
+    git = system_prompt.session_git_executable(cwd=tmp_path)
     if git is None:
         pytest.skip("Git is unavailable")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")

@@ -18,6 +18,7 @@ from vibe.app_server._connection_protocol import (
 from vibe.app_server._credential_selection import (
     ConnectionCredentialSelection,
     DesktopCredentialUnavailable,
+    ExtensionCredentialProvider,
     select_platform_credentials,
 )
 from vibe.app_server._platform_credentials import ConnectionPlatformCredentialProvider
@@ -32,6 +33,10 @@ from vibe.core.platform_auth import (
     PlatformCredentialRequired,
     PlatformCredentialSnapshot,
     PlatformCredentialTarget,
+)
+from vibe.setup.auth._auth_mechanism import (
+    AuthMechanism,
+    write_persisted_auth_mechanism,
 )
 from vibe.setup.auth._cli_oidc_platform_credentials import (
     CliOidcPlatformCredentialProvider,
@@ -139,6 +144,98 @@ async def test_a_desktop_without_its_sign_in_borrows_neither_the_cli_session_nor
     assert resolved == PlatformCredentialRequired(reason="credential_unavailable")
     assert not provider.has_credential()
     assert provider.cached_principal() is None
+
+
+def test_the_extension_oidc_pair_uses_the_extensions_own_key_first(monkeypatch):
+    # The Vibe extension spawns its app server with the CLI OIDC flow on and
+    # its own key-fallback gate: the pair nothing else sets. Its connection
+    # authenticates with its own persisted API key — the method the old ACP
+    # agent used — and only falls to the borrowed OIDC session when no key
+    # resolves.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    assert isinstance(_select("desktop"), ExtensionCredentialProvider)
+
+
+@pytest.mark.asyncio
+async def test_the_extension_pair_prefers_the_stored_key_over_the_oidc_session(
+    monkeypatch,
+):
+    # A persisted API key always wins: a stale or rotated OIDC snapshot (the
+    # CLI rotates the refresh token on use) must never shadow the working
+    # key.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setenv("MISTRAL_API_KEY", "stored-key")
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    provider = _select("desktop")
+    assert isinstance(provider, ExtensionCredentialProvider)
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.kind == "api_key"
+    assert resolved.headers == {"Authorization": "Bearer stored-key"}
+    assert provider.has_credential()
+
+
+@pytest.mark.asyncio
+async def test_the_extension_pair_falls_to_the_oidc_session_when_no_key_resolves(
+    monkeypatch,
+):
+    # OIDC-only sign-in stores the marker, which the key provider refuses to
+    # send; the borrowed OIDC session answers instead. With the store empty
+    # (keyring disabled in tests) that is the sign-in-again reason.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    provider = _select("desktop")
+    assert isinstance(provider, ExtensionCredentialProvider)
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert resolved == PlatformCredentialRequired(reason="reauthentication_required")
+
+
+@pytest.mark.asyncio
+async def test_the_extension_pair_survives_an_api_key_persisted_mechanism(monkeypatch):
+    # Regression: with a MISTRAL_API_KEY in .env — the extension's own setup,
+    # e2e harness included — the persisted CLI mechanism is inferred as
+    # api_key. The extension's spawned app-server must still authenticate with
+    # its own key, not be refused as a Desktop connection without its sign-in.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+    monkeypatch.setenv("MISTRAL_API_KEY", "extension-key")
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    provider = _select("desktop")
+    assert isinstance(provider, ExtensionCredentialProvider)
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.kind == "api_key"
+    assert resolved.headers == {"Authorization": "Bearer extension-key"}
+
+
+def test_the_extension_key_fallback_gate_alone_lends_nothing(monkeypatch):
+    # OIDC is default-on now; the pair is incomplete only when the flag is off.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    assert isinstance(_select("desktop"), DesktopCredentialUnavailable)
+
+
+def test_the_oidc_flag_without_the_extension_gate_still_refuses_desktop(monkeypatch):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
+    assert isinstance(_select("desktop"), DesktopCredentialUnavailable)
 
 
 @pytest.mark.asyncio
@@ -365,6 +462,36 @@ def test_a_connection_keeps_its_cli_provider_across_flag_changes_and_reads_api_k
     assert after_flag_on_api_key is not first_api_key
 
 
+def test_a_connection_caches_its_extension_provider(monkeypatch):
+    """*Prepare*: An extension connection (desktop entrypoint plus the spawned
+      env pair).
+    *Do*: Ask for the Mistral credential twice, then invalidate.
+    *Assert*: Both calls return the same provider — the borrowed OIDC session
+      keeps its withheld/refreshed state instead of a fresh provider dropping
+      it each call — and invalidation reaches the wrapped OIDC provider.
+    """
+    # Prepare
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    selection = ConnectionCredentialSelection(
+        client=_client("desktop"), connection=None, tenants=OidcTenantResolver()
+    )
+
+    # Do
+    first = selection("MISTRAL_API_KEY")
+    second = selection("MISTRAL_API_KEY")
+
+    # Assert
+    assert isinstance(first, ExtensionCredentialProvider)
+    assert second is first
+
+    invalidated: list[bool] = []
+    monkeypatch.setattr(first._oidc, "invalidate", lambda: invalidated.append(True))
+    selection.invalidate_cli_oidc()
+    assert invalidated
+
+
 @pytest.mark.asyncio
 async def test_persisted_api_key_selection_survives_restart_and_flag_enablement(
     monkeypatch, process_services: ProcessServices
@@ -508,6 +635,7 @@ async def test_another_cli_setup_does_not_switch_existing_connection_but_applies
             authorization_url="https://auth.mistral.ai/authorize",
             status="completed",
             detail=None,
+            storage_notice=None,
         )
         service = SimpleNamespace(
             start=AsyncMock(return_value=attempt),

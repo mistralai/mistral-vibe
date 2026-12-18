@@ -5,6 +5,8 @@ mod outcome;
 pub(crate) use lifecycle_hooks::PendingLifecycleHook;
 pub(crate) use outcome::TurnOutcome;
 
+use std::collections::BTreeSet;
+
 use crate::core::action_id;
 use crate::core::error::CoreError;
 
@@ -20,9 +22,10 @@ use self::lifecycle_hooks::{
 };
 use crate::core::features::catalogs;
 use crate::core::features::compaction::{
-    AgentRefusal, CompactionAttemptResolution, CompactionResolution, CompactionStartResolution,
-    PendingCompaction, correct_refused_agent_request, finish_summary_request, is_context_overflow,
-    model_input_reaches_compaction_threshold, record_reply_size, start_automatic_compaction,
+    AgentRefusal, CompactionResolution, CompactionStartResolution, PendingCompaction,
+    SummaryResolution, correct_refused_agent_request, finish_compaction_hook,
+    finish_summary_request, is_context_overflow, model_input_reaches_compaction_threshold,
+    record_reply_size, start_automatic_compaction,
     start_manual_compaction as start_manual_compaction_request,
 };
 use crate::core::features::instructions;
@@ -156,7 +159,11 @@ pub(crate) fn dispatch(
             content,
             mode: UserMessageMode::Queue,
             output_type,
-        } if !matches!(state.turn, TurnState::Compacting { .. }) => {
+        } if !matches!(
+            state.turn,
+            TurnState::PostCompaction(_) | TurnState::Compacting { .. }
+        ) =>
+        {
             handle_user_message(state, turn_id, content, UserMessageMode::Queue, output_type)
         }
         TurnEvent::UserMessage {
@@ -193,7 +200,11 @@ pub(crate) fn dispatch(
             turn_id,
             mode: UserMessageMode::Queue,
             content,
-        } if !matches!(state.turn, TurnState::Compacting { .. }) => {
+        } if !matches!(
+            state.turn,
+            TurnState::PostCompaction(_) | TurnState::Compacting { .. }
+        ) =>
+        {
             handle_context_input(state, turn_id, content, UserMessageMode::Queue)
         }
         TurnEvent::ContextInput {
@@ -208,7 +219,7 @@ pub(crate) fn dispatch(
         TurnEvent::ManualCompaction { extra_instructions }
             if !matches!(
                 state.turn,
-                TurnState::Active(_) | TurnState::Compacting { .. }
+                TurnState::Active(_) | TurnState::PostCompaction(_) | TurnState::Compacting { .. }
             ) =>
         {
             start_manual_compaction(state, extra_instructions)
@@ -290,7 +301,9 @@ fn finish_pending_completion(
             ActivePhase::AwaitingCompaction { pending } if pending.action_id() == action_id => {
                 PendingCompletion::Compaction(pending.clone())
             }
-            ActivePhase::AwaitingToolBatch { .. } | ActivePhase::AwaitingHook { .. } => {
+            ActivePhase::PostCompaction(_)
+            | ActivePhase::AwaitingToolBatch { .. }
+            | ActivePhase::AwaitingHook { .. } => {
                 return Err(invalid_state(state));
             }
             ActivePhase::AwaitingCompletion { .. } | ActivePhase::AwaitingCompaction { .. } => {
@@ -298,7 +311,9 @@ fn finish_pending_completion(
             }
         },
         TurnState::Idle | TurnState::Terminal { .. } => return Err(invalid_state(state)),
-        TurnState::Compacting { .. } => return Err(invalid_state(state)),
+        TurnState::PostCompaction(_) | TurnState::Compacting { .. } => {
+            return Err(invalid_state(state));
+        }
     };
     match (pending, result) {
         (PendingCompletion::Agent, result) => {
@@ -310,20 +325,13 @@ fn finish_pending_completion(
                 Err(error) => Err(error),
             };
             let (outcome, resolution) = finish_summary_request(state, pending, reply)?;
-            Ok(outcome.after(apply_compaction_attempt_resolution(state, resolution)?))
-        }
-    }
-}
-
-fn apply_compaction_attempt_resolution(
-    state: &mut HarnessState,
-    resolution: CompactionAttemptResolution,
-) -> Result<Outcome, CoreError> {
-    match resolution {
-        CompactionAttemptResolution::Retry(pending) => install_compaction_retry(state, pending),
-        CompactionAttemptResolution::Compacted { resolution, .. }
-        | CompactionAttemptResolution::Resolve(resolution) => {
-            apply_compaction_resolution(state, *resolution)
+            let next = match resolution {
+                SummaryResolution::Retry(pending) => install_compaction_retry(state, pending)?,
+                SummaryResolution::Resolved(resolution) => {
+                    apply_compaction_resolution(state, *resolution)?
+                }
+            };
+            Ok(outcome.after(next))
         }
     }
 }
@@ -333,6 +341,19 @@ fn apply_compaction_resolution(
     resolution: CompactionResolution,
 ) -> Result<Outcome, CoreError> {
     match resolution {
+        CompactionResolution::RunHooks {
+            pending,
+            outcome,
+            input_reduced,
+        } => {
+            if let Some(active) = state.active_mut() {
+                active.input_reduced |= input_reduced;
+                active.phase = ActivePhase::PostCompaction(pending);
+            } else {
+                state.turn = TurnState::PostCompaction(pending);
+            }
+            Ok(outcome.after(Outcome::action(pending_single_action(state)?)))
+        }
         CompactionResolution::ContinueTurn {
             outcome,
             input_reduced,
@@ -376,7 +397,10 @@ fn install_compaction_retry(
         {
             active.phase = ActivePhase::AwaitingCompaction { pending };
         }
-        TurnState::Idle | TurnState::Active(_) | TurnState::Terminal { .. } => {
+        TurnState::PostCompaction(_)
+        | TurnState::Idle
+        | TurnState::Active(_)
+        | TurnState::Terminal { .. } => {
             return Err(CoreError::invariant(
                 "compaction retry has no pending compaction state",
             ));
@@ -391,6 +415,21 @@ fn finish_pending_hook(
     result: Result<HookResult, ProtocolError>,
     determinism: DeterminismContext,
 ) -> Result<Outcome, CoreError> {
+    let pending = match &state.turn {
+        TurnState::PostCompaction(hook) => Some(hook),
+        TurnState::Active(active) => match &active.phase {
+            ActivePhase::PostCompaction(hook) => Some(hook),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(hook) = pending {
+        if hook.id() != action_id {
+            return Err(invalid_state(state));
+        }
+        let resolution = finish_compaction_hook(state, hook.as_ref().clone(), result)?;
+        return apply_compaction_resolution(state, resolution);
+    }
     let Some(phase) = state.active().map(|active| active.phase.clone()) else {
         return Err(invalid_state(state));
     };
@@ -413,9 +452,12 @@ fn finish_pending_hook(
             let resolution = fail_tool_batch_hook(tools, batch, &action_id, error, determinism)?;
             apply_tool_batch_transition(state, resolution)
         }
-        (ActivePhase::AwaitingCompletion { .. } | ActivePhase::AwaitingCompaction { .. }, _) => {
-            Err(invalid_state(state))
-        }
+        (
+            ActivePhase::PostCompaction(_)
+            | ActivePhase::AwaitingCompletion { .. }
+            | ActivePhase::AwaitingCompaction { .. },
+            _,
+        ) => Err(invalid_state(state)),
     }
 }
 
@@ -667,6 +709,7 @@ fn apply_completion_event(
             state.context.message_count() + 1,
             state.config().settings.tools.permissions.as_ref(),
             state.program_limit(active),
+            &active.connector_guidance_shown,
         );
         resolve_completion(
             CandidateContext::new(
@@ -886,11 +929,13 @@ fn apply_tool_batch_transition(
         resolution,
         observations,
         program_calls,
+        connector_guidance_printed,
     } = transition;
-    state
-        .require_active_mut()?
-        .program_calls
-        .extend(program_calls);
+    let active = state.require_active_mut()?;
+    active.program_calls.extend(program_calls);
+    active
+        .connector_guidance_shown
+        .extend(connector_guidance_printed);
     let mut outcome = Outcome::quiet();
     for observation in observations {
         outcome.observe(observation);
@@ -1040,9 +1085,9 @@ fn handle_user_message(
                 TurnInputKind::User,
                 output_type,
             ),
-            TurnState::Compacting { .. } => Err(CoreError::invalid_command(
-                "cannot start a turn while compaction is pending",
-            )),
+            TurnState::PostCompaction(_) | TurnState::Compacting { .. } => Err(
+                CoreError::invalid_command("cannot start a turn while compaction is pending"),
+            ),
             TurnState::Active(_) => Err(invalid_state(state)),
         },
         UserMessageMode::Steer => {
@@ -1084,7 +1129,9 @@ fn handle_context_input(
                 let message = turn_input_message(content, TurnInputKind::Context)?;
                 start_turn(state, turn_id, message, TurnInputKind::Context, None)
             }
-            TurnState::Compacting { .. } | TurnState::Active(_) => Err(invalid_state(state)),
+            TurnState::PostCompaction(_) | TurnState::Compacting { .. } | TurnState::Active(_) => {
+                Err(invalid_state(state))
+            }
         },
         UserMessageMode::Steer => {
             require_active_turn_id(state, &turn_id, "steer")?;
@@ -1285,6 +1332,7 @@ fn start_turn(
             delivered_steering: 0,
             input_reduced: false,
             program_calls: Vec::new(),
+            connector_guidance_shown: BTreeSet::new(),
         });
         return Ok(Outcome::action(pending_single_action(state)?));
     }
@@ -1342,7 +1390,10 @@ fn commit_turn(
     // Context sent by a pre-agent hook precedes the message it reviewed.
     let hook_context = match &mut state.turn {
         TurnState::Active(active) => std::mem::take(&mut active.pending_context),
-        TurnState::Idle | TurnState::Compacting { .. } | TurnState::Terminal { .. } => Vec::new(),
+        TurnState::Idle
+        | TurnState::PostCompaction(_)
+        | TurnState::Compacting { .. }
+        | TurnState::Terminal { .. } => Vec::new(),
     };
     let mut outcome = Outcome::quiet();
     outcome.observe(Observation::TurnStarted {
@@ -1398,6 +1449,7 @@ fn commit_turn(
         delivered_steering: 0,
         input_reduced: false,
         program_calls: Vec::new(),
+        connector_guidance_shown: BTreeSet::new(),
     });
     let action = pending_single_action(state)?;
     outcome.absorb(outcome_for_action(state, action)?);
@@ -1456,6 +1508,9 @@ fn abandon_turn(
     let mut outcome = Outcome::quiet();
     match resolution {
         InterruptionResolution::Quiet => {}
+        InterruptionResolution::Compacted(completed) => {
+            outcome.observe(completed.observation(Some(expected_turn_id.clone())));
+        }
         InterruptionResolution::DiscardCompletion { action_id } => {
             outcome.observe(Observation::AgentCompletionCandidateDiscarded {
                 turn_id: expected_turn_id.clone(),

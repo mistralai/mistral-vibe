@@ -28,7 +28,11 @@ from vibe.core.config.layers.growthbook import GrowthbookLayer
 from vibe.core.config.layers.overrides import OverridesLayer
 from vibe.core.config.layers.user import UserConfigLayer
 from vibe.core.config.models import ModelConfig, OtelRedactionMode
-from vibe.core.config.vibe_schema import VibeConfigSchema
+from vibe.core.config.vibe_schema import (
+    SANDBOX_KEYS,
+    VibeConfigSchema,
+    hidden_config_keys,
+)
 from vibe.core.experiments.active import ExperimentName
 
 
@@ -102,7 +106,10 @@ def test_build_field_wires_covers_schema_and_defaults(
     }
     assert {"include_model_info", "include_prompt_detail"} <= retired
     assert by_name.keys() == (
-        set(type(config).model_fields) - HIDDEN_SETTINGS - retired
+        set(type(config).model_fields)
+        - HIDDEN_SETTINGS
+        - hidden_config_keys(config)
+        - retired
         | {"max_context_length"}
     )
     assert not HIDDEN_SETTINGS & by_name.keys()
@@ -599,6 +606,27 @@ async def test_shadowed_writes_name_the_fields_a_locking_layer_keeps(
 
 
 @pytest.mark.asyncio
+async def test_shadowed_writes_name_a_project_value_over_a_user_write(
+    config_dir: Path, tmp_working_directory: Path
+) -> None:
+    from vibe.core.config import build_default_orchestrator
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    (config_dir / "config.toml").write_text('theme = "dark"\n')
+    project_config = tmp_working_directory / ".vibe" / "config.toml"
+    project_config.parent.mkdir(parents=True, exist_ok=True)
+    project_config.write_text('theme = "light"\n')
+    trusted_folders_manager.add_trusted(project_config.parent)
+    orchestrator = await build_default_orchestrator()
+
+    shadowed = shadowed_writes(
+        orchestrator, [("/theme", "user-toml"), ("/theme", "project-toml")]
+    )
+
+    assert shadowed == [ConfigShadowedWrite(path="/theme", origin="project-toml")]
+
+
+@pytest.mark.asyncio
 async def test_a_project_telemetry_opt_in_is_not_listed_as_a_source(
     config_dir: Path, tmp_working_directory: Path
 ) -> None:
@@ -655,6 +683,48 @@ def test_the_config_schema_and_the_effective_config_leave_out_the_vibebot_ceilin
     ):
         assert key not in properties
         assert key not in effective.config
+
+
+def test_the_sandbox_settings_stay_hidden_while_the_flag_is_off() -> None:
+    from vibe.app_server._host import config_schema_response
+
+    config = VibeConfigSchema.model_validate({"sandbox": {"enabled": True}})
+
+    wires = {wire.name for wire in build_field_wires(config, {})}
+    effective = effective_config_response(config, bypass_tool_permissions=False)
+    properties = config_schema_response().config_schema["properties"]
+    assert isinstance(properties, dict)
+
+    assert SANDBOX_KEYS == {"sandbox", "experimental_enable_sandbox"}
+    assert SANDBOX_KEYS.isdisjoint(wires)
+    assert SANDBOX_KEYS.isdisjoint(effective.config)
+    assert SANDBOX_KEYS.isdisjoint(properties)
+
+
+def test_a_sessionless_read_hides_every_flag_gated_setting() -> None:
+    flag_on = VibeConfigSchema.model_validate({"experimental_enable_sandbox": True})
+
+    assert SANDBOX_KEYS <= hidden_config_keys(None)
+    assert SANDBOX_KEYS <= hidden_config_keys(VibeConfigSchema())
+    assert SANDBOX_KEYS.isdisjoint(hidden_config_keys(flag_on))
+    assert "vibe_bot_max_approval_policy" in hidden_config_keys(flag_on)
+
+
+def test_the_sandbox_settings_show_once_the_flag_is_on() -> None:
+    config = VibeConfigSchema.model_validate({
+        "experimental_enable_sandbox": True,
+        "sandbox": {"enabled": True},
+    })
+
+    wires = {wire.name: wire for wire in build_field_wires(config, {})}
+    effective = effective_config_response(config, bypass_tool_permissions=False)
+
+    sandbox = effective.config["sandbox"]
+    assert SANDBOX_KEYS <= wires.keys()
+    assert wires["sandbox"].description.startswith("Experimental:")
+    assert isinstance(sandbox, dict)
+    assert sandbox["enabled"] is True
+    assert effective.config["experimental_enable_sandbox"] is True
 
 
 def test_the_client_key_passphrase_is_redacted_and_hidden_from_settings() -> None:

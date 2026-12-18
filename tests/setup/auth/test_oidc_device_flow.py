@@ -19,7 +19,7 @@ import pytest
 from vibe.setup.auth import _oidc_service
 from vibe.setup.auth._auth_mechanism import AuthMechanism, read_persisted_auth_mechanism
 from vibe.setup.auth._oidc_client import OidcClient
-from vibe.setup.auth._oidc_config import OidcConfig
+from vibe.setup.auth._oidc_config import OidcConfig, OidcError
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
     OidcTokens,
@@ -55,7 +55,15 @@ class FakeStore(OidcCredentialStore):
         self.raw = tokens.model_dump_json()
         self.saved.append(tokens)
 
-    def _clear(self, *, leftovers: bool = True, keep_sealed: bool = False) -> None:
+    def _clear(
+        self,
+        *,
+        leftovers: bool = True,
+        keep_sealed: bool = False,
+        keep_keyring: bool = False,
+        keep_overflow: bool = False,
+        keep_file_primary: bool = False,
+    ) -> None:
         self.raw = None
         self.clears += 1
 
@@ -604,11 +612,13 @@ class _FakeLoopbackCallback:
         self.redirect_uri = redirect_uri
         self.state = state
         self.result: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.closed = False
 
     async def __aenter__(self) -> _FakeLoopbackCallback:
         return self
 
     async def __aexit__(self, *args: object) -> None:
+        self.closed = True
         if not self.result.done():
             self.result.cancel()
 
@@ -654,6 +664,8 @@ async def test_device_flow_auto_falls_back_to_browser_when_unsupported(
             await _REAL_ASYNCIO_SLEEP(0)
 
     assert attempt.flow == "browser"
+    assert attempt.flow_fallback == "device_to_browser"
+    assert attempt.flow_fallback_reason is None
     assert attempt.verification_uri is None
     assert attempt.user_code is None
     assert attempt.expires_in is None
@@ -933,3 +945,620 @@ async def test_device_flow_auto_fallback_bind_error_omits_device_hint(
     assert attempt.detail == expected_detail
     assert "VIBE_CLI_OIDC_FLOW=device" not in attempt.detail
     assert "secret-fallback-bind-detail" not in attempt.detail
+
+
+def _use_auto_browser_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.delenv("SSH_TTY", raising=False)
+    monkeypatch.delenv("SSH_CLIENT", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("err_no", [errno.EADDRINUSE, errno.EPERM, errno.EACCES])
+async def test_browser_auto_falls_back_to_device_flow_on_callback_bind_error(
+    harness: DeviceFlowHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    err_no: int,
+) -> None:
+    _use_auto_browser_env(monkeypatch)
+    callbacks: list[_FakeLoopbackCallback] = []
+
+    class _FailingBindCallback(_FakeLoopbackCallback):
+        async def __aenter__(self) -> _FakeLoopbackCallback:
+            raise OSError(err_no, "secret-bind-os-detail")
+
+    monkeypatch.setattr(
+        _oidc_service,
+        "OidcCallback",
+        lambda uri, state: callbacks.append(c := _FailingBindCallback(uri, state)) or c,
+    )
+
+    done_events: list[tuple[str, str]] = []
+    harness.service.on_attempt_done = lambda att, status: done_events.append((
+        att.flow,
+        status,
+    ))
+    harness.issuer.poll_responses = [(400, {"error": "authorization_pending"})]
+
+    with caplog.at_level("WARNING", logger="vibe"):
+        attempt = await harness.service.start()
+        assert attempt.flow == "browser"
+        await _wait_done(attempt)
+
+    assert attempt.flow == "device"
+    assert attempt.flow_fallback == "browser_to_device"
+    assert attempt.flow_fallback_reason == "callback_bind_error"
+    assert attempt.status == "completed"
+    assert attempt.authorization_url is None
+    assert attempt.verification_uri == VERIFICATION_URI
+    assert attempt.verification_uri_complete == VERIFICATION_URI_COMPLETE
+    assert attempt.user_code == USER_CODE
+    assert attempt.expires_in == 600
+    assert attempt.error_type is None
+    assert attempt.error_reason is None
+    assert len(harness.store.saved) == 1
+    assert harness.store.saved[0].subject == SUBJECT
+    assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+    assert done_events == [("device", "success")]
+    assert len(callbacks) == 1
+    assert callbacks[0].closed
+    assert all(session.is_closed for session in harness.sessions)
+    # Reuses discovered metadata instead of issuing a second discovery request.
+    discovery_count = sum(
+        req.url.path == "/.well-known/openid-configuration"
+        for req in harness.issuer.requests
+    )
+    assert discovery_count == 1
+    assert any(
+        "falling back to device sign-in" in rec.message for rec in caplog.records
+    )
+    assert all("secret-bind-os-detail" not in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_browser_auto_fallback_to_device_survives_session_teardown_error(
+    harness: DeviceFlowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_auto_browser_env(monkeypatch)
+
+    class _FailingBindCallback(_FakeLoopbackCallback):
+        async def __aenter__(self) -> _FakeLoopbackCallback:
+            raise OSError(errno.EADDRINUSE, "port busy")
+
+    monkeypatch.setattr(_oidc_service, "OidcCallback", _FailingBindCallback)
+
+    original_session = harness.service.client.session
+    created = 0
+
+    def session_with_first_close_failure() -> AsyncOAuth2Client:
+        nonlocal created
+        session = original_session()
+        created += 1
+        if created == 1:
+
+            async def failing_aclose() -> None:
+                raise RuntimeError("transport teardown failed")
+
+            monkeypatch.setattr(session, "aclose", failing_aclose)
+        return session
+
+    monkeypatch.setattr(
+        harness.service.client, "session", session_with_first_close_failure
+    )
+
+    attempt = await harness.service.start(flow="auto")
+    await _wait_done(attempt)
+
+    assert attempt.flow == "device"
+    assert attempt.status == "completed"
+    assert len(harness.store.saved) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_env", [False, True], ids=["param_browser", "env_browser"])
+async def test_browser_explicit_mode_does_not_fall_back_to_device_on_bind_error(
+    harness: DeviceFlowHarness, monkeypatch: pytest.MonkeyPatch, via_env: bool
+) -> None:
+    callbacks: list[_FakeLoopbackCallback] = []
+
+    class _FailingBindCallback(_FakeLoopbackCallback):
+        async def __aenter__(self) -> _FakeLoopbackCallback:
+            raise OSError(errno.EADDRINUSE, "secret-busy-detail")
+
+    monkeypatch.setattr(
+        _oidc_service,
+        "OidcCallback",
+        lambda uri, state: callbacks.append(c := _FailingBindCallback(uri, state)) or c,
+    )
+
+    if via_env:
+        monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
+        attempt = await harness.service.start()
+    else:
+        monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+        attempt = await harness.service.start(flow="browser")
+    await _wait_done(attempt)
+
+    assert attempt.flow == "browser"
+    assert attempt.flow_fallback is None
+    assert attempt.flow_fallback_reason is None
+    assert attempt.status == "failed"
+    assert attempt.error_type == "unexpected_error"
+    assert attempt.error_reason == "callback_bind_error"
+    assert attempt.detail == (
+        "Port 8766 for the local sign-in callback is already in use; "
+        "close the program using it and try again"
+    )
+    assert "secret-busy-detail" not in attempt.detail
+    assert harness.issuer.device_forms == []
+    assert harness.store.saved == []
+    assert len(callbacks) == 1
+    assert callbacks[0].closed
+    assert all(session.is_closed for session in harness.sessions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["missing_endpoint", "unauthorized_client"], ids=["missing", "unauth"]
+)
+async def test_browser_auto_preserves_bind_error_when_device_flow_unsupported(
+    harness: DeviceFlowHarness, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    _use_auto_browser_env(monkeypatch)
+    if mode == "missing_endpoint":
+        harness.issuer.metadata.pop("device_authorization_endpoint")
+    else:
+        harness.issuer.device_status = 400
+        harness.issuer.device_response = {"error": "unauthorized_client"}
+
+    callbacks: list[_FakeLoopbackCallback] = []
+
+    class _FailingBindCallback(_FakeLoopbackCallback):
+        async def __aenter__(self) -> _FakeLoopbackCallback:
+            raise OSError(errno.EADDRINUSE, "secret-bind-detail")
+
+    monkeypatch.setattr(
+        _oidc_service,
+        "OidcCallback",
+        lambda uri, state: callbacks.append(c := _FailingBindCallback(uri, state)) or c,
+    )
+
+    done_events: list[tuple[str, str, str | None]] = []
+    harness.service.on_attempt_done = lambda att, status: done_events.append((
+        att.flow,
+        status,
+        att.error_reason,
+    ))
+
+    attempt = await harness.service.start()
+    await _wait_done(attempt)
+
+    assert attempt.flow == "browser"
+    assert attempt.flow_fallback == "skipped_unsupported"
+    assert attempt.flow_fallback_reason is None
+    assert attempt.status == "failed"
+    assert attempt.error_type == "unexpected_error"
+    assert attempt.error_reason == "callback_bind_error"
+    assert attempt.detail == (
+        "Port 8766 for the local sign-in callback is already in use; "
+        "close the program using it and try again"
+    )
+    assert "VIBE_CLI_OIDC_FLOW=device" not in attempt.detail
+    assert "secret-bind-detail" not in attempt.detail
+    assert done_events == [("browser", "error", "callback_bind_error")]
+    if mode == "missing_endpoint":
+        assert harness.issuer.device_forms == []
+    else:
+        assert len(harness.issuer.device_forms) == 1
+    assert len(callbacks) == 1
+    assert callbacks[0].closed
+    assert all(session.is_closed for session in harness.sessions)
+
+
+@pytest.mark.asyncio
+async def test_browser_auto_fallback_reason_not_exposed_while_device_request_in_flight(
+    harness: DeviceFlowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``flow_fallback_reason`` stays ``None`` while ``/device_authorization`` is
+    in flight so a concurrent poll never latches clients onto device chrome
+    before an ``unauthorized_client`` rejection reverts the attempt to browser.
+    """
+    _use_auto_browser_env(monkeypatch)
+    harness.issuer.device_status = 400
+    harness.issuer.device_response = {"error": "unauthorized_client"}
+
+    class _FailingBindCallback(_FakeLoopbackCallback):
+        async def __aenter__(self) -> _FakeLoopbackCallback:
+            raise OSError(errno.EADDRINUSE, "port busy")
+
+    monkeypatch.setattr(_oidc_service, "OidcCallback", _FailingBindCallback)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_request = harness.service.client.request_device_authorization
+
+    async def delayed_device_request(session, metadata):
+        entered.set()
+        await release.wait()
+        return await original_request(session, metadata)
+
+    monkeypatch.setattr(
+        harness.service.client, "request_device_authorization", delayed_device_request
+    )
+
+    attempt = await harness.service.start()
+    await asyncio.wait_for(entered.wait(), 2)
+    in_flight = harness.service.poll(attempt.attempt_id)
+    assert in_flight.status == "waiting"
+    assert in_flight.verification_uri is None
+    assert in_flight.user_code is None
+    assert in_flight.flow_fallback_reason is None
+
+    release.set()
+    await _wait_done(attempt)
+
+    assert attempt.flow == "browser"
+    assert attempt.flow_fallback == "skipped_unsupported"
+    assert attempt.flow_fallback_reason is None
+    assert attempt.status == "failed"
+    assert attempt.error_reason == "callback_bind_error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_kind", "expected_type", "expected_reason", "expected_device_detail"),
+    [
+        (
+            "network",
+            "unexpected_error",
+            "network_error",
+            "OIDC sign-in failed; check issuer, client registration, and token storage availability",
+        ),
+        (
+            "invalid_client",
+            "oidc_error",
+            "provider_error",
+            "OIDC client registration was rejected by the issuer",
+        ),
+        (
+            "unsupported_grant_type",
+            "oidc_error",
+            "provider_error",
+            "OIDC device authorization request failed; retry sign-in",
+        ),
+        (
+            "plain_400",
+            "oidc_error",
+            "provider_error",
+            "OIDC device authorization request failed; retry sign-in",
+        ),
+        (
+            "provider",
+            "oidc_error",
+            "provider_error",
+            "OIDC requested scope was rejected by the issuer",
+        ),
+        (
+            "token_poll_error",
+            "oidc_error",
+            "oidc_error",
+            "OIDC device sign-in failed; retry sign-in",
+        ),
+        ("denied", "oidc_error", "access_denied", "OIDC sign-in was denied."),
+    ],
+)
+async def test_browser_auto_device_fallback_reports_device_errors_cleanly(
+    harness: DeviceFlowHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+    expected_type: str,
+    expected_reason: str,
+    expected_device_detail: str,
+) -> None:
+    _use_auto_browser_env(monkeypatch)
+    callbacks: list[_FakeLoopbackCallback] = []
+
+    class _FailingBindCallback(_FakeLoopbackCallback):
+        async def __aenter__(self) -> _FakeLoopbackCallback:
+            raise OSError(errno.EADDRINUSE, "secret-bind-detail")
+
+    monkeypatch.setattr(
+        _oidc_service,
+        "OidcCallback",
+        lambda uri, state: callbacks.append(c := _FailingBindCallback(uri, state)) or c,
+    )
+
+    if failure_kind == "network":
+        original_reply = harness.issuer.reply
+
+        def reply_with_device_connect_error(request: httpx2.Request) -> httpx2.Response:
+            if request.url.path == "/device_authorization":
+                raise httpx2.ConnectError("secret-device-network-error")
+            return original_reply(request)
+
+        monkeypatch.setattr(harness.issuer, "reply", reply_with_device_connect_error)
+    elif failure_kind == "invalid_client":
+        harness.issuer.device_status = 400
+        harness.issuer.device_response = {"error": "invalid_client"}
+    elif failure_kind == "unsupported_grant_type":
+        harness.issuer.device_status = 400
+        harness.issuer.device_response = {"error": "unsupported_grant_type"}
+    elif failure_kind == "plain_400":
+        harness.issuer.device_status = 400
+        harness.issuer.device_response = {}
+    elif failure_kind == "provider":
+        harness.issuer.device_status = 400
+        harness.issuer.device_response = {"error": "invalid_scope"}
+    elif failure_kind == "token_poll_error":
+        harness.issuer.poll_responses = [(400, {"error": "unsupported_grant_type"})]
+    else:
+        harness.issuer.poll_responses = [(400, {"error": "access_denied"})]
+
+    done_events: list[tuple[str, str, str | None]] = []
+    harness.service.on_attempt_done = lambda att, status: done_events.append((
+        att.flow,
+        status,
+        att.error_reason,
+    ))
+
+    attempt = await harness.service.start()
+    await _wait_done(attempt)
+
+    expected_bind_detail = (
+        "Port 8766 for the local sign-in callback is already in use; "
+        "close the program using it and try again"
+    )
+    assert attempt.flow == "device"
+    assert attempt.flow_fallback == "browser_to_device"
+    assert attempt.flow_fallback_reason == "callback_bind_error"
+    assert attempt.status == "failed"
+    assert attempt.error_type == expected_type
+    assert attempt.error_reason == expected_reason
+    assert attempt.detail == (
+        f"{expected_bind_detail}; device sign-in also failed: {expected_device_detail}"
+    )
+    assert attempt.detail is not None
+    assert "secret-device-network-error" not in attempt.detail
+    assert "secret-bind-detail" not in attempt.detail
+    assert done_events == [("device", "error", expected_reason)]
+    assert harness.store.saved == []
+    assert len(callbacks) == 1
+    assert callbacks[0].closed
+    assert all(session.is_closed for session in harness.sessions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_kind", "expected_reason"),
+    [
+        ("state_mismatch", "unexpected_error"),
+        ("access_denied", "access_denied"),
+        ("token_error", "provider_error"),
+        ("timeout", "browser_timeout"),
+        ("cancel", None),
+    ],
+)
+async def test_browser_auto_non_bind_failures_never_fall_back_to_device(
+    harness: DeviceFlowHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+    expected_reason: str | None,
+) -> None:
+    """In auto mode with ``device_authorization_endpoint`` advertised, only
+    ``_CallbackBindError`` triggers device fallback; browser auth errors,
+    timeouts, and cancellation stay on ``browser`` and never call
+    ``/device_authorization``.
+    """
+    _use_auto_browser_env(monkeypatch)
+    callbacks: list[_FakeLoopbackCallback] = []
+    monkeypatch.setattr(
+        _oidc_service,
+        "OidcCallback",
+        lambda uri, state: (
+            callbacks.append(c := _FakeLoopbackCallback(uri, state)) or c
+        ),
+    )
+
+    if failure_kind == "token_error":
+        original_reply = harness.issuer.reply
+
+        def reply_with_token_error(request: httpx2.Request) -> httpx2.Response:
+            if request.url.path == "/token":
+                return httpx2.Response(400, json={"error": "invalid_grant"})
+            return original_reply(request)
+
+        monkeypatch.setattr(harness.issuer, "reply", reply_with_token_error)
+
+    done_events: list[tuple[str, str, str | None]] = []
+    harness.service.on_attempt_done = lambda att, status: done_events.append((
+        att.flow,
+        status,
+        att.error_reason,
+    ))
+
+    attempt = await harness.service.start()
+    async with asyncio.timeout(2):
+        while attempt.authorization_url is None:
+            await _REAL_ASYNCIO_SLEEP(0)
+
+    callback = callbacks[-1]
+    if failure_kind == "state_mismatch":
+        callback.result.set_result(
+            f"{callback.redirect_uri}?"
+            + urlencode({"code": "auth-code", "state": "wrong-state"})
+        )
+        await _wait_done(attempt)
+    elif failure_kind == "access_denied":
+        callback.result.set_exception(
+            OidcError("OIDC authorization was declined", reason="access_denied")
+        )
+        await _wait_done(attempt)
+    elif failure_kind == "token_error":
+        harness.issuer.authorization = parse_qs(
+            urlsplit(attempt.authorization_url).query
+        )
+        callback.result.set_result(
+            f"{callback.redirect_uri}?"
+            + urlencode({"code": "auth-code", "state": callback.state})
+        )
+        await _wait_done(attempt)
+    elif failure_kind == "timeout":
+        callback.result.set_exception(TimeoutError())
+        await _wait_done(attempt)
+    else:
+        await harness.service.cancel(attempt.attempt_id)
+
+    assert attempt.flow == "browser"
+    assert attempt.flow_fallback is None
+    assert attempt.flow_fallback_reason is None
+    assert attempt.verification_uri is None
+    assert attempt.user_code is None
+    assert harness.issuer.device_forms == []
+    assert not any(
+        req.url.path == "/device_authorization" for req in harness.issuer.requests
+    )
+    assert harness.store.saved == []
+    assert len(callbacks) == 1
+    assert callbacks[0].closed
+    assert all(session.is_closed for session in harness.sessions)
+    if failure_kind == "cancel":
+        assert done_events == [("browser", "cancelled", None)]
+    else:
+        assert attempt.status == "failed"
+        assert attempt.error_reason == expected_reason
+        assert done_events == [("browser", "error", expected_reason)]
+
+
+@pytest.mark.asyncio
+async def test_shared_app_server_session_env_controls_browser_bind_fallback(
+    harness: DeviceFlowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a shared app server, each client's ``session_variables()`` controls
+    ``VIBE_CLI_OIDC_FLOW`` independently of the server's own ``os.environ``.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    class _FailingBindCallback(_FakeLoopbackCallback):
+        async def __aenter__(self) -> _FakeLoopbackCallback:
+            raise OSError(errno.EADDRINUSE, "port busy")
+
+    monkeypatch.setattr(_oidc_service, "OidcCallback", _FailingBindCallback)
+
+    # Server process is in auto mode; client B pins VIBE_CLI_OIDC_FLOW=browser.
+    _use_auto_browser_env(monkeypatch)
+    with using_session_environment(
+        SessionEnvironment.from_client({
+            "VIBE_CLI_OIDC_ENABLED": "true",
+            "VIBE_CLI_OIDC_FLOW": "browser",
+            "DISPLAY": ":0",
+        })
+    ):
+        pinned = await harness.service.start()
+        await _wait_done(pinned)
+
+    assert pinned.flow == "browser"
+    assert pinned.status == "failed"
+    assert pinned.error_reason == "callback_bind_error"
+    assert pinned.flow_fallback is None
+    assert harness.issuer.device_forms == []
+
+    # Server process pins browser; client A leaves VIBE_CLI_OIDC_FLOW unset (auto).
+    monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
+    with using_session_environment(
+        SessionEnvironment.from_client({
+            "VIBE_CLI_OIDC_ENABLED": "true",
+            "DISPLAY": ":0",
+        })
+    ):
+        auto_attempt = await harness.service.start()
+        await _wait_done(auto_attempt)
+
+    assert auto_attempt.flow == "device"
+    assert auto_attempt.status == "completed"
+    assert auto_attempt.flow_fallback == "browser_to_device"
+    assert auto_attempt.flow_fallback_reason == "callback_bind_error"
+    assert len(harness.issuer.device_forms) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("token_store", "over_ssh", "expected_detail"),
+    [
+        (
+            None,
+            False,
+            "Could not save OIDC credentials to keyring: "
+            "macOS Keychain is locked or unavailable (common over SSH); "
+            "unlock it in Keychain Access or run 'security unlock-keychain' "
+            "and retry (in the CLI, you can also set VIBE_TOKEN_STORE=file to "
+            "store tokens in a 0600 file under $VIBE_HOME instead, or "
+            "VIBE_TOKEN_STORE=memory for the current process)",
+        ),
+        (
+            "keyring",
+            True,
+            "Could not save OIDC credentials to keyring: "
+            "macOS Keychain is locked or unavailable "
+            "(common over SSH; VIBE_TOKEN_STORE=keyring); "
+            "unlock it in Keychain Access or run 'security unlock-keychain' "
+            "and retry",
+        ),
+    ],
+    ids=["local-gui-auto", "ssh-explicit-keyring"],
+)
+async def test_device_flow_surfaces_macos_keychain_guidance_in_attempt_detail(
+    harness: DeviceFlowHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    token_store: str | None,
+    over_ssh: bool,
+    expected_detail: str,
+) -> None:
+    from keyring.errors import KeyringError
+
+    from vibe.setup.auth import _oidc_credentials
+    from vibe.utils.token_store import TOKEN_STORE_ENV_VAR, reset_token_store_state
+
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    for var in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"):
+        monkeypatch.delenv(var, raising=False)
+    if over_ssh:
+        monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+    if token_store is None:
+        monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, token_store)
+    reset_token_store_state()
+    _oidc_credentials.clear_oidc_token_cache()
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "darwin")
+    monkeypatch.setattr(_oidc_credentials, "is_windows", lambda: False)
+
+    def _fail_set(service: str, username: str, password: str) -> None:
+        raise KeyringError(
+            "raw-os-detail /Users/alice/Library/Keychains " + ACCESS_TOKEN
+        )
+
+    monkeypatch.setattr(keyring, "set_password", _fail_set)
+
+    service = OidcService(harness.service.client, OidcCredentialStore())
+    attempt = await service.start(flow="device")
+    await _wait_done(attempt)
+
+    assert attempt.flow == "device"
+    assert attempt.status == "failed"
+    assert attempt.error_type == "storage_error"
+    assert attempt.error_reason == "storage_error"
+    assert attempt.detail == expected_detail
+    assert attempt.detail is not None
+    assert "raw-os-detail" not in attempt.detail
+    assert "/Users/alice" not in attempt.detail
+    assert ACCESS_TOKEN not in attempt.detail
+    assert REFRESH_TOKEN not in attempt.detail
+    assert DEVICE_CODE not in attempt.detail

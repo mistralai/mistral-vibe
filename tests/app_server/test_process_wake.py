@@ -237,6 +237,14 @@ async def test_a_process_that_fails_while_idle_wakes_the_session_once() -> None:
             "type": SUBSCRIPTION_EVENT_DISPLAY_BLOCK,
             "externalKey": "process:p1",
             "eventKind": "ended",
+            "processes": [
+                {
+                    "processId": "p1",
+                    "command": "sleep 20 && false",
+                    "status": "failed",
+                    "exitCode": 1,
+                }
+            ],
         }
     ]
 
@@ -691,10 +699,63 @@ async def test_processes_ending_together_wake_one_turn() -> None:
     await session.settle()
 
     # Assert
-    assert [_text(turn) for turn in session.turns] == [
+    [turn] = session.turns
+    assert [_text(turn)] == [
         "sleep 20 && false failed, exit code 1 (process p1)\n"
         "sleep 20 && false completed, exit code 0 (process p2)"
     ]
+    assert turn.user_display_content is not None
+    assert turn.user_display_content.content == [
+        {
+            "type": SUBSCRIPTION_EVENT_DISPLAY_BLOCK,
+            "externalKey": "process:p1",
+            "eventKind": "ended",
+            "processes": [
+                {
+                    "processId": "p1",
+                    "command": "sleep 20 && false",
+                    "status": "failed",
+                    "exitCode": 1,
+                },
+                {
+                    "processId": "p2",
+                    "command": "sleep 20 && false",
+                    "status": "completed",
+                    "exitCode": 0,
+                },
+            ],
+        }
+    ]
+
+
+def test_turn_display_content_caps_long_multiline_command() -> None:
+    session = _Session()
+    _, wake = _wired(session)
+    long_line = "x" * 200
+    turn = wake.turn(
+        "processes",
+        [
+            ProcessEnd(
+                process_id="p1",
+                command=f"{long_line}\necho second line",
+                status="completed",
+                exit_code=0,
+            )
+        ],
+    )
+
+    assert turn.user_display_content is not None
+    [marker] = turn.user_display_content.content
+    processes = marker["processes"]
+    assert isinstance(processes, list)
+    assert len(processes) == 1
+    entry = processes[0]
+    assert isinstance(entry, dict)
+    command = entry["command"]
+    assert isinstance(command, str)
+    assert len(command) == 120
+    assert command.endswith("…")
+    assert "\n" not in command
 
 
 @pytest.mark.parametrize(

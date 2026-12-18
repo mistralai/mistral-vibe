@@ -130,6 +130,7 @@ GROWTHBOOK_CONFIG_MAPPINGS: Final[
     ),
     ExperimentName.WAKE_ON_PROCESS_END: (("wake_on_process_end", _map_on),),
     ExperimentName.SHARED_APP_SERVER: (("experimental_shared_app_server", _map_on),),
+    ExperimentName.SANDBOX: (("experimental_enable_sandbox", _map_on),),
 }
 
 
@@ -139,11 +140,15 @@ class GrowthbookLayer(ConfigLayer[RawConfig]):
     def __init__(self, *, name: str = NAME) -> None:
         super().__init__(name=name)
         self._variants: dict[str, object] = {}
+        self._from_cache: bool = False
         self._catalog_filter: dict[str, Any] | None = None
 
-    def set_variants(self, variants: Mapping[str, object]) -> None:
+    def set_variants(
+        self, variants: Mapping[str, object], *, from_cache: bool = False
+    ) -> None:
         """Receive config-scoped variants, not telemetry assignments."""
         self._variants = dict(variants)
+        self._from_cache = from_cache
         # Parsed once per variants, not on every config rebuild, so a dropped
         # part is logged once.
         catalog_filter = self._variants.get(ExperimentName.MODEL_CATALOG_FILTER.value)
@@ -153,9 +158,18 @@ class GrowthbookLayer(ConfigLayer[RawConfig]):
             else parse_catalog_filter(_as_json_value(catalog_filter))
         )
 
+    def mark_live(self) -> None:
+        """Mark the currently held variants as confirmed by a live eval."""
+        self._from_cache = False
+
     @property
     def variants(self) -> Mapping[str, object]:
         return self._variants
+
+    @property
+    def from_cache(self) -> bool:
+        """Whether the held variants came from the on-disk eval cache rather than a live fetch."""
+        return self._from_cache
 
     async def _check_trust(self) -> bool:
         return True
@@ -192,17 +206,20 @@ async def set_variants_and_reload(
     orchestrator: ConfigOrchestrator[VibeConfigSchema],
     layer: GrowthbookLayer,
     variants: Mapping[str, object],
+    *,
+    from_cache: bool = False,
 ) -> None:
     """Rebuild the config on *variants*, re-reading this layer alone. A failed
     rebuild restores the previous variants, so the layer never holds ones the
     config could not be built from.
     """
     previous = dict(layer.variants)
-    layer.set_variants(variants)
+    previous_from_cache = layer.from_cache
+    layer.set_variants(variants, from_cache=from_cache)
     try:
         await orchestrator.reload_layer(layer.name)
     except BaseException:
-        layer.set_variants(previous)
+        layer.set_variants(previous, from_cache=previous_from_cache)
         # The reload may have cached the rejected variants before failing; a
         # later non-forcing rebuild would bring them back.
         await layer.invalidate_cache()

@@ -111,9 +111,14 @@ pub(crate) fn selection_slice(app: &App) -> Option<SelectionSlice> {
         let rail = i32::from(y) + opens(details.is_some_and(|d| d.first == value.index));
         let content = rail + opens(railed && value.group.as_ref().is_some_and(|g| g.first));
         let rows = (rail, content, i32::from(y) + i32::from(positioned.height));
-        super::viewport::push_chrome(&mut chrome, rows, railed, own.unwrap_or_default());
+        let side = crate::side_question::in_thread(value.id);
+        super::viewport::push_chrome(&mut chrome, rows, railed || side, own.unwrap_or_default());
         if entry::is_raw(&value, view.raw) {
             raw.push((y, y.saturating_add(positioned.height)));
+        }
+        // A /btw input box is a field, not conversation: a copy skips it.
+        if crate::side_question::input_thread(value.id).is_some() {
+            margins.extend(y..y.saturating_add(positioned.height));
         }
         let queue = entry::QueueView {
             selected: app.queue.selected.as_deref() == Some(value.id),

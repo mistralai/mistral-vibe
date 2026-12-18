@@ -4,7 +4,7 @@ import atexit
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 # opentelemetry is imported inside the functions below: spans only run during
 # agent turns and the exporter stack pulls in protobuf, so neither belongs on
@@ -32,13 +32,38 @@ from vibe.observability.logging import logger
 VIBE_TRACER_NAME = "mistral_vibe"
 VIBE_AGENT_NAME = "mistral-vibe"
 MISTRAL_OTEL_PATH = "/telemetry"
+DEFAULT_OTEL_ENDPOINT = f"{DEFAULT_MISTRAL_SERVER_URL}{MISTRAL_OTEL_PATH}"
 VIBE_PROVIDER_API_STYLE = "vibe.provider.api_style"
 VIBE_REQUEST_CALL_TYPE = "vibe.request.call_type"
 VIBE_REQUEST_MESSAGE_ID = "vibe.request.message_id"
 VIBE_REQUEST_STREAMING = "vibe.request.streaming"
+EXTRA_STRICT_REDACTION_SENSITIVE_KEYS: frozenset[str] = frozenset({
+    "gen_ai.system_instructions"
+})
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
-def _get_default_otel_server_url(mistral_provider: ProviderConfig | None) -> str:
+def _normalize_url(url: str) -> tuple[str, str, int | None, str] | None:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    if port == _DEFAULT_PORTS.get(scheme):
+        port = None
+    return (scheme, host, port, parts.path.rstrip("/"))
+
+
+def _url_origin(url: str) -> tuple[str, str, int | None] | None:
+    normalized = _normalize_url(url)
+    return normalized[:3] if normalized is not None else None
+
+
+def get_default_otel_server_url(mistral_provider: ProviderConfig | None) -> str:
     if mistral_provider is None:
         return DEFAULT_MISTRAL_SERVER_URL
     server_url = get_server_url_from_api_base(mistral_provider.api_base)
@@ -61,23 +86,36 @@ def build_otel_span_exporter_config(
 
     # When otel_endpoint is set explicitly, authentication is the user's responsibility
     # (via OTEL_EXPORTER_OTLP_* env vars), so headers are left empty.
-    # Otherwise endpoint and API key are derived from the given Mistral provider,
-    # except public regional Mistral API hosts that do not serve telemetry.
+    # Otherwise the endpoint is derived from the given Mistral provider (except
+    # public regional hosts or unresolved api_base values, which fall back to the
+    # default endpoint), and the provider's API key is used only when the target
+    # endpoint matches the provider's own origin.
     traces_export_path = DEFAULT_TRACES_EXPORT_PATH.lstrip("/")
     if otel_endpoint:
         return OtelSpanExporterConfig(
             endpoint=urljoin(f"{otel_endpoint.rstrip('/')}/", traces_export_path)
         )
 
-    if mistral_provider is not None:
-        api_key_env = mistral_provider.api_key_env_var or DEFAULT_MISTRAL_API_ENV_KEY
-    else:
-        api_key_env = DEFAULT_MISTRAL_API_ENV_KEY
-
     endpoint = urljoin(
-        f"{urljoin(_get_default_otel_server_url(mistral_provider), MISTRAL_OTEL_PATH).rstrip('/')}/",
+        f"{urljoin(get_default_otel_server_url(mistral_provider), MISTRAL_OTEL_PATH).rstrip('/')}/",
         traces_export_path,
     )
+    resolved_base = (
+        get_server_url_from_api_base(mistral_provider.api_base)
+        if mistral_provider is not None
+        else None
+    )
+    endpoint_origin = _url_origin(endpoint)
+    same_origin = (
+        resolved_base is not None
+        and endpoint_origin is not None
+        and endpoint_origin == _url_origin(resolved_base)
+    )
+    api_key_env = (
+        mistral_provider.api_key_env_var
+        if mistral_provider is not None and same_origin
+        else None
+    ) or DEFAULT_MISTRAL_API_ENV_KEY
 
     if uses_cli_oidc_credential(api_key_env, entrypoint=entrypoint):
         from vibe.setup.auth._oidc_runtime import has_stored_oidc_session
@@ -115,13 +153,17 @@ def build_span_exporter(
         exporter = OTLPSpanExporter(**exporter_kwargs)
     if redaction is not OtelRedactionMode.NONE:
         from mistralai.extra.observability import (
+            DEFAULT_SENSITIVE_ATTRIBUTE_KEYS,
             AttributeRedactionPolicy,
             RedactingSpanExporter,
             default_redaction_policy,
         )
 
         policy = (
-            AttributeRedactionPolicy()
+            AttributeRedactionPolicy(
+                sensitive_keys=DEFAULT_SENSITIVE_ATTRIBUTE_KEYS
+                | EXTRA_STRICT_REDACTION_SENSITIVE_KEYS
+            )
             if redaction is OtelRedactionMode.STRICT
             else default_redaction_policy()
         )

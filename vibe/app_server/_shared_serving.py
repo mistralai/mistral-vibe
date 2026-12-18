@@ -545,6 +545,7 @@ def _start_services(
     services.open_sessions.enforce_ownership()
     # No keyring read stalls every connection; stopped as it winds down.
     process_keyring_reads().keep_off_loop(on_read=services.config_changes.publish)
+    services.otel.start_configure()
 
 
 def _exit_past_deadline() -> threading.Timer:

@@ -5,13 +5,13 @@ use unicode_width::UnicodeWidthChar;
 
 use super::edit::past_mention;
 use super::operator::Pending;
-use super::{Plan, Vim};
+use super::{Mode, Plan, Vim};
 use crate::app::ChatInput;
 use crate::utils::graphemes::split_graphemes;
 use crate::utils::input_edit::{cursor_left, cursor_right, is_word, line_bounds};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Class {
+pub(super) enum Class {
     Blank,
     Word,
     Punct,
@@ -19,7 +19,11 @@ enum Class {
 }
 
 /// The graphemes of `input[from..to]` with their offset and class; an empty line is a word of its own.
-fn units(input: &str, from: usize, to: usize) -> impl Iterator<Item = (usize, Class)> + '_ {
+pub(super) fn units(
+    input: &str,
+    from: usize,
+    to: usize,
+) -> impl Iterator<Item = (usize, Class)> + '_ {
     split_graphemes(&input[from..to]).map(move |(i, grapheme)| {
         let at = from + i;
         let base = grapheme.chars().find(|c| c.width() != Some(0));
@@ -75,14 +79,14 @@ pub fn prev_word_start(input: &str, cursor: usize) -> usize {
     }
 }
 
-/// `e`: the last character of the word ending after the caret, else of the text.
+/// `e`: the last character of the word ending after the caret, else where the text ends.
 pub fn word_end(input: &str, cursor: usize) -> usize {
     let mut rest = units(input, cursor, input.len())
         .skip(1)
         .skip_while(|&(_, class)| matches!(class, Class::Blank | Class::EmptyLine))
         .peekable();
     let Some(&(_, first)) = rest.peek() else {
-        return left(input, input.len()).max(cursor);
+        return input.len();
     };
     rest.take_while(|&(_, class)| class == first)
         .last()
@@ -110,6 +114,11 @@ pub fn first_non_blank(input: &str, cursor: usize) -> usize {
         .map_or(end, |(i, _)| start + i)
 }
 
+/// Where `^`, `gg` and `G` land: the first non-blank of the caret's line, or its last blank on a blank line.
+pub fn first_non_blank_caret(input: &str, cursor: usize) -> usize {
+    first_non_blank(input, cursor).min(last_char(input, cursor))
+}
+
 /// `$`: the last character of the caret's line, where a Normal-mode caret rests.
 pub fn last_char(input: &str, cursor: usize) -> usize {
     let (start, end) = line_bounds(input, cursor);
@@ -119,26 +128,81 @@ pub fn last_char(input: &str, cursor: usize) -> usize {
     }
 }
 
-/// Motions shared across Vim modes.
-pub(super) fn plan(vim: &mut Vim, chat: &ChatInput, c: char) -> Option<Plan> {
+/// The start of the line `n` lines below the caret's, stopping at the last line; `None` when `n > 0`
+/// and the caret is already on the last line, where Vim's counted `j`, `$` and `dd` fail.
+pub(super) fn down(input: &str, cursor: usize, n: usize) -> Option<usize> {
+    let mut at = line_bounds(input, cursor).0;
+    if n > 0 && !input[at..].contains('\n') {
+        return None;
+    }
+    for _ in 0..n {
+        match input[at..].find('\n') {
+            Some(i) => at += i + 1,
+            None => break,
+        }
+    }
+    Some(at)
+}
+
+/// The start of line `n` (from 1), or of the last line when there are fewer.
+pub(super) fn line_start(input: &str, n: usize) -> usize {
+    down(input, 0, n.saturating_sub(1)).unwrap_or(0)
+}
+
+/// `step` applied `n` times from `at`.
+pub(super) fn repeat(n: usize, at: usize, step: impl Fn(usize) -> usize) -> usize {
+    (0..n).fold(at, |at, _| step(at))
+}
+
+/// Motions shared across Vim modes, moved `count` times; Visual mode may also move onto a line break.
+pub(super) fn plan(vim: &mut Vim, chat: &ChatInput, c: char, count: Option<usize>) -> Option<Plan> {
     let (input, cursor) = (chat.input.as_str(), chat.cursor);
     let start = line_bounds(input, cursor).0;
+    let visual = matches!(vim.mode, Mode::Visual { .. });
+    let last = |at: usize| match visual {
+        true => line_bounds(input, at).1,
+        false => last_char(input, at),
+    };
+    let n = count.unwrap_or(1);
+    let vertical = |code| Plan {
+        counted: count.is_some(),
+        ..Plan::keys(vec![KeyEvent::new(code, KeyModifiers::NONE); n])
+    };
     Some(match c {
-        'h' if cursor > start => Plan::caret(left(input, cursor)),
-        'h' => Plan::default(),
-        'l' if cursor < last_char(input, cursor) => Plan::caret(right(input, cursor)),
-        'l' => Plan::default(),
-        'j' => Plan::keys(vec![KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)]),
-        'k' => Plan::keys(vec![KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)]),
-        'w' => Plan::caret(past_mention(chat, 'w', next_word_start(input, cursor))),
-        'b' => Plan::caret(prev_word_start(input, cursor)),
-        'e' => Plan::caret(past_mention(chat, 'e', word_end(input, cursor))),
+        'h' if cursor > start => Plan::caret(repeat(n, cursor, |at| match at > start {
+            true => left(input, at),
+            false => at,
+        })),
+        'l' if cursor < last(cursor) => Plan::caret(repeat(n, cursor, |at| match at < last(at) {
+            true => right(input, at),
+            false => at,
+        })),
+        'h' | 'l' => Plan::default(),
+        'j' => vertical(KeyCode::Down),
+        'k' => vertical(KeyCode::Up),
+        'w' => Plan::caret(repeat(n, cursor, |at| {
+            past_mention(chat, 'w', next_word_start(input, at))
+        })),
+        'b' => Plan::caret(repeat(n, cursor, |at| prev_word_start(input, at))),
+        'e' => Plan::caret(repeat(n, cursor, |at| {
+            past_mention(chat, 'e', word_end(input, at))
+        })),
         '0' => Plan::caret(start),
-        '^' => Plan::caret(first_non_blank(input, cursor)),
-        '$' => Plan::caret(last_char(input, cursor)),
-        'G' => Plan::caret(first_non_blank(input, input.len())),
+        '^' => Plan::caret(first_non_blank_caret(input, cursor)),
+        '$' => match down(input, cursor, n - 1) {
+            Some(at) => Plan {
+                eol: true,
+                ..Plan::caret(last(at))
+            },
+            None => Plan::default(),
+        },
+        'G' => {
+            let line = count.map_or(input.len(), |n| line_start(input, n));
+            Plan::caret(first_non_blank_caret(input, line))
+        }
         'g' => {
             vim.pending = Some(Pending::Operator('g'));
+            vim.op_count = count;
             Plan::default()
         }
         _ => return None,

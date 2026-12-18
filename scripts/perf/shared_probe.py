@@ -7,9 +7,12 @@ measurements stay undistorted.
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 import ctypes
+import errno
 import gc
+import heapq
 import importlib.util
 import json
 import os
@@ -173,6 +176,144 @@ def _bytes_total(objs: list[Any]) -> int:
 
 
 _CONTAINERS = (dict, list, tuple, set, frozenset)
+DRAIN_TIMEOUT_S = 10.0
+
+
+def _running_loops() -> list[asyncio.BaseEventLoop]:
+    """The running event loops of the process.
+
+    The app server freezes the collector from inside its running loop, so ``gc.get_objects()``
+    misses that loop: the frames of ``run_forever`` on every thread's stack name it too.
+    """
+    found: dict[int, asyncio.BaseEventLoop] = {}
+    for obj in gc.get_objects():
+        if isinstance(obj, asyncio.BaseEventLoop):
+            found[id(obj)] = obj
+    run_forever = asyncio.BaseEventLoop.run_forever.__code__
+    for frame in sys._current_frames().values():
+        current = frame
+        while current is not None:
+            if current.f_code is run_forever:
+                loop = current.f_locals.get("self")
+                if isinstance(loop, asyncio.BaseEventLoop):
+                    found[id(loop)] = loop
+            current = current.f_back
+    return [
+        loop for loop in found.values() if loop.is_running() and not loop.is_closed()
+    ]
+
+
+def _drop_cancelled_timers(loop: asyncio.BaseEventLoop) -> int | None:
+    """On the loop's thread: what ``BaseEventLoop._run_once`` does once cancelled handles
+    exceed half its heap (CPython 3.12). None when the loop has no such internals.
+    """
+    scheduled = getattr(loop, "_scheduled", None)
+    if not isinstance(scheduled, list) or not hasattr(loop, "_timer_cancelled_count"):
+        return None
+    new_scheduled = []
+    for handle in scheduled:
+        if handle._cancelled:
+            handle._scheduled = False
+        else:
+            new_scheduled.append(handle)
+    heapq.heapify(new_scheduled)
+    loop._scheduled = new_scheduled  # type: ignore[attr-defined]
+    loop._timer_cancelled_count = 0  # type: ignore[attr-defined]
+    return len(scheduled) - len(new_scheduled)
+
+
+def _drop_counted(loop: asyncio.BaseEventLoop) -> tuple[int, int] | None:
+    """On the loop's thread, so the loop cannot run in between: the cancelled handles dropped,
+    and the gc objects that dropping them freed (0 when none was dropped).
+    """
+    gc.collect()
+    before = len(gc.get_objects())
+    dropped = _drop_cancelled_timers(loop)
+    if dropped is None:
+        return None
+    if not dropped:
+        return 0, 0
+    gc.collect()
+    return dropped, before - len(gc.get_objects())
+
+
+def drain_cancelled_timers() -> tuple[int, int] | None:
+    """Drop the cancelled timer handles of every running loop: how many it dropped, and the gc
+    objects they held.
+
+    A cancelled handle never runs, but asyncio drops it only from the head of its heap or once
+    cancelled handles exceed half of it, so it keeps its context (and what the context refers
+    to) until its deadline, up to 720 s for the target runtime's stream guard. Only handles that
+    can never run are removed. None when no loop has the internals, or one did not answer.
+    """
+    loops = _running_loops()
+    if not loops:
+        return None
+    dropped = held = 0
+    for loop in loops:
+        counted = _drain_on_loop_thread(loop)
+        if counted is None:
+            return None
+        dropped += counted[0]
+        held += counted[1]
+    return dropped, held
+
+
+def _drain_on_loop_thread(loop: asyncio.BaseEventLoop) -> tuple[int, int] | None:
+    done = threading.Event()
+    counted: list[tuple[int, int] | None] = []
+
+    def drain() -> None:
+        try:
+            counted.append(_drop_counted(loop))
+        finally:
+            done.set()
+
+    loop.call_soon_threadsafe(drain)
+    if not done.wait(DRAIN_TIMEOUT_S) or not counted:
+        return None
+    return counted[0]
+
+
+def _class_counts(objs: list[Any]) -> dict[str, int]:
+    counts = Counter(
+        tracked_name(type(obj)) for obj in objs if type(obj).__name__ in TRACKED_CLASSES
+    )
+    return dict(sorted(counts.items()))
+
+
+def _drain_fields(drain: bool) -> dict[str, Any]:
+    """A snapshot's timer-drop fields. The tracked classes are also counted before the drop:
+    an instance that only a cancelled timer keeps alive still lives for minutes.
+    """
+    if not drain:
+        return {
+            "timers_drained": 0,
+            "gc_objects_held_by_timers": None,
+            "class_counts_before_drain": None,
+        }
+    gc.collect()
+    before = _class_counts(gc.get_objects())
+    drop = drain_cancelled_timers()
+    return {
+        "timers_drained": None if drop is None else drop[0],
+        "gc_objects_held_by_timers": None if drop is None else drop[1],
+        "class_counts_before_drain": before,
+    }
+
+
+def _server_fds(open_fds: int | None, own_fds: int) -> int | None:
+    return open_fds - own_fds if open_fds is not None else None
+
+
+def _timed_collect() -> dict[str, Any]:
+    """A full collection: how long it took and how many unreachable objects (cycles) it found."""
+    start = time.monotonic()
+    unreachable = gc.collect()
+    return {
+        "gc_collect_ms": round((time.monotonic() - start) * 1000, 2),
+        "gc_unreachable": unreachable,
+    }
 
 
 class SharedProbe:
@@ -188,6 +329,8 @@ class SharedProbe:
         self._traced_peak_bytes = 0
         self._probe_user_s = 0.0
         self._probe_sys_s = 0.0
+        # The fds the probe itself holds open, which are not the server's.
+        self.own_fds = 0
         self._osinfo = _load_osinfo()
 
     def install(self) -> None:
@@ -257,15 +400,20 @@ class SharedProbe:
             return None
         return self._osinfo.process_stats().get("footprint_mb")
 
-    def take_snapshot(self, *, relief: bool = False) -> dict[str, Any]:
+    def collect(self) -> dict[str, Any]:
+        """A full collection and the live object count, with no walk of the objects after it."""
+        return {**_timed_collect(), "gc_objects": len(gc.get_objects())}
+
+    def take_snapshot(
+        self, *, relief: bool = False, drain_timers: bool = False
+    ) -> dict[str, Any]:
         ru_start = resource.getrusage(resource.RUSAGE_SELF)
         cpu_user_s = max(0.0, ru_start.ru_utime - self._probe_user_s)
         cpu_sys_s = max(0.0, ru_start.ru_stime - self._probe_sys_s)
         self._step += 1
+        drain = _drain_fields(drain_timers)
 
-        gc_t0 = time.monotonic()
-        gc.collect()
-        gc_collect_ms = round((time.monotonic() - gc_t0) * 1000, 2)
+        collected = _timed_collect()
 
         objs = gc.get_objects()
         gc_objects = len(objs)
@@ -298,17 +446,19 @@ class SharedProbe:
             "phys_footprint_mib": os_stats.get("footprint_mb"),
             "resident_mib": os_stats.get("rss_mb"),
             "threads": len(threads_map) if threads_map is not None else None,
-            "open_fds": _probe_hooks.open_fd_count(),
+            "open_fds": _server_fds(_probe_hooks.open_fd_count(), self.own_fds),
             "gc_objects": gc_objects,
             "bytes_total": bytes_total,
             "chunk_body_pool_bytes": _chunk_body_pool_bytes(),
-            "gc_collect_ms": gc_collect_ms,
+            **collected,
             "cpu_user_s": round(cpu_user_s, 4),
             "cpu_sys_s": round(cpu_sys_s, 4),
             "cpu_total_s": round(cpu_user_s + cpu_sys_s, 4),
             "http_client_creations": http_creations,
             "class_counts": dict(sorted(class_counts.items())),
             "read_stores": read_store_stats,
+            "idle_unload_applied": _idle_unload_applied,
+            **drain,
             **self._collect_traced(),
         }
         if relief:
@@ -319,14 +469,42 @@ class SharedProbe:
         return payload
 
 
+# A pipe the driver writes a byte to after each request. The probe's thread sleeps on it, so the
+# measured server spends no CPU on the probe while nothing is asked (a poll every 20 ms did).
+DOORBELL = "doorbell"
+
+
 def serve_snapshots(probe: SharedProbe, control_dir: Path) -> None:
+    doorbell = control_dir / DOORBELL
+    os.mkfifo(doorbell)
+    # Read-write, so the open does not wait for a writer and a ring never finds no reader.
+    bell = os.open(doorbell, os.O_RDWR)
+    probe.own_fds += 1
+
     def loop() -> None:
         answered: set[str] = set()
         while True:
             answer_requests(probe, control_dir, answered)
-            time.sleep(0.02)
+            os.read(bell, 4096)
 
     threading.Thread(target=loop, name="perf-shared-probe", daemon=True).start()
+
+
+def ring(control_dir: Path) -> None:
+    """Wake the probe serving ``control_dir`` to answer the requests written there."""
+    try:
+        bell = os.open(control_dir / DOORBELL, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno not in {errno.ENOENT, errno.ENXIO}:
+            raise
+        # No probe has opened its doorbell yet; it answers every request there once it has.
+        return
+    try:
+        os.write(bell, b"\0")
+    except BlockingIOError:
+        pass  # A full pipe wakes the probe already.
+    finally:
+        os.close(bell)
 
 
 def answer_requests(probe: SharedProbe, control_dir: Path, answered: set[str]) -> None:
@@ -339,7 +517,14 @@ def answer_requests(probe: SharedProbe, control_dir: Path, answered: set[str]) -
             continue
         answered.add(request.name)
         try:
-            payload = probe.take_snapshot(relief=bool(options.get("relief")))
+            payload = (
+                probe.collect()
+                if options.get("collect_only")
+                else probe.take_snapshot(
+                    relief=bool(options.get("relief")),
+                    drain_timers=bool(options.get("drain_timers")),
+                )
+            )
         except Exception as error:
             payload = {"error": f"snapshot failed: {type(error).__name__}: {error}"}
         target = control_dir / request.name.replace("request-", "snapshot-")
@@ -349,16 +534,22 @@ def answer_requests(probe: SharedProbe, control_dir: Path, answered: set[str]) -
 
 
 _active: SharedProbe | None = None
+# Whether the unload delay reached a subagent's limits: None when none was asked for, False
+# until a build that has the limit builds one.
+_idle_unload_applied: bool | None = None
 
 
 def _limit_idle_child_unload(seconds: str | None) -> None:
     """Set how long a settled subagent stays loaded, in a build that has that limit.
 
     The app server has no setting for it; a build without the limit, or without the module
-    that builds it, is left as it is.
+    that builds it, is left as it is, and snapshots report ``idle_unload_applied`` False.
     """
+    global _idle_unload_applied
     if not seconds:
         return
+    if _idle_unload_applied is None:
+        _idle_unload_applied = False
     try:
         from mistralai_vibe_local_harness.vibe._subagents import _configuration
 
@@ -369,8 +560,10 @@ def _limit_idle_child_unload(seconds: str | None) -> None:
         return
 
     def limits(adapter: Any) -> Any:
+        global _idle_unload_applied
         result = original(adapter)
         if "idle_child_unload_s" in type(result).model_fields:
+            _idle_unload_applied = True
             return result.model_copy(update={"idle_child_unload_s": float(seconds)})
         return result
 
@@ -378,11 +571,22 @@ def _limit_idle_child_unload(seconds: str | None) -> None:
     _configuration._adapter_limits = limits
 
 
+def _shorten_resident_min_idle() -> None:
+    min_idle = os.environ.get("VIBE_SHARED_PROBE_RESIDENT_MIN_IDLE_S")
+    if not min_idle:
+        return
+    from vibe.app_server import _resident_sessions
+
+    _resident_sessions.RESIDENT_MIN_IDLE_S = float(min_idle)
+    _resident_sessions.RESIDENT_RECHECK_S = float(min_idle)
+
+
 def install_from_env() -> SharedProbe | None:
     global _active
     control = os.environ.get("VIBE_SHARED_PROBE_DIR")
     if not control:
         return None
+    _shorten_resident_min_idle()
     _limit_idle_child_unload(os.environ.get("VIBE_SHARED_PROBE_SUBAGENT_IDLE_UNLOAD_S"))
     if _active is None:
         traced = os.environ.get("VIBE_SHARED_PROBE_TRACED") == "1"

@@ -7,8 +7,8 @@ import contextvars
 from dataclasses import dataclass
 from pathlib import Path
 
-from mistralai_vibe_local_harness.vibe._storage import sweep_session_leases
 from vibe.app_server._process._posix_exit_descriptor import open_posix_exit_descriptor
+from vibe.core.session.session_lease import sweep_session_leases
 from vibe.observability.logging import logger
 
 # Polled, not watched: lease probes touch lease files and would wake every watcher.

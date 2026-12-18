@@ -16,6 +16,7 @@ import tempfile
 import tomllib
 from typing import Any
 
+from git import Repo
 import pytest
 import tomli_w
 
@@ -23,6 +24,8 @@ from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.core.git.worktree import WorktreeRepository
+from vibe.core.paths import WORKTREES_DIR
 from vibe.core.tools.manager import ToolManager
 from vibe.core.tools.models import ApprovedRule, PermissionScope, ToolPermission
 from vibe.core.tools.permissions import ApprovedCall, PermissionStore
@@ -1019,24 +1022,58 @@ async def test_a_permanent_grant_persists_command_and_path_scopes(
 
 
 @pytest.mark.asyncio
-async def test_a_permanent_grant_with_nothing_to_scope_to_writes_the_permission(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("builtin", "name", "arguments"),
+    [
+        ("file_system.write_file", "write_file", {"path": "a.md", "content": "b"}),
+        (
+            "file_system.edit",
+            "edit",
+            {"file_path": "a.md", "old_string": "a", "new_string": "b"},
+        ),
+    ],
+)
+async def test_a_permanent_workspace_edit_grant_lasts_only_the_session(
+    tmp_path: Path, builtin: str, name: str, arguments: dict[str, str]
 ) -> None:
-    """*Prepare*: A resolver, and an in-workspace write that asks with no scope.
-    *Do*: Grant it permanently.
-    *Assert*: The tool's own permission is persisted as always, which is the only
-    thing there is to persist when no pattern narrows the call.
-    """
     # Prepare
     resolver, orchestrator = _resolver(tmp_path)
 
     # Do
-    await resolver.grant("file_system.write_file", (), permanent=True)
+    record = await resolver.grant(builtin, (), permanent=True)
+    again = await resolver.resolve(builtin, arguments)
 
     # Assert
-    assert orchestrator.config.tools["write_file"]["permission"] == (
-        ToolPermission.ALWAYS.value
+    assert "permission" not in orchestrator.config.tools.get(name, {})
+    assert not record.saved
+    assert (again.decision, again.allow_source) == ("allow", "session_grant")
+
+
+@pytest.mark.asyncio
+async def test_a_permanent_scoped_edit_grant_is_saved_to_the_allowlist(
+    tmp_path: Path,
+) -> None:
+    # Prepare
+    resolver, orchestrator = _resolver(tmp_path)
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.md"
+    outcome = await resolver.resolve(
+        "file_system.write_file", {"path": str(outside), "content": "x"}
     )
+    assert [permission["scope"] for permission in outcome.required_permissions] == [
+        PermissionScope.OUTSIDE_DIRECTORY.value
+    ]
+    [path_grant] = [
+        str(permission["sessionPattern"]) for permission in outcome.required_permissions
+    ]
+
+    # Do
+    record = await resolver.grant(
+        "file_system.write_file", _granted(outcome), permanent=True
+    )
+
+    # Assert
+    assert record.saved
+    assert path_grant in orchestrator.config.tools["write_file"]["allowlist_extra"]
 
 
 @pytest.mark.asyncio
@@ -3500,6 +3537,81 @@ async def test_outside_workdir_deny_treats_added_directories_as_inside(
 
     assert read.decision == "allow"
     assert shell.decision == "allow"
+
+
+def _repo_with_worktrees(root: Path) -> tuple[Path, Path]:
+    root.mkdir(parents=True)
+    repo = Repo.init(root, initial_branch="main")
+    repo.config_writer().set_value("user", "name", "Tester").release()
+    repo.config_writer().set_value("user", "email", "t@example.com").release()
+    (root / "file.txt").write_text("hello\n")
+    repo.index.add(["file.txt"])
+    repo.index.commit("initial")
+    repo.close()
+    with WorktreeRepository.open(root) as repository:
+        first = repository.prepare_auto(suggested_name="first").root
+        second = repository.prepare_auto(suggested_name="second").root
+    return first, second
+
+
+def _deny_outside_resolver_at(cwd: Path) -> UnifiedPermissionResolver:
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(
+            tools={"write_file": {"permission": "always"}}, outside_workdir="deny"
+        )
+    )
+    store = PermissionStore()
+    manager = ToolManager(
+        lambda: orchestrator.config,
+        defer_mcp=True,
+        cwd=cwd,
+        harness_files=HarnessFilesManager().for_session(cwd),
+        permission_getter=store.get_tool_permission,
+    )
+    return UnifiedPermissionResolver(manager, store, orchestrator)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_in", ["repository", "worktree"])
+async def test_outside_workdir_deny_lets_a_session_into_worktrees_of_its_repository(
+    tmp_path: Path, session_in: str
+) -> None:
+    repo = tmp_path / "repo"
+    first, second = _repo_with_worktrees(repo)
+    other_first, _ = _repo_with_worktrees(tmp_path / "other")
+    resolver = _deny_outside_resolver_at(repo if session_in == "repository" else first)
+
+    async def decision(builtin: str, arguments: dict[str, Any]) -> str:
+        return (await resolver.resolve(builtin, arguments)).decision
+
+    for worktree in (first, second):
+        assert (
+            await decision(
+                "file_system.read_file", {"path": str(worktree / "file.txt")}
+            )
+            == "allow"
+        )
+        assert (
+            await decision(
+                "file_system.write_file",
+                {"path": str(worktree / "new.txt"), "content": "x"},
+            )
+            == "allow"
+        )
+        assert (
+            await decision(
+                "file_system.bash", {"command": f"cat {worktree / 'file.txt'}"}
+            )
+            == "allow"
+        )
+    for elsewhere in (
+        other_first / "file.txt",
+        WORKTREES_DIR.path / "config.toml",
+        WORKTREES_DIR.path.parent / "config.toml",
+    ):
+        assert (
+            await decision("file_system.read_file", {"path": str(elsewhere)}) == "deny"
+        )
 
 
 @pytest.mark.asyncio

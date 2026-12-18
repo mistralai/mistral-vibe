@@ -15,7 +15,6 @@ from pathlib import Path
 import time
 from typing import Any, Final
 
-from mistralai_vibe_local_harness.vibe._storage import sweep_session_leases
 from vibe.app_server._cleared_sessions import followed_clears, stored_earlier_ids
 from vibe.app_server._left_turns import RESUME_TIMEOUT_S, Owner
 from vibe.app_server._local_projects import LocalProject, LocalProjectStore
@@ -33,6 +32,7 @@ from vibe.app_server.protocol import (
     SessionListParams,
     SessionListResponse,
 )
+from vibe.core.session.session_lease import sweep_session_leases
 
 logger = logging.getLogger(__name__)
 

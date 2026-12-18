@@ -2,7 +2,8 @@
 //! conversations, through `tools.sessions.list` and `tools.sessions.read`.
 //!
 //! Core owns the tools' names, schemas and argument validation. The Runtime
-//! resolves which Sessions the caller can read and builds the results.
+//! builds the results from the Host's Session list, under the access rules in
+//! `spec/README.md`.
 
 mod settings;
 mod tools;

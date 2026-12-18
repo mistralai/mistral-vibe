@@ -147,7 +147,7 @@ pub async fn onboarding_round(run: EventLoop, provider: Option<String>) -> Resul
         // The continue-anyway warnings print in every mode; the round
         // owes them on the real terminal before the loop repaints.
         SetupVerdict::Continue { outcome } => {
-            if let Some(message) = exit::warnings_message(&outcome.warnings) {
+            if let Some(message) = exit::outcome_warnings(&outcome) {
                 exit::print_pre_tui_warning(&message, &mut run.terminal, &mut run.terminal_guard)?;
             }
             // No respawn: the child the wizard talked to IS the session's child.

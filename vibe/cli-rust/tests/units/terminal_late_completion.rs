@@ -79,7 +79,6 @@ fn enqueue_answer_after_completion_finalizes_title_and_bell_once() {
             assert_eq!(vibe_rs::terminal_notifier::title(&app), title);
             assert_eq!(app.terminal_notifier.take_bell(), rings);
             assert!(!app.terminal_notifier.take_bell());
-            assert!(app.session.deferred_completion.is_none());
         }
     }
 }
@@ -116,7 +115,6 @@ fn dropping_a_promoted_prompt_settles_completion_once() {
                 }
             );
             assert_eq!(app.terminal_notifier.take_bell(), rings);
-            assert!(app.session.deferred_completion.is_none());
             accepted(&mut app);
             assert!(!app.terminal_notifier.take_bell());
         }
@@ -137,7 +135,6 @@ fn a_new_turn_discards_the_old_deferred_completion() {
     assert!(matches!(app.session.status, Status::Generating { .. }));
     assert_eq!(vibe_rs::terminal_notifier::title(&app), ">> Current task");
     assert!(!app.terminal_notifier.take_bell());
-    assert!(app.session.deferred_completion.is_none());
 }
 
 #[test]
@@ -154,7 +151,10 @@ fn the_late_answer_does_not_complete_remaining_queued_work() {
     assert_eq!(app.queue.len(), 1);
     assert_eq!(vibe_rs::terminal_notifier::title(&app), ">> Current task");
     assert!(!app.terminal_notifier.take_bell());
-    assert!(app.session.deferred_completion.is_none());
+    assert!(
+        matches!(app.session.status, Status::Generating { .. }),
+        "the server starts the remaining prompt next"
+    );
 }
 
 #[test]
@@ -221,7 +221,6 @@ fn session_handoff_discards_the_old_deferred_completion() {
     completed(&mut app, "completed");
     app.set_session_id("another-session".into());
     accepted(&mut app);
-    assert!(app.session.deferred_completion.is_none());
     assert!(!app.terminal_notifier.take_bell());
 }
 
@@ -250,5 +249,4 @@ fn a_replacement_settling_after_completion_finalizes_the_consumed_edit() {
         "Current task - Task Complete"
     );
     assert!(app.terminal_notifier.take_bell());
-    assert!(app.session.deferred_completion.is_none());
 }

@@ -19,7 +19,6 @@ from vibe.app_server._prompt_suggestions import (
     SECOND_ANSWER_TEMPERATURE,
     SYSTEM_PROMPT,
     PromptSuggester,
-    PromptSuggestionContext,
     SuggestionInput,
     answers_agree,
     build_suggestion_input,
@@ -28,6 +27,7 @@ from vibe.app_server._prompt_suggestions import (
 )
 from vibe.app_server._session_message import session_message_display
 from vibe.app_server._untyped_prompts import SUBSCRIPTION_EVENT_DISPLAY_BLOCK
+from vibe.app_server._utility_call_context import UtilityCallContext
 from vibe.app_server.models import (
     CommittedGenerationOutcome,
     CompletedEffectState,
@@ -110,7 +110,7 @@ def _effect() -> PublicEffectEntry:
 
 def _suggester(config: VibeConfigSchema | None = None) -> PromptSuggester:
     return PromptSuggester(
-        lambda: PromptSuggestionContext(
+        lambda: UtilityCallContext(
             config=config or build_test_vibe_config(),
             session_id="s1",
             launch_context=None,
@@ -430,7 +430,7 @@ async def test_suggest_probes_for_a_fast_model_before_choosing_one(
         monkeypatch
     )
     suggester = PromptSuggester(
-        lambda: PromptSuggestionContext(
+        lambda: UtilityCallContext(
             config=build_test_vibe_config(),
             session_id="s1",
             launch_context=launch_context,

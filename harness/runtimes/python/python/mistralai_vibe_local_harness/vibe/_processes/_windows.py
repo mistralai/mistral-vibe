@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 import importlib
 import os
 from pathlib import Path
@@ -18,6 +18,7 @@ from mistralai_vibe_local_harness.vibe._processes._backend import (
     TerminalBackendError,
     stop_terminals_by_signals,
 )
+from mistralai_vibe_local_harness.vibe._windows_path import absolute_path_folders
 
 _POWERSHELL_SHELLS = ("pwsh.exe", "powershell.exe")
 # Windows PowerShell writes redirected output and decodes native command output
@@ -171,9 +172,7 @@ class WindowsTerminalBackend:
                 " `shell` under `[tools.git_bash]` in config.toml"
             )
         for candidate in _POWERSHELL_SHELLS:
-            if resolved := shutil.which(
-                candidate, path=_windows_env(env, "PATH") or ""
-            ):
+            if resolved := _find_on_path(candidate, _windows_env(env, "PATH") or ""):
                 return resolved
         raise TerminalBackendError("no PowerShell shell found")
 
@@ -284,21 +283,36 @@ def _resolve_executable(candidate: str, env: dict[str, str]) -> str | None:
     )
     if path_like:
         return str(expanded) if expanded.is_file() else None
-    return shutil.which(candidate, path=_windows_env(env, "PATH") or "")
+    return _find_on_path(candidate, _windows_env(env, "PATH") or "")
+
+
+def _find_on_path(name: str, search_path: str) -> str | None:
+    return next(_path_matches(name, search_path), None)
+
+
+def _path_matches(name: str, search_path: str) -> Iterator[str]:
+    """Yield each ``name`` found in the ``absolute_path_folders`` of ``search_path``.
+
+    ``name`` must be a bare file name. Joined to a folder, it makes
+    ``shutil.which`` check only that folder, never the current one; ``PATHEXT``
+    still applies.
+    """
+    for folder in absolute_path_folders(search_path):
+        if found := shutil.which(os.path.join(folder, name)):
+            yield found
 
 
 def _find_git_bash(env: dict[str, str]) -> str | None:
     search_path = _windows_env(env, "PATH") or ""
     # Scan each entry: the WSL launcher often comes first, and a Git Bash after it must win.
-    for entry in search_path.split(os.pathsep):
-        if candidate := shutil.which("bash.exe", path=entry):
-            normalized = candidate.replace("\\", "/").lower()
-            if (
-                "/system32/bash.exe" not in normalized
-                and "/windowsapps/bash.exe" not in normalized
-            ):
-                return candidate
-    git = shutil.which("git.exe", path=search_path)
+    for candidate in _path_matches("bash.exe", search_path):
+        normalized = candidate.replace("\\", "/").lower()
+        if (
+            "/system32/bash.exe" not in normalized
+            and "/windowsapps/bash.exe" not in normalized
+        ):
+            return candidate
+    git = _find_on_path("git.exe", search_path)
     if git is not None:
         git_root = Path(git).parent.parent
         for relative in ("bin/bash.exe", "usr/bin/bash.exe"):

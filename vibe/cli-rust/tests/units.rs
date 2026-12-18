@@ -96,6 +96,8 @@ mod command_result_layout;
 mod command_submission;
 #[path = "units/compact_handoff.rs"]
 mod compact_handoff;
+#[path = "units/compact_now.rs"]
+mod compact_now;
 #[path = "units/compaction_checkpoint.rs"]
 mod compaction_checkpoint;
 #[path = "units/completion_popup.rs"]
@@ -122,8 +124,12 @@ mod composer_stash_hint;
 mod composer_stash_recall;
 #[path = "units/composer_yank.rs"]
 mod composer_yank;
+#[path = "units/config_edit_caret.rs"]
+mod config_edit_caret;
 #[path = "units/config_filter.rs"]
 mod config_filter;
+#[path = "units/config_panes.rs"]
+mod config_panes;
 #[path = "units/config_selection.rs"]
 mod config_selection;
 #[path = "units/config_write.rs"]
@@ -330,6 +336,8 @@ mod markdown_plain;
 mod markdown_quotes_html;
 #[path = "units/markdown_table_layout.rs"]
 mod markdown_table_layout;
+#[path = "units/markdown_table_styles.rs"]
+mod markdown_table_styles;
 #[path = "units/mcp_add_args.rs"]
 mod mcp_add_args;
 #[path = "units/mcp_add_help.rs"]
@@ -394,8 +402,18 @@ mod observability_rotating;
 mod observability_scrub;
 #[path = "units/observability_sentry_filter.rs"]
 mod observability_sentry_filter;
+#[path = "units/oidc_device_fallback.rs"]
+mod oidc_device_fallback;
 #[path = "units/oidc_migration.rs"]
 mod oidc_migration;
+#[path = "units/oidc_migration_forced.rs"]
+mod oidc_migration_forced;
+#[path = "units/oidc_migration_forced_guards.rs"]
+mod oidc_migration_forced_guards;
+#[path = "units/oidc_recovery.rs"]
+mod oidc_recovery;
+#[path = "units/oidc_recovery_prompt.rs"]
+mod oidc_recovery_prompt;
 #[path = "units/oidc_tenant_picker.rs"]
 mod oidc_tenant_picker;
 #[path = "units/older_history.rs"]
@@ -424,6 +442,8 @@ mod onboarding_small_terminal;
 mod onboarding_submit_choices;
 #[path = "units/onboarding_whoami.rs"]
 mod onboarding_whoami;
+#[path = "units/operation_gate.rs"]
+mod operation_gate;
 #[path = "units/option_clicks.rs"]
 mod option_clicks;
 #[path = "units/option_drift.rs"]
@@ -432,6 +452,8 @@ mod option_drift;
 mod option_hover;
 #[path = "units/option_list.rs"]
 mod option_list;
+#[path = "units/org_picker.rs"]
+mod org_picker;
 #[path = "units/paste_folds.rs"]
 mod paste_folds;
 #[path = "units/paste_image.rs"]
@@ -504,6 +526,8 @@ mod queue_hints;
 mod queue_images;
 #[path = "units/queue_paused_after_interrupt.rs"]
 mod queue_paused_after_interrupt;
+#[path = "units/queue_promotion_settles.rs"]
+mod queue_promotion_settles;
 #[path = "units/queue_selection_flow.rs"]
 mod queue_selection_flow;
 #[path = "units/queue_spacer.rs"]
@@ -594,6 +618,8 @@ mod session_nav_overlays;
 mod session_nav_plain;
 #[path = "units/session_nav_support.rs"]
 mod session_nav_support;
+#[path = "units/session_replace.rs"]
+mod session_replace;
 #[path = "units/sessions_hint.rs"]
 mod sessions_hint;
 #[path = "units/sessions_page_actions.rs"]
@@ -658,6 +684,10 @@ mod shell_submission;
 mod shell_syntax;
 #[path = "units/shift_tab.rs"]
 mod shift_tab;
+#[path = "units/side_question.rs"]
+mod side_question;
+#[path = "units/side_question_busy.rs"]
+mod side_question_busy;
 #[path = "units/skill.rs"]
 mod skill;
 #[path = "units/skill_mention_completion.rs"]
@@ -716,8 +746,12 @@ mod startup_resume_intent;
 mod sticky_prompt;
 #[path = "units/sticky_prompt_hover.rs"]
 mod sticky_prompt_hover;
+#[path = "units/storage_broken.rs"]
+mod storage_broken;
 #[path = "units/storage_busy.rs"]
 mod storage_busy;
+#[path = "units/storage_clean_progress.rs"]
+mod storage_clean_progress;
 #[path = "units/storage_delete.rs"]
 mod storage_delete;
 #[path = "units/storage_flag.rs"]
@@ -732,8 +766,6 @@ mod storage_panel;
 mod storage_review_prune;
 #[path = "units/storage_telemetry.rs"]
 mod storage_telemetry;
-#[path = "units/storage_unverified.rs"]
-mod storage_unverified;
 #[path = "units/stream_client.rs"]
 mod stream_client;
 #[path = "units/stress_command.rs"]
@@ -819,6 +851,8 @@ mod toggle_scroll;
 mod tool_group_duration;
 #[path = "units/tool_group_membership.rs"]
 mod tool_group_membership;
+#[path = "units/tool_group_stream.rs"]
+mod tool_group_stream;
 #[path = "units/transcript_diff.rs"]
 mod transcript_diff;
 #[path = "units/transcript_images.rs"]
@@ -894,6 +928,8 @@ mod text_case;
 mod update_uv_oracle;
 #[path = "units/update_version.rs"]
 mod update_version;
+#[path = "units/usage_app.rs"]
+mod usage_app;
 #[path = "units/usage_gauge_reads.rs"]
 mod usage_gauge_reads;
 #[path = "units/user_hint_row.rs"]
@@ -904,10 +940,24 @@ mod user_hints;
 mod version_flag;
 #[path = "units/vim.rs"]
 mod vim;
+#[path = "units/vim_count.rs"]
+mod vim_count;
 #[path = "units/vim_edit.rs"]
 mod vim_edit;
+#[path = "units/vim_object.rs"]
+mod vim_object;
+#[path = "units/vim_operator.rs"]
+mod vim_operator;
+#[path = "units/vim_put.rs"]
+mod vim_put;
 #[path = "units/vim_render.rs"]
 mod vim_render;
+#[path = "units/vim_repeat.rs"]
+mod vim_repeat;
+#[path = "units/vim_visual.rs"]
+mod vim_visual;
+#[path = "units/vim_yank.rs"]
+mod vim_yank;
 #[path = "units/voice_errors.rs"]
 mod voice_errors;
 #[path = "units/voice_settings.rs"]
@@ -916,11 +966,15 @@ mod voice_settings;
 mod voice_text;
 #[path = "units/voice_tracking.rs"]
 mod voice_tracking;
+#[path = "units/waiting_actions.rs"]
+mod waiting_actions;
 #[path = "units/waiting_line.rs"]
 mod waiting_line;
 #[path = "units/whats_new.rs"]
 mod whats_new;
 #[path = "units/whoami.rs"]
 mod whoami;
+#[path = "units/whoami_tenant.rs"]
+mod whoami_tenant;
 #[path = "units/wide_cells.rs"]
 mod wide_cells;
