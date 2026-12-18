@@ -1,0 +1,15 @@
+[
+ {
+  "method": "setup/oidc-start",
+  "params": {
+   "deferApiKeyCleanup": true,
+   "removeStoredApiKey": true
+  }
+ },
+ {
+  "method": "setup/oidc-poll",
+  "params": {
+   "attemptId": "mig-ssh-1"
+  }
+ }
+]

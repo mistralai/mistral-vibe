@@ -12,8 +12,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from mistralai_vibe_local_harness.vibe import HarnessSessionBusyError
-from mistralai_vibe_local_harness.vibe._storage import SessionLease
+from vibe.core.session.session_lease import SessionLease, SessionLeaseBusy
 
 # The lease a maintenance pass holds while it holds Sessions' leases, as the
 # local runtime and ``_unified_harness_backend_adapter`` name it.
@@ -23,7 +22,7 @@ _MAINTENANCE_LEASE_RETRY_SECONDS = 0.01
 
 async def _acquire_lease(lease: SessionLease) -> None:
     """Take ``lease`` in a thread; a cancelled caller lets go of what the
-    thread still takes. Raises ``HarnessSessionBusyError`` when it is held.
+    thread still takes. Raises ``SessionLeaseBusy`` when it is held.
     """
     acquiring = asyncio.ensure_future(asyncio.to_thread(lease.acquire))
     try:
@@ -47,7 +46,7 @@ async def _maintenance_pass(root: Path) -> AsyncIterator[None]:
         try:
             await _acquire_lease(maintenance)
             break
-        except HarnessSessionBusyError:
+        except SessionLeaseBusy:
             await asyncio.sleep(_MAINTENANCE_LEASE_RETRY_SECONDS)
     try:
         yield

@@ -34,6 +34,7 @@ async def test_oidc_rpc_projects_only_nonsecret_results(monkeypatch):
         authorization_url="https://issuer.example/authorize",
         status="completed",
         detail=None,
+        storage_notice=None,
     )
     service = SimpleNamespace(
         start=AsyncMock(return_value=attempt),
@@ -906,6 +907,7 @@ async def test_oidc_rpc_device_flow_fields_are_additive_and_omitted_when_none(
         expires_in=600,
         status="waiting",
         detail=None,
+        storage_notice=None,
     )
     start_mock = AsyncMock(return_value=device_attempt)
     service = SimpleNamespace(
@@ -1031,6 +1033,107 @@ async def test_oidc_rpc_auto_device_fallback_emits_browser_authorization_url_on_
         assert "userCode" not in polled
         assert "expiresIn" not in polled
     finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_oidc_rpc_auto_browser_bind_error_falls_back_to_device_on_poll(
+    monkeypatch,
+):
+    import errno
+
+    from authlib.integrations.httpx_client import AsyncOAuth2Client
+    import httpx2
+    from joserfc.jwk import RSAKey
+
+    from tests.setup.auth.test_oidc_device_flow import (
+        USER_CODE,
+        VERIFICATION_URI,
+        VERIFICATION_URI_COMPLETE,
+        FakeDeviceIssuer,
+    )
+    from tests.setup.auth.test_oidc_flow import FakeCallback, FakeStore
+    from vibe.setup.auth import _oidc_client, _oidc_service
+    from vibe.setup.auth._oidc_client import OidcClient
+    from vibe.setup.auth._oidc_config import OidcConfig
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.delenv("SSH_TTY", raising=False)
+    monkeypatch.delenv("SSH_CLIENT", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+
+    key = RSAKey.generate_key(2048, parameters={"kid": "issuer-key"})
+    issuer = FakeDeviceIssuer(key=key)
+    issuer.poll_responses = [(400, {"error": "authorization_pending"})]
+    monkeypatch.setattr(
+        _oidc_client,
+        "AsyncOAuth2Client",
+        lambda **kwargs: AsyncOAuth2Client(
+            transport=httpx2.MockTransport(issuer.reply), **kwargs
+        ),
+    )
+
+    class _BusyCallback(FakeCallback):
+        async def __aenter__(self) -> FakeCallback:
+            raise OSError(errno.EADDRINUSE, "port already in use")
+
+    monkeypatch.setattr(_oidc_service, "OidcCallback", _BusyCallback)
+
+    real_sleep = asyncio.sleep
+    release_poll = asyncio.Event()
+
+    async def controlled_sleep(_delay: float) -> None:
+        await release_poll.wait()
+
+    monkeypatch.setattr(_oidc_service.asyncio, "sleep", controlled_sleep)
+
+    config = OidcConfig(
+        "https://issuer.example",
+        "vibe-public-cli",
+        "https://api.example",
+        "http://127.0.0.1:8766/callback",
+    )
+    service = OidcService(OidcClient(config), FakeStore())
+    monkeypatch.setattr(OidcService, "from_env", lambda: service)
+    handler = SetupOidcHandler()
+    try:
+        started = (await handler.dispatch("setup/oidc-start", {})).model_dump()
+        assert "flow" not in started
+        attempt_id = started["attemptId"]
+
+        async with asyncio.timeout(2):
+            while True:
+                polled = (
+                    await handler.dispatch("setup/oidc-poll", {"attemptId": attempt_id})
+                ).model_dump()
+                if polled.get("verificationUri") is not None:
+                    break
+                await real_sleep(0)
+
+        assert polled["status"] == "waiting"
+        assert polled["authorizationUrl"] is None
+        assert polled["detail"] is None
+        assert polled["verificationUri"] == VERIFICATION_URI
+        assert polled["verificationUriComplete"] == VERIFICATION_URI_COMPLETE
+        assert polled["userCode"] == USER_CODE
+        assert polled["expiresIn"] == 600
+        assert polled["fallbackReason"] == "callback_bind_error"
+
+        release_poll.set()
+        async with asyncio.timeout(2):
+            while True:
+                polled = (
+                    await handler.dispatch("setup/oidc-poll", {"attemptId": attempt_id})
+                ).model_dump()
+                if polled["status"] == "completed":
+                    break
+                await real_sleep(0)
+
+        assert polled["status"] == "completed"
+    finally:
+        release_poll.set()
         await handler.close()
 
 
@@ -1490,3 +1593,188 @@ async def test_oidc_clear_reports_an_incomplete_sign_out_as_is(monkeypatch):
 
     with pytest.raises(RequestFailure, match="sign out again"):
         await SetupOidcHandler().dispatch("setup/oidc-clear", {})
+
+
+@pytest.mark.asyncio
+async def test_setup_oidc_poll_emits_storage_notice_only_on_completed_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.setup.auth._oidc_service import OidcAttempt
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    notice = (
+        "macOS Keychain is not available over SSH: tokens are stored in "
+        "~/.vibe/oidc_tokens.json (0600). Set VIBE_TOKEN_STORE=keyring to "
+        "refuse this, or memory to keep them in memory only."
+    )
+    attempt = OidcAttempt(
+        attempt_id="ssh-1", flow="device", status="waiting", storage_notice=notice
+    )
+    service = SimpleNamespace(poll=lambda attempt_id: attempt, cancel=AsyncMock())
+    handler = SetupOidcHandler()
+    handler._service = service  # type: ignore[assignment]
+
+    # While waiting, storageNotice is omitted.
+    waiting = await handler.dispatch("setup/oidc-poll", {"attemptId": "ssh-1"})
+    assert "storageNotice" not in waiting.model_dump(by_alias=True)
+
+    # Once completed, storageNotice is serialized on the poll response.
+    attempt.status = "completed"
+    completed = await handler.dispatch("setup/oidc-poll", {"attemptId": "ssh-1"})
+    assert completed.model_dump(by_alias=True)["storageNotice"] == notice
+
+    # Without a notice, the wire field stays omitted.
+    attempt.storage_notice = None
+    no_notice = await handler.dispatch("setup/oidc-poll", {"attemptId": "ssh-1"})
+    assert "storageNotice" not in no_notice.model_dump(by_alias=True)
+
+
+@pytest.mark.asyncio
+async def test_setup_oidc_cancel_preserves_storage_notice_on_late_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If sign-in finishes while setup/oidc-cancel is awaiting service.cancel(),
+    the cancel response still reports storageNotice even though OidcService.cancel()
+    clears the active attempt before awaiting the task.
+    """
+    from vibe.setup.auth._auth_mechanism import AuthMechanism
+    from vibe.setup.auth._oidc_config import OidcError
+    from vibe.setup.auth._oidc_service import OidcAttempt
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    notice = (
+        "macOS Keychain is not available over SSH: tokens are stored in "
+        "~/.vibe/oidc_tokens.json (0600). Set VIBE_TOKEN_STORE=keyring to "
+        "refuse this, or memory to keep them in memory only."
+    )
+
+    class _LateCompletingService:
+        def __init__(self) -> None:
+            self._attempt: OidcAttempt | None = None
+            self.on_attempt_started = None
+            self.on_attempt_done = None
+            self.on_credentials_changed = None
+            self._counter = 0
+
+        async def start(self, **_kwargs) -> OidcAttempt:
+            self._counter += 1
+            self._attempt = OidcAttempt(
+                attempt_id=f"ssh-late-{self._counter}",
+                flow="device",
+                status="exchanging" if self._counter == 1 else "waiting",
+            )
+            return self._attempt
+
+        def poll(self, attempt_id: str) -> OidcAttempt:
+            if self._attempt is None or self._attempt.attempt_id != attempt_id:
+                raise OidcError("Unknown OIDC sign-in attempt")
+            return self._attempt
+
+        async def cancel(self, attempt_id: str | None = None) -> None:
+            attempt = self._attempt
+            if attempt is None or (
+                attempt_id is not None and attempt.attempt_id != attempt_id
+            ):
+                return
+            # Mirror OidcService.cancel(): clear active attempt before finishing.
+            self._attempt = None
+            if attempt.status == "exchanging":
+                attempt.storage_notice = notice
+                attempt.status = "completed"
+                if self.on_attempt_done is not None:
+                    self.on_attempt_done(attempt, "success")
+            elif self.on_attempt_done is not None:
+                self.on_attempt_done(attempt, "cancelled")
+
+    service = _LateCompletingService()
+    handler = SetupOidcHandler(on_auth_mechanism_selected=lambda mech: mech)
+    handler._service = service  # type: ignore[assignment]
+
+    started = await handler.dispatch("setup/oidc-start", {})
+    attempt_id = started.model_dump(by_alias=True)["attemptId"]
+    cancelled = await handler.dispatch("setup/oidc-cancel", {"attemptId": attempt_id})
+    assert cancelled.model_dump(mode="json", by_alias=True) == {
+        "cliAuthMechanism": AuthMechanism.OIDC.value,
+        "storageNotice": notice,
+    }
+
+    # A fresh attempt cancelled while still waiting does not leak the prior notice.
+    started_next = await handler.dispatch("setup/oidc-start", {})
+    next_id = started_next.model_dump(by_alias=True)["attemptId"]
+    cancelled_next = await handler.dispatch("setup/oidc-cancel", {"attemptId": next_id})
+    assert cancelled_next.model_dump(mode="json", by_alias=True) == {}
+
+
+@pytest.mark.asyncio
+async def test_setup_oidc_omits_storage_notice_on_account_mismatch_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When migration cleanup rolls back on account_mismatch and clears the
+    mismatched OIDC session, neither poll nor cancel reports storageNotice.
+    """
+    from vibe.app_server.protocol import ClientInfo
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+    from vibe.setup.auth._oidc_migration import OidcMigrationEligibility
+    from vibe.setup.auth._oidc_service import OidcAttempt
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+    notice = (
+        "macOS Keychain is not available over SSH: tokens are stored in "
+        "~/.vibe/oidc_tokens.json (0600). Set VIBE_TOKEN_STORE=keyring to "
+        "refuse this, or memory to keep them in memory only."
+    )
+    attempt = OidcAttempt(
+        attempt_id="ssh-mismatch",
+        flow="device",
+        status="completed",
+        storage_notice=notice,
+    )
+    service = SimpleNamespace(
+        start=AsyncMock(return_value=attempt),
+        poll=lambda attempt_id: attempt,
+        cancel=AsyncMock(),
+        clear=AsyncMock(),
+        on_attempt_started=None,
+        on_attempt_done=None,
+        on_credentials_changed=None,
+    )
+    monkeypatch.setattr(
+        "vibe.app_server._setup_oidc.restore_auth_mechanism_after_mismatch", AsyncMock()
+    )
+
+    async def _eligible(_client_info: ClientInfo) -> OidcMigrationEligibility:
+        return OidcMigrationEligibility(
+            eligible=True, expected_customer_id="cust-expected", is_process_env=False
+        )
+
+    async def _mismatched_customer() -> str | None:
+        return "cust-other"
+
+    handler = SetupOidcHandler(
+        on_auth_mechanism_selected=lambda mech: mech,
+        check_migration_eligibility=_eligible,
+        fetch_oidc_customer_id=_mismatched_customer,
+    )
+    handler._service = service  # type: ignore[assignment]
+
+    client_info = ClientInfo(name="vibe-cli", version="1.0", entrypoint="cli")
+    await handler.dispatch(
+        "setup/oidc-start", {"removeStoredApiKey": True}, client_info=client_info
+    )
+    polled = await handler.dispatch("setup/oidc-poll", {"attemptId": "ssh-mismatch"})
+    polled_payload = polled.model_dump(mode="json", by_alias=True)
+    assert polled_payload["cliAuthMechanism"] == AuthMechanism.API_KEY.value
+    assert polled_payload["storedApiKeyRemoval"] == "account_mismatch"
+    assert "storageNotice" not in polled_payload
+
+    cancelled = await handler.dispatch(
+        "setup/oidc-cancel", {"attemptId": "ssh-mismatch"}
+    )
+    cancelled_payload = cancelled.model_dump(mode="json", by_alias=True)
+    assert cancelled_payload["cliAuthMechanism"] == AuthMechanism.API_KEY.value
+    assert cancelled_payload["storedApiKeyRemoval"] == "account_mismatch"
+    assert "storageNotice" not in cancelled_payload

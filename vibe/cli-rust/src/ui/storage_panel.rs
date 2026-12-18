@@ -193,6 +193,12 @@ fn lines(app: &App, width: usize) -> (Vec<Line>, Vec<Line>, Vec<Line>) {
 fn footer(app: &App) -> Vec<Hint> {
     let state = &app.storage;
     if state.busy.is_some() {
+        if crate::storage_panel::clean_progress::cancellable(app) {
+            return vec![
+                ("c", action::CANCEL),
+                (key::ESC, action::CLOSE_KEEP_RUNNING),
+            ];
+        }
         return match crate::storage_panel::waiting_for_scan(app) {
             true => vec![hints::CLOSE],
             false => vec![(key::ESC, action::CLOSE_KEEP_RUNNING)],

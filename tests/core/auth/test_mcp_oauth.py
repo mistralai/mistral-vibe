@@ -30,6 +30,7 @@ from mcp.shared.auth import (
     OAuthMetadata,
     OAuthToken,
 )
+from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS
 from pydantic import AnyUrl
 import pytest
 import respx
@@ -954,6 +955,43 @@ class TestKeyringTokenStorage:
             assert backup.fallback_tokens is None
             await delete_oauth_credentials("linear")
             assert await storage.get_tokens() is None
+
+    @pytest.mark.asyncio
+    async def test_mcp_oauth_storage_respects_session_variables_token_store_override(
+        self,
+        memory_keyring: _MemoryKeyring,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """A client's ``session_variables()`` selecting ``VIBE_TOKEN_STORE=file``
+        overrides the server process's ``os.environ`` for MCP OAuth token storage.
+        """
+        from vibe.utils.session_environment import (
+            SessionEnvironment,
+            using_session_environment,
+        )
+
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path / "session-var-mcp"))
+        monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
+        storage = KeyringTokenStorage(alias="linear")
+        file_client = SessionEnvironment.from_client({TOKEN_STORE_ENV_VAR: "file"})
+
+        with using_session_environment(file_client):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="session-file-access",
+                    token_type="Bearer",
+                    refresh_token="session-file-refresh",
+                )
+            )
+            assert MCP_OAUTH_TOKENS_FILE.path.is_file()
+            assert memory_keyring.store == {}
+            loaded = await storage.get_tokens()
+            assert loaded is not None
+            assert loaded.access_token == "session-file-access"
+
+        # Outside the client session, the server process's keyring override still applies.
+        assert await storage.get_tokens() is None
 
     @pytest.mark.asyncio
     async def test_oauth_credential_snapshot_restores_exact_keyring_state(
@@ -2571,6 +2609,58 @@ class TestPerformOAuthLogin:
             "tools/list",
         ]
         assert requests[1].headers["mcp-session-id"] == "session-1"
+        assert discovered
+
+    @pytest.mark.asyncio
+    async def test_a_server_that_only_speaks_the_handshake_versions_is_challenged(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        # Prepare
+        server_url = "https://mcp.example.com/mcp"
+        srv = _oauth_server(name="demo", url=server_url, scopes=["read"])
+        discovered = False
+
+        async def on_url(_url: str) -> None:
+            pass
+
+        def _handshake_only(request: httpx.Request) -> httpx.Response:
+            version = json.loads(request.content)["params"].get("protocolVersion")
+            if version not in HANDSHAKE_PROTOCOL_VERSIONS:
+                return httpx.Response(
+                    400,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {"code": -32602, "message": "Unsupported version"},
+                    },
+                )
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        "Bearer resource_metadata="
+                        '"https://mcp.example.com'
+                        '/.well-known/oauth-protected-resource"'
+                    )
+                },
+            )
+
+        def _resource_metadata(_request: httpx.Request) -> httpx.Response:
+            nonlocal discovered
+            discovered = True
+            raise httpx.ConnectError("stop here")
+
+        # Do
+        async with respx.mock(assert_all_called=False) as router:
+            router.post(server_url).mock(side_effect=_handshake_only)
+            router.get(
+                "https://mcp.example.com/.well-known/oauth-protected-resource"
+            ).mock(side_effect=_resource_metadata)
+
+            with pytest.raises(MCPOAuthLoginFailed):
+                await perform_oauth_login(srv, on_url=on_url)
+
+        # Assert
         assert discovered
 
     @pytest.mark.asyncio

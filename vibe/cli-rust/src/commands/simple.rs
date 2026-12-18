@@ -10,6 +10,7 @@ use super::submission::{new_message_id, NOTICE_TIMEOUT_SECS};
 use crate::app::{App, Severity};
 use crate::transcript::local;
 use crate::ui;
+use crate::usage_app::Stat;
 use crate::utils::text::format_count_markdown;
 
 pub(super) const DATA_RETENTION_MESSAGE: &str = "## Your Data Helps Improve Mistral AI\n\nAt Mistral AI, we're committed to delivering the best possible experience. When you use Mistral models on our API, your interactions may be collected to improve our models, ensuring they stay cutting-edge, accurate, and helpful.\n\nManage your data settings [here](https://chat.mistral.ai/work?profile_dialog=privacy)";
@@ -73,32 +74,19 @@ pub(super) fn copy_last_agent_message(app: &mut App) {
 }
 
 pub(super) fn status_text(app: &App) -> String {
-    let stats = &app.session.stats;
-    let session_cached = if stats.session_cached_tokens > 0 {
-        format!(
-            ", including {} cached",
-            format_count_markdown(stats.session_cached_tokens)
-        )
-    } else {
-        String::new()
-    };
-    let last_turn_cached = if stats.last_turn_cached_tokens > 0 {
-        format!(
-            ", including {} cached",
-            format_count_markdown(stats.last_turn_cached_tokens)
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "## Agent Statistics\n\n- **Steps**: {}\n- **Session Prompt Tokens**: {}{session_cached}\n- **Session Completion Tokens**: {}\n- **Session Total LLM Tokens**: {}\n- **Last Turn Tokens**: {}{last_turn_cached}\n- **Cost**: ${:.4}",
-        format_count_markdown(stats.steps),
-        format_count_markdown(stats.session_prompt_tokens),
-        format_count_markdown(stats.session_completion_tokens),
-        format_count_markdown(stats.total_tokens()),
-        format_count_markdown(stats.last_turn_prompt_tokens + stats.last_turn_completion_tokens),
-        stats.cost(),
-    )
+    let rows = crate::usage_app::agent_statistics(app).map(|(label, stat)| {
+        let value = match stat {
+            Stat::Cost(cost) => format!("${cost:.4}"),
+            Stat::Count { tokens, cached: 0 } => format_count_markdown(tokens),
+            Stat::Count { tokens, cached } => format!(
+                "{}, including {} cached",
+                format_count_markdown(tokens),
+                format_count_markdown(cached)
+            ),
+        };
+        format!("- **{label}**: {value}")
+    });
+    format!("## Agent Statistics\n\n{}", rows.join("\n"))
 }
 
 pub(super) fn read_log(app: &mut App, client: &Arc<Client>) {

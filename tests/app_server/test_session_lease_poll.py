@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 
-from mistralai_vibe_local_harness.vibe import _storage
 from mistralai_vibe_local_harness.vibe._storage import SessionLease
 from vibe.app_server import _session_lease_poll
 from vibe.app_server._session_lease_poll import (
@@ -18,6 +17,7 @@ from vibe.app_server._session_lease_poll import (
     SharedSessionLeases,
     watch_session_leases,
 )
+from vibe.core.session import session_lease
 
 SESSION_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_SESSION_ID = "66666666-7777-8888-9999-000000000000"
@@ -270,7 +270,7 @@ async def test_lease_file_changes_do_not_trigger_a_recheck(
     lease = SessionLease(tmp_path, SESSION_ID).acquire()
     updates = watch_session_leases(tmp_path)
     directory_locks = 0
-    directory_lock = _storage._lease_directory_lock
+    directory_lock = session_lease.lease_directory_lock
 
     def counted(directory: Path) -> Any:
         nonlocal directory_locks
@@ -279,7 +279,7 @@ async def test_lease_file_changes_do_not_trigger_a_recheck(
 
     try:
         assert await anext(updates) == {SESSION_ID: LeaseHolder(os.getpid())}
-        monkeypatch.setattr(_storage, "_lease_directory_lock", counted)
+        monkeypatch.setattr(session_lease, "lease_directory_lock", counted)
 
         for _ in range(5):
             lease.diagnostic_path.write_bytes(lease.diagnostic_path.read_bytes())

@@ -85,7 +85,7 @@ expression: reviewable(snapshot)
           "### Sandbox capabilities and durability model",
           "",
           "- The sandbox is a replayable TypeScript workflow environment, not a general-purpose Node.js runtime. Use it for orchestration, tool-call wiring, and local data transformation.",
-          "- It supports standard JavaScript/TypeScript computation such as async/await, Promises, JSON, Array/Object/Map/Set operations, RegExp, and console output for debugging.",
+          "- It supports standard JavaScript/TypeScript computation such as async/await, Promises, JSON, Array/Object/Map/Set operations, RegExp, UTF-8 `TextEncoder`/`TextDecoder`, base64 `atob()`/`btoa()`, and console output for debugging.",
           "- It does not provide ambient filesystem access, Node.js packages, browser APIs, DOM APIs, or direct network I/O. Reach external systems only through the provided `tools.<group>.<function>` functions.",
           "- Execution may pause while tool calls are pending and later replay from the beginning. Local code can therefore run more than once; keep it to pure orchestration, pure data transforms, and tool-call wiring.",
           "- Time, randomness, and promise-selection APIs are recorded automatically and replay deterministically. This includes `Date()`, `new Date()`, `Date.now()`, `performance.now()`, `Math.random()`, `crypto.randomUUID()`, `crypto.getRandomValues()`, `Promise.race()`, and `Promise.any()`.",
@@ -108,7 +108,7 @@ expression: reviewable(snapshot)
           "- Use `try/catch` or `.catch(...)` and branch on `error.code` to recover or keep partial results; otherwise let errors propagate to the tool result.",
           "- AVOID using console.log or console.error to read the output of functions. Rely on the main function's returned value instead. Only use console for debugging.",
           "- For independent calls, prefer `Promise.allSettled(...)`. Use `Promise.all(...)` only when all must succeed; avoid sequential awaits when calls can run concurrently.",
-          "- You MUST NOT use `fetch()`, `setInterval()`, `atob()`, `btoa()`, `DOMParser`, `Buffer`, `require()`, `import()`, or `export` — they do not exist. Tool functions are already available under the `tools` namespace.",
+          "- You MUST NOT use `fetch()`, `setInterval()`, `DOMParser`, `Buffer`, `require()`, `import()`, or `export` — they do not exist. Tool functions are already available under the `tools` namespace.",
           "- When a string contains double quotes, you MUST use single quotes for the outer string.",
           "  WRONG: `await tools.web_search.web_search({ query: \"\"Sample Topic\" TV date\" });`",
           "  CORRECT: `await tools.web_search.web_search({ query: '\"Sample Topic\" TV date' });`",
@@ -154,7 +154,7 @@ expression: reviewable(snapshot)
     },
     {
       "name": "wait",
-      "description": "Wait until new input arrives, such as a result from a child you started, a background task, a user follow up or until the timeout ends. wait returns as soon as input arrives, so use a timeout relevant to expected timeframe. Call wait alone. The input arrives in normal model context, not in the result.",
+      "description": "Wait until new input arrives, such as a result from a subagent, background process or session you started or a message from the agent that started you, or until the timeout ends. wait does not hear external tasks such as MCP jobs and does not wait for the user: when nothing can still send you input, end your turn instead. wait returns as soon as input arrives, so use a timeout relevant to expected timeframe. Call wait alone. The input arrives in normal model context, not in the result.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -620,7 +620,7 @@ expression: reviewable(snapshot)
         "namespace": "self",
         "name": "sleep"
       },
-      "description": "Pause the program execution for a bounded number of seconds. This cannot be interrupted by more input contrary to wait.",
+      "description": "Pause the program for `seconds`: more than 0, at most 30. To wait for new input, end the program and call `wait`: it returns as soon as input arrives.",
       "input_schema": {
         "type": "object",
         "additionalProperties": false,
@@ -1276,7 +1276,7 @@ expression: reviewable(snapshot)
         "namespace": "agents",
         "name": "send_message"
       },
-      "description": "Send a message to another agent by agent_path: absolute, such as /root/researcher, or relative to you, such as researcher for a direct child. A message to an agent whose Turn has ended starts a new Turn only when you may wake it: by default, only when you are its parent. Otherwise the result is `queued`: the agent reads the message only in its next Turn, so do not wait for its reply.",
+      "description": "Send a message to another agent of this Session Tree by agent_path: absolute, such as /root/researcher, or relative to you, such as researcher for a direct child. A message to an agent whose Turn has ended starts a new Turn only when you may wake it: by default, only when you are its parent. Otherwise the result is `queued`: the agent reads the message only in its next Turn, so do not wait for its reply.",
       "input_schema": {
         "type": "object",
         "additionalProperties": false,

@@ -416,10 +416,18 @@ async fn a_resync_during_startup_runs_once_ready() {
     let mut cli = Harness::new(Status::Starting);
     cli.notify("connection/resync", json!({})).await;
     cli.pump().await;
+    cli.added(5, "m2", "two").await;
+    cli.pump().await;
     cli.app.session.status = Status::Ready;
-    vibe_rs::resync::run_deferred(&mut cli.app, &cli.client);
+    let started = serde_json::from_value(state(9, Vec::new())["state"].clone()).unwrap();
+    vibe_rs::resync::started(&mut cli.app, &cli.client, &started, Vec::new());
     let read = cli.request("session/read").await;
     assert_eq!(read["params"]["sessionId"], SESSION);
+    // The events kept during startup wait behind that read, past which they apply.
+    assert_eq!(cli.texts(), ["one"]);
+    cli.answer(&read, state(4, Vec::new())).await;
+    cli.pump().await;
+    assert_eq!(cli.texts(), ["two"]);
 }
 
 fn artifact(id: &str, number: u64) -> Value {
@@ -1421,6 +1429,36 @@ async fn a_turn_that_failed_during_the_pause_drops_the_queued_compact() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_compact_kept_through_enter_runs_once_the_read_settles_the_interrupted_turn() {
+    let mut cli = Harness::new(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    cli.app.set_active_turn(Some("t1".into()));
+    cli.app
+        .view
+        .transcript
+        .add(&json!({"entry": message("m1", "user", "one")}));
+    assert!(compact_queue::queue(&mut cli.app, "/compact"));
+    assert!(compact_queue::run_now(&mut cli.app, &cli.client));
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["turns"] = json!([{"id": "t1", "status": "interrupted"}]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert!(!compact_queue::kept_through_interrupt(&cli.app));
+    let (config_tx, _config_rx) = tokio::sync::mpsc::channel(1);
+    assert!(vibe_rs::commands::waiting::flush(
+        &mut cli.app,
+        &cli.client,
+        &config_tx
+    ));
+    cli.request("session/compact").await;
+    assert_eq!(notice_text(&cli.app), None);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_turn_refused_for_its_key_during_the_pause_asks_for_the_key() {
     let mut cli = Harness::new(Status::Generating {
         since: vibe_rs::clock::now(),
@@ -1599,4 +1637,21 @@ async fn a_stale_runtime_read_keeps_the_newer_context_window() {
     cli.pump().await;
     assert_eq!(cli.app.session.tokens, (700, 1000));
     assert_eq!(cli.app.subagents.main_tokens, (700, 1000));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_retry_whose_turn_ran_during_the_pause_is_no_longer_in_flight() {
+    use vibe_rs::operation::{self, Kind};
+    let mut cli = Harness::new(Status::Ready);
+    let retry = operation::begin(&mut cli.app, Kind::Retry).expect("no operation runs");
+    operation::await_turn(&mut cli.app, &retry, Some("t-retry".into()));
+    assert!(cli.app.operation.is_some());
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    let mut entry = message("m1", "user", "retry");
+    entry["turnId"] = json!("t-retry");
+    cli.answer(&read, state(3, vec![entry])).await;
+    cli.pump().await;
+    assert!(cli.app.operation.is_none());
 }

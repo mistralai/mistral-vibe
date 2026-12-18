@@ -313,10 +313,8 @@ pub(crate) fn explain_write_schema_error(
         .map(|rejection| rejection.detail(alternative))
 }
 
-pub(crate) fn is_sandbox_name(name: &str) -> bool {
-    ToolName::ALL
-        .into_iter()
-        .any(|tool_name| tool_name.sandbox_name() == name)
+pub(crate) fn sandbox_names() -> impl Iterator<Item = &'static str> {
+    ToolName::ALL.into_iter().map(ToolName::sandbox_name)
 }
 
 #[cfg(test)]

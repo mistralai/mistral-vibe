@@ -252,6 +252,52 @@ fn checkpoint_requires_newer_reader(py: Python<'_>, checkpoint: &str) -> Option<
     py.detach(|| crate::core::checkpoint_requires_newer_reader(checkpoint))
 }
 
+/// What the saved Runtime State in `value` says about the versions a build reads, as a tag and a
+/// version: `"not_newer"` (neither is newer), `"newer_state"` (`state_version` is, with its
+/// version), `"newer_checkpoint"` (the Core checkpoint is, with its version) or `"undecided"` (the
+/// bytes are not a document this check can decide on, which the caller reads whole). Reads
+/// `value` in bounded memory, in any field order.
+#[pyfunction]
+fn saved_versions_of_bytes(
+    py: Python<'_>,
+    value: Bound<'_, PyBytes>,
+    newest_state_version: u64,
+) -> (&'static str, u64) {
+    let bytes = value.as_bytes();
+    encode_saved_versions(py.detach(|| {
+        crate::saved_versions::saved_versions(std::io::Cursor::new(bytes), newest_state_version)
+    }))
+}
+
+/// ``saved_versions_of_bytes`` of the file at `path`, read twice from the file in bounded memory,
+/// never into Python. An `OSError` when the file cannot be opened.
+#[pyfunction]
+fn saved_versions_in(
+    py: Python<'_>,
+    path: std::path::PathBuf,
+    newest_state_version: u64,
+) -> PyResult<(&'static str, u64)> {
+    let versions = py.detach(|| {
+        let file = std::fs::File::open(&path)?;
+        Ok::<_, std::io::Error>(crate::saved_versions::saved_versions(
+            std::io::BufReader::with_capacity(1024 * 1024, file),
+            newest_state_version,
+        ))
+    })?;
+    Ok(encode_saved_versions(versions))
+}
+
+fn encode_saved_versions(versions: crate::saved_versions::SavedVersions) -> (&'static str, u64) {
+    use crate::saved_versions::SavedVersions;
+
+    match versions {
+        SavedVersions::NotNewer => ("not_newer", 0),
+        SavedVersions::NewerState(version) => ("newer_state", version),
+        SavedVersions::NewerCheckpoint(version) => ("newer_checkpoint", version),
+        SavedVersions::Undecided => ("undecided", 0),
+    }
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyHarnessSession>()?;
     module.add(
@@ -268,6 +314,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(process_tools_shell_guidance, module)?)?;
     module.add_function(wrap_pyfunction!(restored_bash_call, module)?)?;
     module.add_function(wrap_pyfunction!(checkpoint_requires_newer_reader, module)?)?;
+    module.add_function(wrap_pyfunction!(saved_versions_of_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(saved_versions_in, module)?)?;
     module.add_function(wrap_pyfunction!(
         unmatched_permission_tool_patterns,
         module
@@ -277,6 +325,10 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(provided_tool_permission_decision, module)?)?;
     module.add_function(wrap_pyfunction!(skipped_tool_result, module)?)?;
     module.add_function(wrap_pyfunction!(hook_failure_tool_result, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        post_tool_call_result_inconsistency,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(hard_limited_tool_result, module)?)?;
     module.add_function(wrap_pyfunction!(
         provided_tool_hook_arguments_rejection,
@@ -399,6 +451,30 @@ fn hard_limited_tool_result(tool: &str, result_json: &str) -> PyResult<Option<St
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
     limited
         .map(|limited| encode_json(&limited).map_err(PyValueError::new_err))
+        .transpose()
+}
+
+/// The warning code and the sentence Core reports when the `post_tool_call`
+/// hooks turned `original_json`, a result of `tool` whose content holds its
+/// structured_content, into `hooked_json`, which no longer does, or `None` when
+/// they did not; see `post_tool_call_result_inconsistency` in Core's hooks. For
+/// a call a Runtime runs outside the Turns, which has no Turn to warn on.
+#[pyfunction]
+fn post_tool_call_result_inconsistency(
+    tool: &str,
+    original_json: &str,
+    hooked_json: &str,
+) -> PyResult<Option<(String, String)>> {
+    let original = decode_json(original_json, "tool result").map_err(PyValueError::new_err)?;
+    let hooked = decode_json(hooked_json, "tool result").map_err(PyValueError::new_err)?;
+    crate::core::post_tool_call_result_inconsistency(tool, &original, &hooked)
+        .map(|(code, message)| {
+            let code = serde_json::to_value(code)
+                .ok()
+                .and_then(|code| code.as_str().map(str::to_owned))
+                .ok_or_else(|| PyValueError::new_err("warning code is not a string"))?;
+            Ok((code, message))
+        })
         .transpose()
 }
 

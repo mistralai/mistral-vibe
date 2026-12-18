@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use crate::app::{App, Severity, Status};
+use crate::app::{App, Severity};
 use serde_json::Value;
 
 use crate::server::{Client, ImageAttachment};
 use crate::transcript::local;
 
-use super::{drop_item, replacement, requests};
+use super::{drop_item, replacement, requests, Cancel};
 
 pub enum ReplacementOutcome {
     Replaced,
@@ -50,6 +50,11 @@ pub enum QueueEvent {
     EditCancelled {
         edit_id: String,
     },
+    /// `session/turn/queue/resume` answered; a refused resume leaves the queue held.
+    Resumed {
+        session_id: String,
+        error: Option<String>,
+    },
 }
 
 /// Returns the session for a deferred feedback check when a late enqueue answer
@@ -72,13 +77,14 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             }
             app.queue.items[index].prompt.images = images.clone();
             app.queue.items[index].mentions = mentions;
+            super::busy::rekey_cancel(app, &message_id, &queue_item_id);
             if app.queue.items[index].sent {
                 let text = app.queue.items[index].prompt.text.clone();
                 local::set_prompt(&mut app.view.transcript, &message_id, &text, &images);
             }
             if app.queue.take_started(&queue_item_id) {
                 consume_group(app, client, &server_message_id, &[]);
-                settle_completion(app);
+                super::busy::follow(app);
                 return Some(session_id);
             }
             super::edit_hold::start_if_editing(app, client, &server_message_id);
@@ -112,17 +118,10 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             if let Some(error) = error {
                 local::add_command_error(&mut app.view.transcript, &message_id, &error);
             }
-            if app.session.active_turn_id.is_none() && (head || app.queue.is_empty()) {
-                // The interrupted turn will never start; later prompts were queued after it.
-                if app.queue.interrupt_on_start.take().is_some() {
-                    crate::rewind::give_up_take_back(app);
-                    crate::commands::retry::drop_pending_interrupt(app);
-                }
+            // The interrupted prompt will never start.
+            if head && matches!(app.queue.cancelled, Some(Cancel::Prompt(_))) {
+                super::busy::give_up_cancel(app);
             }
-            if app.queue.is_empty() && app.session.active_turn_id.is_none() {
-                app.set_status(Status::Ready);
-            }
-            crate::commands::compact_queue::run_queued(app, client);
         }
         QueueEvent::GroupReplaced {
             server_message_id,
@@ -194,19 +193,18 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
         QueueEvent::EditCancelled { edit_id } => {
             super::edit_hold::cancelled(app, client, &edit_id);
         }
-    }
-    settle_completion(app);
-    None
-}
-
-pub(super) fn settle_completion(app: &mut App) {
-    if let Some(queue_item_id) = &app.session.deferred_completion {
-        if app.queue.promotion_pending(queue_item_id) {
-            return;
+        QueueEvent::Resumed {
+            session_id,
+            error: Some(error),
+        } if app.session.session_id.as_deref() == Some(session_id.as_str()) => {
+            app.queue.paused = true;
+            let message = format!("Failed to resume the queue: {error}");
+            crate::notices::inline(app, Severity::Error, &message);
         }
-        app.session.deferred_completion = None;
+        QueueEvent::Resumed { .. } => {}
     }
-    crate::terminal_notifier::report_run(app);
+    super::busy::follow(app);
+    None
 }
 
 fn show_replacement_error(app: &mut App, reason: Option<&str>) {

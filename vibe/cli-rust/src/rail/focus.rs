@@ -19,6 +19,8 @@ pub fn enter(app: &mut App) -> bool {
     }
     crate::completion_manager::dismiss(app);
     crate::selection::blur_composer(app);
+    // The /btw box gives the keyboard back too; Enter on it in the mode takes it again.
+    crate::side_question::blur(app);
     // One telemetry entry per stay in the mode.
     if !reentering {
         let landed_on = match (conversation, chrome) {

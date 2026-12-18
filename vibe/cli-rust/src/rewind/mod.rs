@@ -1,6 +1,7 @@
 //! Rewind mode: pick an earlier user message or goal start, then rewind the session to it.
 
 mod done;
+mod events;
 mod older;
 mod request;
 mod stop;
@@ -18,13 +19,12 @@ use crossterm::event::{KeyCode, KeyEvent};
 use crate::app::{App, Severity, Status};
 use crate::collapsed_pastes::Collapsed;
 use crate::commands::submission::new_message_id;
-use crate::server::{Client, PublicSessionState};
+use crate::server::Client;
 use crate::transcript::local;
-use done::apply_done;
-pub use older::page_landed;
+pub use events::{apply_event, Event};
+pub use older::{cancel_older, page_landed};
 use request::{confirm, select, summarize};
 pub use stop::PendingStop;
-use target::Target;
 pub use unanswered::{give_up_take_back, take_back_on_interrupt, turn_settled};
 
 /// Window in which a second Escape clears the input or enters rewind mode.
@@ -45,70 +45,28 @@ pub enum Step {
     StopProcesses(PendingStop),
 }
 
-/// A server answer for the rewind flow, applied on the main thread.
-pub enum Event {
-    /// `session/rewind/read` answered for the message being highlighted.
-    Selected {
-        entry_index: usize,
-        entry_id: String,
-        preview: Collapsed,
-        has_file_changes: bool,
-        has_earlier: bool,
-    },
-    /// `session/rewind` answered: the session now starts before the message.
-    Done {
-        entry_id: String,
-        message: String,
-        restore_errors: Vec<String>,
-        old_session_id: String,
-        inplace: bool,
-        state: Box<PublicSessionState>,
-    },
-    /// `session/rewind` refused while the session's background processes run.
-    ProcessesRunning {
-        entry_id: String,
-        inplace: bool,
-        commands: Vec<String>,
-        message: String,
-    },
-    /// `session/rewind` failed.
-    Failed(String),
-    /// `session/rewind/read` failed: the highlight stays where it was.
-    ReadFailed(String),
-    /// `session/rewind/summarize` refused while the session's background processes run.
-    SummaryProcessesRunning {
-        status_id: String,
-        old_session_id: String,
-        refused: Box<summary::Refused>,
-        commands: Vec<String>,
-        message: String,
-    },
-    /// `session/rewind/summarize` answered: the state after the summary, or why it failed.
-    Summarized {
-        status_id: String,
-        old_session_id: String,
-        scope: summary::Scope,
-        state: Result<Box<PublicSessionState>, String>,
-    },
-}
-
 /// `/rewind`: like [`start`], but says so when there is no message to rewind to.
 pub fn command(app: &mut App, client: &Arc<Client>) {
-    if app.view.transcript.rewind_targets().is_empty() {
-        let text = "No message to rewind to.";
-        return local::add_command_warning(&mut app.view.transcript, &new_message_id(), text);
-    }
-    start(app, client);
+    prev_with(app, client, true);
 }
 
-/// `/rewind`, or Escape twice on an empty input: highlight the last user message.
+fn warn_no_targets(app: &mut App) {
+    let text = "No message to rewind to.";
+    local::add_command_warning(&mut app.view.transcript, &new_message_id(), text);
+}
+
+/// Escape twice on an empty input: highlight the last user message.
 pub fn start(app: &mut App, client: &Arc<Client>) {
-    prev(app, client);
+    prev_with(app, client, false);
 }
 
 /// Move the highlight to the previous user message, entering rewind mode when
 /// none is highlighted yet.
 pub fn prev(app: &mut App, client: &Arc<Client>) {
+    prev_with(app, client, false);
+}
+
+fn prev_with(app: &mut App, client: &Arc<Client>, warn_empty: bool) {
     // An interrupt taking its prompt back already rewinds; a second Escape must not open the panel.
     if busy(app) {
         return;
@@ -119,11 +77,12 @@ pub fn prev(app: &mut App, client: &Arc<Client>) {
     let messages = app.view.transcript.rewind_targets();
     // No message loaded yet, or the first one loaded: page older history in and move on once it lands.
     let index = match current_index(app, &messages) {
-        None if messages.is_empty() => return older::page(app, false),
+        None if messages.is_empty() => return older::page(app, false, warn_empty),
         None => messages.len() - 1,
-        Some(0) => return older::page(app, true),
+        Some(0) => return older::page(app, true, false),
         Some(index) => index - 1,
     };
+    cancel_older(app);
     select(app, client, &messages, index);
 }
 
@@ -177,7 +136,7 @@ pub fn next(app: &mut App, client: &Arc<Client>) {
 /// Leave rewind mode, restoring the input box.
 pub fn quit(app: &mut App) {
     app.rewind.open = false;
-    app.rewind.older = false;
+    cancel_older(app);
     app.rewind.entry_id = None;
     app.rewind.preview = Collapsed::default();
     app.rewind.step = Step::Action;
@@ -275,89 +234,6 @@ fn reset_to_action(app: &mut App) {
 fn current_index(app: &App, messages: &[(usize, String, Collapsed)]) -> Option<usize> {
     let entry_id = app.rewind.entry_id.as_deref()?;
     messages.iter().position(|(_, id, _)| id == entry_id)
-}
-
-/// Apply a server answer on the main thread.
-pub fn apply_event(app: &mut App, event: Event) {
-    match event {
-        // A highlight answered late must not pull the panel off the stop offer or a rewind on its way.
-        Event::Selected { .. }
-            if app.rewind.sending || matches!(app.rewind.step, Step::StopProcesses(_)) => {}
-        Event::Selected {
-            entry_index,
-            entry_id,
-            preview,
-            has_file_changes,
-            has_earlier,
-        } => {
-            // A new message resets the flow, like a freshly opened panel.
-            let target = Target {
-                entry_id,
-                preview,
-                has_file_changes,
-                has_earlier,
-            };
-            target.show(app, Some(entry_index));
-            app.rewind.instructions.clear();
-            reset_to_action(app);
-        }
-        // The user left the session meanwhile: its rewind must not pull it back.
-        Event::Done { old_session_id, .. } if !app.is_session(&old_session_id) => {
-            app.rewind.sending = false;
-        }
-        Event::Done {
-            entry_id,
-            message,
-            restore_errors,
-            old_session_id,
-            inplace,
-            state,
-        } => {
-            app.rewind.sending = false;
-            apply_done(
-                app,
-                &entry_id,
-                message,
-                restore_errors,
-                old_session_id,
-                inplace,
-                *state,
-            );
-        }
-        Event::Summarized {
-            status_id,
-            old_session_id,
-            scope,
-            state,
-        } => summary::apply(app, &status_id, old_session_id, scope, state),
-        Event::ProcessesRunning {
-            entry_id,
-            inplace,
-            commands,
-            message,
-        } => stop::ask(app, &entry_id, inplace, commands, message),
-        Event::SummaryProcessesRunning {
-            status_id,
-            old_session_id,
-            refused,
-            commands,
-            message,
-        } => stop::ask_for_summary(app, status_id, old_session_id, *refused, commands, message),
-        Event::Failed(message) => {
-            app.rewind.sending = false;
-            unanswered::take_back_failed(app);
-            crate::notices::inline(app, Severity::Error, &message);
-            if app.rewind.entry_id.is_none() {
-                quit(app);
-            }
-        }
-        Event::ReadFailed(message) => {
-            crate::notices::inline(app, Severity::Error, &message);
-            if app.rewind.entry_id.is_none() {
-                quit(app);
-            }
-        }
-    }
 }
 
 #[cfg(test)]

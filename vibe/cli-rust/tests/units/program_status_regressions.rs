@@ -239,6 +239,7 @@ fn crash_error_survives_dialog_dismissal_and_pending_work() {
         }
         vibe_rs::message_queue::sync(
             &mut app,
+            &crate::support::stub(),
             &json!({"paused":false,"items":[{
                 "id":"queued", "entries":[{"entryId":"prompt","role":"user","content":[]}]
             }]}),

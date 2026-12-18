@@ -33,6 +33,7 @@
     "dashboard-aaaaaaaaaaaa/target",
     "santa-bbbbbbbbbbbb/scratch"
    ],
+   "operationId": "<client-message-id>",
    "worktreeIds": [
     "dashboard-aaaaaaaaaaaa/old-spike",
     "vortex-cccccccccccc/retry"

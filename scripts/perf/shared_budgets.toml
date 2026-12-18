@@ -29,6 +29,21 @@
 # was touched, not the rise over the phase's start) and were metered again: 3 lane reports of one
 # head (build 477979, 9 repeats), worst median of 3 plus headroom. The attach rows, the quiet-phase
 # peaks and the held, CPU and work rows are as before.
+# With the held levels read after a full collection (memory meter 3): dashboard-prs builds 494600,
+# 495246 and 495457 (9 repeats, one measured code), worst median of 3 plus headroom, lowered only
+# where 85 main lane reports (14-16 Dec) would not fail the new limit either (for the 96-turn turn
+# and idle rows, with the 62.5 MiB the collection freed taken off each repeat of their higher
+# group): the 96-turn held rows after turn, idle, close, reopen and reopen_close, and the attach
+# and turn peaks. The 12-turn attach, reopen and reopen_close held rows and the 96-turn attach held
+# row keep their limits (on main, 32, 4, 3 and 1 of the 85 reports would fail the limit the 9
+# repeats give); a collection before a reading lowers it, and the level before the session, read
+# after one too, sits 1.1 to 1.6 MiB under main's (284.2 to 284.7 MiB, median 285.8), which
+# raises a held or peak reading by that much at most. Main's worst report stays at least 7.3 MiB
+# under each lowered limit (attach peaks 59.3 and 158.7 against 67 and 166, turn peak 436.5
+# against 471, held 222.5 and 222.9 against 241 to 242 and 235) and each kept held limit has
+# more room. The two attach held rows sit above their peak rows (67 and 166) and so fail nothing
+# today: the peak rows guard attach until main reports of this meter can lower them. The 12-turn
+# reopen peak keeps 75, the 96-turn one 272.
 
 [why]
 total_http_clients = "Each httpx/httpx2 client builds its own connection pool and TLS context instead of reusing the process-shared transport."
@@ -39,12 +54,13 @@ steady_open_fds_per_session = "File descriptors each extra session (and its suba
 post_close_read_store_bytes = "Decoded history the shared read-store cache still holds after every viewed session was opened and closed again: a read that an open does not retire, or one too big to keep, shows here."
 steady_bytes_per_session = "Payload bytes of the `bytes` objects each extra held session keeps once it has published (first send): the encoded twin of its history, or a chunk cache of its own, shows here. On the commit before the chunk plans dropped their bodies it measured 2.0 MiB per session at 48 KiB per turn over 20 turns; after, a few bytes."
 post_close_chunk_body_bytes = "Verified chunk bodies the process-wide pool still holds after every session closed (first send): a store whose bodies are not given back when it is dropped or deleted shows here. The probe reads the pool itself, which the app server's gc.freeze() hides from the object walk."
+resident_sessions_after_release = "Sessions still resident once the idle ones beyond max_resident_sessions had time to be released: the cap no longer releases the least recently used idle sessions."
 steady_gc_objects_per_session = "Live Python objects each extra session (and its subagents) adds, after gc.collect()."
 gc_objects_per_child_loaded = "Live Python objects each settled, loaded subagent holds (subagent_memory, `<history>_<children>_` prefix)."
 children_loaded_after_close = "Subagent Sessions still loaded after the root closed: a subagent that outlives its session shows here."
 open_fds_per_child_loaded = "File descriptors each settled, loaded subagent keeps open."
-peak_mib = "The highest the app server's memory went from the start of the phase until its steady level was sampled, over its level before the session was touched, the baseline of `held` (macOS: physical footprint; Linux: peak resident set, `VmHWM`, and a 2 ms `VmRSS` sampler). An absolute mark: a phase that starts lower because the one before freed more does not read a bigger peak. For `idle`, `close` and `reopen_close` it is the rise over the phase's own start. `attach` is `session/resume`, `turn` one turn with big tool outputs, `reopen` an attach after a close."
-held_mib = "What the app server still holds after the phase, over its level before the session was touched: memory the session keeps, or the allocator does not give back."
+peak_mib = "The highest the app server's memory went from the start of the phase until its steady level was sampled, over its level before the session was touched, the baseline of `held` (macOS: physical footprint; Linux: peak resident set, `VmHWM`, and a 2 ms `VmRSS` sampler). An absolute mark: a phase that starts lower because the one before freed more does not read a bigger peak. For `idle`, `close` and `reopen_close` it is the rise over the phase's own start. `attach` is `session/resume`, `turn` one turn with big tool outputs, `reopen` an attach after a close; the 12-turn reopen row is the lowest of the repeats, not their median, since a close that kept the heap it freed makes the reopen read that heap."
+held_mib = "What the app server still holds after the phase and a full garbage collection, over its level before the session was touched (read after one too): memory the session keeps, or the allocator does not give back."
 cpu_s = "Seconds of process CPU (user + system, all threads) in the phase and the second after it, median of 3 fresh app servers. Loose: a phase that costs 2x what it did shows here; the limit sits above the highest build seen on Linux CI."
 store_read_mib = "MiB the app server opened for reading from the saved session (`target/session.json` and `session.record.json`) in the phase: the same session parsed again shows here."
 store_written_mib = "MiB the app server replaced of the saved session in the phase: a record rewritten once more per event shows here."
@@ -92,6 +108,12 @@ steady_open_fds_per_session = 3
 total_http_clients = 0
 turns = 20
 
+[runtimes.local.resident]
+counts = [4]
+resident_cap = 2
+resident_sessions = 4
+resident_sessions_after_release = 2
+
 [runtimes.local.stdio_mcp]
 counts = [1, 3]
 mcp_servers = 2
@@ -105,8 +127,8 @@ total_http_clients = 1
 [runtimes.local.subagent_memory]
 counts = [1, 5, 32]
 histories = ["small", "large"]
-idle_s = 25.0
-idle_unload_s = 20.0
+idle_s = 75.0
+idle_unload_s = 60.0
 large_1_children_loaded_after_close = 0
 large_1_gc_objects_per_child_loaded = 40449
 large_1_open_fds_per_child_loaded = 4
@@ -158,6 +180,12 @@ steady_open_fds_per_session = 3
 total_http_clients = 3
 turns = 20
 
+[runtimes.target.resident]
+counts = [4]
+resident_cap = 2
+resident_sessions = 4
+resident_sessions_after_release = 2
+
 [runtimes.target.subagents]
 counts = [1, 3]
 peak_open_fds = 34
@@ -175,7 +203,7 @@ t12_attach_cpu_s = 0.8
 t12_attach_fsyncs = 5
 t12_attach_held_mib = 74
 t12_attach_json_dump_kib = 6344
-t12_attach_peak_mib = 74
+t12_attach_peak_mib = 67
 t12_attach_store_read_mib = 63.2
 t12_attach_store_writes = 3
 t12_attach_store_written_mib = 15.8
@@ -235,7 +263,7 @@ t96_attach_cpu_s = 1.4
 t96_attach_fsyncs = 5
 t96_attach_held_mib = 172
 t96_attach_json_dump_kib = 43706
-t96_attach_peak_mib = 172
+t96_attach_peak_mib = 166
 t96_attach_store_read_mib = 294.6
 t96_attach_store_writes = 3
 t96_attach_store_written_mib = 49.2
@@ -243,7 +271,7 @@ t96_attach_worker_restores = 1
 t96_close_core_restores = 0
 t96_close_cpu_s = 0.3
 t96_close_fsyncs = 2
-t96_close_held_mib = 245
+t96_close_held_mib = 241
 t96_close_json_dump_kib = 5
 t96_close_peak_mib = 8
 t96_close_store_read_mib = 0.0
@@ -253,7 +281,7 @@ t96_close_worker_restores = 0
 t96_idle_core_restores = 0
 t96_idle_cpu_s = 0.3
 t96_idle_fsyncs = 0
-t96_idle_held_mib = 246
+t96_idle_held_mib = 242
 t96_idle_json_dump_kib = 2
 t96_idle_peak_mib = 8
 t96_idle_store_read_mib = 0.0
@@ -263,7 +291,7 @@ t96_idle_worker_restores = 0
 t96_reopen_close_core_restores = 0
 t96_reopen_close_cpu_s = 0.3
 t96_reopen_close_fsyncs = 2
-t96_reopen_close_held_mib = 246
+t96_reopen_close_held_mib = 235
 t96_reopen_close_json_dump_kib = 5
 t96_reopen_close_peak_mib = 8
 t96_reopen_close_store_read_mib = 0.0
@@ -273,7 +301,7 @@ t96_reopen_close_worker_restores = 0
 t96_reopen_core_restores = 2
 t96_reopen_cpu_s = 1.1
 t96_reopen_fsyncs = 5
-t96_reopen_held_mib = 246
+t96_reopen_held_mib = 235
 t96_reopen_json_dump_kib = 42551
 t96_reopen_peak_mib = 272
 t96_reopen_store_read_mib = 175.8
@@ -283,9 +311,9 @@ t96_reopen_worker_restores = 1
 t96_turn_core_restores = 0
 t96_turn_cpu_s = 5.8
 t96_turn_fsyncs = 93
-t96_turn_held_mib = 246
+t96_turn_held_mib = 242
 t96_turn_json_dump_kib = 28749
-t96_turn_peak_mib = 487
+t96_turn_peak_mib = 471
 t96_turn_store_read_mib = 1133.5
 t96_turn_store_writes = 85
 t96_turn_store_written_mib = 1531.9

@@ -35,6 +35,23 @@ fn gauge(fill: ratatui::style::Color) -> Style {
     theme::text(fill).bg(theme::gauge_track())
 }
 
+/// The cells a `(from, to)` span range of a line drawn from `x` on `area`'s row covers; empty for `None`.
+pub fn span_area(spans: &[Span], x: u16, area: Rect, range: Option<(usize, usize)>) -> Rect {
+    let Some((from, to)) = range else {
+        return Rect::default();
+    };
+    let x_at = |span: usize| {
+        let x = x + spans[..span].iter().map(Span::width).sum::<usize>() as u16;
+        x.min(area.right())
+    };
+    Rect {
+        x: x_at(from),
+        width: x_at(to) - x_at(from),
+        height: 1,
+        ..area
+    }
+}
+
 /// Each link's screen area in a bar drawn at `area`, from its `(from, to)` span range in `left`.
 pub fn link_areas(
     left: &Line,

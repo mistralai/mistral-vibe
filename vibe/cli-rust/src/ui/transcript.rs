@@ -132,6 +132,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> 
     if let Some((total, tail)) = fitting {
         // Short content flows from the top (banner top-left), no scrollbar; the queue stays at the bottom.
         view.scroll_to_entry = None;
+        view.reveal_entry = None;
         view.sticky_prompt = None;
         view.sticky_steer = None;
         view.scroll_anchor = None;
@@ -215,6 +216,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> 
         top: document_top,
         height: area.height,
         width: content_w,
+        max_scroll: total.saturating_sub(area.height),
         enabled: view.sticky_prompt_enabled,
     };
     let anchored = view.scroll_anchor.take().and_then(|scroll_anchor| {
@@ -252,6 +254,18 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> 
     if let Some(scroll) = landing.and_then(|index| sticky::scroll_to(&pin, index, total)) {
         view.scroll = scroll;
         view.scroll_target = scroll;
+    }
+    let entries = &content_layout.entries;
+    let revealed = (view.reveal_entry.take()).and_then(|index| {
+        entries
+            .binary_search_by_key(&index, |entry| entry.index)
+            .ok()
+    });
+    if let Some(entry) = revealed.map(|position| &entries[position]) {
+        let first = document_top.saturating_add(entry.top);
+        let rows = (first, first.saturating_add(entry.height.max(1)));
+        let scroll = (&mut view.scroll, &mut view.scroll_target);
+        session_cursor::show_rows(scroll, rows, (total, area.height, &pin));
     }
     if let Some(request) = pending_search_scroll.as_ref() {
         if let Some(scroll) = search_highlight::resolve_scroll(

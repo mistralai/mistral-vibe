@@ -12,6 +12,27 @@ use crate::transcript::Transcript;
 use crate::utils::scroll::{offset_at, reveal};
 use crate::utils::transcript_cache::TranscriptLayout;
 
+/// Scroll document rows `[first, last)` into view: rows above land under the prompt pinned there, as a rewind landing does; rows below glide up just enough.
+pub(super) fn show_rows(
+    scroll: (&mut u16, &mut u16),
+    (first, last): (u16, u16),
+    (total, viewport, pin): (u16, u16, &sticky::Geometry<'_>),
+) {
+    let max_scroll = total.saturating_sub(viewport);
+    let position = i32::from(max_scroll.saturating_sub(*scroll.0));
+    let inset = sticky::inset(pin, position.max(0) as u16);
+    let offset = match i32::from(first) < position + i32::from(inset) {
+        true => sticky::scroll_to_row(pin, first, total),
+        // The rows under the pinned prompt are no viewport: scrolling stops at the first row it leaves free.
+        false => {
+            let rows = viewport.saturating_sub(inset);
+            let shown = reveal(position + i32::from(inset), rows, first, last);
+            offset_at(total, viewport, shown - i32::from(inset))
+        }
+    };
+    (*scroll.0, *scroll.1) = (offset, offset);
+}
+
 /// What the frame needs from navigation mode, read before the view is borrowed; `None` while the cursor is elsewhere.
 pub(super) struct Cursor(Option<Moved>);
 
@@ -61,24 +82,9 @@ impl Cursor {
         else {
             return items;
         };
-        let max_scroll = total.saturating_sub(viewport);
-        let position = i32::from(max_scroll.saturating_sub(*scroll.0));
         let last = item.bottom.max(item.top.saturating_add(1));
-        let (first, last) = (top.saturating_add(item.top), top.saturating_add(last));
-        // Above the viewport, the item lands under whatever prompt pins at its row, as a rewind landing does.
-        let above =
-            i32::from(first) < position + i32::from(sticky::inset(&pin, position.max(0) as u16));
-        let offset = match above {
-            true => sticky::scroll_to_row(&pin, first, total),
-            // The rows under the pinned prompt are no viewport: scrolling stops at the first row it leaves free.
-            false => {
-                let inset = sticky::inset(&pin, position.max(0) as u16);
-                let rows = viewport.saturating_sub(inset);
-                let shown = reveal(position + i32::from(inset), rows, first, last);
-                offset_at(total, viewport, shown - i32::from(inset))
-            }
-        };
-        (*scroll.0, *scroll.1) = (offset, offset);
+        let rows = (top.saturating_add(item.top), top.saturating_add(last));
+        show_rows(scroll, rows, (total, viewport, &pin));
         items
     }
 

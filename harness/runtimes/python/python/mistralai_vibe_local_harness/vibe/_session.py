@@ -6,7 +6,7 @@ import asyncio
 import base64
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import json
 import logging
 from pathlib import Path
@@ -158,11 +158,13 @@ from mistralai_vibe_local_harness.vibe._local_actions import (
     ApprovalDenial,
     ApprovalGate,
     ApprovalGrant,
+    HookConfiguration,
     HookHandlers,
     _LocalActionState,
     foreign_binding_ids,
     gated_tool_name,
     streams_provisional_content,
+    streams_tool_output,
 )
 from mistralai_vibe_local_harness.vibe._mcp_apps import MCPAppToolDenied
 from mistralai_vibe_local_harness.vibe._mcp_models import (
@@ -201,7 +203,6 @@ from mistralai_vibe_local_harness.vibe._runtime import (
     is_image_block,
 )
 from mistralai_vibe_local_harness.vibe._runtime_config import (
-    CompletionDeltaSink,
     LocalRuntimeAdapterConfig,
     ProviderRetry,
     SessionConfig,
@@ -212,6 +213,9 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
 from mistralai_vibe_local_harness.vibe._session_events import (
     CompactionEvents,
     SessionEventSubscriptions,
+)
+from mistralai_vibe_local_harness.vibe._shown_context import (
+    SESSION_API_CONTEXT_META_KEY,
 )
 from mistralai_vibe_local_harness.vibe._storage import (
     HeldGeneration,
@@ -480,6 +484,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         self._idle_turn_start_tasks: set[asyncio.Task[None]] = set()
         self._waiting_turn_steer_task: asyncio.Task[None] | None = None
         self._on_waiting_turn_steered: Callable[[], None] | None = None
+        self._model_wait_wake_source: Callable[[], bool] | None = None
         self._turn_queue_edit_save_receipts: dict[str, _QueuedTurnEditSaveReceipt] = {}
         self._settle_configuration: Callable[[], Awaitable[None]] | None = None
         self._after_recovery: Callable[[], Awaitable[None]] | None = None
@@ -536,6 +541,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         if runtime is not None:
             runtime.configure_work_state_callback(self._notify_work_state_changed)
             runtime.configure_idle_turn_starter(self._schedule_idle_turn)
+            runtime.configure_model_wait_wake_source(self._model_wait_woken_elsewhere)
         self._compaction: CompactionEvents | None = None
         # Set, then replaced, each time a compaction takes the command lock.
         self._compaction_started = asyncio.Event()
@@ -797,6 +803,16 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
     def configure_waiting_turn_steer(self, steered: Callable[[], None]) -> None:
         """Register what runs once queued user input joined a Turn that only waits."""
         self._on_waiting_turn_steered = steered
+
+    def configure_model_wait_wake_source(self, source: Callable[[], bool]) -> None:
+        """Register whether something outside this Session, such as another
+        Session that owes it a reply, can still end a model wait.
+        """
+        self._model_wait_wake_source = source
+
+    def _model_wait_woken_elsewhere(self) -> bool:
+        source = self._model_wait_wake_source
+        return source is not None and source()
 
     def _configure_work_state_callback(
         self, callback: Callable[[str], Awaitable[None] | None]
@@ -1681,9 +1697,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         runtime: DurableSessionRuntime,
         core_config: RustHarnessConfig,
         local_config: LocalRuntimeAdapterConfig,
-        hook_configuration: (
-            tuple[HookHandlers, frozenset[str], CompletionDeltaSink | None] | None
-        ),
+        hook_configuration: HookConfiguration | None,
         foreign_hook_handlers: HookHandlers,
     ) -> list[tuple[str, BaseException]]:
         """Best-effort rollback for a relocation that did not durably commit."""
@@ -1703,9 +1717,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
             errors.append(("Core configuration", exc))
         return errors
 
-    def _hook_configuration(
-        self,
-    ) -> tuple[HookHandlers, frozenset[str], CompletionDeltaSink | None] | None:
+    def _hook_configuration(self) -> HookConfiguration | None:
         if self._action_adapter is None:
             return None
         return self._action_adapter.hook_configuration
@@ -1720,9 +1732,10 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
             self._foreign_hook_handlers = foreign_hook_handlers
         if self._action_adapter is None or hook_handlers is None:
             return
+        foreign_ids = foreign_binding_ids(self._foreign_hook_handlers)
         self._action_adapter.configure_hooks(
             hook_handlers,
-            foreign_binding_ids(self._foreign_hook_handlers),
+            foreign_ids,
             (
                 self._runtime.append_provisional_completion_content
                 if self._runtime is not None
@@ -1731,22 +1744,21 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
                 )
                 else None
             ),
+            (
+                self._runtime.append_provisional_tool_output
+                if self._runtime is not None
+                and streams_tool_output(capabilities.hook_bindings, foreign_ids)
+                else None
+            ),
         )
 
     def _restore_hook_configuration(
-        self,
-        previous: (
-            tuple[HookHandlers, frozenset[str], CompletionDeltaSink | None] | None
-        ),
-        foreign_hook_handlers: HookHandlers,
+        self, previous: HookConfiguration | None, foreign_hook_handlers: HookHandlers
     ) -> None:
         self._foreign_hook_handlers = foreign_hook_handlers
         if self._action_adapter is None or previous is None:
             return
-        handlers, foreign_ids, completion_delta_sink = previous
-        self._action_adapter.configure_hooks(
-            handlers, foreign_ids, completion_delta_sink
-        )
+        self._action_adapter.configure_hooks(*previous)
 
     @property
     def _image_source_roots(self) -> tuple[Path, ...]:
@@ -2428,6 +2440,17 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         resumes_queue = self._turn_queue.paused and content_is_injected(payload.content)
         if self._turn_queue and not resumes_queue:
             raise HarnessTurnQueuePendingError()
+        # Context sent alone is the Turn's own input (see ``_context_input``).
+        context = (
+            None
+            if payload.as_context
+            else _sent_context(
+                params,
+                command_id=payload.client_command_id,
+                abandon_on_restart=payload.abandon_on_restart,
+                image_source_roots=self._image_source_roots,
+            )
+        )
         runtime = await self._runtime_for_turn_locked(
             promotion_conflict_id=payload.turn_id
         )
@@ -2463,7 +2486,10 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
                 return
             self._reserved_turn_started_at = None
             self._schedule_turn(
-                runtime, payload, accepted_public_history_entries=accepted_entries
+                runtime,
+                payload,
+                context=context,
+                accepted_public_history_entries=accepted_entries,
             )
 
         def on_response_abandoned() -> None:
@@ -2992,6 +3018,9 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
                 )
                 runtime.configure_work_state_callback(self._notify_work_state_changed)
                 runtime.configure_idle_turn_starter(self._schedule_idle_turn)
+                runtime.configure_model_wait_wake_source(
+                    self._model_wait_woken_elsewhere
+                )
                 self._promote_on_start = None
                 self._pending_plugin_binding = None
                 self._pending_core_config = None
@@ -3054,22 +3083,46 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
             mode="steer",
         )
         dumped = raw.model_dump(mode="json", by_alias=True, exclude_none=True)
+        context = _sent_context(
+            raw,
+            command_id=client_command_id,
+            abandon_on_restart=not idempotency_key,
+            image_source_roots=self._image_source_roots,
+        )
         # The Core refuses a steer while the turn's pre_agent hooks run: hold it
         # until they are done, then steer the turn, or report the turn gone.
         await runtime.wait_for_pre_agent_hooks(expected_turn_id)
         if self.active_turn_id != expected_turn_id:
             raise HarnessStaleTurnError(self.active_turn_id)
-        result = await runtime.command_without_driving_actions(
-            client_command_id=client_command_id,
-            method="turn/steer",
-            params=cast(dict[str, JsonValue], dumped),
-            command=command,
-            response_factory=lambda _transition: {
-                "accepted": True,
-                "last_event_id": self._current_event_id(),
-            },
-            abandon_on_restart=not idempotency_key,
-        )
+        if context.entries:
+            await context.add_to(runtime)
+        try:
+            # The turn can end while its context goes in: report it gone, so
+            # the caller starts the next turn, which reads that context.
+            if self.active_turn_id != expected_turn_id:
+                raise HarnessStaleTurnError(self.active_turn_id)
+            result = await runtime.command_without_driving_actions(
+                client_command_id=client_command_id,
+                method="turn/steer",
+                params=cast(dict[str, JsonValue], dumped),
+                command=command,
+                response_factory=lambda _transition: {
+                    "accepted": True,
+                    "last_event_id": self._current_event_id(),
+                },
+                abandon_on_restart=not idempotency_key,
+            )
+        except HarnessStaleTurnError:
+            if context.entries:
+                logger.debug(
+                    "A steer refused as stale left its context messages in Core"
+                    " for the next Turn",
+                    extra={
+                        "session_id": self._session_id,
+                        "context_count": len(context.entries),
+                    },
+                )
+            raise
         return _SessionBackendResult(response=result.response)
 
     async def _steer_turn_with_context(self, raw: Any, expected_turn_id: str) -> object:
@@ -3081,9 +3134,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         context never starts or extends a Turn: the running Turn's model reads
         it, or it waits for the next Turn's start.
         """
-        content = _rust_content_blocks(
-            raw.message, None, image_source_roots=self._image_source_roots
-        )
+        content = _context_input(raw, image_source_roots=self._image_source_roots)
         if not content:
             raise ValueError("Unified Harness context steering requires content")
         extends_turn = bool(getattr(raw, "extends_turn", False))
@@ -3786,11 +3837,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         creates under it names as its request (see ``judged_request``). Made
         from the command's id, so a retry of the same command keeps it.
         """
-        if not content or INPUT_ID_META_KEY in (content[0].meta or {}):
-            return content
-        return _with_content_meta(
-            content, {INPUT_ID_META_KEY: f"{self._session_id}/{client_command_id}"}
-        )
+        return _with_input_id(content, self._session_id, client_command_id)
 
     def _pending_model_input(self) -> Sequence[RustMessage]:
         """What Core admitted to the running Turn that the model has not seen."""
@@ -4155,7 +4202,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         payload: _TurnStartPayload,
         *,
         queue_item_id: str | None = None,
-        context_entries: tuple[PreparedTurnEntry, ...] = (),
+        context: _TurnContext | None = None,
         accepted_public_history_entries: tuple[JsonObject, ...] = (),
     ) -> None:
         admitted = asyncio.get_running_loop().create_future()
@@ -4167,20 +4214,8 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         content = self._with_input_id(list(payload.content), payload.client_command_id)
 
         async def run() -> None:
-            for index, entry in enumerate(context_entries):
-                context_command_id = f"{payload.client_command_id}:context:{index}"
-                await runtime.command_without_driving_actions(
-                    client_command_id=context_command_id,
-                    method="turn/context",
-                    params=payload.params,
-                    command=RustContextMessageEvent(
-                        content=self._with_input_id(
-                            list(entry.content), context_command_id
-                        )
-                    ),
-                    response_factory=lambda _transition: {},
-                    abandon_on_restart=payload.abandon_on_restart,
-                )
+            if context is not None:
+                await context.add_to(runtime)
             if not payload.content:
                 return
             await runtime.command(
@@ -4428,7 +4463,16 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
             runtime,
             payload,
             queue_item_id=queue_item_id,
-            context_entries=context_entries,
+            context=_TurnContext(
+                entries=context_entries,
+                # A queued Turn's context commands save the Turn's params, as
+                # they always have: a queue item whose context went in before a
+                # restart replays them.
+                saved_params=(payload.params,) * len(context_entries),
+                command_id=payload.client_command_id,
+                session_id=_required_str(record.params, "session_id"),
+                abandon_on_restart=payload.abandon_on_restart,
+            ),
         )
 
     def _turn_queue_drain_finished(self, task: asyncio.Task[None]) -> None:
@@ -5551,10 +5595,14 @@ def _turn_start_payload(
 ) -> _TurnStartPayload:
     raw = cast(Any, params)
     _required_str(raw, "session_id")
-    content = _rust_content_blocks(
-        raw.message,
-        getattr(raw, "client_user_message_id", None),
-        image_source_roots=image_source_roots,
+    content = (
+        _context_input(raw, image_source_roots=image_source_roots)
+        if getattr(raw, "as_context", False)
+        else _rust_content_blocks(
+            raw.message,
+            getattr(raw, "client_user_message_id", None),
+            image_source_roots=image_source_roots,
+        )
     )
     user_display_content = getattr(raw, "user_display_content", None)
     if user_display_content is not None:
@@ -5582,6 +5630,117 @@ def _turn_start_payload(
         params=cast(dict[str, JsonValue], dumped),
         abandon_on_restart=not idempotency_key,
         as_context=bool(getattr(raw, "as_context", False)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnContext:
+    """Context messages Core gets before a user message, one command each."""
+
+    entries: tuple[PreparedTurnEntry, ...]
+    # The params each entry's command saves: the transport's blocks as sent, so
+    # a file stays a path, as in the message's params, not the bytes Core reads.
+    saved_params: tuple[dict[str, JsonValue], ...]
+    command_id: str
+    session_id: str
+    abandon_on_restart: bool
+
+    async def add_to(self, runtime: DurableSessionRuntime) -> None:
+        for index, (entry, params) in enumerate(
+            zip(self.entries, self.saved_params, strict=True)
+        ):
+            command_id = f"{self.command_id}:context:{index}"
+            await runtime.command_without_driving_actions(
+                client_command_id=command_id,
+                method="turn/context",
+                params=params,
+                command=RustContextMessageEvent(
+                    content=_with_input_id(
+                        list(entry.content), self.session_id, command_id
+                    )
+                ),
+                response_factory=lambda _transition: {},
+                abandon_on_restart=self.abandon_on_restart,
+            )
+
+
+def _sent_context(
+    params: object,
+    *,
+    command_id: str,
+    abandon_on_restart: bool,
+    image_source_roots: tuple[Path, ...],
+) -> _TurnContext:
+    """The context messages sent with ``params``, in the order the model reads them.
+
+    Each keeps its blocks as sent, marked so the model reads it in a `<Context>`
+    block (see ``show_context``). A message that names its entry names its context commands after it, each
+    with params that hold only its own context message. When a steer finds its
+    Turn ended after its context reached Core, the start that sends the message instead replays
+    those commands rather than adding the context twice.
+    """
+    contexts = getattr(params, "context", ())
+    session_id = _required_str(params, "session_id")
+    entries = tuple(
+        PreparedTurnEntry(
+            role="context",
+            content=tuple(
+                _session_api_context(context, image_source_roots=image_source_roots)
+            ),
+        )
+        for context in contexts
+    )
+    entry_id = getattr(params, "client_user_message_id", None)
+    return _TurnContext(
+        entries=entries,
+        saved_params=tuple(
+            {
+                "sessionId": session_id,
+                "content": [
+                    cast(JsonValue, asdict(cast(Any, block))) for block in context
+                ],
+            }
+            for context in contexts
+        ),
+        command_id=f"context-of-{entry_id}" if entry_id else command_id,
+        session_id=session_id,
+        abandon_on_restart=abandon_on_restart,
+    )
+
+
+def _context_input(
+    params: object, *, image_source_roots: tuple[Path, ...]
+) -> list[RustContentBlock]:
+    """The content of an input that is context alone.
+
+    Context a Session API client sent comes in ``params.context``, one list of
+    blocks per context message, each marked (see ``_session_api_context``).
+    Other context (the Host's own, such as a process wake) is ``params.message``.
+    """
+    contexts = getattr(params, "context", None)
+    if not contexts:
+        return _rust_content_blocks(
+            cast(Any, params).message, None, image_source_roots=image_source_roots
+        )
+    return [
+        block
+        for context in contexts
+        for block in _session_api_context(
+            context, image_source_roots=image_source_roots
+        )
+    ]
+
+
+def _session_api_context(
+    blocks: object, *, image_source_roots: tuple[Path, ...]
+) -> list[RustContentBlock]:
+    """One context message a Session API client sent, as Core stores it: its blocks as
+    sent, the first marked so the model reads them in a `<Context>` block (see
+    ``show_context``).
+    """
+    return _with_content_meta(
+        _rust_content_blocks(blocks, None, image_source_roots=image_source_roots),
+        {SESSION_API_CONTEXT_META_KEY: True},
     )
 
 
@@ -5750,6 +5909,17 @@ def _with_content_meta(
     meta.update(additions)
     updated[0] = first.model_copy(update={"meta": meta})
     return updated
+
+
+def _with_input_id(
+    content: list[RustContentBlock], session_id: str, client_command_id: str
+) -> list[RustContentBlock]:
+    """``content`` with the id Core keeps it by, made from the command's id."""
+    if not content or INPUT_ID_META_KEY in (content[0].meta or {}):
+        return content
+    return _with_content_meta(
+        content, {INPUT_ID_META_KEY: f"{session_id}/{client_command_id}"}
+    )
 
 
 def _has_user_display_content(content: list[RustContentBlock]) -> bool:
@@ -6163,7 +6333,22 @@ def _approval_result_decision_type(
                 'Answer with {"decision":"allow","scope":"once"} or {"decision":"deny"}.',
             )
 
-        if isinstance(answer, DenyApproval) or answer.scope != "once":
+        if (
+            approval_waiting
+            and isinstance(answer, AllowApproval)
+            and answer.allow_outside_default_scope
+        ):
+            raise HarnessCallbackRejectedError(
+                _required_str(result, "callback_id"),
+                "Allowing calls outside default scope is not supported by the local runtime. "
+                'Answer with {"decision":"allow","scope":"once"} or {"decision":"deny"}.',
+            )
+
+        if (
+            isinstance(answer, DenyApproval)
+            or answer.scope != "once"
+            or answer.allow_outside_default_scope
+        ):
             return ApprovalGrant.DENY
 
         return ApprovalGrant.ONCE

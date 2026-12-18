@@ -69,7 +69,7 @@ def _report_of(
                 "repeats": repeats,
                 "work_repeats": work_repeats,
                 "server_env": shared_target_memory.SERVER_ENV,
-                "peak_meter": memory_probe.PEAK_METER,
+                "memory_meter": memory_probe.MEMORY_METER,
                 "summary": summary,
             }
         },
@@ -435,9 +435,11 @@ async def test_the_measured_server_runs_with_one_malloc_arena(
     )
     monkeypatch.setattr(shared_target_memory.store_gen, "MANIFEST", "manifest.json")
     seen: list[dict[str, str]] = []
+    probes: list[Path | None] = []
 
     async def spawn(*_: Any, **kwargs: Any) -> Any:
         seen.append(dict(kwargs.get("extra_env") or {}))
+        probes.append(kwargs.get("control_dir"))
         raise RuntimeError("stop here")
 
     monkeypatch.setattr(shared, "_spawn_driver", spawn)
@@ -451,6 +453,7 @@ async def test_the_measured_server_runs_with_one_malloc_arena(
         )
 
     assert seen == [{"MALLOC_ARENA_MAX": "1"}]
+    assert probes == [tmp_path / "run" / "probe"]  # the probe that collects before held
 
 
 @pytest.mark.asyncio
@@ -693,6 +696,7 @@ def test_the_report_renders_a_table_with_the_meter_and_the_ratios() -> None:
 
     assert "Meter `linux_vmhwm`: a 24 MiB transient reads 23.9 MiB" in text
     assert "| attach | 50 | 5 | 200 | 20 | 4 | 1 |" in text
+    assert "(the lowest for t12_reopen_peak_mib)" in text
 
 
 class _FakeMeter:
@@ -1011,6 +1015,40 @@ def test_calibration_is_the_worst_median_of_three_over_every_choice_of_repeats()
     )
 
 
+def test_the_12_turn_reopen_peak_is_the_lowest_repeat_not_the_heap_a_close_kept() -> (
+    None
+):
+    # On main a 12-turn close keeps about 100 MiB of freed heap in about 1 repeat of 6 and the
+    # reopen runs inside it: 51 to 68 MiB, or the close's held plus about 6.
+    def repeat(reopen_peak: float) -> shared_target_memory._Run:
+        return _run(100, **{**_all_phases(60, 30), "reopen": (reopen_peak, 60, 1.0)})
+
+    runs = {
+        12: [repeat(peak) for peak in (105, 58, 110)],
+        96: [repeat(peak) for peak in (230, 140, 190)],
+    }
+
+    summary = shared_target_memory.summarize(runs)
+
+    assert summary["t12_reopen_peak_mib"] == 58
+    assert summary["t96_reopen_peak_mib"] == 190  # still the median
+    assert summary["t12_reopen_held_mib"] == 60
+    assert summary["t12_attach_peak_mib"] == 60
+
+
+def test_calibration_of_the_12_turn_reopen_peak_is_the_worst_lowest_of_three() -> None:
+    scenario = _scenario_with_runs(
+        small=[58, 59, 105, 108, 110], big=[140, 150, 190, 230, 240]
+    )
+
+    figures = shared_target_memory.calibration(scenario)
+
+    assert figures["t12_reopen_peak_mib"] == 105  # the triple 105, 108, 110
+    assert figures["t96_reopen_peak_mib"] == 230  # a median row: 190, 230, 240
+    assert figures["t12_attach_peak_mib"] == 108  # a median row: 59, 108, 110
+    assert figures["t96_turn_held_mib"] == 230  # a median row
+
+
 def test_a_report_with_all_its_repeats_sets_limits_a_lane_run_stays_under() -> None:
     scenario = _scenario_with_runs(
         small=[100, 100, 100, 100, 100], big=[200, 200, 200, 400, 400]
@@ -1022,7 +1060,7 @@ def test_a_report_with_all_its_repeats_sets_limits_a_lane_run_stays_under() -> N
                 "name": "target_memory",
                 "status": "ok",
                 "server_env": shared_target_memory.SERVER_ENV,
-                "peak_meter": memory_probe.PEAK_METER,
+                "memory_meter": memory_probe.MEMORY_METER,
                 **scenario,
             }
         },
@@ -1263,6 +1301,34 @@ def test_a_report_that_lost_a_work_row_fails_the_check_by_name() -> None:
     problems = shared_budget.check(_report(**summary), {"runtimes": limits, "why": {}})
 
     assert any("t96_attach_core_restores: not measured" in p for p in problems)
+
+
+def test_the_report_shows_the_held_level_before_the_collection_next_to_the_limits() -> (
+    None
+):
+    def repeat(uncollected: float) -> dict[str, Any]:
+        run = _run(100, **_all_phases(300, 190))
+        for phase in run.phases.values():
+            phase["held_uncollected_mib"] = phase["held_mib"]
+        run.phases["turn"]["held_uncollected_mib"] = uncollected
+        return {"base_mib": run.base_mib, "phases": run.phases}
+
+    runs = {
+        12: [_run(100, **_all_phases(50, 5))],
+        96: [_run(100, **_all_phases(300, 190))],
+    }
+    scenario = {
+        "shapes_turns": [12, 96],
+        "repeats": 3,
+        "method": {"method": "m", "allocated_mib": 24, "peak_mib": 24},
+        "summary": shared_target_memory.summarize(runs),
+        "runs": {"12": [], "96": [repeat(190), repeat(253), repeat(196)]},
+    }
+
+    text = "\n".join(shared_target_memory.render_section("target_memory", scenario))
+
+    assert "after a full garbage collection" in text
+    assert "| turn | - | 196 |" in text
 
 
 def test_the_report_shows_the_work_of_each_phase_next_to_the_memory() -> None:
@@ -1760,6 +1826,79 @@ async def test_a_quiet_phase_peak_covers_the_rise_of_its_held_sampling() -> None
 
 
 @pytest.mark.asyncio
+async def test_held_is_the_level_after_a_full_collection_and_the_peak_covers_the_one_before() -> (
+    None
+):
+    meter = _FakeMeter()
+
+    async def turn() -> None:
+        meter.grow(300.0)
+        # Garbage made after the peak, which no collection has freed yet.
+        meter.level = 360.0
+
+    async def collect() -> dict[str, Any]:
+        meter.level = 200.0
+        return {"gc_objects": 1234, "gc_unreachable": 99}
+
+    phase = await shared_target_memory._phase(
+        meter, 100.0, turn, settle_s=0.0, collect=collect
+    )
+
+    assert phase["held_mib"] == 100.0
+    assert phase["held_uncollected_mib"] == 260.0
+    assert phase["gc_objects"] == 1234
+    assert phase["gc_unreachable"] == 99
+    assert phase["peak_mib"] == 260.0
+
+
+@pytest.mark.asyncio
+async def test_the_level_a_session_is_measured_over_is_read_after_a_full_collection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meter = _FakeMeter()
+    meter.level = 150.0  # the warm-up left garbage
+
+    class Driver:
+        app = SimpleNamespace(pid=1)
+
+        async def init_channel(self, _channel: str) -> None:
+            return None
+
+        async def collect(self) -> dict[str, Any]:
+            meter.level = 100.0
+            return {"gc_objects": 1, "gc_unreachable": 7}
+
+    async def drive(
+        _driver: Any, _sid: str, _project: Path, _spec: Any, run_phase: Any
+    ) -> dict[str, Any]:
+        async def turn() -> None:
+            meter.grow(180.0)
+
+        return {"turn": await run_phase("turn", turn, 0.0)}
+
+    async def no_warm_up(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(memory_probe, "meter_for", lambda _pid: meter)
+    monkeypatch.setattr(memory_probe, "close", lambda _meter: None)
+    monkeypatch.setattr(memory_probe, "check_reset", lambda _meter: None)
+    monkeypatch.setattr(memory_probe, "check_sampled", lambda _meter, _s: None)
+    monkeypatch.setattr(cpu_probe, "cpu_seconds", lambda _pid: 0.0)
+    monkeypatch.setattr(shared_target_memory, "drive_phases", drive)
+    monkeypatch.setattr(shared_target_memory, "_warm_up", no_warm_up)
+    monkeypatch.setattr(shared_target_memory, "WARM_UP_SETTLE_S", 0.0)
+
+    driver: Any = Driver()
+    spec: Any = SimpleNamespace()
+    run = await shared_target_memory._run_phases(driver, spec, "s", Path())
+
+    assert run.base_mib == 100.0
+    assert run.base_uncollected_mib == 150.0
+    assert run.phases["turn"]["held_uncollected_mib"] == 80.0
+    assert run.phases["turn"]["held_mib"] == 0.0
+
+
+@pytest.mark.asyncio
 async def test_the_peak_covers_the_level_sampled_for_held() -> None:
     class Growing(_FakeMeter):
         def current_mib(self) -> float:
@@ -1873,6 +2012,9 @@ async def test_the_run_measures_only_the_quiet_phases_as_a_rise(
         async def init_channel(self, _channel: str) -> None:
             return None
 
+        async def collect(self) -> dict[str, Any]:
+            return {}
+
     async def no_warm_up(*_: Any, **__: Any) -> None:
         return None
 
@@ -1890,35 +2032,63 @@ async def test_the_run_measures_only_the_quiet_phases_as_a_rise(
     }
 
 
-def test_reports_made_with_another_peak_meter_set_no_peak_row() -> None:
+def test_reports_made_with_another_memory_meter_set_no_memory_row() -> None:
     old = _lane_report(0.5)
-    del old["scenarios"]["target_memory"]["peak_meter"]
+    del old["scenarios"]["target_memory"]["memory_meter"]
     older = _lane_report(0.6)
-    older["scenarios"]["target_memory"]["peak_meter"] = memory_probe.PEAK_METER - 1
+    older["scenarios"]["target_memory"]["memory_meter"] = memory_probe.MEMORY_METER - 1
     current = _lane_report(0.7)
     existing = {"target": {"target_memory": {"shapes_turns": [12, 96]}}}
 
     rows = shared_budget.updated([old, older])["target"]["target_memory"]
     merged, notes = shared_budget.lowered(existing, [old, current, older])
-    peaks = {
+    memory = {
         m: v
         for m, v in merged["target"]["target_memory"].items()
-        if m.endswith("_peak_mib")
+        if m.endswith(("_peak_mib", "_held_mib"))
     }
     with_current = shared_budget.updated([current])["target"]["target_memory"]
 
-    assert not [m for m in rows if m.endswith("_peak_mib")]
-    assert "t12_attach_held_mib" in rows
-    assert any("peak rows: 2 report(s) skipped" in line for line in notes)
-    assert peaks == {m: v for m, v in with_current.items() if m.endswith("_peak_mib")}
+    assert not [m for m in rows if m.endswith(("_peak_mib", "_held_mib"))]
+    assert any("memory rows: 2 report(s) skipped" in line for line in notes)
+    assert memory == {
+        m: v for m, v in with_current.items() if m.endswith(("_peak_mib", "_held_mib"))
+    }
+
+
+def test_check_refuses_a_report_of_another_memory_meter() -> None:
+    report = _report(t12_turn_held_mib=1.0)
+    report["scenarios"]["target_memory"]["memory_meter"] = memory_probe.MEMORY_METER - 1
+    limits = {"target": {"target_memory": {"t12_turn_held_mib": 100}}}
+
+    problems = shared_budget.check(report, {"runtimes": limits, "why": {}})
+
+    assert problems == [
+        f"[target/target_memory]: the limits are for memory meter {memory_probe.MEMORY_METER}, "
+        f"the report was made with {memory_probe.MEMORY_METER - 1}"
+    ]
+
+
+def test_a_summary_only_report_of_another_meter_sets_no_memory_row() -> None:
+    old = _lane_report(0.5)
+    old["scenarios"]["target_memory"]["memory_meter"] = memory_probe.MEMORY_METER - 1
+    del old["scenarios"]["target_memory"]["runs"]
+    current = _lane_report(0.5)
+    del current["scenarios"]["target_memory"]["runs"]
+
+    rows = shared_budget.updated([old])["target"]["target_memory"]
+    with_current = shared_budget.updated([current])["target"]["target_memory"]
+
+    assert not [m for m in rows if m.endswith(("_peak_mib", "_held_mib"))]
+    assert [m for m in with_current if m.endswith(("_peak_mib", "_held_mib"))]
 
 
 def _untagged(report: dict[str, Any]) -> dict[str, Any]:
-    del report["scenarios"]["target_memory"]["peak_meter"]
+    del report["scenarios"]["target_memory"]["memory_meter"]
     return report
 
 
-def test_update_with_reports_of_another_meter_keeps_the_peak_limits(
+def test_update_with_reports_of_another_meter_keeps_the_memory_limits(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     budgets = tmp_path / "budgets.toml"
@@ -1937,7 +2107,8 @@ def test_update_with_reports_of_another_meter_keeps_the_peak_limits(
 
     rows = tomllib.loads(budgets.read_text())["runtimes"]["target"]["target_memory"]
     assert rows["t12_turn_peak_mib"] == 664
-    assert "peak rows: 3 report(s) skipped" in capsys.readouterr().out
+    assert rows["t12_turn_held_mib"] == 999
+    assert "memory rows: 3 report(s) skipped" in capsys.readouterr().out
 
 
 def test_update_only_says_why_it_matched_nothing_when_reports_were_skipped(
@@ -1947,7 +2118,7 @@ def test_update_only_says_why_it_matched_nothing_when_reports_were_skipped(
     budgets.write_text("[runtimes.target.target_memory]\nshapes_turns = [12, 96]\n")
     files = [_write(tmp_path / "r.json", _untagged(_lane_report(0.5)))]
 
-    with pytest.raises(SystemExit, match="peak rows: 1 report"):
+    with pytest.raises(SystemExit, match="memory rows: 1 report"):
         _only(budgets, files, "target_memory:_turn_peak_mib")
 
 

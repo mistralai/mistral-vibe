@@ -14,6 +14,7 @@ from vibe.core.config.harness_files import (
     HarnessFilesManager,
     get_harness_files_manager,
 )
+from vibe.core.git.worktree import own_worktrees_root
 from vibe.core.tools.models import (
     PermissionScope,
     ToolPermission,
@@ -123,12 +124,15 @@ class BaseTool[
         # project_roots omits an untrusted cwd, since config is only discovered
         # under trusted roots. for_session adds it back, so such a directory
         # stays writable without becoming a place config is read from.
+        # Plus the Vibe worktrees of the cwd's repository.
+        worktrees = own_worktrees_root(self.cwd)
         self.workspace = Workspace.for_session(
             self.cwd,
             [
                 *self.harness_files.project_roots,
                 *self.harness_files.writable_roots,
                 *self.harness_files.access_roots,
+                *([worktrees] if worktrees is not None else []),
             ],
         )
         self.scratchpad_dir = scratchpad_dir

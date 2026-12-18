@@ -23,7 +23,10 @@ from vibe.app_server._storage_usage.scan import SCAN_JOB, ScanRequest, scan
 from vibe.app_server._storage_usage.service import StorageUsageService
 from vibe.app_server._time import now_ms
 from vibe.app_server.protocol import (
+    STORAGE_LEFTOVERS_CLEAN_PROGRESS,
+    StorageLeftoversCleanCancelParams,
     StorageLeftoversCleanParams,
+    StorageLeftoversCleanProgressParams,
     StorageUsageRefreshParams,
     StorageUsageUpdatedParams,
 )
@@ -96,7 +99,12 @@ def clock() -> _Clock:
 def _service(
     tree: Tree, gate: _Gate, clock: _Clock, **overrides: Any
 ) -> StorageUsageService:
-    worker = FakeBackgroundWorker(**{_JOBS: {SCAN_JOB: Job(gate.job)}})
+    worker = FakeBackgroundWorker(**{
+        _JOBS: {
+            SCAN_JOB: Job(gate.job),
+            cleanup.FRESHNESS_CHUNK_JOB: Job(cleanup.freshness_chunk),
+        }
+    })
     kwargs: dict[str, Any] = {"lock_wait_s": 30.0, "removal_wait_s": 30.0, **overrides}
     return StorageUsageService(
         worker,
@@ -532,7 +540,12 @@ async def test_a_home_behind_a_symlink_counts_each_history_once(
     link = tmp_path_factory.mktemp("link") / "home"
     link.symlink_to(tree.home)
     gate = _Gate()
-    worker = FakeBackgroundWorker(**{_JOBS: {SCAN_JOB: Job(gate.job)}})
+    worker = FakeBackgroundWorker(**{
+        _JOBS: {
+            SCAN_JOB: Job(gate.job),
+            cleanup.FRESHNESS_CHUNK_JOB: Job(cleanup.freshness_chunk),
+        }
+    })
     service = StorageUsageService(
         worker,
         home=lambda: link,
@@ -1248,6 +1261,10 @@ async def test_a_read_sizes_each_delete_and_flags_unmeasured_worktrees(
     assert response.snapshot.delete_suggestion.reclaimable_at_least is True
 
 
+async def _noop_notify(_method: str, _params: Any) -> None:
+    return None
+
+
 @pytest.mark.asyncio
 async def test_a_cleanup_failing_as_a_whole_still_answers_and_refreshes(
     tree: Tree,
@@ -1278,7 +1295,11 @@ async def test_a_cleanup_failing_as_a_whole_still_answers_and_refreshes(
 
     # Do
     response = await service.clean_leftovers(
-        StorageLeftoversCleanParams(worktree_ids=["b/w"], folder_ids=["b/f"])
+        StorageLeftoversCleanParams(
+            operation_id="op-fail", worktree_ids=["b/w"], folder_ids=["b/f"]
+        ),
+        owner=object(),
+        notify=_noop_notify,
     )
 
     # Assert
@@ -1317,8 +1338,12 @@ async def test_a_cleanup_failing_after_a_removal_never_reports_it_kept(
     # Do
     response = await service.clean_leftovers(
         StorageLeftoversCleanParams(
-            worktree_ids=["repo-0123456789ab/w"], folder_ids=ids
-        )
+            operation_id="op-partial",
+            worktree_ids=["repo-0123456789ab/w"],
+            folder_ids=ids,
+        ),
+        owner=object(),
+        notify=_noop_notify,
     )
 
     # Assert
@@ -1359,7 +1384,11 @@ async def test_a_failing_refresh_never_loses_what_a_cleanup_removed(
 
     # Do
     response = await service.clean_leftovers(
-        StorageLeftoversCleanParams(folder_ids=["repo-0123456789ab/a"])
+        StorageLeftoversCleanParams(
+            operation_id="op-refresh-fail", folder_ids=["repo-0123456789ab/a"]
+        ),
+        owner=object(),
+        notify=_noop_notify,
     )
 
     # Assert
@@ -1367,64 +1396,228 @@ async def test_a_failing_refresh_never_loses_what_a_cleanup_removed(
 
 
 @pytest.mark.asyncio
-async def test_a_folder_too_large_to_check_stays_listed_as_unverified_until_it_changes(
+async def test_clean_leftovers_emits_progress_and_cancel_stops_it(
     tree: Tree,
     services: Callable[..., StorageUsageService],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """*Prepare*: An old unknown folder offered by a scan, and a freshness
-    check allowed fewer entries than it holds.
-    *Do*: Clean it; read; scan again; then change its top folder's time and
-    read.
-    *Assert*: Kept as too large to check; the read and the next scan still
-    list it, marked unverified and left out of the reclaimable total; once
-    its top folder's time changed it is listed plainly again.
+    """*Prepare*: An old unknown folder and a freshness check paused until
+    cancellation arrives.
+    *Do*: Start ``clean_leftovers``, observe ``storage/leftovers/clean/progress``,
+    call ``cancel_clean_leftovers``, and await the clean result.
+    *Assert*: Cancel returns True, progress reached the listener, clean returns
+    ``cancelled=True``, the folder stays intact, and cancelling while idle
+    returns False.
     """
     # Prepare
-    monkeypatch.setattr(cleanup, "FRESH_CHECK_MAX_ENTRIES", 10)
+    import threading
+
     folder = tree.worktrees_root / "repo-0123456789ab" / ".cargo-target"
-    for index in range(20):
-        write(folder / f"d{index}" / "lib", 10)
+    write(folder / "lib", 10)
     _age_tree(folder, 3600)
     item = "repo-0123456789ab/.cargo-target"
+    started = threading.Event()
+    progress_events: list[StorageLeftoversCleanProgressParams] = []
+    progress_seen = asyncio.Event()
+
+    def paused_freshness(
+        path: Any,
+        now_s: float,
+        *,
+        cancel: threading.Event | None = None,
+        on_progress: Any = None,
+        **_kwargs: object,
+    ) -> cleanup.Freshness:
+        del path, now_s
+        if on_progress is not None:
+            on_progress(1234)
+        started.set()
+        assert cancel is not None
+        assert cancel.wait(timeout=5.0)
+        return cleanup.Freshness.CANCELLED
+
+    monkeypatch.setattr(cleanup, "freshness", paused_freshness)
     service = services()
-    updates = _Updates()
-    service.listen(updates)
-    first = await _refreshed(service, updates)
-    assert first.snapshot is not None
-    assert _offered(first.snapshot) == [(item, False)]
-    reclaimable = first.snapshot.leftover_cleanup.reclaimable_bytes
-    assert reclaimable > 0
+
+    async def listener(method: str, params: Any) -> None:
+        if method == STORAGE_LEFTOVERS_CLEAN_PROGRESS:
+            assert isinstance(params, StorageLeftoversCleanProgressParams)
+            progress_events.append(params)
+            if params.entries_checked == 1234:
+                progress_seen.set()
+
+    owner = object()
 
     # Do
-    response = await service.clean_leftovers(
-        StorageLeftoversCleanParams(folder_ids=[item])
+    assert (
+        service.cancel_clean_leftovers(
+            StorageLeftoversCleanCancelParams(operation_id="op-idle"), owner=owner
+        ).cancelled
+        is False
     )
-    after_clean = await service.read()
-    rescanned = await _refreshed(service, updates, full=True)
-    when = time.time() - 1800
-    os.utime(folder, (when, when))
-    after_change = await service.read()
+    task = asyncio.create_task(
+        service.clean_leftovers(
+            StorageLeftoversCleanParams(operation_id="op-1", folder_ids=[item]),
+            owner=owner,
+            notify=listener,
+        )
+    )
+    await asyncio.to_thread(started.wait, 5.0)
+    await asyncio.wait_for(progress_seen.wait(), timeout=5.0)
+    assert progress_events[-1].operation_id == "op-1"
+    cancel_answer = service.cancel_clean_leftovers(
+        StorageLeftoversCleanCancelParams(operation_id="op-1"), owner=owner
+    )
+    response = await task
 
     # Assert
-    assert [(kept.id, kept.reason) for kept in response.kept] == [
-        (item, "too_large_to_check")
-    ]
-    assert after_clean.snapshot is not None and rescanned.snapshot is not None
-    assert _offered(after_clean.snapshot) == [(item, True)]
-    assert after_clean.snapshot.leftover_cleanup.reclaimable_bytes == 0
-    assert _offered(rescanned.snapshot) == [(item, True)]
-    assert rescanned.snapshot.leftover_cleanup.reclaimable_bytes == 0
-    assert after_change.snapshot is not None
-    assert _offered(after_change.snapshot) == [(item, False)]
-    assert after_change.snapshot.leftover_cleanup.reclaimable_bytes == reclaimable
+    assert cancel_answer.cancelled is True
+    assert response.cancelled is True
+    assert response.removed == []
+    assert response.kept == []
+    assert folder.is_dir()
+    assert any(
+        e.operation_id == "op-1"
+        and e.phase == "checking"
+        and e.item_id == item
+        and e.entries_checked == 1234
+        for e in progress_events
+    )
+    assert (
+        service.cancel_clean_leftovers(
+            StorageLeftoversCleanCancelParams(operation_id="op-1"), owner=owner
+        ).cancelled
+        is False
+    )
 
 
-def _offered(snapshot: Any) -> list[tuple[str, bool]]:
-    return [
-        (row.id, getattr(row, "unverified", False))
-        for row in snapshot.leftover_cleanup.unknown_folders
-    ]
+@pytest.mark.asyncio
+async def test_cancelling_the_cleanup_task_signals_worker_and_stops_progress(
+    tree: Tree,
+    services: Callable[..., StorageUsageService],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A cleanup running in a worker thread when its asyncio task
+    is cancelled (as on client disconnect).
+    *Do*: Cancel the task and let the worker finish.
+    *Assert*: The worker's cancel event is set, late progress is dropped, and
+    a closed service returns cancelled immediately without starting work.
+    """
+    folder = tree.worktrees_root / "repo-0123456789ab" / ".cargo-target"
+    write(folder / "lib", 10)
+    _age_tree(folder, 3600)
+    item = "repo-0123456789ab/.cargo-target"
+    started = threading.Event()
+    worker_cancelled = threading.Event()
+    late_progress: list[StorageLeftoversCleanProgressParams] = []
+    task_cancelled = False
+
+    def blocked_clean(
+        request: Any,
+        progress: Any = None,
+        *,
+        cancel: threading.Event | None = None,
+        on_progress: Any = None,
+        **_kwargs: object,
+    ) -> Any:
+        del request, progress
+        started.set()
+        assert cancel is not None
+        if cancel.wait(timeout=5.0):
+            worker_cancelled.set()
+        if on_progress is not None:
+            on_progress(
+                cleanup.CleanProgressEvent(
+                    phase="checking",
+                    item_index=1,
+                    item_count=1,
+                    item_id=item,
+                    entries_checked=999,
+                    removed_count=0,
+                    kept_count=0,
+                )
+            )
+        return cleanup.StorageLeftoversCleanResponse(cancelled=True)
+
+    monkeypatch.setattr(cleanup, "clean", blocked_clean)
+    service = services()
+
+    async def listener(method: str, params: Any) -> None:
+        if (
+            method == STORAGE_LEFTOVERS_CLEAN_PROGRESS
+            and task_cancelled
+            and isinstance(params, StorageLeftoversCleanProgressParams)
+        ):
+            late_progress.append(params)
+
+    owner = object()
+    task = asyncio.create_task(
+        service.clean_leftovers(
+            StorageLeftoversCleanParams(
+                operation_id="op-cancel-task", folder_ids=[item]
+            ),
+            owner=owner,
+            notify=listener,
+        )
+    )
+    await asyncio.to_thread(started.wait, 5.0)
+    task.cancel()
+    task_cancelled = True
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await asyncio.to_thread(worker_cancelled.wait, 5.0)
+    await asyncio.sleep(0.05)
+    assert late_progress == []
+
+    await service.close()
+    after_close = await service.clean_leftovers(
+        StorageLeftoversCleanParams(operation_id="op-after-close", folder_ids=[item]),
+        owner=owner,
+        notify=listener,
+    )
+    assert after_close.cancelled is True
+
+
+@pytest.mark.asyncio
+async def test_a_post_cancel_error_preserves_cancelled_without_marking_skipped_items_as_errors(
+    tree: Tree,
+    services: Callable[..., StorageUsageService],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: Cleanup removes item 1, gets cancelled before item 2, and
+    then raises an OSError (e.g. touching stale marker).
+    *Do*: Call ``clean_leftovers``.
+    *Assert*: Response reports ``cancelled=True``, keeps item 1 in ``removed``,
+    and does not report skipped item 2 as an ``error``.
+    """
+    tree.session("s")
+    service = services()
+
+    def failing_after_cancel(
+        request: Any, progress: cleanup.CleanProgress, **_kwargs: object
+    ) -> Any:
+        del request
+        progress.removed.append("b/f1")
+        progress.cancelled = True
+        raise OSError("post-cancel disk error")
+
+    monkeypatch.setattr(cleanup, "clean", failing_after_cancel)
+
+    response = await service.clean_leftovers(
+        StorageLeftoversCleanParams(
+            operation_id="op-post-cancel", folder_ids=["b/f1", "b/f2"]
+        ),
+        owner=object(),
+        notify=_noop_notify,
+    )
+
+    assert response.cancelled is True
+    assert response.removed == ["b/f1"]
+    assert response.kept == []
+
+
+def _offered(snapshot: Any) -> list[str]:
+    return [row.id for row in snapshot.leftover_cleanup.unknown_folders]
 
 
 def _age_tree(root: Any, seconds: float) -> None:
@@ -1555,66 +1748,350 @@ async def test_an_unchanged_cache_seen_well_after_it_was_written_is_not_read_aga
 
 
 @pytest.mark.asyncio
-async def test_an_unmanaged_worktree_too_large_to_check_stays_unverified_until_it_changes(
+async def test_a_large_folder_is_cleaned_in_worker_chunks_without_limits(
     tree: Tree,
     services: Callable[..., StorageUsageService],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """*Prepare*: An old unclaimed linked worktree of a trusted repo, and a
-    freshness check allowed fewer entries than it holds.
-    *Do*: Clean it; read; scan again; then change its top folder's time and
-    read.
-    *Assert*: Kept as ``too_large_to_check``; the read and next scan keep it
-    in ``worktree_ids`` and list it in ``unverified_worktree_ids`` out of
-    ``reclaimable_bytes``; once its top folder's time changes it is verified
-    again.
+    """*Prepare*: An old unknown folder with many entries and a small chunk
+    size so the real background worker executes multiple ``storage.freshness_chunk``
+    jobs.
+    *Do*: Clean it through the service.
+    *Assert*: Progress streams across chunks, the folder is removed cleanly,
+    and it is no longer listed in the follow-up scan.
     """
     # Prepare
-    from vibe.core.trusted_folders import TrustedFoldersManager
-
-    monkeypatch.setattr(cleanup, "FRESH_CHECK_MAX_ENTRIES", 10)
-    wt = tree.worktree("big-stray", claim=False, size=10_000)
-    for index in range(20):
-        write(wt / f"d{index}" / "lib", 10)
-    _age_tree(wt, 3600)
-    _age_tree(tree.index_of("big-stray").parent, 3600)
-    item = "repo-0123456789ab/big-stray"
-    trust = TrustedFoldersManager.from_decisions({
-        "trusted": [str((tree.home / "repo").resolve())],
-        "untrusted": [],
-    })
-    service = services(trust_store=lambda: trust)
+    folder = tree.worktrees_root / "repo-0123456789ab" / ".cargo-target"
+    for index in range(30):
+        write(folder / f"d{index}" / "lib", 10)
+    _age_tree(folder, 3600)
+    item = "repo-0123456789ab/.cargo-target"
+    monkeypatch.setattr(cleanup, "FRESHNESS_CHUNK_ENTRIES", 10)
+    service = services()
     updates = _Updates()
+    progress_events: list[StorageLeftoversCleanProgressParams] = []
+
+    async def listener(method: str, params: Any) -> None:
+        if method == STORAGE_LEFTOVERS_CLEAN_PROGRESS:
+            assert isinstance(params, StorageLeftoversCleanProgressParams)
+            progress_events.append(params)
+
     service.listen(updates)
     first = await _refreshed(service, updates)
     assert first.snapshot is not None
-    assert first.snapshot.leftover_cleanup.worktree_ids == [item]
-    assert first.snapshot.leftover_cleanup.unverified_worktree_ids == []
-    reclaimable = first.snapshot.leftover_cleanup.reclaimable_bytes
-    assert reclaimable > 0
+    assert _offered(first.snapshot) == [item]
 
     # Do
+    before_updates = len(updates.items)
     response = await service.clean_leftovers(
-        StorageLeftoversCleanParams(worktree_ids=[item]), trust_store=trust
+        StorageLeftoversCleanParams(operation_id="op-chunked", folder_ids=[item]),
+        owner=object(),
+        notify=listener,
     )
-    after_clean = await service.read()
-    rescanned = await _refreshed(service, updates, full=True)
-    when = time.time() - 1800
-    os.utime(wt, (when, when))
-    after_change = await service.read()
+    after = await updates.wait_for(
+        lambda u: _done(u) and updates.items.index(u) >= before_updates
+    )
 
     # Assert
-    assert [(kept.id, kept.reason) for kept in response.kept] == [
-        (item, "too_large_to_check")
+    assert response.removed == [item]
+    assert response.kept == []
+    assert response.cancelled is False
+    assert not folder.exists()
+    assert after.snapshot is not None
+    assert after.snapshot.leftover_cleanup.unknown_folders == []
+    checking_counts = [
+        e.entries_checked
+        for e in progress_events
+        if e.operation_id == "op-chunked"
+        and e.phase == "checking"
+        and e.entries_checked > 0
     ]
-    assert after_clean.snapshot is not None and rescanned.snapshot is not None
-    assert after_clean.snapshot.leftover_cleanup.unverified_worktree_ids == [item]
-    assert after_clean.snapshot.leftover_cleanup.reclaimable_bytes == 0
-    assert rescanned.snapshot.leftover_cleanup.unverified_worktree_ids == [item]
-    assert rescanned.snapshot.leftover_cleanup.reclaimable_bytes == 0
-    assert after_change.snapshot is not None
-    assert after_change.snapshot.leftover_cleanup.unverified_worktree_ids == []
-    assert after_change.snapshot.leftover_cleanup.reclaimable_bytes == reclaimable
+    assert len(checking_counts) >= 2
+    assert checking_counts == sorted(checking_counts)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_queued_cleanup_prevents_it_from_starting(
+    tree: Tree,
+    services: Callable[..., StorageUsageService],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: Cleanup A paused in freshness while cleanup B is queued
+    behind ``_clean_lock`` with its own ``operation_id``.
+    *Do*: Cancel B while queued, then release A.
+    *Assert*: B returns ``cancelled=True`` immediately without starting or
+    removing its folder, and A completes normally.
+    """
+    folder_a = tree.worktrees_root / "repo-0123456789ab" / ".a"
+    folder_b = tree.worktrees_root / "repo-0123456789ab" / ".b"
+    write(folder_a / "f", 10)
+    write(folder_b / "f", 10)
+    _age_tree(folder_a, 3600)
+    _age_tree(folder_b, 3600)
+    item_a = "repo-0123456789ab/.a"
+    item_b = "repo-0123456789ab/.b"
+
+    a_started = threading.Event()
+    release_a = threading.Event()
+    freshness_calls: list[str] = []
+
+    def gated_freshness(
+        path: Any, now_s: float, *, cancel: threading.Event | None = None, **_kw: object
+    ) -> cleanup.Freshness:
+        del now_s, cancel
+        freshness_calls.append(path.name)
+        if path.name == ".a":
+            a_started.set()
+            assert release_a.wait(timeout=5.0)
+        return cleanup.Freshness.UNCHANGED
+
+    monkeypatch.setattr(cleanup, "freshness", gated_freshness)
+    service = services()
+    owner_a = object()
+    owner_b = object()
+
+    task_a = asyncio.create_task(
+        service.clean_leftovers(
+            StorageLeftoversCleanParams(operation_id="op-a", folder_ids=[item_a]),
+            owner=owner_a,
+            notify=_noop_notify,
+        )
+    )
+    await asyncio.to_thread(a_started.wait, 5.0)
+
+    task_b = asyncio.create_task(
+        service.clean_leftovers(
+            StorageLeftoversCleanParams(operation_id="op-b", folder_ids=[item_b]),
+            owner=owner_b,
+            notify=_noop_notify,
+        )
+    )
+    await asyncio.sleep(0.02)
+
+    # Owner B cannot cancel Owner A's run.
+    assert (
+        service.cancel_clean_leftovers(
+            StorageLeftoversCleanCancelParams(operation_id="op-a"), owner=owner_b
+        ).cancelled
+        is False
+    )
+    # Owner B cancels its own queued run and gets cancelled=True immediately.
+    assert (
+        service.cancel_clean_leftovers(
+            StorageLeftoversCleanCancelParams(operation_id="op-b"), owner=owner_b
+        ).cancelled
+        is True
+    )
+    response_b = await asyncio.wait_for(task_b, timeout=5.0)
+    assert response_b.cancelled is True
+    assert response_b.removed == []
+    assert response_b.kept == []
+    assert folder_b.is_dir()
+
+    # Release A and verify A completes cleanly and B never ran.
+    release_a.set()
+    response_a = await asyncio.wait_for(task_a, timeout=5.0)
+    assert response_a.cancelled is False
+    assert response_a.removed == [item_a]
+    assert not folder_a.exists()
+    assert freshness_calls == [".a"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_owner_cleans_cancels_mid_walk_and_unblocks_queued_run(
+    tree: Tree,
+    services: Callable[..., StorageUsageService],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: Owner A is paused mid-walk while Owner B is queued behind it.
+    *Do*: Call ``cancel_owner_cleans(owner_a)`` (as on connection detach).
+    *Assert*: A stops as cancelled, its folder stays intact, and B acquires
+    the lock and cleans its folder.
+    """
+    folder_a = tree.worktrees_root / "repo-0123456789ab" / ".detach-a"
+    folder_b = tree.worktrees_root / "repo-0123456789ab" / ".detach-b"
+    write(folder_a / "f", 10)
+    write(folder_b / "f", 10)
+    _age_tree(folder_a, 3600)
+    _age_tree(folder_b, 3600)
+    item_a = "repo-0123456789ab/.detach-a"
+    item_b = "repo-0123456789ab/.detach-b"
+
+    a_started = threading.Event()
+
+    def gated_freshness(
+        path: Any, now_s: float, *, cancel: threading.Event | None = None, **_kw: object
+    ) -> cleanup.Freshness:
+        del now_s
+        if path.name == ".detach-a":
+            a_started.set()
+            assert cancel is not None
+            assert cancel.wait(timeout=5.0)
+            return cleanup.Freshness.CANCELLED
+        return cleanup.Freshness.UNCHANGED
+
+    monkeypatch.setattr(cleanup, "freshness", gated_freshness)
+    service = services()
+    owner_a = object()
+    owner_b = object()
+
+    task_a = asyncio.create_task(
+        service.clean_leftovers(
+            StorageLeftoversCleanParams(operation_id="op-da", folder_ids=[item_a]),
+            owner=owner_a,
+            notify=_noop_notify,
+        )
+    )
+    await asyncio.to_thread(a_started.wait, 5.0)
+    task_b = asyncio.create_task(
+        service.clean_leftovers(
+            StorageLeftoversCleanParams(operation_id="op-db", folder_ids=[item_b]),
+            owner=owner_b,
+            notify=_noop_notify,
+        )
+    )
+    await asyncio.sleep(0.02)
+
+    service.cancel_owner_cleans(owner_a)
+    response_a = await asyncio.wait_for(task_a, timeout=5.0)
+    response_b = await asyncio.wait_for(task_b, timeout=5.0)
+
+    assert response_a.cancelled is True
+    assert response_a.removed == []
+    assert folder_a.is_dir()
+    assert response_b.cancelled is False
+    assert response_b.removed == [item_b]
+    assert not folder_b.exists()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_real_freshness_chunk_interrupts_walk_and_serializes_inflight_chunk(
+    tree: Tree, clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Two old unknown folders and a ``StorageUsageService`` wired to
+    ``FakeBackgroundWorker`` running the real ``cleanup.freshness_chunk``, with
+    the second chunk of folder A paused on a gate.
+    *Do*: Start cleaning folder A, wait until chunk 2 is in flight, cancel A,
+    start cleaning folder B while chunk 2 is still running, then release chunk 2.
+    *Assert*: A exits immediately via ``run_chunk`` -> ``FreshnessCancelledError``
+    -> ``CANCELLED`` leaving A intact, B waits for A's in-flight chunk before
+    submitting its own chunk, and B then cleans folder B once chunk 2 finishes.
+    """
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    monkeypatch.setattr(cleanup, "FRESHNESS_CHUNK_ENTRIES", 5)
+
+    folder_a = tree.worktrees_root / "repo-0123456789ab" / ".chunk-a"
+    folder_b = tree.worktrees_root / "repo-0123456789ab" / ".chunk-b"
+    for i in range(25):
+        write(folder_a / f"f{i:02d}.txt", 10)
+    for i in range(2):
+        write(folder_b / f"b{i}.txt", 10)
+    _age_tree(folder_a, 3600)
+    _age_tree(folder_b, 3600)
+    item_a = "repo-0123456789ab/.chunk-a"
+    item_b = "repo-0123456789ab/.chunk-b"
+
+    chunk_a_calls = 0
+    chunk_paths: list[str] = []
+    chunk2_entered = threading.Event()
+    release_chunk2 = threading.Event()
+    b_waiting_on_prev = threading.Event()
+
+    def gated_freshness_chunk(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal chunk_a_calls
+        path = str(args["path"])
+        chunk_paths.append(path)
+        if path == str(folder_a):
+            chunk_a_calls += 1
+            if chunk_a_calls == 2:
+                chunk2_entered.set()
+                assert release_chunk2.wait(timeout=5.0)
+                raise RuntimeError("cancelled chunk failed on worker")
+        return cleanup.freshness_chunk(args)
+
+    gate = _Gate()
+    worker = FakeBackgroundWorker(**{
+        _JOBS: {
+            SCAN_JOB: Job(gate.job),
+            cleanup.FRESHNESS_CHUNK_JOB: Job(gated_freshness_chunk),
+        }
+    })
+    service = StorageUsageService(
+        worker,
+        home=lambda: tree.home,
+        worktrees_root=lambda: tree.worktrees_root,
+        default_session_root=lambda: tree.sessions_root,
+        clock_ms=clock,
+        lock_wait_s=30.0,
+        removal_wait_s=30.0,
+    )
+    from vibe.app_server._storage_usage.service import _CleanRun
+
+    real_wait_done = _CleanRun.wait_done
+
+    def observed_wait_done(self: _CleanRun, future: Any) -> bool:
+        if self.operation_id == "op-chunk-b" and future is service._inflight_chunk:
+            b_waiting_on_prev.set()
+        return real_wait_done(self, future)
+
+    monkeypatch.setattr(_CleanRun, "wait_done", observed_wait_done)
+    progress_a: list[StorageLeftoversCleanProgressParams] = []
+
+    async def notify_a(method: str, params: Any) -> None:
+        if method == STORAGE_LEFTOVERS_CLEAN_PROGRESS:
+            progress_a.append(params)
+
+    owner_a = object()
+    owner_b = object()
+    try:
+        task_a = asyncio.create_task(
+            service.clean_leftovers(
+                StorageLeftoversCleanParams(
+                    operation_id="op-chunk-a", folder_ids=[item_a]
+                ),
+                notify=notify_a,
+                owner=owner_a,
+            )
+        )
+        assert await asyncio.to_thread(chunk2_entered.wait, 5.0)
+
+        cancel_res = service.cancel_clean_leftovers(
+            StorageLeftoversCleanCancelParams(operation_id="op-chunk-a"), owner=owner_a
+        )
+        assert cancel_res.cancelled is True
+
+        response_a = await asyncio.wait_for(task_a, timeout=5.0)
+        assert response_a.cancelled is True
+        assert response_a.removed == []
+        assert folder_a.is_dir()
+        assert any(
+            p.operation_id == "op-chunk-a" and p.phase == "checking" for p in progress_a
+        )
+
+        # Start B while A's cancelled chunk 2 is still running on the worker:
+        # B must block in `wait_done` on `_inflight_chunk` rather than submitting
+        # a second chunk, and A's post-cancel chunk failure must not poison B.
+        task_b = asyncio.create_task(
+            service.clean_leftovers(
+                StorageLeftoversCleanParams(
+                    operation_id="op-chunk-b", folder_ids=[item_b]
+                ),
+                notify=_noop_notify,
+                owner=owner_b,
+            )
+        )
+        assert await asyncio.to_thread(b_waiting_on_prev.wait, 5.0)
+        assert str(folder_b) not in chunk_paths
+
+        release_chunk2.set()
+        response_b = await asyncio.wait_for(task_b, timeout=5.0)
+        assert response_b.cancelled is False
+        assert response_b.removed == [item_b]
+        assert not folder_b.exists()
+        assert str(folder_b) in chunk_paths
+    finally:
+        release_chunk2.set()
+        await service.close()
 
 
 @pytest.mark.asyncio

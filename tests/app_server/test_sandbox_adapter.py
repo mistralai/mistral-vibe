@@ -38,6 +38,7 @@ from mistralai_vibe_local_harness.vibe import (
     SandboxCommandTimeoutError,
     SandboxExecResult,
 )
+from tests.app_server._loop_errors import own_loop_errors, own_records
 from tests.stubs.local_sandbox import (
     EXECUTE_COMPLETION,
     SANDBOX_ONLY_VARIABLE,
@@ -727,16 +728,20 @@ async def test_a_session_stops_looking_after_three_failed_lookups(
     # Do
     appended = []
     commands = []
-    for session_id in ("first",) * 5 + ("second",):
-        context = HookContext(config=config, messages=(), session_id=session_id)
-        appended.extend(_appended(await hook(_read_input("pkg/a.py"), context)))
-        commands.append(len(sandbox.commands))
+    with own_loop_errors() as loop_errors:
+        for session_id in ("first",) * 5 + ("second",):
+            context = HookContext(config=config, messages=(), session_id=session_id)
+            appended.extend(_appended(await hook(_read_input("pkg/a.py"), context)))
+            commands.append(len(sandbox.commands))
 
     # Assert
     error = message.format(project=project)
     assert appended == []
     assert commands == [1, 2, 3, 3, 3, 4]
-    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+    assert loop_errors == []
+    assert [
+        (record.levelname, record.getMessage()) for record in own_records(caplog)
+    ] == [
         ("WARNING", f"Session first, failure 1 of 3: {error}"),
         (
             "ERROR",
@@ -777,15 +782,17 @@ async def test_a_lookup_the_sandbox_fails_is_tried_again_and_logged_once(
     context = HookContext(config=config, messages=(), session_id="session")
 
     # Do
-    appended = [
-        *_appended(await hook(_read_input("pkg/a.py"), context)),
-        *_appended(await hook(_read_input("pkg/a.py"), context)),
-    ]
+    with own_loop_errors() as loop_errors:
+        appended = [
+            *_appended(await hook(_read_input("pkg/a.py"), context)),
+            *_appended(await hook(_read_input("pkg/a.py"), context)),
+        ]
 
     # Assert
     assert appended == []
     assert len(sandbox.commands) == 2
-    assert [record.getMessage() for record in caplog.records] == [
+    assert loop_errors == []
+    assert [record.getMessage() for record in own_records(caplog)] == [
         "Session session, failure 1 of 3: Sandbox failed to look up AGENTS.md "
         f"below {project}: sandbox is gone"
     ]
@@ -814,11 +821,12 @@ async def test_a_read_path_that_cannot_be_resolved_is_not_a_failed_lookup(
     context = HookContext(config=config, messages=(), session_id="session")
 
     # Do
-    unresolved = [
-        _appended(await hook(_read_input("~nonexistent-user/x"), context))
-        for _ in range(3)
-    ]
-    appended = _appended(await hook(_read_input("pkg/a.py"), context))
+    with own_loop_errors() as loop_errors:
+        unresolved = [
+            _appended(await hook(_read_input("~nonexistent-user/x"), context))
+            for _ in range(3)
+        ]
+        appended = _appended(await hook(_read_input("pkg/a.py"), context))
 
     # Assert
     assert unresolved == [[], [], []]
@@ -827,7 +835,8 @@ async def test_a_read_path_that_cannot_be_resolved_is_not_a_failed_lookup(
         f"{project}/pkg/AGENTS.md (project instructions for this directory):\n\n"
         "# Package\n</vibe_warning>"
     ]
-    assert caplog.records == []
+    assert loop_errors == []
+    assert own_records(caplog) == []
     assert sandbox is None or len(sandbox.commands) == 1
 
 
@@ -862,10 +871,12 @@ async def test_a_host_session_keeps_looking_after_failed_reads(
     context = HookContext(config=config, messages=(), session_id="session")
 
     # Do
-    failed = [
-        _appended(await hook(_read_input("pkg/broken.py"), context)) for _ in range(4)
-    ]
-    appended = _appended(await hook(_read_input("pkg/a.py"), context))
+    with own_loop_errors() as loop_errors:
+        failed = [
+            _appended(await hook(_read_input("pkg/broken.py"), context))
+            for _ in range(4)
+        ]
+        appended = _appended(await hook(_read_input("pkg/a.py"), context))
 
     # Assert
     assert failed == [[], [], [], []]
@@ -874,9 +885,10 @@ async def test_a_host_session_keeps_looking_after_failed_reads(
         f"{project}/pkg/AGENTS.md (project instructions for this directory):\n\n"
         "# Package\n</vibe_warning>"
     ]
-    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
-        ("WARNING", "Session session could not read AGENTS.md files: no access")
-    ]
+    assert loop_errors == []
+    assert [
+        (record.levelname, record.getMessage()) for record in own_records(caplog)
+    ] == [("WARNING", "Session session could not read AGENTS.md files: no access")]
 
 
 @pytest.mark.asyncio

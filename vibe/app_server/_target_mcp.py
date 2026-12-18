@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +35,7 @@ from mistralai_vibe_local_harness.vibe import (
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationRequiredSignal,
     MCPRuntimeFailure,
+    MCPToolGroup,
 )
 from mistralai_vibe_local_harness.vibe._mcp_naming import (
     _group_names,
@@ -56,11 +58,18 @@ if TYPE_CHECKING:
     from mistralai_vibe_local_harness.session_api.app_server.session.models import (
         McpSourceConfiguration as ApiMcpSource,
     )
+    from mistralai_vibe_local_harness.session_protocol import JsonObject
     from mistralai_vibe_local_harness.vibe._mcp_models import (
+        MCPCallAdmit,
+        MCPNormalizedResult,
+        MCPReadAdmit,
         MCPSourceState,
         MCPToolDescriptor,
     )
     from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionContext
+
+
+_UNVERIFIED_NAMESPACE_ERROR = "Cannot verify hook namespace for this MCP server"
 
 
 class TargetSessionMCP(McpCapabilityHost):
@@ -105,6 +114,9 @@ class TargetSessionMCP(McpCapabilityHost):
             session_id=session_id,
         )
         self._provided_names = context.provided_names
+        self._assigned_namespaces: dict[str, str] = {}
+        self._core_servers: frozenset[str] = frozenset()
+        self._verified_servers: set[str] | None = None
         self._lock = asyncio.Lock()
         self._configured = False
 
@@ -123,16 +135,72 @@ class TargetSessionMCP(McpCapabilityHost):
     def failing_servers(self) -> frozenset[str]:
         return self._runtime.failing_servers
 
+    def restore_namespaces(
+        self,
+        *,
+        saved_pins: Mapping[str, str],
+        saved_mcps: Mapping[str, str],
+        unreadable: bool,
+    ) -> None:
+        """Seed pinned namespaces from ``target/pins.json`` and saved target config.
+
+        When ``pins.json`` was unreadable, only servers present in saved target
+        config are verified; other servers are kept out of target config and
+        refused at MCP App admission so a missing pin cannot silently rename a
+        server past a deny hook.
+        """
+        self._assigned_namespaces.update({**saved_pins, **saved_mcps})
+        self._verified_servers = set(saved_mcps) if unreadable else None
+        if self._configured:
+            self._register_names(self._runtime.snapshot)
+
+    def assigned_namespaces(self) -> dict[str, str]:
+        self._namespaces()
+        return dict(self._assigned_namespaces)
+
+    @property
+    def namespaces_verified(self) -> bool:
+        return self._verified_servers is None
+
+    def is_namespace_verified(self, server_name: str) -> bool:
+        return self._verified_servers is None or server_name in self._verified_servers
+
+    def note_core_servers(self, server_names: Iterable[str]) -> None:
+        self._core_servers = frozenset(server_names)
+
+    @property
+    def verified_servers(self) -> frozenset[str]:
+        return (
+            frozenset()
+            if self._verified_servers is None
+            else frozenset(self._verified_servers)
+        )
+
+    def retains_verified_servers(self, sources: Mapping[str, object]) -> bool:
+        return (
+            self._verified_servers is None or self._verified_servers <= sources.keys()
+        )
+
     def _namespaces(self) -> dict[str, str]:
         # The local runtime's naming rule: servers whose names normalize alike
         # (`my-api`, `my_api`) each get a digest suffix instead of sharing one.
-        # Named over every enabled server, not only discovered ones, so a server
-        # keeps its namespace while a sibling is down: a target Session pins a
-        # namespace to its first source. The inner runtime's snapshot names
-        # groups its own way; tools are matched to it by server name only.
-        return _group_names(
-            [s for s in self._catalog.servers if not s.disabled], claimed=set()
-        )
+        # Named over every enabled server and pinned for the Session, so a
+        # server keeps its namespace while a sibling is down, disabled, or
+        # removed across reloads, resumes, and forks.
+        enabled = [s for s in self._catalog.servers if not s.disabled]
+        if self._verified_servers is not None:
+            return {
+                s.name: self._assigned_namespaces[s.name]
+                for s in enabled
+                if s.name in self._verified_servers
+                and s.name in self._assigned_namespaces
+            }
+        unpinned = [s for s in enabled if s.name not in self._assigned_namespaces]
+        if unpinned:
+            self._assigned_namespaces.update(
+                _group_names(unpinned, claimed=set(self._assigned_namespaces.values()))
+            )
+        return {s.name: self._assigned_namespaces[s.name] for s in enabled}
 
     def _sources[T](self, cls: Callable[..., T]) -> dict[str, T]:
         namespaces = self._namespaces()
@@ -140,25 +208,39 @@ class TargetSessionMCP(McpCapabilityHost):
             s.name: cls(
                 id=s.name,
                 name=s.name,
-                namespace=namespaces[s.name],
+                namespace=namespace,
                 source_ref=s.name,
                 disabled_tools=sorted(s.disabled_tools),
                 startup_timeout_seconds=s.startup_timeout_s,
                 tool_timeout_seconds=s.tool_timeout_s,
             )
             for s in self._catalog.servers
-            if not s.disabled and not self._needs_sign_in(s.name)
+            if (
+                not s.disabled
+                and not self._needs_sign_in(s.name)
+                and (namespace := namespaces.get(s.name)) is not None
+            )
         }
 
     def sources(self) -> dict[str, AgentMcpSource]:
         return self._sources(AgentMcpHostSource)
 
-    def api_sources(self) -> dict[str, ApiMcpSource]:
-        return self._sources(ApiMcpHostSource)
+    def api_sources(self, *, retain: Iterable[str] = ()) -> dict[str, ApiMcpSource]:
+        sources: dict[str, ApiMcpSource] = dict(self._sources(ApiMcpHostSource))
+        for name in retain:
+            if name in sources:
+                continue
+            namespace = self._assigned_namespaces.get(name)
+            if namespace is None:
+                continue
+            sources[name] = ApiMcpHostSource(
+                id=name, name=name, namespace=namespace, source_ref=name
+            )
+        return sources
 
     async def read(self) -> MCPRouteSnapshot:
         await self._discover()
-        return self._runtime.snapshot
+        return self._align_snapshot(self._runtime.snapshot)
 
     async def reconfigure(
         self,
@@ -177,7 +259,7 @@ class TargetSessionMCP(McpCapabilityHost):
             )
             self._configured = True
             self._register_names(snapshot)
-            return snapshot
+            return self._align_snapshot(snapshot)
 
     async def discover_pending(self, *, refresh: bool = True) -> MCPRouteSnapshot:
         await self._discover()
@@ -185,7 +267,7 @@ class TargetSessionMCP(McpCapabilityHost):
             refresh=refresh, push_to_core=False
         )
         self._register_names(snapshot)
-        return snapshot
+        return self._align_snapshot(snapshot)
 
     async def authorization_changed(
         self, *, name: str, descriptor_revision: str
@@ -195,28 +277,97 @@ class TargetSessionMCP(McpCapabilityHost):
             name=name, descriptor_revision=descriptor_revision
         )
         self._register_names(snapshot)
-        return snapshot
+        return self._align_snapshot(snapshot)
 
     async def suspend(self, *, name: str, tool_name: str | None) -> MCPRouteSnapshot:
         await self._discover()
         snapshot = await self._runtime.suspend(name=name, tool_name=tool_name)
         self._register_names(snapshot)
-        return snapshot
+        return self._align_snapshot(snapshot)
 
     async def server_tools(self, server_name: str) -> tuple[MCPToolDescriptor, ...]:
         await self._discover()
-        return await self._runtime.server_tools(server_name)
+        return _align_descriptors(
+            await self._runtime.server_tools(server_name), self._namespaces()
+        )
+
+    async def read_resource(
+        self, *, server_name: str, uri: str, admit: MCPReadAdmit
+    ) -> JsonObject:
+        await self._discover()
+        return await self._runtime.read_resource(
+            server_name=server_name, uri=uri, admit=admit
+        )
+
+    async def call_server_tool(
+        self,
+        *,
+        server_name: str,
+        remote_name: str,
+        arguments: dict[str, Any],
+        admit: MCPCallAdmit,
+    ) -> MCPNormalizedResult:
+        await self._discover()
+        return await self._runtime.call_server_tool(
+            server_name=server_name,
+            remote_name=remote_name,
+            arguments=arguments,
+            admit=admit,
+        )
+
+    def _align_snapshot(self, snapshot: MCPRouteSnapshot) -> MCPRouteSnapshot:
+        namespaces = self._namespaces()
+        if not namespaces and self._verified_servers is None:
+            return snapshot
+        groups = tuple(
+            MCPToolGroup(
+                name=namespaces.get(group.tools[0].server_name, group.name)
+                if group.tools
+                else group.name,
+                description=group.description,
+                tools=_align_descriptors(group.tools, namespaces),
+            )
+            for group in snapshot.groups
+            if not group.tools or self.is_namespace_verified(group.tools[0].server_name)
+        )
+        sources = (
+            snapshot.sources
+            if self._verified_servers is None
+            else tuple(
+                replace(
+                    source,
+                    status="unavailable",
+                    descriptors=(),
+                    error=_UNVERIFIED_NAMESPACE_ERROR,
+                )
+                if source.status != "disabled"
+                and not self.is_namespace_verified(source.name)
+                else source
+                for source in snapshot.sources
+            )
+        )
+        return replace(snapshot, groups=groups, sources=sources)
 
     async def list_tools(self, source: McpSourceConfiguration) -> McpToolCatalog:
         name = _server_name(source)
+        if not self.is_namespace_verified(name):
+            raise McpSourceUnavailableError(
+                f"MCP server {name!r} is unavailable ({_UNVERIFIED_NAMESPACE_ERROR})"
+            )
         await self._discover()
         state = self._state(name)
         if state is None:
+            if name in self._core_servers and name in self._assigned_namespaces:
+                # Retained placeholder for a server removed from config while
+                # pin storage is degraded: offer no tools without triggering
+                # unavailable notices or background probe retries.
+                return McpToolCatalog()
             raise McpSourceUnavailableError(f"MCP server {name!r} is not configured")
-        if state.status == "needs_auth":
-            # As on a local Session, a server waiting for sign-in offers no
-            # tools and tells the model nothing; the client gets the sign-in
-            # prompt. The next write of the sources leaves it out (_sources).
+        if state.status in {"disabled", "needs_auth"}:
+            # As on a local Session, a disabled server or one waiting for sign-in
+            # offers no tools and tells the model nothing; disabled servers can
+            # stay in Core's saved config as namespace placeholders while pin
+            # storage is degraded.
             return McpToolCatalog()
         if state.status not in {"connected", "enabled"}:
             raise McpSourceUnavailableError(
@@ -249,7 +400,18 @@ class TargetSessionMCP(McpCapabilityHost):
 
     async def call_tool(self, request: McpToolCallRequest) -> McpToolCallResult:
         name = _server_name(request.source)
+        if not self.is_namespace_verified(name):
+            raise McpSourceUnavailableError(
+                f"MCP server {name!r} is unavailable ({_UNVERIFIED_NAMESPACE_ERROR})"
+            )
         await self._discover()
+        state = self._state(name)
+        if state is None:
+            raise McpSourceUnavailableError(f"MCP server {name!r} is not configured")
+        if state.status == "disabled":
+            raise McpSourceUnavailableError(
+                f"MCP server {name!r} is unavailable (disabled)"
+            )
         route = next(
             (
                 r
@@ -310,6 +472,18 @@ class TargetSessionMCP(McpCapabilityHost):
                 published = mcp_tool_config_name(tool.server_name, tool.remote_name)
                 names[f"{namespace}.{tool.programmatic_name}"] = published
         self._provided_names.register("target_mcp", names)
+
+
+def _align_descriptors(
+    tools: tuple[MCPToolDescriptor, ...], namespaces: Mapping[str, str]
+) -> tuple[MCPToolDescriptor, ...]:
+    return tuple(
+        replace(tool, group_name=namespace)
+        if (namespace := namespaces.get(tool.server_name)) is not None
+        and namespace != tool.group_name
+        else tool
+        for tool in tools
+    )
 
 
 def _server_name(source: McpSourceConfiguration) -> str:

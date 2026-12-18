@@ -45,6 +45,7 @@ class _Runtime:
 
     active: str | None = None
     compacting_now: bool = False
+    shell_now: bool = False
     started: list[tuple[str, str]] = field(default_factory=list)
     started_items: list[QueuedItem] = field(default_factory=list)
     steered: list[tuple[str, str, str]] = field(default_factory=list)
@@ -59,6 +60,9 @@ class _Runtime:
 
     def compacting(self) -> bool:
         return self.compacting_now
+
+    def running_shell(self) -> bool:
+        return self.shell_now
 
     async def start_queued_turn(self, item: QueuedItem, key: str) -> StartedTurn:
         if self.refuse_next_start:
@@ -1103,6 +1107,100 @@ async def test_a_prompt_queued_during_a_compaction_waits_for_its_end() -> None:
     # Assert
     assert waits and changed
     assert started_during == []
+    assert runtime.started == [("B", "queue-q1")]
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_queued_during_a_manual_shell_command_waits_for_its_end() -> (
+    None
+):
+    """*Prepare*: A manual `!` command runs, nothing queued.
+    *Do*: Queue a prompt, then end the command, which wakes the queue.
+    *Assert*: It is accepted as waiting and starts only once the command ends.
+    """
+    # Prepare
+    runtime, host = _Runtime(shell_now=True), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B")
+
+    # Do
+    _item_id, waits, changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    queue.after_change()
+    await _settle(queue)
+    started_during = list(runtime.started)
+    runtime.shell_now = False
+    queue.schedule_drain()
+    await _settle(queue)
+
+    # Assert
+    assert waits and changed
+    assert started_during == []
+    assert runtime.started == [("B", "queue-q1")]
+
+
+@pytest.mark.asyncio
+async def test_a_manual_shell_command_started_while_a_prompt_settles_holds_it() -> None:
+    """*Prepare*: B queued behind a Turn; a `!` command starts while B settles.
+    *Do*: Complete the Turn, then end the command, which wakes the queue.
+    *Assert*: B waits for the command, and starts once it ends.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    await _enqueue(queue, "B")
+    settle = host.settle_before_queued_turn
+
+    async def shell_starts(item: QueuedItem) -> None:
+        runtime.shell_now = True
+        host.settle_before_queued_turn = settle  # type: ignore[method-assign]
+
+    host.settle_before_queued_turn = shell_starts  # type: ignore[method-assign]
+
+    # Do
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+    started_during = list(runtime.started)
+    runtime.shell_now = False
+    queue.schedule_drain()
+    await _settle(queue)
+
+    # Assert
+    assert started_during == []
+    assert queue.state.paused is False
+    assert [text for text, _key in runtime.started] == ["B"]
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_manual_shell_command_pauses_the_prompts_behind_it() -> (
+    None
+):
+    """*Prepare*: B queued while a manual `!` command runs.
+    *Do*: The user interrupts the command, then resumes the queue.
+    *Assert*: B waits, paused, until the resume starts it.
+    """
+    # Prepare
+    runtime, host = _Runtime(shell_now=True), _Host()
+    queue = _queue(runtime, host)
+    await _enqueue(queue, "B")
+    await _settle(queue)
+
+    # Do
+    runtime.shell_now = False
+    queue.pause_for_user()
+    queue.schedule_drain()
+    await _settle(queue)
+    started_while_paused = list(runtime.started)
+    paused = queue.state.paused
+    await queue.resume()
+    queue.drain_after_change()
+    await _settle(queue)
+
+    # Assert
+    assert paused
+    assert any(published.paused for published in host.published)
+    assert started_while_paused == []
     assert runtime.started == [("B", "queue-q1")]
 
 

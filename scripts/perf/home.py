@@ -151,6 +151,22 @@ def clone_tree(source: Path, target: Path) -> None:
     shutil.copytree(source, target, symlinks=True)
 
 
+def generated_home(store: Path) -> Path:
+    """``store``'s home, back as it was generated, at the path it was generated at.
+
+    A session saves absolute paths under its home (its plugin skills'), and a
+    resume in another home rewrites them: one config write more than a resume
+    does. The first call keeps a copy of the home; each later one restores it.
+    """
+    home = store / "home"
+    generated = store / "home.generated"
+    if generated.exists():
+        clone_tree(generated, home)
+    else:
+        clone_tree(home, generated)
+    return home
+
+
 def remove_tree(path: Path) -> None:
     """Remove a home or project; Vibe marks some plugin files read-only."""
     if not path.exists():

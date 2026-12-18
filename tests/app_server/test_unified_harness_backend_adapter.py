@@ -493,6 +493,9 @@ class _RecordingSession:
     def configure_waiting_turn_steer(self, steered: Any) -> None:
         """Unused: no queued input joins a waiting turn here."""
 
+    def configure_model_wait_wake_source(self, source: Any) -> None:
+        """Unused: nothing outside the session ends a wait here."""
+
     async def wait_for_recovered_turn(self) -> None:
         await self.recovered_turn_ended.wait()
 
@@ -855,6 +858,7 @@ def _session_stub(**attributes: Any) -> Any:
     return SimpleNamespace(
         configure_turn_settlement=lambda _settle: None,
         configure_waiting_turn_steer=lambda _steered: None,
+        configure_model_wait_wake_source=lambda _source: None,
         pin=lambda _pin: None,
         started_by_session_id=None,
         **attributes,
@@ -2639,6 +2643,9 @@ def test_unified_mcp_projection_update_preserves_connector_sources() -> None:
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
 
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
+
     runtime = build_runtime_snapshot(
         SessionOptions(),
         FakeConfigOrchestrator(build_test_vibe_config()),
@@ -3427,6 +3434,23 @@ async def test_a_session_attached_to_its_starter_cannot_start_sessions_at_the_ho
 
 
 @pytest.mark.asyncio
+async def test_a_subagent_s_start_session_origin_says_it_is_one(tmp_path: Path) -> None:
+    """*Prepare*: A started session and the id of a subagent under it.
+    *Do*: Read the start_session origin of each.
+    *Assert*: The session's own may start sessions; the subagent's may not.
+    """
+    host = cast(Any, _persisting_host(tmp_path))
+    backend = (await host.start(SessionStartParams())).backend
+    host._host.references_child = lambda root, child: (
+        root == backend.session_id and child == "subagent-1"
+    )
+
+    assert host.spawn_origin(backend.session_id).subagent is False
+    assert host.spawn_origin("subagent-1").subagent is True
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_detached_session_at_the_hop_cap_starts_sessions_at_a_pace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4065,6 +4089,38 @@ def _turns_start(backend: Any) -> None:
     backend._record_pending_seat = AsyncMock()
     backend._owe_reply_or_abandon = AsyncMock(side_effect=lambda result, *_: result)
     backend._session.start_scheduled_turn = AsyncMock(return_value=_loop_turn_started())
+
+
+@pytest.mark.asyncio
+async def test_only_a_final_reply_settles_the_report_a_started_session_owes(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A session waiting on the report of one it started.
+    *Do*: The child says it waits on its user, then asks a question, then
+        sends its final reply.
+    *Assert*: Only the final reply settles the owed report.
+    """
+    # Prepare
+    host = cast(Any, _persisting_host(tmp_path))
+    backend = (await host.start(SessionStartParams())).backend
+    _turns_start(backend)
+    backend._reports_owed_by.add("child")
+    waiting = _a_session_message(backend, "child", 1, reply=False)
+    question = _a_session_message(backend, "child", 1, reply=True)
+    owed: list[bool] = []
+
+    # Do
+    for params in (
+        waiting.model_copy(update={"report": True}),
+        question.model_copy(update={"awaiting_answer": True}),
+        question,
+    ):
+        await backend._deliver_session_message(params)
+        owed.append("child" in backend._reports_owed_by)
+
+    # Assert
+    assert owed == [True, True, False]
+    await host.shutdown()
 
 
 @pytest.mark.asyncio
@@ -5631,10 +5687,13 @@ class _NotificationSession:
     def configure_waiting_turn_steer(self, steered: object) -> None:
         """Unused: no queued input joins a waiting turn here."""
 
+    def configure_model_wait_wake_source(self, source: object) -> None:
+        """Unused: nothing outside the session ends a wait here."""
+
 
 def _notification_adapter(tmp_path: Path) -> tuple[Any, list[dict[str, Any]]]:
     """An adapter with one ``notification`` hook that records what it is fired with."""
-    from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
+    from vibe.app_server._hook_process import HostHookResult
     from vibe.app_server._host_hooks import HostHook, SessionHooks
 
     adapter = _inert_adapter(_NotificationSession(), None, str(tmp_path))
@@ -5826,14 +5885,14 @@ async def test_a_host_hook_reports_its_type_when_it_fires(
     monkeypatch: pytest.MonkeyPatch,
     telemetry_events: list[dict[str, Any]],
 ) -> None:
-    from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
     from vibe.app_server import _unified_harness_backend_adapter as module
+    from vibe.app_server._hook_process import HostHookResult
     from vibe.app_server._host_hooks import HostHook, SessionHooks
 
-    async def run_host_hook(*_args: Any, **_kwargs: Any) -> HostHookResult:
+    async def run_host_hook_command(*_args: Any, **_kwargs: Any) -> HostHookResult:
         return HostHookResult()
 
-    monkeypatch.setattr(module, "run_host_hook", run_host_hook)
+    monkeypatch.setattr(module, "run_host_hook_command", run_host_hook_command)
     adapter = _inert_adapter(_NotificationSession(), None, str(tmp_path))
     adapter._context = replace(
         adapter._context,
@@ -5977,6 +6036,9 @@ async def test_unified_adapter_numbers_a_child_callback_on_its_own_sequence(
 
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
+
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
 
     adapter = _inert_adapter(FakeSession(), None, str(tmp_path))
     adapter._child_states["session-child"] = PublicSessionState(
@@ -6217,6 +6279,9 @@ async def test_unified_adapter_routes_child_callback_through_the_local_host(
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
 
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
+
         async def respond_to_callback(self, _params: object) -> object:
             raise AssertionError("child callback must not be sent to the root Session")
 
@@ -6299,6 +6364,9 @@ async def test_unified_adapter_releases_a_host_callback_it_cannot_show(
 
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
+
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
 
         async def respond_to_callback(self, _params: object) -> object:
             raise AssertionError("an open callback of the Host goes to the Host")
@@ -6693,6 +6761,7 @@ async def test_back_paging_past_a_goal_notice_skips_no_entry(tmp_path: Path) -> 
         return read_response(
             without_probe(snapshot, history_limit),
             str(tmp_path),
+            runtime_type="local",
             scheduled_loops=[],
             goal=None,
             goal_notices=[notice],
@@ -7032,6 +7101,70 @@ async def test_unified_adapter_holds_another_sessions_message_until_the_rewrite_
 
     # Assert
     assert waited
+
+
+@pytest.mark.asyncio
+async def test_unified_adapter_refuses_a_users_prompt_when_a_relocation_outlasts_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A relocation runs, and a prompt waits only briefly for it.
+    *Do*: The user queues a prompt.
+    *Assert*: It waits, then is refused with the relocation conflict.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    monkeypatch.setattr(
+        "vibe.app_server._unified_harness_backend_adapter._SESSION_MESSAGE_REWRITE_WAIT_SECONDS",
+        0.3,
+    )
+    session = _RecordingSession()
+    adapter = _inert_adapter(session, None, str(tmp_path))
+    adapter._relocation_active = True
+    params = TurnEnqueueParams(
+        session_id=session.session_id,
+        entries=[TurnUserInputEntry(content=[SessionTextContentBlock(text="hello")])],
+    )
+
+    # Do
+    with pytest.raises(SessionBackendError) as exc_info:
+        await asyncio.wait_for(adapter._admit_enqueue(params), timeout=5)
+
+    # Assert
+    assert exc_info.value.code is ProtocolErrorCode.CONFLICT
+    assert str(exc_info.value) == "Session relocation is already running"
+
+
+@pytest.mark.asyncio
+async def test_unified_adapter_queues_a_prompt_held_by_a_relocation_behind_a_compaction_started_after(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: The app server owns the queue and a relocation runs.
+    *Do*: The user queues a prompt, then the relocation ends as a compaction starts.
+    *Assert*: The prompt is admitted at once for the queue to hold through the
+    compaction, not kept waiting for the compaction to end.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    session = _RecordingSession()
+    adapter = _inert_adapter(session, None, str(tmp_path))
+    adapter._prompt_queue = cast(Any, object())
+    adapter._relocation_active = True
+    params = TurnEnqueueParams(
+        session_id=session.session_id,
+        entries=[TurnUserInputEntry(content=[SessionTextContentBlock(text="hello")])],
+    )
+
+    # Do
+    admitting = asyncio.create_task(adapter._admit_enqueue(params))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    held = not admitting.done()
+    adapter._relocation_active = False
+    adapter._defer_event_flush = True
+
+    # Assert
+    await asyncio.wait_for(admitting, timeout=2)
+    assert held
 
 
 @pytest.mark.asyncio
@@ -9073,6 +9206,63 @@ async def test_unified_runtime_derives_complete_compaction_configuration(
     )
     if compaction_supports_images is not missing:
         assert compaction_supports_images is True
+
+
+@pytest.mark.asyncio
+async def test_unified_runtime_routes_leave_sampling_to_mistral_large_4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: Mistral Large 4 as the compaction model of a session on another model.
+    *Do*: Derive the local provider configuration, and a subagent route declared
+        on Mistral Large 4.
+    *Assert*: The compaction and declared routes leave temperature and top_p to
+        Mistral Large 4; the agent route does not.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import HarnessProcess
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
+    from vibe.core.config.layers.overrides import OverridesLayer
+    from vibe.core.config.patch import AddOperationPatch
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    process = HarnessProcess(services=process_services)
+    try:
+        context = await process.build_unified_session_context(
+            SessionOptions(cwd=str(tmp_path))
+        )
+        failures = await context.config_orchestrator.apply_patch(
+            [
+                AddOperationPatch(
+                    path="/compaction_model",
+                    value={
+                        "name": "mistral-large-4-0",
+                        "provider": "mistral",
+                        "alias": "compact",
+                    },
+                    target_layer_name=OverridesLayer.NAME,
+                )
+            ],
+            reason="test",
+        )
+        agent_tools = context.plugin_provider._agent_tools  # pyright: ignore[reportPrivateUsage]
+        assert agent_tools is not None
+        completion_route = agent_tools().completion_route
+        assert completion_route is not None
+
+        # Do
+        derivation = context.derive(UnifiedSessionSettings())
+        declared = completion_route({"active_model": "mistral-large-4-0"})
+    finally:
+        await process.close()
+
+    # Assert
+    assert failures == []
+    assert derivation.adapter_config.active_model.picks_own_sampling is False
+    assert derivation.adapter_config.compaction_model.picks_own_sampling is True
+    assert declared is not None
+    assert declared.model.model == "mistral-large-4-0"
+    assert declared.model.picks_own_sampling is True
 
 
 @pytest.mark.asyncio
@@ -13720,6 +13910,7 @@ async def test_the_derivation_names_the_model_each_subagent_type_declares(
     }
 
 
+@pytest.mark.usefixtures("explore_off")
 @pytest.mark.asyncio
 async def test_unified_bind_runs_each_subagent_on_the_model_its_profile_selects(
     tmp_path: Path,
@@ -13862,7 +14053,21 @@ async def test_a_new_sessions_system_prompt_lists_a_custom_subagent(
 
 
 @pytest.mark.asyncio
-async def test_a_new_session_without_custom_subagents_does_not_offer_list_configs(
+async def test_a_new_session_lists_the_builtin_explore_subagent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+
+    lists_configs, prompt = await _new_session_system_prompt(tmp_path, process_services)
+
+    assert lists_configs
+    assert "- `explore`: Read-only subagent for codebase exploration" in prompt
+
+
+@pytest.mark.usefixtures("explore_off")
+@pytest.mark.asyncio
+async def test_a_new_session_with_no_subagent_to_start_does_not_offer_list_configs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
@@ -13874,6 +14079,7 @@ async def test_a_new_session_without_custom_subagents_does_not_offer_list_config
     assert "list_configs" not in prompt
 
 
+@pytest.mark.usefixtures("explore_off")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("description", "offered"),
@@ -13923,6 +14129,7 @@ _LOCAL_PROVIDER = {
 }
 
 
+@pytest.mark.usefixtures("explore_off")
 @pytest.mark.asyncio
 async def test_unified_bind_sends_a_subagent_to_the_sessions_own_provider_endpoint(
     tmp_path: Path,
@@ -13973,6 +14180,7 @@ async def test_unified_bind_sends_a_subagent_to_the_sessions_own_provider_endpoi
     assert profile.completion.provider.base_url == "http://127.0.0.1:8080/v1"
 
 
+@pytest.mark.usefixtures("explore_off")
 @pytest.mark.asyncio
 async def test_unified_runtime_reports_a_subagent_on_a_provider_the_session_lacks(
     tmp_path: Path,
@@ -14060,6 +14268,7 @@ async def test_unified_a_subagent_profile_may_name_its_model_by_a_catalog_alias(
     assert glm.model.model == "zai-glm-5-3"
 
 
+@pytest.mark.usefixtures("explore_off")
 @pytest.mark.asyncio
 async def test_unified_runtime_reports_a_subagent_whose_model_is_not_allowed(
     tmp_path: Path,
@@ -14102,6 +14311,7 @@ async def test_unified_runtime_reports_a_subagent_whose_model_is_not_allowed(
     )
 
 
+@pytest.mark.usefixtures("explore_off")
 @pytest.mark.asyncio
 async def test_unified_runtime_keeps_an_admin_allowlist_over_a_subagents_own(
     tmp_path: Path,
@@ -14148,6 +14358,7 @@ async def test_unified_runtime_keeps_an_admin_allowlist_over_a_subagents_own(
     assert "is excluded by allowed_models" in issue.message
 
 
+@pytest.mark.usefixtures("explore_off")
 @pytest.mark.asyncio
 async def test_unified_runtime_warns_about_a_subagent_model_key_it_does_not_read(
     tmp_path: Path,
@@ -14183,6 +14394,7 @@ async def test_unified_runtime_warns_about_a_subagent_model_key_it_does_not_read
     assert any("declares 'model'" in record.getMessage() for record in caplog.records)
 
 
+@pytest.mark.usefixtures("explore_off")
 @pytest.mark.asyncio
 async def test_unified_runtime_reports_rejected_subagents_and_hands_them_to_the_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
@@ -16246,6 +16458,7 @@ def test_an_agent_naming_an_unreadable_prompt_is_reported_and_falls_back(
     assert "absent" in issue.message
 
 
+@pytest.mark.usefixtures("explore_off")
 @pytest.mark.asyncio
 async def test_a_project_subagent_reaches_the_core_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
@@ -16470,6 +16683,34 @@ def test_unified_system_instructions_ask_for_a_plan_only_when_the_client_shows_i
 
     assert runtime_module._PLAN_INSTRUCTIONS.strip() in instructions(todo_plan=True)
     assert "## Plans" not in instructions(todo_plan=False)
+
+
+def test_unified_system_instructions_tell_a_subagent_it_does_its_part_itself(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._workspace_assets import WorkspaceAssetsCache
+    from vibe.core.config.harness_files import HarnessFilesManager
+
+    harness_files = HarnessFilesManager(sources=("user", "project")).for_session(
+        tmp_path
+    )
+    shared_prompt_cache = WorkspaceAssetsCache()
+
+    def instructions(*, orchestration: bool) -> str:
+        return runtime_module._build_unified_system_instructions(
+            build_test_vibe_config(),
+            harness_files,
+            cwd=tmp_path,
+            surface="desktop",
+            local_desktop=True,
+            orchestration=orchestration,
+            workspace_assets=shared_prompt_cache,
+        )
+
+    with_orchestration = instructions(orchestration=True)
+    assert "## Orchestration" not in instructions(orchestration=False)
+    assert "or a subagent, does its part itself" in with_orchestration
 
 
 # Adapter tests that install a plugin from the vibe_sdk fixtures live in
@@ -16913,6 +17154,7 @@ def test_unified_read_projects_provider_retry_and_accepts_older_harness_state(
             ),
         ),
         str(tmp_path),
+        runtime_type="local",
         scheduled_loops=[],
         goal=None,
         goal_notices=(),
@@ -16923,6 +17165,7 @@ def test_unified_read_projects_provider_retry_and_accepts_older_harness_state(
     older_harness = read_response(
         cast(Any, SimpleNamespace(state=SimpleNamespace(**state), watermark=2)),
         str(tmp_path),
+        runtime_type="local",
         scheduled_loops=[],
         goal=None,
         goal_notices=(),
@@ -16996,6 +17239,7 @@ def test_unified_read_projects_scheduled_loops_into_session(tmp_path: Path) -> N
     response = read_response(
         cast(Any, snapshot),
         str(tmp_path),
+        runtime_type="local",
         scheduled_loops=loops,
         goal=None,
         goal_notices=(),
@@ -17025,6 +17269,7 @@ def test_unified_read_projects_scheduled_loops_into_session(tmp_path: Path) -> N
         read_response(
             cast(Any, snapshot),
             str(tmp_path),
+            runtime_type="local",
             scheduled_loops=[],
             goal=None,
             goal_notices=(),
@@ -17076,6 +17321,7 @@ def test_unified_read_ignores_new_background_process_fields(tmp_path: Path) -> N
     response = read_response(
         cast(Any, SimpleNamespace(state=state, watermark=1)),
         str(tmp_path),
+        runtime_type="local",
         scheduled_loops=[],
         goal=None,
         goal_notices=(),
@@ -17154,6 +17400,7 @@ def test_unified_read_displays_paths_relative_to_the_cwd_and_workspace_roots(
         cast(Any, SimpleNamespace(state=state, watermark=1)),
         str(cwd),
         workspace_roots=(extra,),
+        runtime_type="local",
         scheduled_loops=[],
         goal=None,
         goal_notices=(),
@@ -17628,6 +17875,7 @@ def test_request_sent_carries_client_message_id(
             session_id="session-root",
             configure_turn_settlement=lambda settle: None,
             configure_waiting_turn_steer=lambda steered: None,
+            configure_model_wait_wake_source=lambda _source: None,
         ),
         str(tmp_path),
         str(tmp_path),
@@ -21621,7 +21869,7 @@ async def test_a_clear_ends_the_old_session_before_the_new_one_starts(
         ``clear``, and its session_end finishes before the replacement's
         session_start begins.
     """
-    from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
+    from vibe.app_server._hook_process import HostHookResult
     from vibe.app_server._host_hooks import HostHook, SessionHooks
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedHarnessBackendAdapter,
@@ -21690,7 +21938,7 @@ async def test_a_deleted_session_ends_before_its_transcript_is_gone(
     *Assert*: The hook ran once, with reason ``other``, while its transcript
         was still there.
     """
-    from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
+    from vibe.app_server._hook_process import HostHookResult
     from vibe.app_server._host_hooks import HostHook, SessionHooks
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedHarnessBackendAdapter,
@@ -21771,7 +22019,7 @@ async def test_a_stop_ends_the_session_with_the_reason_it_gives(
         server does after it.
     *Assert*: The hook runs once, with that reason, ``exit`` by default.
     """
-    from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
+    from vibe.app_server._hook_process import HostHookResult
     from vibe.app_server._host_hooks import HostHook, SessionHooks
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedHarnessBackendAdapter,
@@ -21822,7 +22070,7 @@ async def test_an_unannounced_session_leaves_no_session_start_notice_waiting(
     *Assert*: The notice waiting for the announcement is stopped with it, so
         the shutdown does not wait out its grace.
     """
-    from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
+    from vibe.app_server._hook_process import HostHookResult
     from vibe.app_server._host_hooks import HostHook, SessionHooks, SessionStartSource
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedHarnessBackendAdapter,
@@ -21877,7 +22125,7 @@ async def test_a_session_start_first_turn_carries_the_session_start_context(
     """
     vibe_runtime = pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from mistralai_vibe_local_harness.vibe import CompiledHooks, HookHandlers
-    from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
+    from vibe.app_server._hook_process import HostHookResult
     from vibe.app_server._host_hooks import (
         SESSION_START_CONTEXT_BINDING_ID,
         HostHook,
@@ -21995,7 +22243,7 @@ async def test_a_plugin_session_end_runs_from_the_pinned_copy_while_it_closes(
     *Do*: Close the session.
     *Assert*: The hook still runs in the pinned copy it was fired with.
     """
-    from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
+    from vibe.app_server._hook_process import HostHookResult
     from vibe.app_server._host_hooks import HostHook, SessionHooks
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedHarnessBackendAdapter,
@@ -30221,7 +30469,7 @@ async def test_a_session_start_hook_reports_its_parts_with_its_line(
     *Assert*: Each notice names the hook and its text in ``details``, so a
         client draws the hook's line without reading the message.
     """
-    from mistralai_vibe_local_harness.vibe._foreign_hooks import HostHookResult
+    from vibe.app_server._hook_process import HostHookResult
     from vibe.app_server._host_hooks import HostHook, SessionHooks, SessionStartSource
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedHarnessBackendAdapter,
@@ -32295,6 +32543,76 @@ async def test_unified_relocation_reserves_the_attached_session(
 
 
 @pytest.mark.asyncio
+async def test_a_prompt_sent_during_a_relocation_waits_for_it_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An attached relocation paused while validating its destination.
+    *Do*: The user queues a prompt, then the relocation continues.
+    *Assert*: The prompt is held until the move ends, then admitted, not refused.
+    """
+    # Prepare
+    origin, destination = _build_relocation_repo(tmp_path)
+    config = build_test_vibe_config(
+        session_logging=SessionLoggingConfig(
+            enabled=True, save_dir=str(tmp_path / "sessions")
+        )
+    )
+    host = _harness_backend_host(config)
+    started = await host.start(
+        SessionStartParams(agent_config=SessionOptions(cwd=str(origin)))
+    )
+    backend = cast(Any, started.backend)
+    validating = asyncio.Event()
+    continue_relocation = asyncio.Event()
+    original = cast(Any, host)._relocation_destination
+
+    async def pause_destination(requested: str, previous_cwd: Path):
+        validating.set()
+        await continue_relocation.wait()
+        return await original(requested, previous_cwd)
+
+    monkeypatch.setattr(cast(Any, host), "_relocation_destination", pause_destination)
+    relocation = asyncio.create_task(
+        cast(Any, host).relocate(
+            SessionRelocateParams(session_id=backend.session_id, cwd=str(destination)),
+            backend,
+        )
+    )
+
+    try:
+        # Do
+        await validating.wait()
+        admitting = asyncio.create_task(
+            backend._admit_enqueue(
+                TurnEnqueueParams(
+                    session_id=backend.session_id,
+                    entries=[
+                        TurnUserInputEntry(
+                            content=[SessionTextContentBlock(text="sent after /cd")]
+                        )
+                    ],
+                )
+            )
+        )
+        for _ in range(20):
+            await asyncio.sleep(0)
+        held = backend._relocation_active and not admitting.done()
+        continue_relocation.set()
+        relocated = await relocation
+        await asyncio.wait_for(admitting, timeout=5)
+
+        # Assert
+        assert held
+        assert relocated.state.session.cwd == str(destination)
+    finally:
+        continue_relocation.set()
+        if not relocation.done():
+            relocation.cancel()
+        await asyncio.gather(relocation, return_exceptions=True)
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_unified_relocation_does_not_fail_after_the_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -34051,6 +34369,7 @@ def _suggestion_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     adapter._context = SimpleNamespace(
         config_orchestrator=SimpleNamespace(config=build_test_vibe_config()),
         utility_credentials=None,
+        hooks=SimpleNamespace(bindings=()),
     )
     monkeypatch.setattr(
         adapter,
@@ -34140,6 +34459,163 @@ async def test_unified_suggest_prompt_rejects_another_session(
     with pytest.raises(SessionBackendError) as error:
         await adapter.dispatch_extension(
             "session/suggestPrompt", {"sessionId": "other-session"}
+        )
+
+    # Assert
+    assert error.value.code is ProtocolErrorCode.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_unified_side_question_answers_while_a_turn_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    # Prepare
+    completion = FakeUtilityCompletion("It is fixing the parser.").install(monkeypatch)
+    adapter = _suggestion_adapter(tmp_path, monkeypatch)
+    adapter._session.active_turn_id = "turn-2"
+
+    # Do
+    result = await adapter.dispatch_extension(
+        "session/sideQuestion",
+        {
+            "sessionId": _RecordingSession.session_id,
+            "question": "and why?",
+            "previous": [{"question": "what's up?", "answer": "Fixing the parser."}],
+        },
+    )
+
+    # Assert
+    assert result.response.model_dump(mode="json") == {
+        "answer": "It is fixing the parser."
+    }
+    from mistralai_vibe_local_harness.protocol import RustTextContentBlock
+
+    prompt = completion.requests[0].messages[-1].content[0]
+    assert isinstance(prompt, RustTextContentBlock)
+    assert "<answer>\nFixing the parser.\n</answer>" in prompt.text
+    metadata = completion.requests[0].metadata
+    assert metadata is not None
+    assert metadata["session_id"] == _RecordingSession.session_id
+
+
+@pytest.mark.asyncio
+async def test_unified_side_question_streams_its_answer_to_the_asking_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    # Prepare
+    FakeUtilityCompletion("It is fixing the parser.").install(monkeypatch)
+    adapter = _suggestion_adapter(tmp_path, monkeypatch)
+    services = _RecordingServices()
+    adapter._services = services
+
+    # Do
+    result = await adapter.dispatch_extension(
+        "session/sideQuestion",
+        {
+            "sessionId": _RecordingSession.session_id,
+            "question": "what's up?",
+            "requestId": "btw-7",
+        },
+    )
+
+    # Assert
+    assert result.response.model_dump(mode="json") == {
+        "answer": "It is fixing the parser."
+    }
+    method, first = services.notifications[0]
+    assert method == "session/sideQuestion/delta"
+    assert first.model_dump(mode="json", by_alias=True) == {
+        "sessionId": _RecordingSession.session_id,
+        "requestId": "btw-7",
+        "text": "It ",
+    }
+    # Deltas a moment apart are skipped; whatever went out is the answer's start.
+    for _, delta in services.notifications:
+        assert "It is fixing the parser.".startswith(delta.text)
+
+
+@pytest.mark.asyncio
+async def test_unified_side_question_without_a_request_id_streams_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    # Prepare
+    FakeUtilityCompletion("It is fixing the parser.").install(monkeypatch)
+    adapter = _suggestion_adapter(tmp_path, monkeypatch)
+    services = _RecordingServices()
+    adapter._services = services
+
+    # Do
+    await adapter.dispatch_extension(
+        "session/sideQuestion",
+        {"sessionId": _RecordingSession.session_id, "question": "what's up?"},
+    )
+
+    # Assert
+    assert services.notifications == []
+
+
+@pytest.mark.asyncio
+async def test_unified_side_question_reports_a_failed_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    # Prepare
+    FakeUtilityCompletion(error=RuntimeError("rate limited")).install(monkeypatch)
+    adapter = _suggestion_adapter(tmp_path, monkeypatch)
+
+    # Do
+    with pytest.raises(SessionBackendError) as error:
+        await adapter.dispatch_extension(
+            "session/sideQuestion",
+            {"sessionId": _RecordingSession.session_id, "question": "why?"},
+        )
+
+    # Assert
+    assert error.value.expected
+    assert error.value.code is ProtocolErrorCode.INTERNAL_ERROR
+    assert "Traceback" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_unified_side_question_refuses_while_a_hook_rewrites_prompts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    # Prepare
+    completion = FakeUtilityCompletion("leaked").install(monkeypatch)
+    adapter = _suggestion_adapter(tmp_path, monkeypatch)
+    adapter._context.hooks = SimpleNamespace(
+        bindings=(SimpleNamespace(id="redact", point="pre_agent_turn"),)
+    )
+
+    # Do
+    with pytest.raises(SessionBackendError) as error:
+        await adapter.dispatch_extension(
+            "session/sideQuestion",
+            {"sessionId": _RecordingSession.session_id, "question": "why?"},
+        )
+
+    # Assert
+    assert error.value.expected
+    assert error.value.code is ProtocolErrorCode.FORBIDDEN
+    assert completion.requests == []
+
+
+@pytest.mark.asyncio
+async def test_unified_side_question_rejects_another_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    # Prepare
+    adapter = _suggestion_adapter(tmp_path, monkeypatch)
+
+    # Do
+    with pytest.raises(SessionBackendError) as error:
+        await adapter.dispatch_extension(
+            "session/sideQuestion", {"sessionId": "other-session", "question": "why?"}
         )
 
     # Assert
@@ -34607,6 +35083,7 @@ async def test_account_host_reconciles_the_experiment_manager_snapshot() -> None
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from vibe.app_server._unified_harness_backend_adapter import (
         ExperimentsInitGate,
+        OidcRecoveryEligibilityCache,
         UserPlanFallback,
         _UnifiedAccountHost,
         _user_plan_from_manager,
@@ -34631,6 +35108,7 @@ async def test_account_host_reconciles_the_experiment_manager_snapshot() -> None
         Any,
         SimpleNamespace(
             whoami_cache=WhoAmICache(),
+            oidc_recovery_eligibility=OidcRecoveryEligibilityCache(),
             experiment_manager=manager,
             user_plan_fallback=UserPlanFallback(),
             experiments_init_gate=ExperimentsInitGate(),
@@ -34665,6 +35143,7 @@ async def test_unified_account_host_apply_whoami_updates_tenant_ids_when_present
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from vibe.app_server._unified_harness_backend_adapter import (
         ExperimentsInitGate,
+        OidcRecoveryEligibilityCache,
         UserPlanFallback,
         _UnifiedAccountHost,
     )
@@ -34691,6 +35170,7 @@ async def test_unified_account_host_apply_whoami_updates_tenant_ids_when_present
         Any,
         SimpleNamespace(
             whoami_cache=WhoAmICache(),
+            oidc_recovery_eligibility=OidcRecoveryEligibilityCache(),
             experiment_manager=manager,
             user_plan_fallback=UserPlanFallback(),
             experiments_init_gate=ExperimentsInitGate(),
@@ -34716,7 +35196,8 @@ async def test_unified_account_host_apply_whoami_updates_tenant_ids_when_present
     assert attributes.organizationId == "org-personal"
     assert attributes.workspaceId == "ws-personal"
 
-    # API-key /whoami omits org/workspace IDs: preserve existing identity-derived IDs.
+    # Switching from OIDC to API-key mid-session must clear stale OIDC org/ws/user
+    # IDs when API-key /whoami omits them instead of inheriting the prior OIDC org.
     await host.apply_account_whoami(
         console_base_url="https://console.example",
         principal="sk-test",
@@ -34730,8 +35211,13 @@ async def test_unified_account_host_apply_whoami_updates_tenant_ids_when_present
 
     attributes = manager.attributes()
     assert attributes is not None
-    assert attributes.organizationId == "org-personal"
-    assert attributes.workspaceId == "ws-personal"
+    assert attributes.organizationId is None
+    assert attributes.workspaceId is None
+    assert attributes.userId is None
+    assert attributes.customerId == "cust-api"
+    assert attributes.planType == AccountPlanKind.API.value
+    assert attributes.planName == "PAY_AS_YOU_GO"
+    assert manager.principal() == "sk-test"
 
     # Partial whoami switching org must clear the stale workspace from the previous org.
     await host.apply_account_whoami(
@@ -34770,6 +35256,274 @@ async def test_unified_account_host_apply_whoami_updates_tenant_ids_when_present
     assert attributes is not None
     assert attributes.organizationId is None
     assert attributes.workspaceId is None
+
+
+@pytest.mark.asyncio
+async def test_unified_account_host_preserves_same_api_key_tenant_and_clears_on_switch() -> (
+    None
+):
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from tests.stubs.experiment_responses import behavior_eval_response
+    from vibe.app_server._unified_harness_backend_adapter import (
+        ExperimentsInitGate,
+        OidcRecoveryEligibilityCache,
+        UserPlanFallback,
+        _UnifiedAccountHost,
+    )
+    from vibe.core.experiments.active import ExperimentSurface
+    from vibe.core.experiments.manager import ExperimentManager
+    from vibe.core.experiments.models import ExperimentAttributes
+    from vibe.setup.auth.whoami import WhoAmICache, WhoAmIResult
+
+    manager = ExperimentManager()
+    manager.hydrate(
+        behavior_eval_response("API-A behavior."),
+        attributes=ExperimentAttributes(
+            userId="user-a",
+            entrypoint="cli",
+            harness=ExperimentSurface.UNIFIED,
+            agent_version="0.0.0",
+            os="darwin",
+            organizationId="org-a",
+            workspaceId="ws-a",
+            customerId="cust-a",
+            organizationKind="S",
+            planType=AccountPlanKind.API.value,
+            planName="PAY_AS_YOU_GO",
+        ),
+        principal="sk-a",
+    )
+    changes: list[tuple[str | None, WhoAmIResult, bool]] = []
+    cleared: list[bool] = []
+    context = cast(
+        Any,
+        SimpleNamespace(
+            whoami_cache=WhoAmICache(),
+            oidc_recovery_eligibility=OidcRecoveryEligibilityCache(),
+            experiment_manager=manager,
+            user_plan_fallback=UserPlanFallback(),
+            experiments_init_gate=ExperimentsInitGate(),
+        ),
+    )
+    host = _UnifiedAccountHost(
+        context,
+        on_account_changed=lambda p, w, inv: changes.append((p, w, inv)),
+        on_account_cleared=lambda: cleared.append(True),
+    )
+
+    # Same API-key principal with unchanged plan preserves identity-derived org/ws/user
+    # and does NOT trigger a GrowthBook re-evaluation.
+    await host.apply_account_whoami(
+        console_base_url="https://console.example",
+        principal="sk-a",
+        whoami=WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAY_AS_YOU_GO",
+            customer_id="cust-a",
+            organization_kind="S",
+        ),
+    )
+
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert attributes.organizationId == "org-a"
+    assert attributes.workspaceId == "ws-a"
+    assert attributes.userId == "user-a"
+    assert manager.export_state() is not None
+    assert changes == []
+
+    # Switching to a different API-key principal clears stale org/ws/user and eval state.
+    await host.apply_account_whoami(
+        console_base_url="https://console.example",
+        principal="sk-b",
+        whoami=WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="FREE",
+            customer_id="cust-b",
+            organization_kind="S",
+        ),
+    )
+
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert attributes.organizationId is None
+    assert attributes.workspaceId is None
+    assert attributes.userId is None
+    assert attributes.customerId == "cust-b"
+    assert attributes.planName == "FREE"
+    assert manager.principal() == "sk-b"
+    assert manager.export_state() is None
+    assert len(changes) == 1
+    assert changes[0][0] == "sk-b"
+    assert changes[0][2] is False
+
+    # Unauthorized clear drops tenant, user, plan, principal, and eval state.
+    await host.clear_account_whoami(principal="sk-b")
+
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert attributes.organizationId is None
+    assert attributes.workspaceId is None
+    assert attributes.userId is None
+    assert attributes.customerId is None
+    assert attributes.organizationKind is None
+    assert attributes.planType is None
+    assert attributes.planName is None
+    assert manager.principal() is None
+    assert manager.export_state() is None
+    assert cleared == [True]
+
+
+@pytest.mark.asyncio
+async def test_unified_account_host_unknown_principal_is_rejected_and_preserves_state() -> (
+    None
+):
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from tests.stubs.experiment_responses import behavior_eval_response
+    from vibe.app_server._unified_harness_backend_adapter import (
+        ExperimentsInitGate,
+        OidcRecoveryEligibilityCache,
+        UserPlanFallback,
+        _UnifiedAccountHost,
+    )
+    from vibe.core.experiments.active import ExperimentSurface
+    from vibe.core.experiments.manager import ExperimentManager
+    from vibe.core.experiments.models import ExperimentAttributes
+    from vibe.setup.auth.whoami import WhoAmICache, WhoAmIResult
+
+    manager = ExperimentManager()
+    manager.hydrate(
+        behavior_eval_response("API-A behavior."),
+        attributes=ExperimentAttributes(
+            userId="user-a",
+            entrypoint="cli",
+            harness=ExperimentSurface.UNIFIED,
+            agent_version="0.0.0",
+            os="darwin",
+            organizationId="org-a",
+            workspaceId="ws-a",
+            customerId="cust-a",
+            organizationKind="S",
+            planType=AccountPlanKind.API.value,
+            planName="PAY_AS_YOU_GO",
+        ),
+        principal="sk-a",
+    )
+    from vibe.app_server.models import OidcRecoveryKind
+
+    recovery = OidcRecoveryEligibilityCache()
+    recovery.record("sk-a", OidcRecoveryKind.STORED_API_KEY)
+    changes: list[tuple[str | None, WhoAmIResult, bool]] = []
+    context = cast(
+        Any,
+        SimpleNamespace(
+            whoami_cache=WhoAmICache(),
+            oidc_recovery_eligibility=recovery,
+            experiment_manager=manager,
+            user_plan_fallback=UserPlanFallback(),
+            experiments_init_gate=ExperimentsInitGate(),
+        ),
+    )
+    host = _UnifiedAccountHost(
+        context, on_account_changed=lambda p, w, inv: changes.append((p, w, inv))
+    )
+
+    # A principal-less /whoami cannot prove it belongs to the active credential,
+    # so it must be ignored without clobbering manager state, firing a refresh,
+    # or clearing oidc_recovery_eligibility.
+    await host.apply_account_whoami(
+        console_base_url="https://console.example",
+        principal=None,
+        whoami=WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="ENTERPRISE",
+            customer_id="cust-stale",
+            organization_kind="S",
+        ),
+    )
+
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert attributes.userId == "user-a"
+    assert attributes.organizationId == "org-a"
+    assert attributes.workspaceId == "ws-a"
+    assert attributes.planName == "PAY_AS_YOU_GO"
+    assert attributes.customerId == "cust-a"
+    assert manager.principal() == "sk-a"
+    assert manager.export_state() is not None
+    assert recovery.get("sk-a") is OidcRecoveryKind.STORED_API_KEY
+    assert changes == []
+
+
+@pytest.mark.asyncio
+async def test_unified_account_host_stale_clear_ignores_switched_principal() -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from tests.stubs.experiment_responses import behavior_eval_response
+    from vibe.app_server._unified_harness_backend_adapter import (
+        ExperimentsInitGate,
+        OidcRecoveryEligibilityCache,
+        UserPlanFallback,
+        _UnifiedAccountHost,
+    )
+    from vibe.core.experiments.active import ExperimentSurface
+    from vibe.core.experiments.manager import ExperimentManager
+    from vibe.core.experiments.models import ExperimentAttributes
+    from vibe.setup.auth.whoami import WhoAmICache, WhoAmIResult
+
+    whoami_cache = WhoAmICache()
+    whoami_cache.populate(
+        base_url="https://console.example",
+        principal="sk-old",
+        result=WhoAmIResult(plan_type=AccountPlanKind.API, plan_name="FREE"),
+    )
+    manager = ExperimentManager()
+    manager.hydrate(
+        behavior_eval_response("New principal behavior."),
+        attributes=ExperimentAttributes(
+            userId="user-new",
+            entrypoint="cli",
+            harness=ExperimentSurface.UNIFIED,
+            agent_version="0.0.0",
+            os="darwin",
+            organizationId="org-new",
+            workspaceId="ws-new",
+            customerId="cust-new",
+            organizationKind="C",
+            planType=AccountPlanKind.CHAT.value,
+            planName="PRO",
+        ),
+        principal="oidc:v1:user-new:org-new",
+    )
+    fallback = UserPlanFallback()
+    fallback.value = "Pro"
+    cleared: list[bool] = []
+    context = cast(
+        Any,
+        SimpleNamespace(
+            whoami_cache=whoami_cache,
+            oidc_recovery_eligibility=OidcRecoveryEligibilityCache(),
+            experiment_manager=manager,
+            user_plan_fallback=fallback,
+            experiments_init_gate=ExperimentsInitGate(),
+        ),
+    )
+    host = _UnifiedAccountHost(context, on_account_cleared=lambda: cleared.append(True))
+
+    # A stale 401 from an old credential invalidates that old credential's cache
+    # entry without wiping the already-switched session's attributes or variants.
+    await host.clear_account_whoami(principal="sk-old")
+
+    assert (
+        whoami_cache.peek(base_url="https://console.example", principal="sk-old")
+        is None
+    )
+    assert fallback.value == "Pro"
+    assert manager.principal() == "oidc:v1:user-new:org-new"
+    assert manager.export_state() is not None
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert attributes.organizationId == "org-new"
+    assert cleared == []
 
 
 @pytest.mark.asyncio
@@ -34875,6 +35629,7 @@ async def test_whoami_reconcile_wins_over_in_flight_experiments_init() -> None:
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from vibe.app_server._unified_harness_backend_adapter import (
         ExperimentsInitGate,
+        OidcRecoveryEligibilityCache,
         UserPlanFallback,
         _UnifiedAccountHost,
     )
@@ -34909,6 +35664,7 @@ async def test_whoami_reconcile_wins_over_in_flight_experiments_init() -> None:
         Any,
         SimpleNamespace(
             whoami_cache=WhoAmICache(),
+            oidc_recovery_eligibility=OidcRecoveryEligibilityCache(),
             experiment_manager=manager,
             user_plan_fallback=UserPlanFallback(),
             experiments_init_gate=gate,
@@ -34942,6 +35698,7 @@ async def test_account_whoami_populates_user_plan_without_a_snapshot() -> None:
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from vibe.app_server._unified_harness_backend_adapter import (
         ExperimentsInitGate,
+        OidcRecoveryEligibilityCache,
         UserPlanFallback,
         _UnifiedAccountHost,
         _user_plan_for_telemetry,
@@ -34955,6 +35712,7 @@ async def test_account_whoami_populates_user_plan_without_a_snapshot() -> None:
         Any,
         SimpleNamespace(
             whoami_cache=WhoAmICache(),
+            oidc_recovery_eligibility=OidcRecoveryEligibilityCache(),
             experiment_manager=manager,
             user_plan_fallback=UserPlanFallback(),
             experiments_init_gate=ExperimentsInitGate(),
@@ -42204,13 +42962,14 @@ def _github_connector_service() -> FakeConnectorCatalogService:
 
 @pytest.mark.asyncio
 async def test_a_deferred_connector_resolve_refreshes_the_host_for_subagents(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """*Prepare*: A session whose deferred connector catalog resolves cleanly.
     *Do*: Run the background load.
     *Assert*: The apply reaches the host and live subagents are reconfigured,
       so their bindings resolve from the real catalog instead of the empty
-      placeholder captured when the context was built.
+      placeholder captured when the context was built. The gateway factory
+      gives each Session's metadata source to its gateway client.
     """
     # Prepare
     session = _RecordingSession()
@@ -42250,7 +43009,14 @@ async def test_a_deferred_connector_resolve_refreshes_the_host_for_subagents(
     assert [tool.raw_name for tool in harness_catalog.connectors[0].tools] == ["search"]
     assert harness_selection.selection_revision
     assert host.configure_connectors.call_args.kwargs["gateway_authority_digest"]
-    assert callable(gateway_factory)
+    client = Mock()
+    monkeypatch.setattr(adapter_module, "HarnessConnectorGatewayClient", client)
+
+    def metadata() -> dict[str, str]:
+        return {"call_source": "vibe_code"}
+
+    assert gateway_factory(metadata) is client.return_value
+    assert client.call_args.kwargs["metadata"] is metadata
 
 
 @pytest.mark.asyncio
@@ -51241,10 +52007,6 @@ async def test_growthbook_variants_landing_on_an_idle_session_announce_its_runti
             "vibe.app_server._unified_harness_backend_adapter.experiments_eval_runs",
             lambda _config, _credentials=None: True,
         )
-        monkeypatch.setattr(
-            "vibe.app_server._unified_harness_backend_adapter.ExperimentsKey.of",
-            AsyncMock(return_value=object()),
-        )
     announced: list[str] = []
 
     async def announcing() -> None:
@@ -51768,6 +52530,7 @@ async def test_an_eval_that_lands_after_a_worktree_move_reaches_the_new_context(
     from tests.stubs.experiment_responses import behavior_eval_response
     from vibe.app_server._experiments_service import HeldEval
 
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
     source_cwd = tmp_path / "source"
     moved_cwd = tmp_path / "moved"
     source_cwd.mkdir()
@@ -51786,10 +52549,6 @@ async def test_an_eval_that_lands_after_a_worktree_move_reaches_the_new_context(
     monkeypatch.setattr(
         "vibe.app_server._unified_harness_backend_adapter.experiments_eval_runs",
         lambda _config, _credentials=None: True,
-    )
-    monkeypatch.setattr(
-        "vibe.app_server._unified_harness_backend_adapter.ExperimentsKey.of",
-        AsyncMock(return_value=object()),
     )
     opening = asyncio.create_task(
         backend.initialize_experiments(
@@ -52023,6 +52782,61 @@ async def test_a_prompt_queued_while_a_continuation_waits_goes_first(
 
         # Assert
         assert started_turns == []
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_goal_continuation_waits_for_a_manual_shell_command_started_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An active goal; a `!` command starts while its continuation
+    prepares, past the first check.
+    *Do*: Start the continuation, then again once the command ended.
+    *Assert*: No turn starts while the command runs; the next attempt starts one.
+    """
+    # Prepare
+    host = _harness_backend_host(
+        build_test_vibe_config(
+            session_logging=SessionLoggingConfig(
+                enabled=True, save_dir=str(tmp_path / "sessions")
+            )
+        )
+    )
+    started = await host.start(SessionStartParams(agent_config=SessionOptions()))
+    backend = cast(Any, started.backend)
+    await backend._goal.controller.dispatch(
+        "goal/set", {"sessionId": backend.session_id, "objective": "Keep going"}
+    )
+    goal = backend._goal.goal
+    started_turns: list[Any] = []
+
+    async def record_turn(params: Any) -> Any:
+        started_turns.append(params)
+        raise SessionBackendError(ProtocolErrorCode.CONFLICT, "recorded")
+
+    async def ready() -> None:
+        return None
+
+    async def shell_starts() -> None:
+        backend._running_shells = 1
+
+    monkeypatch.setattr(backend, "_wait_for_cold_integrations", ready)
+    monkeypatch.setattr(backend, "_deliver_pending_context_notes", shell_starts)
+    monkeypatch.setattr(backend._commands, "start_turn", record_turn)
+
+    try:
+        # Do
+        await backend._start_goal_continuation(goal)
+        started_during = list(started_turns)
+        backend._running_shells = 0
+        monkeypatch.setattr(backend, "_deliver_pending_context_notes", ready)
+        with pytest.raises(SessionBackendError):
+            await backend._start_goal_continuation(goal)
+
+        # Assert
+        assert started_during == []
+        assert len(started_turns) == 1
     finally:
         await host.shutdown()
 
@@ -55491,6 +56305,45 @@ def test_a_held_notice_keeps_its_level(
 
 
 @pytest.mark.asyncio
+async def test_log_level_write_round_trip(tmp_path: Path) -> None:
+    """The settings surface writes this process's log-level chain."""
+    vibe_runtime = pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._unified_harness_backend_adapter import adapt_harness_host
+    from vibe.observability.logging import set_session_override
+
+    host = adapt_harness_host(
+        vibe_runtime.create_harness_host(),
+        _test_session_runtime_builder(build_test_vibe_config()),
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
+    )
+    started = await host.start(SessionStartParams())
+    backend = cast(Any, started.backend)
+    set_session_override(None)
+    try:
+        written = (
+            await backend.dispatch_extension(
+                "diagnostics/logLevel/write",
+                {"sessionId": backend.session_id, "sessionOverride": "debug"},
+            )
+        ).response
+        assert written.session == "debug"
+        assert written.effective == "debug"
+
+        cleared = (
+            await backend.dispatch_extension(
+                "diagnostics/logLevel/write",
+                {"sessionId": backend.session_id, "sessionOverride": None},
+            )
+        ).response
+        assert cleared.session is None
+    finally:
+        set_session_override(None)
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_rewind_read_finds_conversation_before_the_oldest_entry_of_the_read_window(
     tmp_path: Path,
 ) -> None:
@@ -56063,13 +56916,11 @@ async def test_a_host_hook_after_a_worktree_move_runs_in_the_worktree(
     backend = cast(Any, server._server._root)
     started_in: list[Path] = []
 
-    async def record(
-        _command: str, config: Any, *_args: object, **_kwargs: object
-    ) -> Any:
-        started_in.append(config.workspace.cwd)
+    async def record(_command: str, *, default_cwd: Path, **_kwargs: object) -> Any:
+        started_in.append(default_cwd)
         return None
 
-    monkeypatch.setattr(adapter_module, "run_host_hook", record)
+    monkeypatch.setattr(adapter_module, "run_host_hook_command", record)
     try:
 
         async def announce(_session_id: str, _cwd: str) -> None:

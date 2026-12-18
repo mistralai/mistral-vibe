@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import MappingProxyType
 from typing import Any
 import warnings
 
@@ -1054,3 +1055,21 @@ async def test_cancelled_delayed_spawn_keeps_pipe_open_and_leaves_no_orphan(
         for proc in spawned:
             if proc.returncode is None:
                 _cleanup_live_test_group(proc.pid, real_killpg, real_waitpid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group test")
+async def test_spawn_posix_process_group_forwards_explicit_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VIBE_AMBIENT_ONLY", "host")
+    out = tmp_path / "env.txt"
+    cmd = f'printf "%s|%s" "$VIBE_CLIENT" "${{VIBE_AMBIENT_ONLY:-u}}" > {out}'
+    env = MappingProxyType({"VIBE_CLIENT": "ok", "PATH": os.environ["PATH"]})
+    group = await spawn_posix_process_group(cmd, cwd=tmp_path, env=env)
+    try:
+        await group.wait()
+        assert group.release_on_exit() and group.returncode == 0
+    finally:
+        group.close()
+    assert out.read_text(encoding="utf-8") == "ok|u"

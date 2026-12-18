@@ -106,3 +106,86 @@ def test_sigterm_delivered_to_another_thread_still_ends_the_server(
     assert woken_by_fallback == []
     assert agents[0].closes == 1
     assert signal.getsignal(signal.SIGTERM) is previous_handler
+
+
+class _AgentSigtermedOnceTheServerEnded:
+    def __init__(self, **_: Any) -> None:
+        self.closes = 0
+
+    async def close(self) -> None:
+        # The editor's SIGTERMs land after the server task has finished.
+        if not self.closes:
+            loop = asyncio.get_running_loop()
+            loop.call_soon(signal.raise_signal, signal.SIGTERM)
+            loop.call_soon(signal.raise_signal, signal.SIGTERM)
+        self.closes += 1
+
+
+def test_sigterm_after_the_server_ended_hands_the_next_one_to_the_previous_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents: list[_AgentSigtermedOnceTheServerEnded] = []
+    received: list[int] = []
+
+    def build_agent(**kwargs: Any) -> _AgentSigtermedOnceTheServerEnded:
+        agents.append(_AgentSigtermedOnceTheServerEnded(**kwargs))
+        return agents[-1]
+
+    monkeypatch.setattr(agent_module, "VibeAcpAgent", build_agent)
+    monkeypatch.setattr(agent_module, "run_agent", AsyncMock())
+    original_handler = signal.signal(
+        signal.SIGTERM, lambda signum, _frame: received.append(signum)
+    )
+    try:
+        previous_handler = signal.getsignal(signal.SIGTERM)
+
+        agent_module.run_acp_server()
+
+        assert signal.getsignal(signal.SIGTERM) is previous_handler
+    finally:
+        signal.signal(signal.SIGTERM, original_handler)
+    assert agents[0].closes == 1
+    assert received == [signal.SIGTERM]
+
+
+class _AgentSigtermedWhileClosing:
+    def __init__(self, **_: Any) -> None:
+        self.interruptions: list[BaseException] = []
+
+    async def close(self) -> None:
+        # Like the runtime close: each step's failure is kept, then raised together.
+        for _ in range(2):
+            try:
+                signal.raise_signal(signal.SIGTERM)
+                await asyncio.Event().wait()
+            except BaseException as exc:
+                self.interruptions.append(exc)
+        raise BaseExceptionGroup(
+            "Failed to close the harness process", self.interruptions
+        )
+
+
+def test_repeated_sigterms_while_the_agent_closes_end_the_server_quietly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents: list[_AgentSigtermedWhileClosing] = []
+
+    def build_agent(**kwargs: Any) -> _AgentSigtermedWhileClosing:
+        agents.append(_AgentSigtermedWhileClosing(**kwargs))
+        return agents[-1]
+
+    async def run_agent(**_: Any) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(agent_module, "VibeAcpAgent", build_agent)
+    monkeypatch.setattr(agent_module, "run_agent", run_agent)
+    previous_handler = signal.getsignal(signal.SIGTERM)
+
+    agent_module.run_acp_server()
+
+    assert [type(exc) for exc in agents[0].interruptions] == [
+        asyncio.CancelledError,
+        asyncio.CancelledError,
+    ]
+    assert signal.getsignal(signal.SIGTERM) is previous_handler

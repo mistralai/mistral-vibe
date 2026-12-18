@@ -298,6 +298,7 @@ fn apply_event_folds_device_flow_and_completion_rebinds_client_mechanism() {
                     "https://auth.mistral.ai/device?user_code=ABCD-1234".into(),
                 ),
                 user_code: "ABCD-1234".into(),
+                fallback_reason: None,
             },
         },
     );
@@ -329,6 +330,7 @@ fn apply_event_folds_device_flow_and_completion_rebinds_client_mechanism() {
                 cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                 stored_api_key_removal: Some(StoredApiKeyRemoval::Removed),
                 shell_api_key_preserved: false,
+                storage_notice: None,
             },
         },
     );
@@ -420,6 +422,7 @@ fn apply_event_reports_kept_api_key_on_account_mismatch_and_unverified() {
                     cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                     stored_api_key_removal: Some(removal),
                     shell_api_key_preserved: false,
+                    storage_notice: None,
                 },
             },
         );
@@ -506,6 +509,7 @@ fn apply_event_reports_shell_api_key_preserved_as_information() {
                     cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                     stored_api_key_removal: removal,
                     shell_api_key_preserved: true,
+                    storage_notice: None,
                 },
             },
         );
@@ -641,6 +645,7 @@ fn migration_select_tenant_phase_transitions_filters_pastes_and_surfaces_errors(
                     organization_id: Some("org-2".into()),
                     workspace_id: None,
                 }),
+                storage_notice: None,
             },
         },
     );
@@ -715,4 +720,51 @@ fn migration_select_tenant_phase_transitions_filters_pastes_and_surfaces_errors(
     } else {
         panic!("expected Phase::SelectTenant");
     }
+}
+
+#[test]
+fn completed_poll_deserializes_and_renders_storage_fallback_notice_once() {
+    use vibe_rs::setup::auth::oidc::{OidcPoll, OidcStatus};
+
+    let notice = "macOS Keychain is not available over SSH: tokens are stored in ~/.vibe/oidc_tokens.json (0600). Set VIBE_TOKEN_STORE=keyring to refuse this, or memory to keep them in memory only.";
+    let poll: OidcPoll = serde_json::from_value(json!({
+        "status": "completed",
+        "authorizationUrl": null,
+        "cliAuthMechanism": "oidc",
+        "storageNotice": notice,
+    }))
+    .unwrap();
+    assert_eq!(poll.status, OidcStatus::Completed);
+    assert_eq!(poll.storage_notice.as_deref(), Some(notice));
+
+    let client = Arc::new(Client::stub());
+    let mut app = App::default();
+    app.oidc_migration.open = true;
+    app.oidc_migration.generation = 9;
+    app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 9,
+            event: SignInEvent::OidcCompleted {
+                cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+                stored_api_key_removal: None,
+                shell_api_key_preserved: false,
+                storage_notice: poll.storage_notice,
+            },
+        },
+    );
+    let rendered: Vec<String> = (0..app.view.transcript.entry_count())
+        .filter_map(|i| app.view.transcript.entry(i))
+        .filter_map(|e| app.view.transcript.entry_raw(e.id))
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        rendered
+            .iter()
+            .filter(|t| t.contains("macOS Keychain is not available over SSH"))
+            .count(),
+        1
+    );
 }

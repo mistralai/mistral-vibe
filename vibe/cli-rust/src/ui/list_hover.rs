@@ -25,7 +25,19 @@ pub(super) fn paint(app: &mut App, f: &mut Frame) {
             Look::Link => {
                 buffer.set_style(row.intersection(buffer.area), theme::link_hover_style())
             }
+            Look::Rail => heavy_rail(buffer, row),
             Look::Own | Look::Caret => {}
+        }
+    }
+}
+
+/// A light rail cell `│` turned heavy `┃` and bold.
+fn heavy_rail(buffer: &mut Buffer, area: Rect) {
+    for position in area.intersection(buffer.area).positions() {
+        let cell = &mut buffer[position];
+        if cell.symbol() == "│" {
+            cell.set_symbol("┃");
+            cell.modifier.insert(Modifier::BOLD);
         }
     }
 }
@@ -47,7 +59,7 @@ pub(crate) fn tint(buffer: &mut Buffer, area: Rect) {
 }
 
 /// Tint a hovered button and bold its text; a gauge track keeps its background, or takes the button's when it matches the tint.
-pub(super) fn paint_button(buffer: &mut Buffer, area: Rect) {
+pub(crate) fn paint_button(buffer: &mut Buffer, area: Rect) {
     let area = area.intersection(buffer.area);
     if area.is_empty() {
         return;

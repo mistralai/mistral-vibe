@@ -1,11 +1,14 @@
 //! `/config` settings screen state and value formatting.
 
 mod dynamic;
+mod groups;
+mod mouse;
+mod nav;
 mod voice_toggle;
 
 use crate::server::method;
 use crate::server::Client;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -15,12 +18,19 @@ pub use crate::config_fields::{ConfigField, Loaded};
 use crate::model_picker;
 use crate::search_field::{self, Outcome, Search};
 use crate::ui::notice::Notice;
+pub use groups::{group_of, members, pane, selected as selected_group, Group, Pane, COMMON};
+pub use mouse::{handle_editor_mouse, handle_group_mouse, handle_mouse};
+pub use nav::open_group;
+
 pub fn open(app: &mut App, client: &Arc<Client>, tx: &mpsc::Sender<Loaded>) {
     app.config_screen.fields.clear();
     app.config_screen.list.reset();
+    app.config_screen.group_list.reset();
+    app.config_screen.pane = Pane::Settings;
     app.config_screen.search = Search::default();
     app.config_screen.edit = None;
     app.config_screen.status = None;
+    app.config_screen.details = Default::default();
     app.config_screen.loading = true;
     app.config_screen.open = true;
     if let Some(session_id) = app.session.session_id.clone() {
@@ -60,8 +70,19 @@ pub fn apply_loaded(app: &mut App, mut loaded: Loaded) {
     for field in &mut loaded.fields {
         dynamic::apply_choices(app, field);
     }
+    let group = groups::selected(app).map(|group| group.name.clone());
+    let edit_layer = app
+        .config_screen
+        .edit
+        .as_ref()
+        .map(|edit| app.config_screen.targets.get(edit.target).cloned());
+    app.config_screen.groups = groups::build(&loaded.fields, &loaded.groups);
     app.config_screen.fields = loaded.fields;
     app.config_screen.targets = loaded.targets;
+    crate::config_edit::reloaded(app, edit_layer);
+    let screen = &mut app.config_screen;
+    let kept = group.and_then(|name| screen.groups.iter().position(|group| group.name == name));
+    screen.group_list.highlight(kept.unwrap_or(0));
     let fields = filtered(app);
     app.config_screen.list.highlight(
         path.and_then(|path| fields.iter().position(|field| field.path == path))
@@ -76,16 +97,20 @@ pub fn filtered(app: &App) -> Vec<&ConfigField> {
 
     let query = app.config_screen.search.query.trim();
     if query.is_empty() {
-        let mut fields: Vec<_> = app.config_screen.fields.iter().collect();
-        fields.sort_by_key(|field| !field.popular);
-        return fields;
+        let fields = &app.config_screen.fields;
+        return match groups::selected(app) {
+            Some(group) => members(fields, &group.name).collect(),
+            None => fields.iter().collect(),
+        };
     }
     let mut scored: Vec<_> = app
         .config_screen
         .fields
         .iter()
         .filter_map(|field| {
-            let name = fuzzy::score(query, &field.name).unwrap_or(0);
+            let name = fuzzy::score(query, &field.name)
+                .max(fuzzy::score(query, &field.label))
+                .unwrap_or(0);
             let description = fuzzy::score(query, &field.description).unwrap_or(0);
             // Names carry twice the description weight, without rounding.
             let score = (name * 2).max(description);
@@ -119,13 +144,22 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, tx: &mpsc::Sender<Loaded>
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
     match key.code {
-        KeyCode::Esc => close(app),
-        KeyCode::Up => step(app, false),
-        KeyCode::Down => step(app, true),
-        KeyCode::Char('k') if plain => step(app, false),
-        KeyCode::Char('j') if plain => step(app, true),
-        KeyCode::PageUp => move_by(app, -10),
-        KeyCode::PageDown => move_by(app, 10),
+        KeyCode::Esc if !nav::back(app) => close(app),
+        // Shift+↑↓ scrolls the details, as on the Sessions page's preview.
+        KeyCode::Up | KeyCode::Down if key.modifiers == KeyModifiers::SHIFT => app
+            .config_screen
+            .details
+            .scroll_by(key.code == KeyCode::Down, 1),
+        KeyCode::Up => nav::step(app, false),
+        KeyCode::Down => nav::step(app, true),
+        KeyCode::Char('k') if plain => nav::step(app, false),
+        KeyCode::Char('j') if plain => nav::step(app, true),
+        KeyCode::PageUp => nav::page(app, false),
+        KeyCode::PageDown => nav::page(app, true),
+        KeyCode::Tab | KeyCode::BackTab => nav::focus(app, None),
+        KeyCode::Left => nav::focus(app, Some(Pane::Groups)),
+        KeyCode::Right => nav::focus(app, Some(Pane::Settings)),
+        KeyCode::Enter if pane(app) == Pane::Groups => nav::focus(app, Some(Pane::Settings)),
         KeyCode::Enter => edit_selected(app),
         _ => {}
     }
@@ -133,39 +167,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, tx: &mpsc::Sender<Loaded>
 
 fn query_changed(app: &mut App) {
     app.config_screen.list.reset();
-}
-
-pub fn handle_mouse(
-    app: &mut App,
-    client: &Arc<Client>,
-    tx: &mpsc::Sender<Loaded>,
-    event: MouseEvent,
-) {
-    if app.config_screen.edit.is_some() {
-        match event.kind {
-            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
-                if crate::config_edit::mouse(app, event) =>
-            {
-                crate::config_edit::commit(app, client, tx)
-            }
-            _ => {}
-        }
-        return;
-    }
-    if event.kind == MouseEventKind::Down(MouseButton::Left) {
-        let at = (event.column, event.row);
-        let screen = &mut app.config_screen;
-        if screen.search.area.contains(at.into()) {
-            screen.search.focused = true;
-            return;
-        }
-        if screen.list.index_at(at).is_some() {
-            screen.search.focused = false;
-        }
-    }
-    if app.config_screen.list.confirmed(event).is_some() {
-        edit_selected(app);
-    }
+    app.config_screen.pane = Pane::Settings;
 }
 
 pub fn handle_paste(app: &mut App, text: String) {
@@ -185,30 +187,17 @@ fn close(app: &mut App) {
     crate::selection::scrolled(app);
 }
 
-/// ↑↓/jk: one row, wrapping at the ends.
-fn step(app: &mut App, down: bool) {
-    let count = filtered(app).len();
-    app.config_screen.list.step(down, count, true, |_| true);
-}
-
-/// PageUp/PageDown: a page of rows, clamped at the ends.
-fn move_by(app: &mut App, delta: isize) {
-    let count = filtered(app).len();
-    if count == 0 {
-        return;
-    }
-    let list = &mut app.config_screen.list;
-    list.select(list.selected().saturating_add_signed(delta).min(count - 1));
-}
-
 fn selected(app: &App) -> Option<ConfigField> {
+    if pane(app) == Pane::Groups {
+        return None;
+    }
     filtered(app)
         .get(app.config_screen.list.selected())
         .cloned()
         .cloned()
 }
 
-fn edit_selected(app: &mut App) {
+pub(super) fn edit_selected(app: &mut App) {
     let Some(field) = selected(app) else { return };
     crate::config_edit::open(app, field);
 }

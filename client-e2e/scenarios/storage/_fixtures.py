@@ -19,6 +19,7 @@ REQUEST_METHODS = {
     "workspace/git/worktrees/remove",
     "session/list",
     "storage/leftovers/clean",
+    "storage/leftovers/clean/cancel",
     "storage/sessions/delete",
 }
 
@@ -196,23 +197,12 @@ _UNKNOWN_FOLDERS = [
 ]
 
 
-BIG_DIR = "vortex-cccccccccccc/node-cache"
-# A folder the server could not check in time: listed, left out of `reclaimableBytes`.
-_UNVERIFIED_FOLDER = {
-    "id": BIG_DIR,
-    "path": f"/home/user/.vibe/worktrees/{BIG_DIR}",
-    "bytes": 4_200 * _MB,
-    "unverified": True,
-}
-
-
-def _leftover_cleanup(leftovers: bool, unverified: bool) -> dict[str, Any]:
+def _leftover_cleanup(leftovers: bool) -> dict[str, Any]:
     worktrees = _LEFTOVER_WORKTREES if leftovers else []
     folders = _UNKNOWN_FOLDERS if leftovers else []
     return {
         "worktreeIds": [w["id"] for w in worktrees],
-        "unknownFolders": copy.deepcopy(folders)
-        + ([dict(_UNVERIFIED_FOLDER)] if unverified else []),
+        "unknownFolders": copy.deepcopy(folders),
         "reclaimableBytes": sum(w["bytes"] for w in worktrees)
         + sum(f["bytes"] for f in folders),
     }
@@ -256,10 +246,9 @@ def usage(
     suggested: list[str] | None = None,
     delete_suggested: list[str] | None = None,
     leftovers: bool = False,
-    unverified: bool = False,
     unknown_delete_bytes: bool = False,
 ) -> dict[str, Any]:
-    """A `storage/usage/read` answer; `low` makes the disk almost full, `archived_ids` archives rows, `delete_suggested` fills `deleteSuggestion`, `leftovers` fills `leftoverCleanup`, `unverified` adds a folder too large to check, `unknown_delete_bytes` sends `deleteBytes: null`."""
+    """A `storage/usage/read` answer; `low` makes the disk almost full, `archived_ids` archives rows, `delete_suggested` fills `deleteSuggestion`, `leftovers` fills `leftoverCleanup`, `unknown_delete_bytes` sends `deleteBytes: null`."""
     rows = copy.deepcopy(_SESSIONS if sessions is None else sessions)
     for row in rows:
         row["archived"] = row["sessionId"] in archived_ids
@@ -310,7 +299,7 @@ def usage(
                 "sessionIds": doomed,
                 "reclaimableBytes": delete_reclaim,
             },
-            "leftoverCleanup": _leftover_cleanup(leftovers, unverified),
+            "leftoverCleanup": _leftover_cleanup(leftovers),
         },
         "disk": {
             "totalBytes": 494 * _GB,
@@ -403,7 +392,7 @@ def cleaned(answer: dict[str, Any], removed: list[str]) -> dict[str, Any]:
     cleanup["unknownFolders"] = [f for f in cleanup["unknownFolders"] if f not in gone]
     worktrees = [w for w in snapshot["worktrees"] if w["id"] in cleanup["worktreeIds"]]
     cleanup["reclaimableBytes"] = sum(w["bytes"] for w in worktrees) + sum(
-        f["bytes"] for f in cleanup["unknownFolders"] if not f.get("unverified")
+        f["bytes"] for f in cleanup["unknownFolders"]
     )
     snapshot["scanStartedAt"] = REPLAY_NOW_MS
     snapshot["measuredAt"] = REPLAY_NOW_MS

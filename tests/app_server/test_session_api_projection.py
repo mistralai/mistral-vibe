@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import partial
+import itertools
 from pathlib import Path
 import random
 from types import SimpleNamespace
@@ -42,6 +43,7 @@ from vibe.app_server._history_pages import (
     StaleHistoryCursor,
     resolve_cursor,
 )
+from vibe.app_server._patch import make_json_patch
 from vibe.app_server._session_api_path import SessionApiPath, _RecordHistoryPages
 from vibe.app_server._session_api_projection import (
     ApiHistoryProjection,
@@ -1368,6 +1370,56 @@ def test_a_target_compaction_shows_as_a_local_one(
     assert (public["message"], public["details"]) == (message, expected)
 
 
+@pytest.mark.parametrize(
+    ("via", "details", "expected_details"),
+    [
+        pytest.param("reset", None, {}, id="history-default-details"),
+        pytest.param("apply", None, {}, id="live-default-details"),
+        pytest.param(
+            "apply",
+            {"reason": "restart"},
+            {"reason": "restart"},
+            id="live-explicit-details",
+        ),
+    ],
+)
+def test_a_target_resume_checkpoint_shows_as_a_local_one(
+    via: str, details: dict[str, Any] | None, expected_details: dict[str, Any]
+) -> None:
+    """*Prepare*: A Turn with a user message and a ``resume`` checkpoint as the
+        target runtime records it.
+    *Do*: Project it through a history reset or a live ``HistoryEntryAddedEvent``
+        with ``inputs_from_history=True``.
+    *Assert*: It projects as Vibe's ``resumed`` checkpoint with the same message,
+        defaults ``None`` details to ``{}`` for local parity, preserves explicit
+        details, and keeps ``inputEntryId`` unset.
+    """
+    user = MessageHistoryEntry(
+        **_base("user-1", 0), role="user", content=[TextContentBlock(text="keep going")]
+    )
+    entry = CheckpointHistoryEntry(
+        **_base("resume-1", 1),
+        checkpoint_kind="resume",
+        message="Resumed after a restart",
+        details=details,
+    )
+    projection = ApiHistoryProjection(SESSION_ID, [ROOT], inputs_from_history=True)
+    if via == "reset":
+        projection.reset([user, entry])
+    else:
+        projection.reset([user])
+        changes = projection.apply(HistoryEntryAddedEvent(entry=entry))
+        assert [change.entry.id for change in changes] == ["resume-1"]
+
+    public = _public(projection, "resume-1")
+
+    assert public["type"] == "checkpoint"
+    assert public["kind"] == "resumed"
+    assert public["message"] == "Resumed after a restart"
+    assert public["details"] == expected_details
+    assert public["inputEntryId"] is None
+
+
 def test_moved_display_roots_reproject_the_paths_they_show() -> None:
     """*Prepare*: A projection holding the Turn, with paths shown under /work.
     *Do*: Move the display roots to /work/src.
@@ -2443,6 +2495,220 @@ def test_a_provided_tool_named_wait_keeps_its_name() -> None:
     assert entry["detail"]["toolName"] == "wait"
 
 
+def _bash_call() -> ToolCallHistoryEntry:
+    return ToolCallHistoryEntry(
+        **_base("bash-1:call", 2),
+        tool_call_id="call-bash",
+        tool_kind="builtin",
+        name="file_system.bash",
+        arguments={"command": "./build.sh"},
+    )
+
+
+def _bash_result(
+    stdout: str, stderr: str, *, generating: bool = True
+) -> ToolResultHistoryEntry:
+    return ToolResultHistoryEntry(
+        **_base("bash-1:result", 3, generating=generating),
+        tool_call_id="call-bash",
+        name="file_system.bash",
+        result={"command": "./build.sh", "stdout": stdout, "stderr": stderr},
+    )
+
+
+def test_a_running_target_bash_call_appends_its_output_as_it_comes() -> None:
+    """*Prepare*: A target bash call that writes to stdout, then stderr, then
+        stdout again, each step a partial result of the running call.
+    *Do*: Apply each partial result, then the final result.
+    *Assert*: While it runs, each step appends what the command wrote, in the
+        order it wrote it, so clients follow it live; the final result shows
+        the whole output.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("", "")])
+    partials = [("one\n", ""), ("one\n", "warn\n"), ("one\ntwo\n", "warn\n")]
+    shown = [_public(projection, "bash-1")]
+
+    # Do
+    for stdout, stderr in partials:
+        result = _bash_result(stdout, stderr)
+        projection.apply(
+            _patched(
+                result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+            )[0]
+        )
+        shown.append(_public(projection, "bash-1"))
+    projection.apply(
+        HistoryEntryCompletedEvent(
+            entry=_bash_result("one\ntwo\n", "warn\n", generating=False)
+        )
+    )
+    final = _public(projection, "bash-1")
+
+    # Assert
+    assert [entry["state"]["outputText"] for entry in shown] == [
+        "",
+        "one\n",
+        "one\nwarn\n",
+        "one\nwarn\ntwo\n",
+    ]
+    assert all(entry["state"]["status"] == "running" for entry in shown)
+    for before, after in itertools.pairwise(shown[1:]):
+        patch = make_json_patch(before, after, append_paths={"/state/outputText"})
+        assert [(op.op, op.path) for op in patch if op.path.startswith("/state")] == [
+            ("append", "/state/outputText")
+        ]
+    assert final["state"]["status"] == "completed"
+    assert final["state"]["outputText"] == "one\ntwo\nwarn\n"
+
+
+@pytest.mark.parametrize(
+    ("partials", "expected"),
+    [
+        pytest.param(
+            [("start\n", ""), ("start\nfoo", "bar\n")],
+            "start\nfoo\nbar\n",
+            id="both streams in one partial",
+        ),
+        pytest.param(
+            [("start\nfoo", ""), ("start\nfoo", "bar\n")],
+            "start\nfoo\nbar\n",
+            id="stderr in the next partial",
+        ),
+        pytest.param(
+            [("", "warn"), ("out\n", "warn")],
+            "warn\nout\n",
+            id="stdout after unterminated stderr",
+        ),
+        pytest.param(
+            [("foo", ""), ("foobar\n", "")],
+            "foobar\n",
+            id="one stream continues its line",
+        ),
+    ],
+)
+def test_a_running_bash_call_does_not_join_one_streams_unterminated_line_to_the_other(
+    partials: list[tuple[str, str]], expected: str
+) -> None:
+    """*Prepare*: A running target bash call whose partial results end a
+        stream's line without a newline, then gain on the other stream.
+    *Do*: Apply the partial results.
+    *Assert*: The other stream starts on a line of its own, as the settled
+        transcript separates them, instead of fabricating ``foobar``; a
+        stream that continues its own line is not split.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("", "")])
+
+    # Do
+    for stdout, stderr in partials:
+        result = _bash_result(stdout, stderr)
+        projection.apply(
+            _patched(
+                result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+            )[0]
+        )
+
+    # Assert
+    assert _public(projection, "bash-1")["state"]["outputText"] == expected
+
+
+def test_a_partial_result_that_rewrites_what_was_shown_replaces_it() -> None:
+    """*Prepare*: A running target bash call whose second partial result
+        rewrites the first one's stdout without shortening it.
+    *Do*: Apply both partial results.
+    *Assert*: The shown output is the second partial result's, not the first
+        one's text with the second one's tail appended.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("", "")])
+    partials = [("token=abc\n", ""), ("token=***\nmore\n", "")]
+
+    # Do
+    for stdout, stderr in partials:
+        result = _bash_result(stdout, stderr)
+        projection.apply(
+            _patched(
+                result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+            )[0]
+        )
+
+    # Assert
+    assert _public(projection, "bash-1")["state"]["outputText"] == "token=***\nmore\n"
+
+
+def test_a_partial_result_after_a_read_appends_to_what_the_read_showed() -> None:
+    """*Prepare*: A read of a running target bash call that printed to stdout,
+        then to stderr.
+    *Do*: Apply a partial result where stdout grew.
+    *Assert*: The new stdout is appended to what the read showed, as an
+        append clients follow live, instead of replacing it with stdout first.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("one\n", "warn\n")])
+    before = _public(projection, "bash-1")
+    result = _bash_result("one\ntwo\n", "warn\n")
+
+    # Do
+    projection.apply(
+        _patched(
+            result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+        )[0]
+    )
+    after = _public(projection, "bash-1")
+
+    # Assert
+    assert after["state"]["outputText"] == "one\nwarn\ntwo\n"
+    patch = make_json_patch(before, after, append_paths={"/state/outputText"})
+    assert [(op.op, op.path) for op in patch if op.path.startswith("/state")] == [
+        ("append", "/state/outputText")
+    ]
+
+
+def test_a_reset_while_a_bash_call_runs_keeps_the_order_its_output_came_in() -> None:
+    """*Prepare*: A running target bash call that printed to stderr, then to
+        stdout, as two partial results.
+    *Do*: Reset the projection from a read of the call, then apply a partial
+        result where stdout grew.
+    *Assert*: The read keeps stderr first, as it came, and the next partial
+        appends to it.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("", "")])
+    for stdout, stderr in [("", "warn\n"), ("out\n", "warn\n")]:
+        result = _bash_result(stdout, stderr)
+        projection.apply(
+            _patched(
+                result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+            )[0]
+        )
+
+    # Do
+    projection.reset([_bash_call(), _bash_result("out\n", "warn\n")])
+    after_reset = _public(projection, "bash-1")
+    result = _bash_result("out\nmore\n", "warn\n")
+    projection.apply(
+        _patched(
+            result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+        )[0]
+    )
+    after_partial = _public(projection, "bash-1")
+
+    # Assert
+    assert after_reset["state"]["outputText"] == "warn\nout\n"
+    assert after_partial["state"]["outputText"] == "warn\nout\nmore\n"
+
+
+def test_a_read_shows_a_running_target_bash_calls_output_so_far() -> None:
+    # Do
+    entry = _public(
+        _projection([_bash_call(), _bash_result("one\n", "warn\n")]), "bash-1"
+    )
+
+    # Assert
+    assert entry["state"] == {"status": "running", "outputText": "one\nwarn\n"}
+
+
 @pytest.mark.parametrize(
     ("level", "details", "expected_code"),
     [
@@ -2888,3 +3154,26 @@ async def test_a_read_is_stamped_with_the_generation_before_it_begins() -> None:
 
     assert isinstance(read, StampedRead)
     assert read.history_epoch == 3
+
+
+def test_older_cursor_for_a_lone_tool_result_window_uses_its_oldest_index() -> None:
+    projection = _projection([
+        ToolResultHistoryEntry(
+            **_base("result-lone", 12),
+            tool_call_id="missing-call",
+            name="read_file",
+            result="ok",
+        )
+    ])
+    assert projection.held_entries == []
+    path = _path_holding(projection)
+
+    cursor = resolve_cursor(
+        SessionApiPath.older_cursor(path, path._states[SESSION_ID], None) or "",
+        session_id=SESSION_ID,
+        epoch=3,
+    )
+
+    assert cursor is not None
+    assert cursor.entry_index == 12
+    assert not cursor.include_anchor

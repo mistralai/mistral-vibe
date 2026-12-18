@@ -64,7 +64,12 @@ CONNECTOR_SOURCE_REF_PREFIX = "connector:"
 
 
 class TargetSessionConnectors(MistralConnectorHost):
-    def __init__(self, context: UnifiedSessionContext, session_id: str) -> None:
+    def __init__(
+        self,
+        context: UnifiedSessionContext,
+        session_id: str,
+        metadata: Callable[[], Mapping[str, str]],
+    ) -> None:
         from vibe.app_server._unified_harness_backend_adapter import (
             _connector_headers_resolver,  # pyright: ignore[reportPrivateUsage]
             _harness_connector_catalog,  # pyright: ignore[reportPrivateUsage]
@@ -80,6 +85,7 @@ class TargetSessionConnectors(MistralConnectorHost):
             user_agent=context.mcp_user_agent,
             client_info=context.mcp_client_info,
             http_transport_pool=context.http_transport_pool,
+            metadata=metadata,
         )
         self.on_auth_required: (
             Callable[[ConnectorAuthorizationRequiredSignal], None] | None

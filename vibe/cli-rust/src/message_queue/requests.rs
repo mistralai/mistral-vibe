@@ -23,11 +23,13 @@ pub fn enqueue_prompt(app: &mut App, client: &Arc<Client>, prompt: impl Into<Pro
     let message_id = new_message_id();
     // A queued `/compact` holds the prompt until its compaction ends.
     let held = crate::commands::compact_queue::holds_prompts(app);
-    // Idle with nothing queued: the server promotes this prompt straight away.
-    let optimistic =
-        app.queue.is_empty() && matches!(app.session.status, Status::Ready) && !app.compacting;
+    // Nothing runs or waits: the server starts it at once, so it shows as sent.
+    let starts = app.queue.is_empty()
+        && matches!(app.session.status, Status::Ready)
+        && !crate::operation::compacting(app)
+        && !crate::commands::gate::shell_in_flight(app);
     if images.is_empty() {
-        match optimistic {
+        match starts {
             true => local::add_message(&mut app.view.transcript, &message_id, "user", &text),
             false => local::add_pending_prompt(&mut app.view.transcript, &message_id, &text),
         }
@@ -37,7 +39,7 @@ pub fn enqueue_prompt(app: &mut App, client: &Arc<Client>, prompt: impl Into<Pro
             &message_id,
             &text,
             &images,
-            !optimistic,
+            !starts,
         );
     }
     if let Some(display) = display_content::build(&app.chat_input.collapsed_pastes, &text, &plugins)
@@ -46,19 +48,17 @@ pub fn enqueue_prompt(app: &mut App, client: &Arc<Client>, prompt: impl Into<Pro
             entry["userDisplayContent"] = display;
         });
     }
-    let merge_target = (!optimistic)
-        .then(|| match held {
-            true => app.queue.items.iter().find(|item| !item.ever_sent),
-            false => app.queue.items.first(),
-        })
-        .flatten()
-        .filter(|item| {
-            !app.queue.is_consumed(&item.server_message_id)
-                || app.queue.replacement_in_flight(&item.server_message_id)
-        })
-        // A prompt never joins a turn the user already interrupted.
-        .filter(|_| !super::interrupt_pending(app))
-        .map(|item| (item.server_message_id.clone(), item.queue_item_id.clone()));
+    let merge_target = match held {
+        true => app.queue.items.iter().find(|item| !item.ever_sent),
+        false => app.queue.items.first(),
+    }
+    .filter(|item| {
+        !app.queue.is_consumed(&item.server_message_id)
+            || app.queue.replacement_in_flight(&item.server_message_id)
+    })
+    // Never join a prompt being started or that the user already interrupted.
+    .filter(|_| app.queue.promoting.is_none() && app.queue.cancelled.is_none())
+    .map(|item| (item.server_message_id.clone(), item.queue_item_id.clone()));
     let (server_message_id, queue_item_id) = merge_target
         .clone()
         .unwrap_or_else(|| (message_id.clone(), None));
@@ -110,6 +110,17 @@ pub fn take_held(app: &mut App) -> Vec<QueueItem> {
     held
 }
 
+/// Put prompts taken by `take_held` back behind the adopted queue, rows too: the server enqueues them there.
+pub fn append_held(app: &mut App, held: Vec<QueueItem>) {
+    for item in &held {
+        if let Some(raw) = app.view.transcript.entry_raw(&item.message_id).cloned() {
+            app.view.transcript.remove(&item.message_id);
+            app.view.transcript.add(&json!({ "entry": raw }));
+        }
+    }
+    app.queue.items.extend(held);
+}
+
 /// Enqueue prompts taken by `take_held` on the current session.
 pub fn requeue(app: &mut App, client: &Arc<Client>, held: Vec<QueueItem>) {
     for item in held {
@@ -123,17 +134,18 @@ pub fn resume(app: &mut App, client: &Arc<Client>) {
         return;
     }
     app.queue.paused = false;
+    super::busy::give_up_prompt_cancel(app);
+    super::busy::follow(app);
     let Some(session_id) = app.session.session_id.clone() else {
         return;
     };
     let client = client.clone();
-    crate::work::spawn(async move {
-        let _ = request(
-            &client,
-            method::TURN_QUEUE_RESUME,
-            json!({"sessionId": session_id}),
-        )
-        .await;
+    crate::ui_event::spawn(app, async move {
+        let params = json!({"sessionId": session_id});
+        let error = request(&client, method::TURN_QUEUE_RESUME, params)
+            .await
+            .err();
+        QueueEvent::Resumed { session_id, error }
     });
 }
 
@@ -172,7 +184,7 @@ pub fn pop_last(app: &mut App, client: &Arc<Client>) -> bool {
 fn remove_at(app: &mut App, client: &Arc<Client>, index: usize) {
     let item = drop_item(app, index);
     app.view.transcript.remove(&item.message_id);
-    super::events::settle_completion(app);
+    super::busy::follow(app);
     let (Some(session_id), Some(queue_item_id)) =
         (app.session.session_id.clone(), item.queue_item_id)
     else {
@@ -220,11 +232,7 @@ fn send(app: &mut App, client: &Arc<Client>, message_id: String, text: String) {
     } else {
         (Vec::new(), Vec::new())
     };
-    if matches!(app.session.status, Status::Ready) && !app.compacting {
-        app.set_status(Status::Generating {
-            since: crate::clock::now(),
-        });
-    }
+    super::busy::follow(app);
     let client = client.clone();
     let pastes = app.chat_input.collapsed_pastes.clone();
     crate::ui_event::spawn(app, async move {

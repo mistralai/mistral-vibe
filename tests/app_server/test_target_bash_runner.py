@@ -16,10 +16,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import MappingProxyType
 from typing import Any, BinaryIO, Literal, cast
 
 from mistralai.vibe.harness import sandbox_helpers
+from mistralai.vibe.harness.runtime.capabilities import (
+    ActionResultReporter,
+    ProvidedToolInvocationSucceeded,
+)
+from mistralai.vibe.harness.runtime.sandbox import show_partial_results_at
 from mistralai.vibe.harness.sandbox_helpers import MAX_BASH_OUTPUT_BYTES
+from mistralai.vibe.harness.sandbox_helpers.partial_result_frames import (
+    FRAME_INTERVAL_SECONDS,
+)
 from mistralai.vibe.harness.sandbox_helpers.shell import (
     windows_bash_path,
     windows_powershell_path,
@@ -969,22 +978,15 @@ async def test_cancellation_startup_double_cancel_and_inner_shield_cancel(
         monkeypatch.setattr(
             _target_bash_runner,
             "_in_command_shell",
-            lambda command, _env: ["cmd", "/c", command],
+            lambda command, _shell, **_kwargs: ["cmd", "/c", command],
         )
     before_fds = snapshot_open_fds() if os.name != "nt" else None
     spawn_started, allow_spawn = asyncio.Event(), asyncio.Event()
     current = _FakeManagedProcess(allow_stop=True)
     inner_spawn: asyncio.Task[object] | None = None
 
-    async def start_controlled(
-        _s: str | list[str],
-        *,
-        cwd: Path,
-        stdout: int | BinaryIO,
-        stderr: int | BinaryIO,
-    ) -> _FakeManagedProcess:
+    async def start_controlled(*_a: object, **_k: object) -> _FakeManagedProcess:
         nonlocal inner_spawn
-        del cwd, stdout, stderr
         inner_spawn = asyncio.current_task()
         spawn_started.set()
         await allow_spawn.wait()
@@ -1046,7 +1048,9 @@ async def test_windows_delegation_for_timeout_ordinary_exit_and_missing_shell(
 ) -> None:
     monkeypatch.setattr(_target_bash_runner, "is_windows", lambda: True)
     monkeypatch.setattr(
-        _target_bash_runner, "windows_command_args", lambda c, s=None: [str(s), "-c", c]
+        _target_bash_runner,
+        "windows_command_args",
+        lambda c, s=None, **_k: [str(s), "-c", c],
     )
     captured: list[list[str]] = []
     current = _FakeManagedProcess(allow_stop=True)
@@ -1091,7 +1095,7 @@ async def test_windows_delegation_for_timeout_ordinary_exit_and_missing_shell(
     assert res_spawn["outcome"] == "failed"
     assert _as_dict(res_spawn["failure"])["code"] == "shell_not_found"
 
-    def missing_resolve(_c: str, _s: object = None) -> list[str]:
+    def missing_resolve(_c: str, _s: object = None, **_k: object) -> list[str]:
         raise FileNotFoundError("no shell executable")
 
     monkeypatch.setattr(_target_bash_runner, "windows_command_args", missing_resolve)
@@ -1140,7 +1144,7 @@ def _patch_capture_open(
     real_open = _posix_output_capture.PosixOutputCapture.open
 
     def _wrapped(
-        loop: asyncio.AbstractEventLoop, **kwargs: int
+        loop: asyncio.AbstractEventLoop, **kwargs: Any
     ) -> _posix_output_capture.PosixOutputCapture:
         capture = real_open(loop, **kwargs)
         on_open(loop, capture)
@@ -1574,13 +1578,9 @@ async def test_posix_exit_limit_race_or_post_exit_flood_preserves_detached_write
         real_spawn = _target_bash_runner.spawn_posix_process_group
 
         async def spawn_without_async_exit_callback(
-            command: str | list[str],
-            *,
-            cwd: Path,
-            stdout: int | BinaryIO,
-            stderr: int | BinaryIO,
+            *args: Any, **kwargs: Any
         ) -> PosixProcessGroup:
-            group = await real_spawn(command, cwd=cwd, stdout=stdout, stderr=stderr)
+            group = await real_spawn(*args, **kwargs)
             seen_groups.append(group)
             if group._exit_desc is not None:
                 # Detach the event-loop callback so exit stays unlatched until
@@ -2018,14 +2018,8 @@ async def test_posix_startup_cancel_hands_off_survivor_and_skips_helper_on_eof_o
 
     spawn_ready, allow_return = asyncio.Event(), asyncio.Event()
 
-    async def start_and_pause(
-        command_spec: str | list[str],
-        *,
-        cwd: Path,
-        stdout: int | BinaryIO,
-        stderr: int | BinaryIO,
-    ) -> _target_bash_runner._ManagedProcess:
-        managed = await real_start(command_spec, cwd=cwd, stdout=stdout, stderr=stderr)
+    async def start_and_pause(*a: Any, **k: Any) -> _target_bash_runner._ManagedProcess:
+        managed = await real_start(*a, **k)
         if case == "surviving_writer":
             await _wait_for_file(pid_file)
         spawn_ready.set()
@@ -2064,19 +2058,23 @@ def _patch_fake_windows_runner(
     *,
     stdout_bytes: bytes = b"",
     stderr_bytes: bytes = b"",
+    captured_env: list[object] | None = None,
 ) -> None:
     monkeypatch.setattr(_target_bash_runner, "is_windows", lambda: True)
     monkeypatch.setattr(_target_bash_runner, "_CAPTURED_OUTPUT_LIMIT_BYTES", 1024)
+
+    seen = [] if captured_env is None else captured_env
     monkeypatch.setattr(
         _target_bash_runner,
         "windows_command_args",
-        lambda command, shell=None: [str(shell), "-c", command],
+        lambda c, s=None, *, env=None: seen.append(env) or [str(s), "-c", c],
     )
 
     async def fake_spawn(
-        argv: list[str], *, stdout: BinaryIO, stderr: BinaryIO, **_kwargs: object
+        argv: list[str], *, stdout: BinaryIO, stderr: BinaryIO, **kwargs: object
     ) -> _FakeManagedProcess:
         del argv
+        seen.append(kwargs.get("env"))
         for stream, data in ((stdout, stdout_bytes), (stderr, stderr_bytes)):
             if data:
                 stream.write(data)
@@ -2294,3 +2292,366 @@ async def test_stops_native_windows_command_and_child_when_live_output_exceeds_c
         if child_handle is not None:
             with suppress(OSError):
                 child_handle.terminate_and_close()
+
+
+class _RecordedPartialResults:
+    """A partial results publisher that keeps each result so far it is given."""
+
+    def __init__(self) -> None:
+        self.results: list[dict[str, Any]] = []
+
+    async def publish(self, partial: ProvidedToolInvocationSucceeded) -> None:
+        self.results.append(_as_dict(partial.structured_content))
+
+    async def close(self, *, send_unsent: bool) -> None:
+        return None
+
+
+async def _until(condition: Callable[[], bool], *, timeout: float = 5.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX live output test")
+async def test_posix_call_with_a_reporter_shows_its_output_while_it_runs(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A call whose partial results target is a reporter, and a command
+    that prints a line, waits for a file, then prints to stderr and to stdout
+    a character split across two writes a second apart.
+    *Do*: Run it, and create the file once the first line was shown.
+    *Assert*: The first line shows while the command waits, then both streams
+    with the split character held back until whole, then, as the command
+    ended, all it printed; nothing shows once the call returned, and the
+    result carries the whole output.
+    """
+    # Prepare
+    gate = tmp_path / "go"
+    published = _RecordedPartialResults()
+    printer = _py(
+        "import os, sys, time\n"
+        "os.write(1, b'first\\n')\n"
+        "while not os.path.exists(sys.argv[1]):\n"
+        "    time.sleep(0.01)\n"
+        "os.write(2, b'warn\\n')\n"
+        "os.write(1, b'ol\\xc3')\n"
+        "time.sleep(1)\n"
+        "os.write(1, b'\\xa9\\n')\n"
+    )
+    command = f"{printer} {shlex.quote(str(gate))}"
+
+    # Do
+    with show_partial_results_at(ActionResultReporter(published)):
+        run = asyncio.create_task(
+            run_target_bash({"workspace": str(tmp_path), "command": command})
+        )
+    await _until(lambda: bool(published.results))
+    shown_while_waiting = list(published.results)
+    gate.touch()
+    res = await asyncio.wait_for(run, timeout=10.0)
+    shown_at_result = len(published.results)
+    await asyncio.sleep(4 * FRAME_INTERVAL_SECONDS)
+
+    # Assert
+    assert shown_while_waiting == [
+        {"command": command, "stdout": "first\n", "stderr": ""}
+    ]
+    assert {"command": command, "stdout": "first\nol", "stderr": "warn\n"} in (
+        published.results
+    )
+    assert published.results[-1] == {
+        "command": command,
+        "stdout": "first\nolé\n",
+        "stderr": "warn\n",
+    }
+    assert len(published.results) == shown_at_result
+    out = _as_dict(res.get("output"))
+    assert (out["stdout"], out["stderr"]) == ("first\nolé\n", "warn\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX live output test")
+async def test_posix_call_shows_each_stream_up_to_the_live_output_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A live output limit of 4 bytes, a call whose partial results
+    target is a reporter, and a command that prints 8 bytes, then waits.
+    *Do*: Run it.
+    *Assert*: The command and the output shown stop at 4 characters and 4
+    bytes; the result carries all 8 bytes.
+    """
+    # Prepare
+    monkeypatch.setattr(_target_bash_runner, "_LIVE_OUTPUT_MAX_BYTES", 4)
+    published = _RecordedPartialResults()
+    command = _py(
+        "import os, time\nos.write(1, b'abc\\xc3\\xa9fgh')\ntime.sleep(0.5)\n"
+    )
+
+    # Do
+    with show_partial_results_at(ActionResultReporter(published)):
+        res = await run_target_bash({"workspace": str(tmp_path), "command": command})
+
+    # Assert
+    assert published.results == [
+        {"command": command[:4], "stdout": "abc", "stderr": ""}
+    ]
+    assert _as_dict(res.get("output"))["stdout"] == "abcéfgh"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX live output test")
+async def test_posix_call_that_ends_within_one_interval_shows_only_its_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A publication interval of 30 seconds, and a call whose
+    partial results target is a reporter.
+    *Do*: Run a command that prints a line and ends at once.
+    *Assert*: Nothing shows, not even once it ended; the result carries the line.
+    """
+    # Prepare
+    monkeypatch.setattr(_target_bash_runner, "FRAME_INTERVAL_SECONDS", 30)
+    published = _RecordedPartialResults()
+
+    # Do
+    with show_partial_results_at(ActionResultReporter(published)):
+        res = await run_target_bash({"workspace": str(tmp_path), "command": "echo hi"})
+
+    # Assert
+    assert published.results == []
+    assert _as_dict(res.get("output"))["stdout"] == "hi\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX live output test")
+async def test_a_call_whose_run_fails_shows_no_output_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A call whose partial results target is a reporter, and a run
+    that prints a line, waits for it to show, prints another, then fails.
+    *Do*: Run the call.
+    *Assert*: The failure propagates, and only the first line was shown.
+    """
+    # Prepare
+    published = _RecordedPartialResults()
+
+    async def _failing_run(
+        *, on_output: Callable[[str, bytes], None] | None, **_: object
+    ) -> object:
+        assert on_output is not None
+        on_output("stdout", b"one\n")
+        await _until(lambda: bool(published.results))
+        on_output("stdout", b"two\n")
+        raise RuntimeError("run failed")
+
+    monkeypatch.setattr(_target_bash_runner, "_run_posix", _failing_run)
+
+    # Do
+    with (
+        show_partial_results_at(ActionResultReporter(published)),
+        pytest.raises(RuntimeError, match="run failed"),
+    ):
+        await run_target_bash({"workspace": str(tmp_path), "command": "ls"})
+
+    # Assert
+    assert published.results == [{"command": "ls", "stdout": "one\n", "stderr": ""}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX live output test")
+async def test_posix_call_cancelled_while_it_prints_shows_nothing_after(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A call whose partial results target is a reporter, and a command
+    that prints a line every 0.05 seconds for 30 seconds.
+    *Do*: Cancel the call once its output showed, then wait several
+    publication intervals.
+    *Assert*: The call raises the cancellation, nothing more shows, and no
+    task it started is left running.
+    """
+    # Prepare
+    published = _RecordedPartialResults()
+    tasks_before = asyncio.all_tasks()
+    with show_partial_results_at(ActionResultReporter(published)):
+        run = asyncio.create_task(
+            run_target_bash({
+                "workspace": str(tmp_path),
+                "command": "for i in $(seq 600); do echo tick; sleep 0.05; done",
+            })
+        )
+    await _until(lambda: bool(published.results))
+
+    # Do
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    shown_when_cancelled = len(published.results)
+    await asyncio.sleep(4 * FRAME_INTERVAL_SECONDS)
+
+    # Assert
+    assert len(published.results) == shown_when_cancelled
+    assert asyncio.all_tasks() - tasks_before == {asyncio.current_task()} - tasks_before
+
+
+class _FirstPublicationBlocks(_RecordedPartialResults):
+    """A publisher whose first publication waits for ``release``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def publish(self, partial: ProvidedToolInvocationSucceeded) -> None:
+        if not self.entered.is_set():
+            self.entered.set()
+            await self.release.wait()
+        await super().publish(partial)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX live output test")
+async def test_posix_call_that_ends_during_a_publication_shows_all_its_output(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A call whose reporter's first publication blocks, and a command
+    that prints a line, then another once the first publication started, then
+    ends with a byte that starts no whole character.
+    *Do*: Run it, and let the first publication go on once the command ended.
+    *Assert*: The first publication lands whole, then the last one holds all
+    the command printed, the cut character as a replacement character.
+    """
+    # Prepare
+    gate = tmp_path / "go"
+    published = _FirstPublicationBlocks()
+    printer = _py(
+        "import os, sys, time\n"
+        "os.write(1, b'one\\n')\n"
+        "while not os.path.exists(sys.argv[1]):\n"
+        "    time.sleep(0.01)\n"
+        "os.write(1, b'two\\n\\xc3')\n"
+    )
+    command = f"{printer} {shlex.quote(str(gate))}"
+    with show_partial_results_at(ActionResultReporter(published)):
+        run = asyncio.create_task(
+            run_target_bash({"workspace": str(tmp_path), "command": command})
+        )
+    await asyncio.wait_for(published.entered.wait(), timeout=5)
+
+    # Do
+    gate.touch()
+    await asyncio.sleep(0.5)
+    published.release.set()
+    await asyncio.wait_for(run, timeout=10)
+
+    # Assert
+    assert published.results == [
+        {"command": command, "stdout": "one\n", "stderr": ""},
+        {"command": command, "stdout": "one\ntwo\n\ufffd", "stderr": ""},
+    ]
+
+
+class _FirstPublicationOutlivesCancellation(_FirstPublicationBlocks):
+    """A publisher whose first publication waits for ``release`` even when
+    cancelled meanwhile, then lands and raises the cancellation.
+    """
+
+    async def publish(self, partial: ProvidedToolInvocationSucceeded) -> None:
+        cancelled = False
+        if not self.entered.is_set():
+            self.entered.set()
+            while not self.release.is_set():
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    cancelled = True
+        await _RecordedPartialResults.publish(self, partial)
+        if cancelled:
+            raise asyncio.CancelledError
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX live output test")
+async def test_posix_call_cancelled_while_it_closes_its_output_leaves_no_task(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A call whose reporter's first publication outlives a
+    cancellation, and a command that prints a line, then ends once that
+    publication started.
+    *Do*: Cancel the call while it waits for that publication to show the
+    rest, and let the publication end a little later.
+    *Assert*: The call raises the cancellation only once the publication
+    ended: no task it started is left running.
+    """
+    # Prepare
+    gate = tmp_path / "go"
+    published = _FirstPublicationOutlivesCancellation()
+    printer = _py(
+        "import os, sys, time\n"
+        "os.write(1, b'one\\n')\n"
+        "while not os.path.exists(sys.argv[1]):\n"
+        "    time.sleep(0.01)\n"
+    )
+    command = f"{printer} {shlex.quote(str(gate))}"
+    tasks_before = asyncio.all_tasks()
+    with show_partial_results_at(ActionResultReporter(published)):
+        run = asyncio.create_task(
+            run_target_bash({"workspace": str(tmp_path), "command": command})
+        )
+    await asyncio.wait_for(published.entered.wait(), timeout=5)
+    gate.touch()
+    await asyncio.sleep(0.5)
+
+    # Do
+    run.cancel()
+    asyncio.get_running_loop().call_later(0.3, published.release.set)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, timeout=10)
+
+    # Assert
+    assert published.release.is_set()
+    assert asyncio.all_tasks() - tasks_before == {asyncio.current_task()} - tasks_before
+
+
+def test_a_call_without_a_reporter_has_no_live_output() -> None:
+    """*Prepare*: No partial results target, then a target another host set.
+    *Do*: Open the live output of a command under each.
+    *Assert*: There is none: the command runs as it did before.
+    """
+    # Do
+    no_target = _target_bash_runner._LiveOutput.open("ls")
+    with show_partial_results_at(object()):
+        another_hosts_target = _target_bash_runner._LiveOutput.open("ls")
+
+    # Assert
+    assert (no_target, another_hosts_target) == (None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("windows", [False, True])
+async def test_run_target_bash_explicit_env_and_shell_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
+) -> None:
+    base = {"workspace": str(tmp_path), "command": "x"}
+    if windows:
+        seen: list[object] = []
+        proc = _FakeManagedProcess(exit_code=0)
+        _patch_fake_windows_runner(monkeypatch, proc, captured_env=seen)
+        env = MappingProxyType({"Path": "C:\\Bin", "K": "1"})
+        req = {**base, "command_environment": "powershell"}
+        res = await run_target_bash(req, env=env)
+        assert res["outcome"] == "succeeded" and type(seen[0]) is dict
+        assert seen[0] is seen[1] and seen[0] == {"Path": "C:\\Bin", "K": "1"}
+        return
+    if os.name == "nt":
+        pytest.skip("POSIX shell lookup")
+    monkeypatch.setenv("VIBE_AMBIENT_ONLY", "server")
+    monkeypatch.delenv("MISTRALAI_SANDBOX_COMMAND_SHELL", raising=False)
+    monkeypatch.setattr(sandbox_helpers.shell, "_login_shell", lambda: None)
+    body = '#!/bin/sh\nprintf "ok|%s|%s" "$C" "${VIBE_AMBIENT_ONLY:-u}"\n'
+    (shim := tmp_path / "bash").write_text(body)
+    shim.chmod(0o755)
+    env = MappingProxyType({"PATH": str(tmp_path), "C": "tok"})
+    res = await run_target_bash(base, env=env)
+    assert res["outcome"] == "succeeded"
+    assert _as_dict(res.get("output"))["stdout"] == "ok|tok|u"

@@ -4,7 +4,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 use tokio::sync::mpsc;
 use vibe_rs::app::{App, Status};
-use vibe_rs::commands::submission;
 use vibe_rs::config::ConfigField;
 use vibe_rs::input_modes::InputMode;
 use vibe_rs::message_queue::{self, Prompt, QueueItem};
@@ -106,10 +105,11 @@ async fn a_pending_command_preserves_draft_history_and_literal_prefixes() {
         paste_draft(&mut app, text);
         input::handle_paste(&mut app, " suffix".into());
         assert!(app.chat_input.restore_edit(false));
-        app.pending_command = Some("/help".into());
+        app.waiting
+            .push_back(vibe_rs::commands::waiting::Waiting::Command("/help".into()));
         let (tx, _rx) = mpsc::channel(1);
 
-        submission::flush_pending(&mut app, &stub(), &tx);
+        vibe_rs::commands::waiting::flush(&mut app, &stub(), &tx);
 
         assert_eq!(app.chat_input.mode, InputMode::Prompt);
         assert_eq!(app.chat_input.input, text);
@@ -136,6 +136,9 @@ fn history_shortcuts_do_not_clear_a_config_validation_error() {
         &mut app,
         ConfigField {
             name: "integer".into(),
+            label: String::new(),
+            group: String::new(),
+            shadowed_by: Default::default(),
             path: "/integer".into(),
             kind: "int".into(),
             raw_value: json!("invalid"),

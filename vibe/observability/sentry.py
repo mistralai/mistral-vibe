@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 import errno
 import os
+from pathlib import Path
 import platform
 import re
 import signal
@@ -11,11 +12,14 @@ import uuid
 
 from vibe import __version__
 from vibe.core.utils.exceptions import leaf_exceptions
+from vibe.observability import held_reports
 from vibe.utils.secrets import redact
 
 if TYPE_CHECKING:
     import asyncio
 
+    from sentry_sdk.envelope import Envelope
+    from sentry_sdk.transport import Transport
     from sentry_sdk.types import Event, Hint
 
 # Injected at release time by scripts/ci/inject-sentry-dsn.sh, for vibe-acp only.
@@ -30,6 +34,8 @@ _LAUNCH_ID = str(uuid.uuid4())
 
 # Set once init returns: mid-import, `sys.modules` holds a half-built SDK module.
 _started = False
+# The bound client writes to disk until the config gate is known.
+_holding = False
 # The app server for the terminal clients reports exceptions only, never error logs.
 _cli = False
 
@@ -43,7 +49,9 @@ _FILTERED_EXCEPTIONS: tuple[type[BaseException], ...] = (
 
 # Benign exception class names to drop without importing their modules.
 _FILTERED_EXCEPTION_NAMES: frozenset[str] = frozenset({
-    "RealtimeTranscriptionException"
+    "RealtimeTranscriptionException",
+    # Vibe was updated under a running agent; it asks for a restart.
+    "BackgroundWorkerOutdatedError",
 })
 
 
@@ -200,13 +208,25 @@ def _is_invalid_acp_notification(message: str, exc: BaseException) -> bool:
     )
 
 
+def _is_interrupted_shutdown(exc: BaseException) -> bool:
+    """A close cut short by a signal: its steps were interrupted or cancelled."""
+    from asyncio import CancelledError
+
+    return isinstance(exc, BaseExceptionGroup) and all(
+        isinstance(leaf, KeyboardInterrupt | CancelledError)
+        for leaf in leaf_exceptions(exc)
+    )
+
+
 def _is_benign_exception(exc: BaseException) -> bool:
     if isinstance(exc, _FILTERED_EXCEPTIONS):
         return True
     # Walk the cause/context chain: filtered types are often wrapped in a
     # generic RuntimeError.
     if any(
-        type(e).__name__ in _FILTERED_EXCEPTION_NAMES or _is_signal_killed_worker(e)
+        isinstance(e, KeyboardInterrupt)
+        or type(e).__name__ in _FILTERED_EXCEPTION_NAMES
+        or _is_signal_killed_worker(e)
         for e in _exception_chain(exc)
     ):
         return True
@@ -222,8 +242,9 @@ def _is_benign_exception(exc: BaseException) -> bool:
     ):
         return True
     # A group is benign when every failure in it is, e.g. several full-disk writes.
-    return isinstance(exc, BaseExceptionGroup) and all(
-        _is_benign_exception(leaf) for leaf in leaf_exceptions(exc)
+    return _is_interrupted_shutdown(exc) or (
+        isinstance(exc, BaseExceptionGroup)
+        and all(_is_benign_exception(leaf) for leaf in leaf_exceptions(exc))
     )
 
 
@@ -300,12 +321,63 @@ def init_sentry(*, enabled: bool, headless: bool, tags: Mapping[str, str]) -> bo
     return _init(enabled=enabled, headless=headless, tags=tags, cli=False)
 
 
+def hold_crash_reports(
+    directory: Path, *, headless: bool, tags: Mapping[str, str]
+) -> bool:
+    """Captures what fails before the config gate is known, to disk only."""
+    return _init(
+        enabled=True,
+        headless=headless,
+        tags=tags,
+        cli=False,
+        transport=_hold_transport(directory),
+    )
+
+
+def release_held_crash_reports(directory: Path) -> None:
+    """Sends *directory*'s held reports through the bound client."""
+    # Without a live client, as in a DSN-less build, they wait.
+    if (transport := _live_transport()) is None:
+        return
+    from sentry_sdk.envelope import Envelope
+
+    held_reports.release(
+        directory,
+        send=lambda data: transport.capture_envelope(Envelope.deserialize(data)),
+    )
+
+
+def _live_transport() -> Transport | None:
+    if not _started or _holding:
+        return None
+    import sentry_sdk
+
+    return sentry_sdk.get_client().transport
+
+
+def _hold_transport(directory: Path) -> Transport:
+    from sentry_sdk.transport import Transport
+
+    class HoldTransport(Transport):
+        def capture_envelope(self, envelope: Envelope) -> None:
+            held_reports.hold(directory, envelope.serialize())
+
+    return HoldTransport()
+
+
 def init_cli_sentry(*, enabled: bool, headless: bool, tags: Mapping[str, str]) -> bool:
     return _init(enabled=enabled, headless=headless, tags=tags, cli=True)
 
 
-def _init(*, enabled: bool, headless: bool, tags: Mapping[str, str], cli: bool) -> bool:
-    global _started, _cli
+def _init(
+    *,
+    enabled: bool,
+    headless: bool,
+    tags: Mapping[str, str],
+    cli: bool,
+    transport: Transport | None = None,
+) -> bool:
+    global _started, _cli, _holding
     if not enabled:
         _close_sentry()
         return False
@@ -316,18 +388,30 @@ def _init(*, enabled: bool, headless: bool, tags: Mapping[str, str], cli: bool) 
 
     import sentry_sdk
 
+    if _holding and transport is None:
+        _close_sentry()
     if sentry_sdk.is_initialized():
         _started = True
         return True
 
+    # Pass `transport` only when holding: an explicit `None` would replace the
+    # transport tests inject through `sentry_sdk.init`.
+    transport_kwargs: dict[str, Any] = (
+        {} if transport is None else {"transport": transport}
+    )
     sentry_sdk.init(
         dsn=dsn,
         release=f"vibe@{__version__}",
-        integrations=_cli_integrations() if cli else _acp_integrations(),
+        # Holding, only explicit captures: before the gate, error logs come
+        # from loading the config and quote its values.
+        integrations=_cli_integrations()
+        if cli or transport is not None
+        else _acp_integrations(),
         auto_enabling_integrations=False,
         server_name="vibe-app-server" if cli else "vibe-acp",
         include_local_variables=False,
         before_send=_before_send_cli if cli else _before_send,
+        **transport_kwargs,
     )
     if not sentry_sdk.is_initialized():
         return False
@@ -341,7 +425,8 @@ def _init(*, enabled: bool, headless: bool, tags: Mapping[str, str], cli: bool) 
     scope = sentry_sdk.get_global_scope()
     for key, value in global_tags.items():
         scope.set_tag(key, value)
-    if not cli:
+    _holding = transport is not None
+    if not cli and not _holding:
         # Release health: the SDK never starts a session itself; atexit ends it.
         sentry_sdk.start_session()
     _started = True
@@ -363,13 +448,14 @@ def _cli_integrations() -> list[Any]:
 
 
 def _close_sentry() -> None:
-    global _started
+    global _started, _holding
     # Never started means nothing to close: keep the disabled path import-free.
     if not _started:
         return
     import sentry_sdk
 
     _started = False
+    _holding = False
     if sentry_sdk.is_initialized():
         sentry_sdk.get_isolation_scope().end_session()
         sentry_sdk.get_client().close()
@@ -439,8 +525,10 @@ __all__ = [
     "capture_sentry_exception",
     "claim_cli_crash_report_dsn",
     "cli_crash_reporting_available",
+    "hold_crash_reports",
     "init_cli_sentry",
     "init_sentry",
+    "release_held_crash_reports",
     "report_unhandled_asyncio_errors",
     "scrub_paths",
     "set_sentry_tags",

@@ -16,7 +16,13 @@ import time
 from typing import Literal
 
 from mistralai_vibe_local_harness.vibe._mcp_cache import MCPDescriptorCache
-from mistralai_vibe_local_harness.vibe._mcp_command import names_a_path, stdio_command
+from mistralai_vibe_local_harness.vibe._mcp_command import (
+    names_a_path,
+    names_a_relative_path,
+    path_program,
+    stdio_command,
+    working_folder,
+)
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCP_DESCRIPTOR_CACHE_FORMAT_VERSION,
     MCP_DISCOVERY_PENDING,
@@ -1744,35 +1750,43 @@ def _source_error(failure: MCPRuntimeFailure) -> str:
 
 
 def _look_up_programs(configuration: ResolvedMCPCatalog) -> ResolvedMCPCatalog:
-    """Look each stdio server's bare command up on its search path, once for
-    this configuration: its descriptors, its pooled process and its start all
-    use the program found, so they never disagree. A failed lookup is kept on
-    the server too, so it holds only once this configuration is accepted.
+    """Find the program each stdio server starts, once for this
+    configuration: a bare command on its search path, a command written as a
+    relative path under its working folder. Its descriptors, its pooled
+    process and its start all use the program found, so they never disagree.
+    A failed lookup is kept on the server too, so it holds only once this
+    configuration is accepted.
     """
-    servers: list[ResolvedMCPServerConfig] = []
-    for server in configuration.servers:
-        if (
-            server.transport == "stdio"
-            and server.command
-            and server.command_search_path is not None
-            and not names_a_path(server.command)
+    return replace(
+        configuration,
+        servers=tuple(_look_up_program(server) for server in configuration.servers),
+    )
+
+
+def _look_up_program(server: ResolvedMCPServerConfig) -> ResolvedMCPServerConfig:
+    if server.transport != "stdio" or not server.command:
+        return server
+    try:
+        if names_a_relative_path(server.command):
+            program = path_program(server.command, working_folder(server.cwd))
+        elif server.command_search_path is not None and not names_a_path(
+            server.command
         ):
-            try:
-                program = stdio_command(server.command, server.command_search_path)
-            except MCPCommandNotFound as exc:
-                server = replace(server, program=None, command_not_found=str(exc))
-            else:
-                server = replace(server, program=program, command_not_found=None)
-        servers.append(server)
-    return replace(configuration, servers=tuple(servers))
+            program = stdio_command(server.command, server.command_search_path)
+        else:
+            return server
+    except MCPCommandNotFound as exc:
+        return replace(server, program=None, command_not_found=str(exc))
+    return replace(server, program=program, command_not_found=None)
 
 
 def _descriptor_fingerprint(server: ResolvedMCPServerConfig) -> str:
     """The fingerprint a server's descriptors are kept and discovered under.
 
-    A stdio server whose command the configuration looked up on a search path
-    also counts the program found: hosts whose search paths find different
-    programs for the same config never take each other's tools.
+    A stdio server whose program the configuration looked up (a bare command
+    on its search path, a relative path under its working folder) also counts
+    the program found: hosts whose search paths or working folders give
+    different programs for the same config never take each other's tools.
     """
     fingerprint = server.authorization.server_fingerprint
     if server.program is None:

@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::super::super::markdown::{self, LinkedLines};
 use super::super::super::{pulse, theme};
@@ -158,3 +159,63 @@ fn push_settled(lines: &mut LinkedLines, message: &str) {
 
 #[cfg(test)]
 mod tests;
+
+/// A `/btw` row: folded `⏵` in the main chat, unfolded `⏷` as an open side chat's divider; a click toggles it.
+pub(super) fn push_side_chat(
+    lines: &mut LinkedLines,
+    text: &str,
+    width: u16,
+    thread: Option<usize>,
+    unfolded: bool,
+) {
+    let link = thread.map(|thread| lines.link(thread.to_string(), markdown::LinkKind::SideChat));
+    let mark = theme::text(theme::primary()).add_modifier(ratatui::style::Modifier::BOLD);
+    let body = theme::muted_style();
+    let lead = format!("{} ", super::expand_marker(unfolded));
+    // Cells, not chars: a wide character must not wrap the row out of its one clickable line.
+    let room = usize::from(width).saturating_sub(lead.width() + "btw".width());
+    let tail = crate::utils::text::ellipsize(&format!(" {text}"), room);
+    let chars = lead.chars().map(|c| (c, body));
+    let chars = chars.chain("btw".chars().map(|c| (c, mark)));
+    let chars = chars.chain(tail.chars().map(|c| (c, body)));
+    let row: Vec<markdown::Sc> = chars.map(|(c, style)| (c, style, link)).collect();
+    lines.push_gap();
+    lines.push_row(Vec::new(), &row);
+}
+
+const SIDE_INPUT_PLACEHOLDER: &str = "Ask a follow-up";
+
+/// A `/btw` thread's input box: the draft between two rules, its caret and `Esc back` while it has the keyboard; a click focuses it.
+pub(super) fn push_side_input(
+    lines: &mut LinkedLines,
+    blocks: &[&str],
+    width: u16,
+    thread: Option<usize>,
+) {
+    let (text, caret) = match blocks {
+        [before, after] => (format!("{before}{after}"), Some(before.len())),
+        _ => (blocks.concat(), None),
+    };
+    let link = thread.map(|thread| lines.link(thread.to_string(), markdown::LinkKind::SideInput));
+    let rule = |width: usize| Span::styled("─".repeat(width), theme::border_style());
+    let hint = match caret {
+        Some(_) => crate::ui::composer_title::border_hint(&[crate::hints::BACK]).spans,
+        None => Vec::new(),
+    };
+    let hint_width: usize = hint.iter().map(Span::width).sum();
+    let mut bottom = vec![rule(usize::from(width).saturating_sub(hint_width))];
+    bottom.extend(hint);
+    let body = crate::ui::chat_input::inline_rows(&text, caret, width, SIDE_INPUT_PLACEHOLDER);
+    lines.push_gap();
+    let rows = std::iter::once(Line::from(rule(usize::from(width))))
+        .chain(body)
+        .chain(std::iter::once(Line::from(bottom)));
+    for line in rows {
+        let row: Vec<markdown::Sc> = line
+            .spans
+            .iter()
+            .flat_map(|span| span.content.chars().map(move |c| (c, span.style, link)))
+            .collect();
+        lines.push_row(Vec::new(), &row);
+    }
+}

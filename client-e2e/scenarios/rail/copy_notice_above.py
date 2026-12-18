@@ -1,4 +1,4 @@
-"""A copy notice sits on the row above the rail, which keeps every item."""
+"""A copy notice sits on the blank row above the status row, which keeps every rail item."""
 
 from __future__ import annotations
 

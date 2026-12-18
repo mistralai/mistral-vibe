@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-import contextlib
-import os
+from functools import cached_property
 from pathlib import Path
 from string import Template
 import subprocess
@@ -12,18 +11,19 @@ from typing import TYPE_CHECKING
 from vibe.core.paths import VIBE_HOME
 from vibe.core.prompts import UtilityPrompt
 from vibe.core.utils import WindowsShellKind, is_windows, resolve_windows_shell
+from vibe.core.utils.process_tree import kill_process_tree
 from vibe.utils.paths import to_git_bash_path
-from vibe.utils.platform import resolve_git_executable
+from vibe.utils.platform import session_git_executable
 
 if TYPE_CHECKING:
     from vibe.core.config import ProjectContextConfig
 
-_git_status_cache: dict[Path, Future[str]] = {}
+# By folder and git: two sessions in one folder may run different gits.
+_git_status_cache: dict[tuple[Path, str | None], Future[str]] = {}
 _git_status_lock = threading.Lock()
 
 GIT_TIMEOUT_MESSAGE = "Git operations timed out (large repository)"
 GIT_UNAVAILABLE_MESSAGE = "Not a git repository or git not available"
-_KILL_TIMEOUT_SECONDS = 2.0
 # The default-branch candidates, local and on origin. Named one by one so git
 # reads only these refs, never every ref.
 _DEFAULT_BRANCH_REFS = (
@@ -119,34 +119,6 @@ def render_project_context(abs_path: str, git_status: str) -> str:
     return Template(template).safe_substitute(abs_path=abs_path, git_status=git_status)
 
 
-def _kill_process_tree(process: subprocess.Popen[str]) -> None:
-    # Git for Windows' git.exe is a launcher whose child inherits the output
-    # pipes, so killing the launcher alone leaves reads blocked until the child
-    # exits. taskkill is addressed absolutely: a bare name would also be
-    # searched for in the working directory, which may be an untrusted repo.
-    if is_windows():
-        system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                [
-                    str(system_root / "System32" / "taskkill.exe"),
-                    "/PID",
-                    str(process.pid),
-                    "/T",
-                    "/F",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=_KILL_TIMEOUT_SECONDS,
-                check=False,
-            )
-    process.kill()
-    try:
-        process.communicate(timeout=_KILL_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.wait()
-
-
 class ProjectContextProvider:
     def __init__(
         self, config: ProjectContextConfig, root_path: str | Path = "."
@@ -160,12 +132,20 @@ class ProjectContextProvider:
     def get_git_status(self) -> str:
         return self._git_status(in_background=False).result()
 
+    @cached_property
+    def _git(self) -> str | None:
+        """The session's git, found where it runs: the status itself runs on
+        threads that do not carry the session's environment.
+        """
+        return session_git_executable(cwd=self.root_path)
+
     def _git_status(self, *, in_background: bool) -> Future[str]:
+        key = (self.root_path, self._git)
         with _git_status_lock:
-            if (status := _git_status_cache.get(self.root_path)) is not None:
+            if (status := _git_status_cache.get(key)) is not None:
                 return status
             status = Future[str]()
-            _git_status_cache[self.root_path] = status
+            _git_status_cache[key] = status
         if in_background:
             threading.Thread(
                 target=self._resolve_git_status,
@@ -187,7 +167,7 @@ class ProjectContextProvider:
     def _run_git(
         self, args: list[str], timeout: float
     ) -> subprocess.CompletedProcess[str]:
-        git = resolve_git_executable(cwd=self.root_path)
+        git = self._git
         if git is None:
             raise FileNotFoundError("No trusted Git executable is available")
         # -c core.fsmonitor= overrides (and disables) any fsmonitor hook a
@@ -213,7 +193,7 @@ class ProjectContextProvider:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            _kill_process_tree(process)
+            kill_process_tree(process)
             raise
         if process.returncode:
             raise subprocess.CalledProcessError(

@@ -27,6 +27,14 @@ from vibe.app_server._connection_protocol import (
     CliAuthMechanism as CliAuthMechanism,
     ClientAccount as ClientAccount,
     ClientCapabilities as ClientCapabilities,
+    ClientHookCapability as ClientHookCapability,
+    ClientHookDecision as ClientHookDecision,
+    ClientHookDefinitionParams as ClientHookDefinitionParams,
+    ClientHookErrorPolicy as ClientHookErrorPolicy,
+    ClientHookInputParams as ClientHookInputParams,
+    ClientHookInvokeParams as ClientHookInvokeParams,
+    ClientHookInvokeResponse as ClientHookInvokeResponse,
+    ClientHookType as ClientHookType,
     ClientInfo as ClientInfo,
     ClientToolCapability as ClientToolCapability,
     ClientToolMethod as ClientToolMethod,
@@ -159,6 +167,8 @@ SERVER_METHODS: tuple[str, ...] = (
     "connector_catalog/refresh",
     "connector_catalog/toggle",
     "diagnostics/logs/read",
+    "diagnostics/logLevel/read",
+    "diagnostics/logLevel/write",
     "events/read",
     "feedback/record",
     "feedback/shouldShow",
@@ -208,6 +218,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "projectLinks/inspectRoot",
     "projectLinks/resolveRoot",
     "projectLinks/unlink",
+    "commands/list",
     "projects/create",
     "projects/link",
     "projects/list",
@@ -262,6 +273,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "session/rewind/summarize",
     "session/settings/update",
     "session/shellCommand",
+    "session/sideQuestion",
     "session/start",
     "session/states/subscribe",
     "session/stop",
@@ -281,10 +293,15 @@ SERVER_METHODS: tuple[str, ...] = (
     "setup/oidc-cancel",
     "setup/oidc-probe",
     "setup/oidc-clear",
+    "setup/oidc-headers",
     "setup/oidc-list-tenants",
     "setup/oidc-select-tenant",
+    "setup/auth-status",
+    "setup/sign-out",
     "setup/load-credential",
     "setup/status",
+    "setup/browser-sign-in-start",
+    "setup/browser-sign-in-complete",
     "setup/store-credential",
     "setup/submit-choices",
     "shell/interrupt",
@@ -311,6 +328,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "subscriptions/list",
     "subscriptions/set",
     "storage/leftovers/clean",
+    "storage/leftovers/clean/cancel",
     "storage/sessions/delete",
     "storage/usage/read",
     "vibebot/deliver",
@@ -1540,6 +1558,7 @@ type StorageUsageRefreshReason = Literal[
     "fresh", "already_running", "running_elsewhere"
 ]
 STORAGE_USAGE_UPDATED: Final = "storage/usage/updated"
+STORAGE_LEFTOVERS_CLEAN_PROGRESS: Final = "storage/leftovers/clean/progress"
 
 
 class StorageUsageReadParams(ProtocolModel):
@@ -1630,10 +1649,6 @@ class StorageLeftoverFolder(ProtocolModel):
     id: str
     path: str
     bytes: int = 0
-    # A cleanup answered ``too_large_to_check`` for it and its top folder has
-    # not changed since: still listed, left out of ``reclaimable_bytes``;
-    # cleaning it again keeps it the same way. False from a server before it.
-    unverified: bool = False
 
 
 class StorageLeftoverCleanup(ProtocolModel):
@@ -1646,10 +1661,9 @@ class StorageLeftoverCleanup(ProtocolModel):
     """
 
     worktree_ids: list[str] = Field(default_factory=list)
-    unverified_worktree_ids: list[str] = Field(default_factory=list)
     broken_worktree_ids: list[str] = Field(default_factory=list)
     unknown_folders: list[StorageLeftoverFolder] = Field(default_factory=list)
-    # The measured healthy worktrees' sizes and the checked folders' sizes.
+    # The measured healthy worktrees' sizes and the unknown folders' sizes.
     reclaimable_bytes: int = 0
 
 
@@ -1689,21 +1703,16 @@ class StorageUsageReadResponse(ProtocolModel):
 
 
 class StorageLeftoversCleanParams(ProtocolModel):
+    # Client-chosen id echoed on ``storage/leftovers/clean/progress`` and
+    # required by ``storage/leftovers/clean/cancel``.
+    operation_id: str = Field(min_length=1)
     worktree_ids: list[str] = Field(default_factory=list)
     broken_worktree_ids: list[str] = Field(default_factory=list)
     folder_ids: list[str] = Field(default_factory=list)
 
 
-# ``too_large_to_check``: the folder's freshness walk ran out of time or
-# entries before it could tell the folder is unused.
 type StorageLeftoverKeptReason = Literal[
-    "claimed",
-    "in_use",
-    "kept_dirty",
-    "not_found",
-    "unsafe",
-    "error",
-    "too_large_to_check",
+    "claimed", "in_use", "kept_dirty", "not_found", "unsafe", "error"
 ]
 
 
@@ -1715,6 +1724,37 @@ class StorageLeftoverKept(ProtocolModel):
 class StorageLeftoversCleanResponse(ProtocolModel):
     removed: list[str] = Field(default_factory=list)
     kept: list[StorageLeftoverKept] = Field(default_factory=list)
+    # True when ``storage/leftovers/clean/cancel`` stopped the run early;
+    # items already removed stay in ``removed``.
+    cancelled: bool = False
+
+
+type StorageCleanupPhase = Literal["checking", "removing", "finishing"]
+
+
+class StorageLeftoversCleanProgressParams(ProtocolModel):
+    operation_id: str
+    phase: StorageCleanupPhase
+    # 1-based position of the item currently being processed (0 during
+    # ``finishing``).
+    item_index: int = 0
+    item_count: int = 0
+    # ``<bucket>/<name>`` of the item currently being processed; None during
+    # ``finishing``.
+    item_id: str | None = None
+    # Files and folders inspected so far during the item's freshness check.
+    entries_checked: int = 0
+    removed_count: int = 0
+    kept_count: int = 0
+
+
+class StorageLeftoversCleanCancelParams(ProtocolModel):
+    # Client-chosen id from ``storage/leftovers/clean``.
+    operation_id: str = Field(min_length=1)
+
+
+class StorageLeftoversCleanCancelResponse(ProtocolModel):
+    cancelled: bool = False
 
 
 class StorageSessionsDeleteParams(ProtocolModel):
@@ -2463,10 +2503,18 @@ class ConfigLayerValueWire(ProtocolModel):
     value: JsonValue = None
 
 
+class ConfigFieldGroupWire(ProtocolModel):
+    name: str
+    description: str = ""
+
+
 class ConfigFieldWire(ProtocolModel):
     name: str
     kind: ConfigFieldKind
     description: str
+    # Readable name and settings-screen group; empty from an older server.
+    label: str = ""
+    group: str = ""
     value: JsonValue = None
     path: str
     popular: bool = False
@@ -2479,6 +2527,9 @@ class ConfigFieldWire(ProtocolModel):
     # environment, the org's admin config), so a write would not take effect.
     # Defaulted so a client reading an older server sees every field writable.
     locked: bool = False
+    # Write targets whose write would not take effect, with the layer that
+    # keeps the value instead; empty from an older server.
+    shadowed_by: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _origin_from_layers(self) -> Self:
@@ -2509,6 +2560,8 @@ class ConfigFieldsReadParams(ProtocolModel):
 class ConfigFieldsReadResponse(ProtocolModel):
     fields: list[ConfigFieldWire]
     targets: list[str]
+    # Settings-screen groups in display order.
+    groups: list[ConfigFieldGroupWire] = Field(default_factory=list)
 
 
 class ConfigWriteOpWire(ProtocolModel):
@@ -2547,10 +2600,12 @@ class ConfigWriteResponse(ConfigMutationResponse):
     # Why a rejected write was refused, in words the user can act on.
     reason: str | None = None
     failures: list[str] = Field(default_factory=list)
-    # Paths the write persisted that a higher layer (the environment, the org's
-    # admin config) still decides, so the session does not run the value
-    # written. A warning: the write is kept and takes effect once that layer
-    # lets go.
+    # Paths the write persisted whose value another layer still decides, so the
+    # session does not run the value written: a higher layer (the project
+    # config over the user's, the environment, the org's admin config), or the
+    # merge dropping the target's value (a project's telemetry opt-in). Session
+    # overrides and the agent profile never count. A warning: the write is kept
+    # and takes effect once that layer lets go.
     shadowed: list[ConfigShadowedWrite] = Field(default_factory=list)
 
     @property
@@ -3141,6 +3196,28 @@ class DiagnosticsLogsReadResponse(ProtocolModel):
     logs: DebugLogPage
 
 
+class LogLevelReadParams(ProtocolModel):
+    pass
+
+
+class LogLevelResponse(ProtocolModel):
+    """This app-server process's log-level chain, as the settings surface reads it."""
+
+    session: str | None = None
+    env: str | None = None
+    config: str | None = None
+    effective: str
+
+
+class LogLevelWriteParams(ProtocolModel):
+    session_id: str
+    # A level for this process only, until it restarts. Absent means keep.
+    session_override: str | None = None
+    # The config layer's `log_level`: a level persists it, null clears it back
+    # to the layer default. Absent means keep.
+    config_level: str | None = None
+
+
 class ConnectorCatalogToolView(ProtocolModel):
     name: str
     description: str | None = None
@@ -3462,6 +3539,31 @@ class SessionSuggestPromptParams(ProtocolModel):
 
 class SessionSuggestPromptResponse(ProtocolModel):
     text: str | None = None
+
+
+class SessionSideQuestionExchange(ProtocolModel):
+    question: str
+    answer: str
+
+
+class SessionSideQuestionParams(ProtocolModel):
+    session_id: str
+    question: str = Field(min_length=1)
+    # The thread's earlier side questions and answers, oldest first.
+    previous: list[SessionSideQuestionExchange] = Field(default_factory=list)
+    # Set to stream the answer as `session/sideQuestion/delta` notifications naming it.
+    request_id: str | None = None
+
+
+class SessionSideQuestionResponse(ProtocolModel):
+    answer: str | None = None
+
+
+class SessionSideQuestionDeltaParams(ProtocolModel):
+    session_id: str
+    request_id: str
+    # The whole answer written so far: a provider retry can make it shorter.
+    text: str
 
 
 class WorkspacePromptPrepareParams(ProtocolModel):
@@ -3898,6 +4000,34 @@ class SetupStatusResponse(ProtocolModel):
     mistral_active_credential_source: ProviderCredentialSourceKind | None = None
 
 
+class SetupAuthStatusParams(ProtocolModel):
+    pass
+
+
+class SetupAuthStatusResponse(ProtocolModel):
+    """The auth surface the signed-in client reads: the same state assessment
+    the CLI's own setup wizard performs, with the pin kept as a separate flag
+    so an older client still parses (the extension folds it into one kind).
+    """
+
+    authenticated: bool
+    auth_state: Literal[
+        "signed_out",
+        "auth_not_required",
+        "os_keyring",
+        "vibe_home_env_file",
+        "process_env",
+        "unsupported_provider",
+    ]
+    sign_out_available: bool
+    custom_domain: str | None = None
+    custom_domain_locked: bool = False
+
+
+class SetupSignOutParams(ProtocolModel):
+    pass
+
+
 class SetupStoreCredentialParams(ProtocolModel):
     # The provider name; the server resolves it against its own config so the
     # client never carries credential-adjacent state it does not own.
@@ -4106,6 +4236,20 @@ class ProjectsSetCloudParams(ProtocolModel):
 
 class ProjectMutationResponse(ProtocolModel):
     project: LocalProjectView
+
+
+class CommandView(ProtocolModel):
+    name: str = Field(min_length=1)
+    description: str
+    input_hint: str | None = None
+
+
+class CommandsListParams(ProtocolModel):
+    pass
+
+
+class CommandsListResponse(ProtocolModel):
+    commands: list[CommandView]
 
 
 class GoalGetParams(ProtocolModel):

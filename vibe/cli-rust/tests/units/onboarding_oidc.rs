@@ -388,12 +388,13 @@ fn oidc_completed_submits_choices_after_the_success_dwell() {
             cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            storage_notice: None,
         },
     );
     let (at, action) = state.finished.as_ref().expect("armed");
     assert!(matches!(
         action,
-        Action::CompleteOidc(Some(vibe_rs::server::CliAuthMechanism::Oidc))
+        Action::CompleteOidc(Some(vibe_rs::server::CliAuthMechanism::Oidc), None)
     ));
     assert!(*at >= before + SUCCESS_DWELL);
 }
@@ -512,6 +513,7 @@ fn oidc_device_flow_wire_and_state_folding() {
                 "https://auth.mistral.ai/device?user_code=WDJB-MJHT".into(),
             ),
             user_code: "WDJB-MJHT".into(),
+            fallback_reason: None,
         },
     );
     assert!(state.device_flow);
@@ -530,6 +532,7 @@ fn oidc_device_flow_wire_and_state_folding() {
             verification_uri: "https://auth.mistral.ai/device".into(),
             verification_uri_complete: None,
             user_code: "ABCD-1234".into(),
+            fallback_reason: None,
         },
     );
     assert_eq!(
@@ -688,6 +691,7 @@ fn esc_is_ignored_during_device_finishing_and_success_dwell() {
             verification_uri: "https://auth.mistral.ai/device".into(),
             verification_uri_complete: None,
             user_code: "WDJB-MJHT".into(),
+            fallback_reason: None,
         },
     );
     apply_sign_in_event(
@@ -715,6 +719,7 @@ fn esc_is_ignored_during_device_finishing_and_success_dwell() {
             cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            storage_notice: None,
         },
     );
     assert!(device.browser_sign_in.is_finishing());
@@ -761,6 +766,7 @@ fn late_oidc_completed_after_failure_transitions_to_success_and_locks_retry() {
             cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            storage_notice: None,
         },
     );
     assert_eq!(state.browser_sign_in.variant, SignInVariant::Success);

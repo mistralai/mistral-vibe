@@ -169,7 +169,7 @@ fn interrupt_marker_stays_above_the_next_prompt_when_a_snapshot_drops_rows() {
 }
 
 #[test]
-fn a_row_whose_next_anchor_is_gone_goes_right_below_the_server_row_above_it() {
+fn a_row_stays_under_its_anchor_when_the_row_below_it_is_gone() {
     let mut transcript = Transcript::default();
     transcript.add(&server("a", "user"));
     super::add_interrupt(&mut transcript, "marker");
@@ -189,7 +189,7 @@ fn a_row_whose_next_anchor_is_gone_goes_right_below_the_server_row_above_it() {
 }
 
 #[test]
-fn a_row_without_both_anchors_stays_below_the_rows_restored_before_it() {
+fn a_row_whose_anchor_is_gone_goes_above_the_next_server_row_kept() {
     let mut transcript = Transcript::default();
     transcript.add(&server("a", "user"));
     super::add_interrupt(&mut transcript, "marker");
@@ -221,6 +221,23 @@ fn a_hidden_prompt_is_dropped_but_queued_and_echoed_ones_stay() {
 
     let ids: Vec<&str> = transcript.lines().map(|entry| entry.id).collect();
     assert_eq!(ids, ["old", "next"]);
+}
+
+#[test]
+fn a_btw_question_is_no_unconfirmed_prompt() {
+    let mut transcript = Transcript::default();
+    transcript.add(&server("old", "user"));
+    add_message(
+        &mut transcript,
+        "btw-q-0-0",
+        crate::side_question::QUESTION_ROLE,
+        "why?",
+    );
+
+    drop_unconfirmed_prompts(&mut transcript, Some("turn-hidden"));
+
+    let ids: Vec<&str> = transcript.lines().map(|entry| entry.id).collect();
+    assert_eq!(ids, ["old", "btw-q-0-0"]);
 }
 
 #[test]

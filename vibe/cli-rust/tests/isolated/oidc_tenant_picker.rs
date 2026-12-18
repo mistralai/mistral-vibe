@@ -171,7 +171,7 @@ async fn onboarding_oidc_multi_tenant_shows_picker_and_single_tenant_auto_select
         &mut wizard,
         &mut None,
         &client,
-        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc), None),
     )
     .await
     .is_none());
@@ -217,7 +217,7 @@ async fn onboarding_oidc_multi_tenant_shows_picker_and_single_tenant_auto_select
         &mut single_wizard,
         &mut None,
         &single_client,
-        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc), None),
     )
     .await;
     assert!(matches!(close, Some(actions::Close::Completed(..))));
@@ -250,6 +250,7 @@ async fn migration_defers_cleanup_and_auto_matches_suggested_or_prompts_picker()
                 cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                 stored_api_key_removal: Some(StoredApiKeyRemoval::Removed),
                 shell_api_key_preserved: false,
+                ..
             } = ev.event
             {
                 saw_completed = true;

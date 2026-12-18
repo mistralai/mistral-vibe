@@ -61,6 +61,7 @@ class AppliedCompletion(BaseModel):
     context_window: int | None = None
     max_output_tokens: int | None = None
     input_modalities: list[InputModality] | None = None
+    max_images: int | None = None
 
     @classmethod
     def of(
@@ -84,6 +85,7 @@ class AppliedCompletion(BaseModel):
             context_window=facts.context_window,
             max_output_tokens=route.max_output_tokens,
             input_modalities=[InputModality(item) for item in facts.input_modalities],
+            max_images=facts.max_images,
         )
 
     @classmethod
@@ -193,6 +195,7 @@ def session_config_from_agent_config(
                     else tuple(completion.input_modalities)
                 ),
                 compaction_threshold=written.auto_compact_threshold,
+                max_images=completion.max_images,
             ),
             route,
         )
@@ -200,8 +203,15 @@ def session_config_from_agent_config(
         raise SessionConfigRejectedError(["completion"]) from invalid
     facts = compiled.profile.facts
     room = output_room(facts.context_window, facts.compaction_threshold)
+    same_model = route.model == current_local.active_model.model
+    # Compiled without the catalogue card: the same model keeps the facts its
+    # card gave it.
+    card = current_local.active_model if same_model else compiled.profile.format
     route = replace(
-        route, reasoning=compiled.profile.format.reasoning, output_room=room
+        route,
+        reasoning=card.reasoning,
+        picks_own_sampling=card.picks_own_sampling,
+        output_room=room,
     )
     # Compaction follows the model unless the Session set its own.
     follows = current_local.compaction_model == current_local.active_model
@@ -209,11 +219,7 @@ def session_config_from_agent_config(
         current_local,
         active_model=route,
         # The alias named the previous model: kept only while the model is the same.
-        active_model_alias=(
-            current_local.active_model_alias
-            if route.model == current_local.active_model.model
-            else None
-        ),
+        active_model_alias=current_local.active_model_alias if same_model else None,
         compaction_model=route if follows else current_local.compaction_model,
     )
     context = current_core.settings.context.model_copy(

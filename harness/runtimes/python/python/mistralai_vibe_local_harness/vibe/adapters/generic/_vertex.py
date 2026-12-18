@@ -33,11 +33,22 @@ from mistralai_vibe_local_harness.vibe.completion_profile import (
     ReasoningSupport,
 )
 
+# The locations whose host is not ``<region>-aiplatform.googleapis.com``: the global
+# endpoint and the ``us`` and ``eu`` multi-region endpoints
+# (https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-partner-models).
+# The Harness runtime's ``_VERTEX_LOCATION_HOSTS`` (``anthropic_clouds.py``) and
+# Mistral's foundry proxy also build Vertex AI hosts: a change to this table goes in all
+# three.
+_LOCATION_HOSTS = {
+    "global": "aiplatform.googleapis.com",
+    "us": "aiplatform.us.rep.googleapis.com",
+    "eu": "aiplatform.eu.rep.googleapis.com",
+}
+
 
 def build_vertex_base_url(region: str) -> str:
-    if region == "global":
-        return "https://aiplatform.googleapis.com"
-    return f"https://{region}-aiplatform.googleapis.com"
+    host = _LOCATION_HOSTS.get(region, f"{region}-aiplatform.googleapis.com")
+    return f"https://{host}"
 
 
 def build_vertex_endpoint(

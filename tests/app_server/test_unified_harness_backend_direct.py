@@ -169,6 +169,9 @@ async def test_unified_adapter_tracks_open_callbacks_for_delivery_lifecycle(
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
 
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
+
         async def respond_to_callback(self, params: object) -> object:
             self.rejected = params
             return SimpleNamespace(
@@ -285,6 +288,9 @@ async def test_unified_adapter_adds_path_scope_choices_to_approval_callbacks(
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
 
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
+
     adapter = _inert_adapter(FakeSession(), None, str(tmp_path))
     callback = _approval_callback(
         session_id="session-1",
@@ -349,6 +355,9 @@ async def test_unified_adapter_records_only_an_approval_that_outlives_the_call(
 
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
+
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
 
         async def respond_to_callback(self, _params: object) -> object:
             return SimpleNamespace(
@@ -426,6 +435,9 @@ async def test_unified_adapter_records_nothing_for_a_guarded_allowed_file_write(
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
 
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
+
         async def respond_to_callback(self, _params: object) -> object:
             return SimpleNamespace(
                 response={"accepted": True, "last_event_id": 1},
@@ -494,6 +506,9 @@ async def _answer_smart_read(
 
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
+
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
 
         async def respond_to_callback(self, _params: object) -> object:
             return SimpleNamespace(
@@ -612,6 +627,9 @@ async def test_unified_adapter_refuses_an_unoffered_path_scope_without_granting_
 
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
+
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
 
         async def respond_to_callback(self, params: object) -> object:
             self.received = params
@@ -2034,6 +2052,9 @@ async def test_unified_flush_events_does_not_wait_before_event_stream_starts(
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
 
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
+
         def pin(self, _pin: SessionPin) -> str | None:
             return None
 
@@ -2103,6 +2124,9 @@ async def test_unified_flush_events_tracks_queue_event_watermarks(
 
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
+
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
 
         def __init__(self) -> None:
             self.events_started = asyncio.Event()
@@ -2219,6 +2243,9 @@ async def test_unified_adapter_preserves_canonical_queue_entries(
 
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
+
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
 
         def pin(self, pin: SessionPin) -> str | None:
             return self._pins.get(pin)
@@ -2837,6 +2864,9 @@ class _CeilingSession:
     def configure_waiting_turn_steer(self, steered: object) -> None:
         """Unused: no queued input joins a waiting turn here."""
 
+    def configure_model_wait_wake_source(self, source: object) -> None:
+        """Unused: nothing outside the session ends a wait here."""
+
     def pin(self, _pin: Any) -> str | None:
         return None
 
@@ -3021,6 +3051,9 @@ async def test_unified_root_subscription_translates_child_session_events(
 
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
+
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
 
         def pin(self, _pin: SessionPin) -> str | None:
             return None
@@ -3830,6 +3863,9 @@ async def test_unified_adapter_live_registration_overwrites_a_seeded_child(
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
 
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
+
         def pin(self, _pin: SessionPin) -> str | None:
             return None
 
@@ -4259,6 +4295,9 @@ async def test_unified_flush_events_returns_after_an_event_carrying_a_signal(
 
         def configure_waiting_turn_steer(self, steered: object) -> None:
             """Unused: no queued input joins a waiting turn here."""
+
+        def configure_model_wait_wake_source(self, source: object) -> None:
+            """Unused: nothing outside the session ends a wait here."""
 
         def pin(self, _pin: SessionPin) -> str | None:
             return None

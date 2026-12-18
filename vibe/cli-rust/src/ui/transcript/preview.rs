@@ -110,6 +110,7 @@ pub fn draw_tail(
         top: 1,
         height: area.height,
         width,
+        max_scroll: overflow,
         enabled: sticky,
     };
     let pinned = sticky::measure(&pin, hidden);
@@ -235,6 +236,8 @@ pub fn draw_tail(
         links: links
             .into_iter()
             .filter(|link| !link_covered(link, first))
+            // A /btw row reopens a thread of the live session only.
+            .filter(|link| link.kind() != crate::ui::markdown::LinkKind::SideChat)
             .collect(),
         entries,
         outlines,

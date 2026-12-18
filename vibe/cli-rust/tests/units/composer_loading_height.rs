@@ -9,6 +9,13 @@ use vibe_rs::ui::notice;
 
 use crate::support::{message, render, rows, session_state};
 
+/// Mask digits so two renders compare equal across an elapsed-timer second boundary.
+fn mask_digits(row: &str) -> String {
+    row.chars()
+        .map(|c| if c.is_ascii_digit() { '#' } else { c })
+        .collect()
+}
+
 #[test]
 fn empty_and_single_line_composer_take_one_content_row() {
     let mut app = App::default();
@@ -60,7 +67,7 @@ fn loading_area_is_a_blank_row_over_one_status_row_on_empty_and_idle_sessions() 
 }
 
 #[test]
-fn notice_beside_status_rail_takes_its_own_row_above_the_status_row() {
+fn notice_sits_on_the_blank_row_above_the_status_row() {
     let mut app = App::default();
     app.set_status(Status::Generating {
         since: vibe_rs::clock::now(),
@@ -79,11 +86,19 @@ fn notice_beside_status_rail_takes_its_own_row_above_the_status_row() {
 
     notice::show(&mut app, Severity::Information, "Copied to clipboard", 4);
     let with_notice = rows(&render(80, 24, |f| app.draw(f)));
-    assert_eq!(app.view.loading_selection_region.area.height, 3);
-    assert_eq!(with_notice[17].trim(), "", "{with_notice:#?}");
-    assert!(with_notice[18].contains("Copied to clipboard"));
-    assert!(with_notice[19].contains("Generating"));
-    assert!(with_notice[19].contains("0/1"));
+    assert_eq!(
+        app.view.loading_selection_region.area.height, 2,
+        "the notice adds no row: {with_notice:#?}"
+    );
+    assert!(
+        with_notice[18].contains("Copied to clipboard"),
+        "{with_notice:#?}"
+    );
+    assert_eq!(
+        mask_digits(&with_notice[19]),
+        mask_digits(&without_notice[19]),
+        "the status row is untouched: {with_notice:#?}"
+    );
 }
 
 #[test]
@@ -126,12 +141,18 @@ fn wrapped_loading_line_with_status_rail_and_notice_never_overlaps() {
     notice::show(&mut app, Severity::Information, "Copied", 4);
     let with = rows(&render(36, 24, |f| app.draw(f)));
     let area = app.view.loading_selection_region.area;
-    assert_eq!(area.height, wrapped_height + 1);
-    assert_eq!(with[usize::from(area.y)].trim(), "", "{with:#?}");
-    let top = usize::from(area.y) + 1;
+    assert_eq!(
+        area.height, wrapped_height,
+        "the notice adds no row: {with:#?}"
+    );
+    let top = usize::from(area.y);
     assert!(with[top].contains("Copied"), "{:?}", with[top]);
-    assert!(!with[top].contains("Generating"), "{:?}", with[top]);
-    assert!(with[top + 1].contains("Generating"), "{:?}", with[top + 1]);
+    let masked = |rows: &[String]| rows.iter().map(|row| mask_digits(row)).collect::<Vec<_>>();
+    assert_eq!(
+        masked(&with[top + 1..]),
+        masked(&without[top + 1..]),
+        "the status rows are untouched: {with:#?}"
+    );
 }
 
 #[test]
@@ -206,4 +227,95 @@ fn blank_row_separates_a_full_transcript_from_the_generating_row() {
     assert!(screen[blank - 1].contains("story line"), "{screen:#?}");
     assert_eq!(screen[blank].trim(), "", "{screen:#?}");
     assert!(screen[blank + 1].contains("Generating"), "{screen:#?}");
+}
+
+#[test]
+fn scrolling_the_transcript_up_keeps_the_generating_row() {
+    let mut app = App::default();
+    let reply = (1..=40)
+        .map(|i| format!("- story line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.view.transcript.load_snapshot(&session_state(
+        "s",
+        vec![
+            message("u1", "user", "tell me a story"),
+            message("a1", "assistant", &reply),
+        ],
+    ));
+    app.set_status(Status::Generating {
+        since: clock::now(),
+    });
+    let bottom = rows(&render(80, 24, |f| app.draw(f)));
+    assert!(
+        bottom.iter().any(|row| row.contains("Generating")),
+        "{bottom:#?}"
+    );
+
+    app.view.scroll = 5;
+    app.view.scroll_target = 5;
+    let scrolled = rows(&render(80, 24, |f| app.draw(f)));
+    assert!(
+        scrolled.iter().any(|row| row.contains("Generating")),
+        "{scrolled:#?}"
+    );
+}
+
+#[test]
+fn a_wrapped_generating_row_keeps_its_rows_so_the_top_stays_reachable() {
+    let mut checked = 0;
+    for height in 18u16..40 {
+        let mut app = App::default();
+        app.view.transcript.load_snapshot(&session_state(
+            "s",
+            vec![
+                message("u1", "user", "hi"),
+                message("a1", "assistant", "- l1\n- l2"),
+            ],
+        ));
+        app.set_status(Status::Generating {
+            since: clock::now(),
+        });
+        render(24, height, |f| app.draw(f));
+        render(24, height, |f| app.draw(f));
+        if app.view.at_top {
+            continue;
+        }
+        app.view.scroll_target = 500;
+        for _ in 0..4 {
+            app.view.scroll = app.view.scroll_target;
+            render(24, height, |f| app.draw(f));
+        }
+        assert!(app.view.at_top && app.view.scroll_target > 0, "{height}");
+        checked += 1;
+    }
+    assert!(checked > 0, "some height overflows by the wrapped rows");
+}
+
+#[test]
+fn a_startup_failure_stays_shown_while_the_transcript_is_scrolled_up() {
+    let mut app = App::default();
+    let reply = (1..=40)
+        .map(|i| format!("- story line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.view.transcript.load_snapshot(&session_state(
+        "s",
+        vec![
+            message("u1", "user", "hi"),
+            message("a1", "assistant", &reply),
+        ],
+    ));
+    app.session.status = Status::Failed;
+    app.session.startup_error = Some("bad config".into());
+    app.view.scroll = 5;
+    app.view.scroll_target = 5;
+    let screen = rows(&render(80, 24, |f| app.draw(f)));
+    assert!(app.view.scroll > 0, "{screen:#?}");
+    assert!(
+        screen
+            .iter()
+            .any(|row| row.contains("Failed to initialize: bad config")),
+        "{screen:#?}"
+    );
 }

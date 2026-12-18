@@ -46,6 +46,43 @@ async def test_http_account_gateway_parses_strict_response(respx_mock) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_value", "expected_value", "expected_malformed"),
+    [
+        (True, True, False),
+        (False, False, False),
+        (None, None, False),
+        ("true", False, True),
+        ("false", False, True),
+        (1, False, True),
+        (0, False, True),
+        ([], False, True),
+    ],
+)
+async def test_http_account_gateway_parses_is_vibe_api_key_fail_closed(
+    respx_mock, raw_value: object, expected_value: bool | None, expected_malformed: bool
+) -> None:
+    respx_mock.get("https://console.test/api/vibe/whoami").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "plan_type": "CHAT",
+                "plan_name": "INDIVIDUAL",
+                "is_vibe_api_key": raw_value,
+            },
+        )
+    )
+
+    result = await HttpAccountGateway().read(
+        base_url="https://console.test",
+        credentials=ApiKeyPlatformCredentialProvider.from_api_key("server-secret"),
+    )
+
+    assert result.is_vibe_api_key is expected_value
+    assert result.is_vibe_api_key_malformed is expected_malformed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [401, 403])
 async def test_http_account_gateway_maps_unauthorized_status(
     respx_mock, status_code: int

@@ -1,7 +1,10 @@
+use std::time::Instant;
+
 use crate::core::checkpoint::Checkpoint;
 use crate::core::config::{ContextSettings, HarnessConfig};
 use crate::core::conversation::ConversationSeed;
 use crate::core::error::{CoreError, RestoreError};
+use crate::core::features::programmatic_tool_calling::{ApplyClock, HostStepClock};
 use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::state::{ActivePhase, ActiveTurn, HarnessState, StateInspection, TurnState};
 use crate::core::step_protocol::Action;
@@ -21,6 +24,13 @@ use delivery::{CompactionInputSource, ModelInputSource, PreparedInput, StepDeliv
 pub(crate) struct HarnessSession {
     state: HarnessState,
     delivery: StepDelivery,
+    /// The Host step the last input belonged to, for the shared round
+    /// deadline under `max_round_ms`. Not checkpointed: a restored or rebuilt
+    /// Session starts with none. Each rebuild in the middle of a Host step (a
+    /// restore, or the Runtime's rollback, which rebuilds Core for each command
+    /// it refuses) starts that step's deadline afresh, so the step's rounds can
+    /// run for up to one more limit per rebuild.
+    host_step: HostStepClock,
 }
 
 impl HarnessSession {
@@ -175,6 +185,7 @@ impl HarnessSession {
         Ok(Self {
             state: checkpoint.restore_moved_from(config, moved_from)?,
             delivery: StepDelivery::resumed(resume_input_id)?,
+            host_step: HostStepClock::default(),
         })
     }
 
@@ -182,10 +193,26 @@ impl HarnessSession {
         Self {
             state,
             delivery: StepDelivery::default(),
+            host_step: HostStepClock::default(),
         }
     }
 
+    /// Applies one input, all or nothing.
+    ///
+    /// Under a round limit (`settings.tools.programmatic.max_round_ms`, which
+    /// the Workflows host sets), an input with the determinism time of the
+    /// input before it belongs to the same Host step, and its program rounds
+    /// share that step's deadline: the Workflows host gives every input of one
+    /// workflow activation the activation's time, and its workflow task bounds
+    /// the whole activation, not each input. Two steps with the same time share
+    /// it too; their rounds are then cut earlier, never let run longer.
+    /// Without a round limit, rounds do not read the step's start: each gets
+    /// the default limit from when it starts.
     pub(crate) fn apply(&mut self, input: HarnessInput) -> HarnessApplyResult {
+        let _clock = ApplyClock::start_at(
+            self.host_step
+                .start(input.determinism.time_unix_ms, Instant::now()),
+        );
         let mut candidate = self.clone();
         match candidate.apply_accepted(input) {
             Ok(transition) => {

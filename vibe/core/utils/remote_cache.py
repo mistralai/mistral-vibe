@@ -206,16 +206,17 @@ class RemoteCache[K: Hashable, V]:
                 key, state, force=state.doubted, refresh_after_s=refresh_after_s
             )
 
-    async def settled(self, key: K, *, timeout_s: float) -> None:
+    async def settled(self, key: K, *, timeout_s: float) -> bool:
         """Wait, at most ``timeout_s``, for the refresh in flight to end,
-        whatever its outcome; returns at once with none.
+        whatever its outcome; returns whether a refresh was in flight.
         """
         state = self._states.get(key)
         flight = state.flight if state is not None else None
         if flight is None:
-            return
+            return False
         with contextlib.suppress(Exception):
             await asyncio.wait_for(asyncio.shield(flight), timeout_s)
+        return True
 
     async def first(self, key: K, *, timeout_s: float) -> Cached[V] | None:
         """The cached value, or, with none, the first fetch's.

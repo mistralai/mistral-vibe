@@ -582,6 +582,8 @@
       "fields": [
         {
           "name": "active_model",
+          "label": "Active model",
+          "group": "Models",
           "kind": "str",
           "description": "",
           "value": "mistral-medium-3.5",
@@ -598,6 +600,8 @@
         },
         {
           "name": "providers",
+          "label": "Providers",
+          "group": "Models",
           "kind": "complex",
           "description": "",
           "value": [
@@ -644,6 +648,8 @@
         },
         {
           "name": "models",
+          "label": "Models",
+          "group": "Models",
           "kind": "complex",
           "description": "",
           "value": {
@@ -714,6 +720,8 @@
         },
         {
           "name": "allowed_models",
+          "label": "Allowed models",
+          "group": "Models",
           "kind": "list",
           "description": "An explicit list of model aliases/patterns to allow. If set, only these models are selectable. An empty list allows all configured models. Supports glob patterns (e.g., 'mistral-*') and regex with 're:' prefix.",
           "value": [],
@@ -730,6 +738,8 @@
         },
         {
           "name": "compaction_model",
+          "label": "Compaction model",
+          "group": "Models",
           "kind": "complex",
           "description": "",
           "value": null,
@@ -746,6 +756,8 @@
         },
         {
           "name": "auto_compact_threshold",
+          "label": "Auto compact threshold",
+          "group": "Models",
           "kind": "int",
           "description": "",
           "value": 200000,
@@ -762,6 +774,8 @@
         },
         {
           "name": "active_transcribe_model",
+          "label": "Transcription model",
+          "group": "Voice",
           "kind": "str",
           "description": "",
           "value": "voxtral-realtime",
@@ -778,6 +792,8 @@
         },
         {
           "name": "transcribe_providers",
+          "label": "Transcribe providers",
+          "group": "Voice",
           "kind": "complex",
           "description": "",
           "value": [
@@ -808,6 +824,8 @@
         },
         {
           "name": "transcribe_models",
+          "label": "Transcribe models",
+          "group": "Voice",
           "kind": "complex",
           "description": "",
           "value": [
@@ -844,6 +862,8 @@
         },
         {
           "name": "active_tts_model",
+          "label": "Speech model",
+          "group": "Voice",
           "kind": "str",
           "description": "",
           "value": "voxtral-tts",
@@ -860,6 +880,8 @@
         },
         {
           "name": "tts_providers",
+          "label": "TTS providers",
+          "group": "Voice",
           "kind": "complex",
           "description": "",
           "value": [
@@ -890,6 +912,8 @@
         },
         {
           "name": "tts_models",
+          "label": "TTS models",
+          "group": "Voice",
           "kind": "complex",
           "description": "",
           "value": [
@@ -922,6 +946,8 @@
         },
         {
           "name": "enabled_tools",
+          "label": "Enabled tools",
+          "group": "Tools & MCP",
           "kind": "list",
           "description": "An explicit list of tool names/patterns to enable. If set, only these tools will be active. Supports glob patterns (e.g., 'serena_*') and regex with 're:' prefix (e.g., 're:^serena_.*').",
           "value": [],
@@ -938,6 +964,8 @@
         },
         {
           "name": "disabled_tools",
+          "label": "Disabled tools",
+          "group": "Tools & MCP",
           "kind": "list",
           "description": "A list of tool names/patterns to disable after 'enabled_tools' filtering. Supports glob patterns and regex with 're:' prefix.",
           "value": [],
@@ -954,6 +982,8 @@
         },
         {
           "name": "mcp_servers",
+          "label": "MCP servers",
+          "group": "Tools & MCP",
           "kind": "complex",
           "description": "Preferred MCP server configuration entries.",
           "value": [],
@@ -970,6 +1000,8 @@
         },
         {
           "name": "enable_connectors",
+          "label": "Connectors enabled",
+          "group": "Tools & MCP",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -986,6 +1018,8 @@
         },
         {
           "name": "connectors",
+          "label": "Connectors",
+          "group": "Tools & MCP",
           "kind": "complex",
           "description": "Per-connector settings (disable, disabled_tools).",
           "value": [],
@@ -1002,6 +1036,8 @@
         },
         {
           "name": "agent_paths",
+          "label": "Agent paths",
+          "group": "Agents",
           "kind": "list",
           "description": "Additional directories to search for custom agent profiles. Each path may be absolute or relative to the current working directory.",
           "value": [],
@@ -1018,6 +1054,8 @@
         },
         {
           "name": "enabled_agents",
+          "label": "Enabled agents",
+          "group": "Agents",
           "kind": "list",
           "description": "An explicit list of agent names/patterns to enable. If set, only these agents will be available. Supports glob patterns (e.g., 'custom-*') and regex with 're:' prefix.",
           "value": [],
@@ -1034,6 +1072,8 @@
         },
         {
           "name": "disabled_agents",
+          "label": "Disabled agents",
+          "group": "Agents",
           "kind": "list",
           "description": "A list of agent names/patterns to disable. Ignored if 'enabled_agents' is set. Supports glob patterns and regex with 're:' prefix.",
           "value": [],
@@ -1050,6 +1090,8 @@
         },
         {
           "name": "default_agent",
+          "label": "Default agent",
+          "group": "Agents",
           "kind": "str",
           "description": "Agent profile to use when no --agent flag is passed. Builtin: ask, accept-edits, smart-approve, auto-approve. Applies in both interactive and programmatic (-p/--prompt) mode.",
           "value": "accept-edits",
@@ -1070,6 +1112,8 @@
         },
         {
           "name": "skill_paths",
+          "label": "Skill paths",
+          "group": "Tools & MCP",
           "kind": "list",
           "description": "Additional directories to search for skills. Each path may be absolute or relative to the current working directory.",
           "value": [],
@@ -1086,6 +1130,8 @@
         },
         {
           "name": "enabled_skills",
+          "label": "Enabled skills",
+          "group": "Tools & MCP",
           "kind": "list",
           "description": "An explicit list of skill names/patterns to enable. If set, only these skills will be active. Supports glob patterns (e.g., 'search-*') and regex with 're:' prefix.",
           "value": [],
@@ -1102,6 +1148,8 @@
         },
         {
           "name": "disabled_skills",
+          "label": "Disabled skills",
+          "group": "Tools & MCP",
           "kind": "list",
           "description": "A list of skill names/patterns to disable. Ignored if 'enabled_skills' is set. Supports glob patterns and regex with 're:' prefix.",
           "value": [],
@@ -1118,6 +1166,8 @@
         },
         {
           "name": "experimental_enable_registry_skills",
+          "label": "Registry skills",
+          "group": "Experimental",
           "kind": "bool",
           "description": "Experimental: pull shared workspace skills from Mistral (api.mistral.ai) and make them available alongside local skills. Requires a Mistral provider and API key. On a name collision the project's skills win over global ones, skill_paths included, and within a scope a local skill wins over a shared one. Builtin skills are named vibe:<name>, so they never collide.",
           "value": false,
@@ -1134,6 +1184,8 @@
         },
         {
           "name": "vibe_code_enabled",
+          "label": "Vibe code enabled",
+          "group": "Advanced",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1150,6 +1202,8 @@
         },
         {
           "name": "vibe_code_api_key_env_var",
+          "label": "Vibe code API key env var",
+          "group": "Advanced",
           "kind": "str",
           "description": "",
           "value": "MISTRAL_API_KEY",
@@ -1166,6 +1220,8 @@
         },
         {
           "name": "enable_otel",
+          "label": "OpenTelemetry",
+          "group": "Privacy & logs",
           "kind": "bool",
           "description": "Export OpenTelemetry traces for agent, model, and tool operations. Requires enable_telemetry to be enabled.",
           "value": false,
@@ -1182,6 +1238,8 @@
         },
         {
           "name": "otel_endpoint",
+          "label": "OpenTelemetry endpoint",
+          "group": "Privacy & logs",
           "kind": "str",
           "description": "Base URL of a custom OTLP/HTTP collector. Vibe appends /v1/traces. When empty, Vibe uses the configured Mistral telemetry endpoint.",
           "value": "",
@@ -1198,6 +1256,8 @@
         },
         {
           "name": "otel_redaction",
+          "label": "OpenTelemetry redaction",
+          "group": "Privacy & logs",
           "kind": "enum",
           "description": "Client-side span attribute redaction: default redacts sensitive values, strict redacts sensitive attributes, and none disables redaction.",
           "value": "default",
@@ -1218,6 +1278,8 @@
         },
         {
           "name": "console_base_url",
+          "label": "Console base URL",
+          "group": "Network",
           "kind": "str",
           "description": "",
           "value": "https://console.mistral.ai",
@@ -1234,6 +1296,8 @@
         },
         {
           "name": "theme",
+          "label": "Theme",
+          "group": "Interface",
           "kind": "str",
           "description": "",
           "value": "ansi-dark",
@@ -1253,31 +1317,9 @@
           ]
         },
         {
-          "name": "applied_migrations",
-          "kind": "list",
-          "description": "",
-          "value": [
-            "bash_read_only_defaults_v1"
-          ],
-          "path": "/applied_migrations",
-          "popular": false,
-          "enumChoices": [],
-          "valueLabels": {},
-          "layerValues": [
-            {
-              "layer": "user-toml",
-              "value": [
-                "bash_read_only_defaults_v1"
-              ]
-            },
-            {
-              "layer": "default",
-              "value": []
-            }
-          ]
-        },
-        {
           "name": "disable_welcome_banner_animation",
+          "label": "Disable welcome banner animation",
+          "group": "Interface",
           "kind": "bool",
           "description": "",
           "value": false,
@@ -1294,6 +1336,8 @@
         },
         {
           "name": "autocopy_to_clipboard",
+          "label": "Copy on select",
+          "group": "Interface",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1310,6 +1354,8 @@
         },
         {
           "name": "enable_file_autocomplete",
+          "label": "File autocomplete",
+          "group": "Interface",
           "kind": "bool",
           "description": "Offer @ file mentions with repository file completion. Disable to skip building the file index and watching the filesystem for it.",
           "value": true,
@@ -1326,6 +1372,8 @@
         },
         {
           "name": "file_watcher_for_autocomplete",
+          "label": "File watcher for autocomplete",
+          "group": "Interface",
           "kind": "bool",
           "description": "",
           "value": false,
@@ -1342,6 +1390,8 @@
         },
         {
           "name": "ask_confirmation_on_exit",
+          "label": "Confirm before exit",
+          "group": "Interface",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1358,6 +1408,8 @@
         },
         {
           "name": "voice_mode_enabled",
+          "label": "Voice dictation",
+          "group": "Voice",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1378,6 +1430,8 @@
         },
         {
           "name": "narrator_enabled",
+          "label": "Narrator",
+          "group": "Voice",
           "kind": "bool",
           "description": "",
           "value": false,
@@ -1394,6 +1448,8 @@
         },
         {
           "name": "show_thinking_nodes",
+          "label": "Show thinking nodes",
+          "group": "Interface",
           "kind": "bool",
           "description": "",
           "value": false,
@@ -1414,6 +1470,8 @@
         },
         {
           "name": "bypass_tool_permissions",
+          "label": "Skip all tool approvals",
+          "group": "Permissions",
           "kind": "bool",
           "description": "",
           "value": false,
@@ -1430,6 +1488,8 @@
         },
         {
           "name": "enable_telemetry",
+          "label": "Telemetry",
+          "group": "Privacy & logs",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1446,6 +1506,8 @@
         },
         {
           "name": "system_prompt_id",
+          "label": "System prompt ID",
+          "group": "Advanced",
           "kind": "str",
           "description": "",
           "value": "cli",
@@ -1462,6 +1524,8 @@
         },
         {
           "name": "include_commit_signature",
+          "label": "Include commit signature",
+          "group": "Git & PRs",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1478,6 +1542,8 @@
         },
         {
           "name": "include_project_context",
+          "label": "Include project context",
+          "group": "Git & PRs",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1494,6 +1560,8 @@
         },
         {
           "name": "enable_update_checks",
+          "label": "Update checks",
+          "group": "Privacy & logs",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1510,6 +1578,8 @@
         },
         {
           "name": "enable_auto_update",
+          "label": "Auto update",
+          "group": "Advanced",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1526,6 +1596,8 @@
         },
         {
           "name": "enable_notifications",
+          "label": "Notifications",
+          "group": "Interface",
           "kind": "bool",
           "description": "",
           "value": true,
@@ -1542,6 +1614,8 @@
         },
         {
           "name": "enable_system_trust_store",
+          "label": "System trust store",
+          "group": "Network",
           "kind": "bool",
           "description": "",
           "value": false,
@@ -1558,6 +1632,8 @@
         },
         {
           "name": "api_timeout",
+          "label": "API timeout",
+          "group": "Network",
           "kind": "float",
           "description": "",
           "value": 720.0,
@@ -1574,6 +1650,8 @@
         },
         {
           "name": "api_retry_max_elapsed_time",
+          "label": "API retry max elapsed time",
+          "group": "Network",
           "kind": "float",
           "description": "",
           "value": 300.0,
@@ -1590,6 +1668,8 @@
         },
         {
           "name": "vibe_base_url",
+          "label": "Vibe base URL",
+          "group": "Network",
           "kind": "str",
           "description": "",
           "value": "https://chat.mistral.ai",
@@ -1606,6 +1686,8 @@
         },
         {
           "name": "vibe_code_sessions_base_url",
+          "label": "Vibe code sessions base URL",
+          "group": "Network",
           "kind": "str",
           "description": "",
           "value": "https://chat.mistral.ai",
@@ -1622,6 +1704,8 @@
         },
         {
           "name": "log_level",
+          "label": "Log level",
+          "group": "Privacy & logs",
           "kind": "str",
           "description": "",
           "value": null,
@@ -1638,6 +1722,8 @@
         },
         {
           "name": "project_context",
+          "label": "Project context",
+          "group": "Git & PRs",
           "kind": "complex",
           "description": "",
           "value": {
@@ -1660,6 +1746,8 @@
         },
         {
           "name": "session_logging",
+          "label": "Session logging",
+          "group": "Privacy & logs",
           "kind": "complex",
           "description": "",
           "value": {
@@ -1692,6 +1780,8 @@
         },
         {
           "name": "experiments",
+          "label": "Experiments",
+          "group": "Advanced",
           "kind": "complex",
           "description": "",
           "value": {
@@ -1716,6 +1806,8 @@
         },
         {
           "name": "max_context_length",
+          "label": "Context window",
+          "group": "Models",
           "kind": "int",
           "description": "Context window of the active model (mistral-medium-3.5). The compaction threshold defaults to 80% of it.",
           "value": null,
@@ -1734,6 +1826,19 @@
       "targets": [
         "user-toml",
         "overrides"
+      ],
+      "groups": [
+        {"name": "Models", "description": "Which models run, their providers and context limits"},
+        {"name": "Permissions", "description": "Approvals, auto-approve and file access"},
+        {"name": "Interface", "description": "Theme, keys, mouse and what the transcript shows"},
+        {"name": "Agents", "description": "Default agent, subagents and goals"},
+        {"name": "Tools & MCP", "description": "Tools, MCP servers, connectors, skills and plugins"},
+        {"name": "Voice", "description": "Dictation and narration"},
+        {"name": "Git & PRs", "description": "Worktrees, pull request automation and commit context"},
+        {"name": "Network", "description": "Endpoints, timeouts and certificates"},
+        {"name": "Privacy & logs", "description": "Telemetry, tracing, update checks and logs"},
+        {"name": "Advanced", "description": "Token limits, prompts and internals"},
+        {"name": "Experimental", "description": "Features still being tested"}
       ]
     },
     "turn/interrupt": {

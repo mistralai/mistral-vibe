@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from scripts.perf import __main__ as perf_main, shared, shared_budget, shared_probe
+from scripts.perf.client import AppServer
 from scripts.perf.launch import Launcher, Variant
 
 
@@ -90,6 +91,17 @@ def test_parse_lsof_fds_counts_only_numeric_fds_by_type() -> None:
 
     assert total == 5
     assert by_type == {"CHR": 1, "PIPE": 2, "REG": 1, "IPv4": 1}
+
+
+def test_parse_lsof_fds_leaves_out_the_named_file() -> None:
+    lsof_out = (
+        "p123\nf3\ntREG\nn/tmp/a\nf4\ntFIFO\nn/tmp/probe/doorbell\nf5\ntPIPE\nn->0x1\n"
+    )
+
+    total, by_type = shared.parse_lsof_fds(lsof_out, leave_out="/tmp/probe/doorbell")
+
+    assert total == 2
+    assert by_type == {"PIPE": 1, "REG": 1}
 
 
 @pytest.mark.parametrize(
@@ -993,6 +1005,14 @@ def test_shared_spec_rejects_non_positive_turns_or_mcp_servers() -> None:
         shared.SharedSpec(mcp_servers=0)
 
 
+@pytest.mark.parametrize(("sessions", "cap"), [(2, 2), (2, 3), (4, 0)])
+def test_shared_spec_rejects_a_resident_cap_that_releases_nothing(
+    sessions: int, cap: int
+) -> None:
+    with pytest.raises(ValueError, match="resident_cap"):
+        shared.SharedSpec(resident_sessions=sessions, resident_cap=cap)
+
+
 def test_shared_fake_model_reuses_keepalive_connection_and_supports_non_streaming() -> (
     None
 ):
@@ -1086,6 +1106,147 @@ def test_shared_probe_excludes_self_cpu_and_does_not_retain_raw_snapshots(
     )
 
 
+@pytest.mark.timeout(60)
+def test_the_probe_answers_only_when_its_doorbell_rings(tmp_path: Path) -> None:
+    # A probe that polled its folder would spend CPU in the measured server while it idles.
+    _run_isolated_probe(
+        tmp_path / "probe_doorbell.py",
+        """
+        import time
+        from pathlib import Path
+
+        control = Path(CONTROL)
+        control.mkdir()
+        (control / "request-1.json").write_text("{}")
+        shared_probe.serve_snapshots(shared_probe.SharedProbe(), control)
+
+        def answered(name, within_s):
+            deadline = time.monotonic() + within_s
+            while time.monotonic() < deadline:
+                if (control / name).exists():
+                    return True
+                time.sleep(0.01)
+            return False
+
+        assert answered("snapshot-1.json", 10.0)  # written before the probe started
+        (control / "request-2.json").write_text("{}")
+        assert not answered("snapshot-2.json", 0.5)
+        shared_probe.ring(control)
+        assert answered("snapshot-2.json", 10.0)
+        """.replace("CONTROL", repr(str(tmp_path / "control"))),
+    )
+
+
+@pytest.mark.timeout(60)
+def test_a_collect_only_request_reports_the_garbage_it_freed_and_walks_nothing(
+    tmp_path: Path,
+) -> None:
+    _run_isolated_probe(
+        tmp_path / "probe_collect_only.py",
+        """
+        import gc, json, time
+        from pathlib import Path
+
+        control = Path(CONTROL)
+        control.mkdir()
+        shared_probe.serve_snapshots(shared_probe.SharedProbe(), control)
+        gc.disable()
+        for _ in range(1000):
+            node = []
+            node.append(node)  # a cycle only a collection frees
+        del node
+        (control / "request-1.json").write_text(json.dumps({"collect_only": True}))
+        shared_probe.ring(control)
+        answer = control / "snapshot-1.json"
+        deadline = time.monotonic() + 10
+        while not answer.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        payload = json.loads(answer.read_text())
+
+        assert payload["gc_unreachable"] >= 1000
+        assert payload["gc_objects"] > 0
+        assert "class_counts" not in payload
+        """.replace("CONTROL", repr(str(tmp_path / "control"))),
+    )
+
+
+@pytest.mark.timeout(60)
+def test_the_probe_does_not_count_its_own_pipe_among_the_open_fds(
+    tmp_path: Path,
+) -> None:
+    _run_isolated_probe(
+        tmp_path / "probe_own_fds.py",
+        """
+        import time
+        from pathlib import Path
+
+        control = Path(CONTROL)
+        control.mkdir()
+        probe = shared_probe.SharedProbe()
+        before = probe.take_snapshot()["open_fds"]
+        shared_probe.serve_snapshots(probe, control)
+
+        # The probe's first scan of its folder holds a directory fd for a moment.
+        deadline = time.monotonic() + 5
+        while (after := probe.take_snapshot()["open_fds"]) != before:
+            assert time.monotonic() < deadline, (after, before)
+            time.sleep(0.05)
+        """.replace("CONTROL", repr(str(tmp_path / "control"))),
+    )
+
+
+@pytest.mark.timeout(60)
+def test_a_driver_snapshot_wakes_the_probe(tmp_path: Path) -> None:
+    # In a process of its own: a pytest worker opens and closes fds of its own meanwhile.
+    vibe_dir = Path(shared.__file__).resolve().parents[2]
+    script = tmp_path / "driver_snapshot.py"
+    script.write_text(
+        textwrap
+        .dedent(
+            """
+            import asyncio, os, sys
+            from pathlib import Path
+            from types import SimpleNamespace
+
+            sys.path.insert(0, VIBE)
+            from scripts.perf import _probe_hooks, shared, shared_probe
+            from scripts.perf.client import AppServer
+
+            # Through a link, as a scratch folder under /tmp or mkdtemp's is on macOS.
+            tmp = Path(TMP)
+            (tmp / "real").mkdir()
+            (tmp / "link").symlink_to(tmp / "real")
+            control = tmp / "link" / "control"
+            control.mkdir()
+            app = AppServer(tag="t", command=[], env={}, cwd=tmp, stderr_path=tmp / "err")
+            app.process = SimpleNamespace(returncode=None)
+            app.pid = os.getpid()
+            driver = shared._SharedDriver(app, control_dir=control)
+
+            async def main():
+                # What the driver reads without a probe: the OS's list, else the process's count.
+                before = shared.sample_open_fds(os.getpid())[0] or _probe_hooks.open_fd_count()
+                shared_probe.serve_snapshots(shared_probe.SharedProbe(), control)
+                snapshot = await asyncio.wait_for(driver.snapshot(), timeout=10.0)
+                assert snapshot["gc_objects"] > 0
+                # The probe's scan of its folder after each answer holds a directory fd a moment.
+                for _ in range(20):
+                    if snapshot["open_fds"] == before:
+                        return
+                    snapshot = await asyncio.wait_for(driver.snapshot(), timeout=10.0)
+                raise AssertionError((snapshot["open_fds"], before))
+
+            asyncio.run(main())
+            """
+        )
+        .replace("VIBE", repr(str(vibe_dir)))
+        .replace("TMP", repr(str(tmp_path))),
+        encoding="utf-8",
+    )
+
+    subprocess.run([sys.executable, "-I", str(script)], check=True, timeout=45)
+
+
 @pytest.mark.parametrize(("flag", "counted"), [("1", True), ("0", False)])
 @pytest.mark.timeout(60)
 def test_the_probe_counts_bytes_only_when_the_environment_asks(
@@ -1107,6 +1268,27 @@ def test_the_probe_counts_bytes_only_when_the_environment_asks(
 
         assert probe is not None
         assert (probe.take_snapshot()["bytes_total"] is not None) is {counted!r}
+        """,
+    )
+
+
+@pytest.mark.timeout(60)
+def test_the_resident_minimum_idle_time_is_shortened_only_with_the_probe(
+    tmp_path: Path,
+) -> None:
+    _run_isolated_probe(
+        tmp_path / "probe_resident_min_idle_without_dir.py",
+        """
+        import os
+
+        from vibe.app_server import _resident_sessions
+
+        before = _resident_sessions.RESIDENT_MIN_IDLE_S
+        os.environ.pop("VIBE_SHARED_PROBE_DIR", None)
+        os.environ["VIBE_SHARED_PROBE_RESIDENT_MIN_IDLE_S"] = "0.5"
+
+        assert shared_probe.install_from_env() is None
+        assert _resident_sessions.RESIDENT_MIN_IDLE_S == before
         """,
     )
 
@@ -1177,7 +1359,6 @@ def test_post_import_loader_delegates_optional_loader_attributes(
 def test_shared_driver_close_channel_fails_fast_when_process_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from scripts.perf.client import AppServer
 
     monkeypatch.setattr(shared, "CLOSE_TIMEOUT_S", 30.0)
 
@@ -1197,3 +1378,187 @@ def test_shared_driver_close_channel_fails_fast_when_process_exits(
 
     with pytest.raises(RuntimeError, match="app server exited"):
         asyncio.run(asyncio.wait_for(driver.close_channel("2"), timeout=2.0))
+
+
+def _closed_snapshot(live: int) -> dict[str, Any]:
+    counts = dict.fromkeys(
+        (*shared.PER_SESSION, *shared.PER_AGENT, "ConfigOrchestrator"), 0
+    )
+    counts["ConfigOrchestrator"] = 1
+    counts[shared.PER_SESSION[0]] = live
+    return {"class_counts": counts}
+
+
+def test_the_after_close_snapshot_waits_for_the_closed_sessions_to_be_collected() -> (
+    None
+):
+    polls = 0
+
+    async def snapshot() -> dict[str, Any]:
+        nonlocal polls
+        polls += 1
+        return _closed_snapshot(live=3 if polls < 3 else 0)
+
+    taken = asyncio.run(
+        shared.snapshot_once_closed(snapshot, timeout_s=5.0, poll_s=0.01)
+    )
+
+    assert polls == 3
+    assert taken["class_counts"][shared.PER_SESSION[0]] == 0
+
+
+def test_the_after_close_snapshot_gives_up_when_a_closed_session_stays() -> None:
+    async def snapshot() -> dict[str, Any]:
+        return _closed_snapshot(live=1)
+
+    with pytest.raises(TimeoutError, match="'UnifiedSessionContext': 1"):
+        asyncio.run(shared.snapshot_once_closed(snapshot, timeout_s=0.05, poll_s=0.01))
+
+
+class _ResidentStubApp:
+    def __init__(self) -> None:
+        self.channels: list[str] = []
+
+    def new_channel(self) -> str:
+        channel = str(len(self.channels) + 2)
+        self.channels.append(channel)
+        return channel
+
+    async def request(
+        self, channel: str, method: str, params: dict[str, Any], **_kw: Any
+    ) -> dict[str, Any]:
+        return {"state": {"session": {"id": f"sess-{channel}"}}}
+
+    async def stop(self, **_kw: Any) -> None:
+        pass
+
+
+class _ResidentStubDriver:
+    def __init__(
+        self, released: list[str], *, delayed: list[str], on_close: list[str]
+    ) -> None:
+        self.app = _ResidentStubApp()
+        self.released = list(released)
+        self._delayed = delayed
+        self._on_close = on_close
+
+    def start(self) -> None:
+        loop = asyncio.get_running_loop()
+        for channel in self._delayed:
+            loop.call_later(0.05, self.released.append, channel)
+
+    async def init_channel(self, channel: str, **_kw: Any) -> None:
+        pass
+
+    async def close_channel(self, channel: str) -> None:
+        self.released.extend(self._on_close)
+        self._on_close = []
+
+    async def run_turn(self, channel: str, session_id: str, text: str) -> None:
+        pass
+
+    async def snapshot(self) -> dict[str, Any]:
+        return _make_snap(fp=100.0, rss=110.0, cpu_s=1.0)
+
+
+def _run_resident_scenario(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    released: list[str],
+    *,
+    timeout_s: float = 0.0,
+    delayed: list[str] | None = None,
+    on_close: list[str] | None = None,
+) -> dict[str, Any]:
+    monkeypatch.setattr(shared, "SETTLE_DELAY_S", 0.0)
+    monkeypatch.setattr(shared, "POST_CLOSE_DELAY_S", 0.0)
+    monkeypatch.setattr(shared, "RESIDENT_QUIET_S", 0.0)
+    monkeypatch.setattr(shared, "RESIDENT_RELEASE_TIMEOUT_S", timeout_s)
+    driver = _ResidentStubDriver(
+        released, delayed=delayed or [], on_close=on_close or []
+    )
+
+    async def fake_spawn(*_args: Any, **_kwargs: Any) -> _ResidentStubDriver:
+        driver.start()
+        return driver
+
+    monkeypatch.setattr(shared, "_spawn_driver", fake_spawn)
+    launcher = Launcher(Variant.parse(".@local"), tmp_path, "c" * 40)
+    spec = shared.SharedSpec(
+        scenarios=("resident",), resident_sessions=4, resident_cap=2
+    )
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    return asyncio.run(
+        shared.run_scenario_resident(
+            launcher, workdir, spec, scratch_root=tmp_path / "run"
+        )
+    )
+
+
+@pytest.mark.parametrize("released", [["2", "3"], ["2"], []])
+def test_the_resident_scenario_leaves_the_sessions_over_the_cap_to_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: list[str]
+) -> None:
+    budgets = {
+        "why": {"resident_sessions_after_release": "the cap releases"},
+        "runtimes": {
+            "local": {
+                "resident": {
+                    "counts": [4],
+                    "resident_cap": 2,
+                    "resident_sessions": 4,
+                    "resident_sessions_after_release": 2,
+                }
+            }
+        },
+    }
+
+    res = _run_resident_scenario(tmp_path, monkeypatch, released)
+
+    assert res["status"] == "ok"
+    assert res["released_sessions"] == len(released)
+    lines = shared._render_scenario_section("resident", res, traced=False)
+    assert "| `after_release`" in [line.split(" | ")[0] for line in lines]
+    assert (
+        f"Released {len(released)} of 2 sessions over the cap; {4 - len(released)} still resident."
+        in lines
+    )
+    assert res["summary"]["resident_sessions_after_release"] == 4 - len(released)
+    failures = shared_budget.check(
+        {"runtime": "local", "scenarios": {"resident": res}}, budgets
+    )
+    if len(released) == 2:
+        assert failures == []
+    else:
+        assert failures == [
+            "[local/resident] resident_sessions_after_release: "
+            f"{4 - len(released)}, budget 2 (the cap releases)"
+        ]
+
+
+def test_the_resident_scenario_counts_a_release_that_comes_during_its_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    res = _run_resident_scenario(
+        tmp_path, monkeypatch, [], timeout_s=0.5, delayed=["2", "3"]
+    )
+
+    assert res["status"] == "ok"
+    assert res["released_sessions"] == 2
+    assert res["summary"]["resident_sessions_after_release"] == 2
+
+
+@pytest.mark.parametrize("released", [["3", "2"], ["2", "3", "4"]])
+def test_the_resident_scenario_fails_on_a_wrong_order_or_too_many_releases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: list[str]
+) -> None:
+    with pytest.raises(RuntimeError, match="were released over a cap of 2"):
+        _run_resident_scenario(tmp_path, monkeypatch, released)
+
+
+def test_the_resident_scenario_names_a_release_that_comes_after_its_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(RuntimeError, match=r"\['3'\] were released after 0.0s"):
+        _run_resident_scenario(tmp_path, monkeypatch, ["2"], on_close=["3"])

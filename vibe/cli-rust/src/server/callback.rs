@@ -119,7 +119,7 @@ async fn send_deny(wiring: DenyWiring<'_>, address: &CallbackAddress, kind: &str
         serde_json::to_string(&Request::call(result_id, method::CALLBACK_RESULT, params))
     {
         if to_writer.send(Some(frame)).is_err() {
-            pending.take(result_id);
+            pending.remove(result_id);
             return;
         }
     }

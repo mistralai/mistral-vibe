@@ -133,3 +133,15 @@ async def test_retry_the_server_refuses_says_there_is_nothing_to_retry() -> None
     app_server.retry.assert_called_once_with("turn-1", "")
     assert response.stop_reason == "end_turn"
     assert _agent_messages(client) == ["No failed or interrupted response to retry."]
+
+
+@pytest.mark.asyncio
+async def test_teleport_answers_as_unavailable_without_a_turn() -> None:
+    controller, session, client = _controller_and_session(None)
+
+    result = await controller.execute(session, "/teleport", "message-1")
+
+    # The dispatcher is still in flight, but the builtin answers explicitly
+    # instead of falling through to a plain model turn.
+    assert not isinstance(result, RetryTurn)
+    assert _agent_messages(client) == ["Teleport is not available in this build yet."]

@@ -152,7 +152,7 @@ fn a_status_waits_for_a_screen_large_enough_to_paint_it() {
 }
 
 #[test]
-fn a_status_under_the_edit_dialog_waits_for_it_to_close() {
+fn a_status_painted_while_editing_counts_as_shown() {
     let mut app = App::default();
     app.config_screen.open = true;
     config::apply_loaded(&mut app, loaded(&["a"]));
@@ -162,11 +162,7 @@ fn a_status_under_the_edit_dialog_waits_for_it_to_close() {
 
     redraw(&mut app);
     assert!(
-        !app.config_screen.status.as_ref().unwrap().shown(),
-        "covered by the dialog"
+        app.config_screen.status.as_ref().unwrap().shown(),
+        "the in-pane editor never covers the footer row"
     );
-
-    app.config_screen.edit = None;
-    redraw(&mut app);
-    assert!(app.config_screen.status.as_ref().unwrap().shown());
 }

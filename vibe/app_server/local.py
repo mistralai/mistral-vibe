@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
@@ -61,6 +62,9 @@ class LocalHarnessHost:
         self._shared = shared
         # The entry point of an in-process app server: it owns the services.
         self._services = ProcessServices.create()
+        self._start_lock: asyncio.Lock = asyncio.Lock()
+        self._closing: bool = False
+        self._closed: bool = False
         self._process: HarnessProcess | None = None
         # The options the process was started with; later sessions must match.
         self._process_options: LocalHarnessOptions | None = None
@@ -107,12 +111,16 @@ class LocalHarnessHost:
             raise
 
     async def connect(self, options: LocalHarnessOptions) -> AppServerHost:
-        process = self._process_for(options)
-        client_transport, server_transport = memory_transport_pair()
-        harness = await create_harness_server(
-            server_transport, transport_kind="in_process", process=process
-        )
-        self._servers.add(harness._server)
+        async with self._start_lock:
+            if self._closing or self._closed:
+                raise RuntimeError("The local app-server host is closed")
+            process = self._process_for(options)
+            self._services.otel.start_configure(user_config=options.user_config)
+            client_transport, server_transport = memory_transport_pair()
+            harness = await create_harness_server(
+                server_transport, transport_kind="in_process", process=process
+            )
+            self._servers.add(harness._server)
         client = AppServerClient(client_transport, run_peer=harness.serve)
         resume_session_id: str | None = None
         continue_session = False
@@ -140,11 +148,17 @@ class LocalHarnessHost:
         )
 
     async def close(self) -> None:
-        try:
-            if self._process is not None:
-                await self._process.close()
-        finally:
-            await self._services.close()
+        async with self._start_lock:
+            if self._closed:
+                return
+            self._closing = True
+            process = self._process
+            try:
+                if process is not None:
+                    await process.close()
+            finally:
+                await self._services.close()
+            self._closed = True
 
     def _process_for(self, options: LocalHarnessOptions) -> HarnessProcess:
         if self._process is None or self._process_options is None:

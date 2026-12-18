@@ -28,6 +28,7 @@ from vibe.observability.logging import logger
 from vibe.utils.file_lock import sibling_lock_path
 from vibe.utils.io import atomic_write_bytes, ensure_private_dir
 from vibe.utils.platform import is_windows
+from vibe.utils.session_environment import session_variables
 
 TOKEN_STORE_ENV_VAR = "VIBE_TOKEN_STORE"
 _FILE_FORMAT_VERSION = 1
@@ -62,7 +63,7 @@ _memory_stores: dict[str, tuple[RLock, dict[str, str]]] = {}
 
 def configured_token_store() -> TokenStoreKind | None:
     """Explicit store requested by ``VIBE_TOKEN_STORE``, or ``None`` for auto."""
-    raw = os.environ.get(TOKEN_STORE_ENV_VAR, "").strip().lower()
+    raw = session_variables().get(TOKEN_STORE_ENV_VAR, "").strip().lower()
     if not raw:
         return None
     try:
@@ -131,10 +132,12 @@ class FileTokenStore:
         *,
         single_entry: bool = False,
         recover_on_corrupt: bool = False,
+        recover_corrupt_on_write: bool = False,
     ) -> None:
         self._path_getter = path_getter
         self._single_entry = single_entry
         self._recover_on_corrupt = recover_on_corrupt
+        self._recover_corrupt_on_write = recover_corrupt_on_write
 
     @property
     def path(self) -> Path:
@@ -294,7 +297,11 @@ class FileTokenStore:
                 except UnsupportedTokenStoreVersionError:
                     raise
                 except InvalidTokenStoreFileError:
-                    if not self._single_entry and not self._recover_on_corrupt:
+                    if (
+                        not self._single_entry
+                        and not self._recover_on_corrupt
+                        and not self._recover_corrupt_on_write
+                    ):
                         raise
                     if not self._single_entry:
                         logger.warning("Resetting corrupt token store file %s", path)
@@ -315,7 +322,11 @@ class FileTokenStore:
         except UnsupportedTokenStoreVersionError:
             raise
         except InvalidTokenStoreFileError:
-            if not self._single_entry and not self._recover_on_corrupt:
+            if (
+                not self._single_entry
+                and not self._recover_on_corrupt
+                and not self._recover_corrupt_on_write
+            ):
                 raise
             if not self._single_entry:
                 logger.warning("Removing corrupt token store file %s", path)
@@ -387,11 +398,13 @@ class LocalTokenStore:
         *,
         single_entry: bool = False,
         recover_on_corrupt: bool = False,
+        recover_corrupt_on_write: bool = False,
     ) -> None:
         self.file = FileTokenStore(
             path_getter,
             single_entry=single_entry,
             recover_on_corrupt=recover_on_corrupt,
+            recover_corrupt_on_write=recover_corrupt_on_write,
         )
         self.memory = MemoryTokenStore(namespace)
 

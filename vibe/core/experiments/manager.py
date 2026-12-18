@@ -20,6 +20,13 @@ def config_variants_from_response(response: EvalResponse) -> dict[str, object]:
     return resolve.config_variants(response)
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 class ExperimentManager:
     """Orchestrates the GrowthBook remote eval: fetch, state, and telemetry.
 
@@ -32,6 +39,9 @@ class ExperimentManager:
         self._client = client if client is not None else RemoteEvalClient()
         self._response: EvalResponse | None = None
         self._attributes: ExperimentAttributes | None = None
+        self._principal: str | None = None
+        self._cleared: bool = False
+        self._from_cache: bool = False
 
     async def initialize(self, attributes: ExperimentAttributes) -> None:
         # Retain the attribute snapshot sent to the proxy for bucketing so
@@ -42,13 +52,29 @@ class ExperimentManager:
         if response is None:
             return
         self._response = resolve.filter_to_known(response)
+        self._cleared = False
+        self._from_cache = False
         self._log_resolved_variants("resolved")
 
     def attributes(self) -> ExperimentAttributes | None:
         """Return the attribute snapshot used for the last eval (telemetry)."""
         return self._attributes
 
-    def set_attributes(self, attributes: ExperimentAttributes) -> None:
+    def principal(self) -> str | None:
+        """Return the credential principal the current state belongs to."""
+        return self._principal
+
+    @property
+    def variants_cleared(self) -> bool:
+        """Whether a previous eval was explicitly cleared (e.g. auth switch/logout)."""
+        return self._cleared
+
+    def set_attributes(
+        self,
+        attributes: ExperimentAttributes,
+        *,
+        principal: str | None | _UnsetType = _UNSET,
+    ) -> None:
         """Set the attribute snapshot without a remote eval.
 
         Used when there is nothing to evaluate (no Mistral provider) but
@@ -56,19 +82,38 @@ class ExperimentManager:
         plan fields (planType/planName = NO_PLAN_DATA).
         """
         self._attributes = attributes
+        if not isinstance(principal, _UnsetType):
+            self._principal = principal
 
     def hydrate(
         self,
         response: EvalResponse,
         *,
         attributes: ExperimentAttributes | None = None,
+        principal: str | None | _UnsetType = _UNSET,
         source: str = "session",
+        from_cache: bool = False,
     ) -> None:
         # Restore the bucketing snapshot too, not just the eval response: it is
         # what telemetry emits as ``experiment_attributes`` on a resumed session.
         self._attributes = attributes
+        if not isinstance(principal, _UnsetType):
+            self._principal = principal
         self._response = resolve.filter_to_known(response)
+        self._cleared = False
+        self._from_cache = from_cache
         self._log_resolved_variants(f"restored from {source}")
+
+    @property
+    def from_cache(self) -> bool:
+        """Whether the currently held eval response came from the disk cache."""
+        return self._from_cache
+
+    def clear_response(self) -> None:
+        """Drop any hydrated eval response (e.g. on credential switch or sign-out)."""
+        self._response = None
+        self._cleared = True
+        self._from_cache = False
 
     def export_state(self) -> EvalResponse | None:
         return self._response

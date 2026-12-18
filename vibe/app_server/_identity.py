@@ -14,8 +14,28 @@ from vibe.core.identity import (
     IdentityResult,
 )
 from vibe.core.identity_cache import IdentityCache
-from vibe.core.platform_auth import PlatformCredentialProvider
-from vibe.core.platform_auth._mistral import default_platform_credentials
+from vibe.core.platform_auth import (
+    CachedPrincipal,
+    PlatformCredentialProvider,
+    PlatformCredentialSnapshot,
+    ResolvedCredentialProvider,
+)
+from vibe.core.platform_auth._mistral import (
+    default_platform_credentials,
+    is_user_principal,
+    resolve_snapshot,
+)
+from vibe.observability.logging import logger
+from vibe.setup.auth.whoami import (
+    AccountGateway,
+    SharedAccountGateway,
+    WhoAmICache,
+    WhoAmIResult,
+    credential_principal,
+    trusts_identity_tenant,
+)
+
+_ACCOUNT_CONTEXT_TIMEOUT_SECONDS = 5.0
 
 __all__ = [
     "HttpIdentityGateway",
@@ -50,10 +70,15 @@ class IdentityController:
         agent_loop: IdentityHost,
         gateway: IdentityGateway | None = None,
         credentials: PlatformCredentialProviderFactory | None = None,
+        *,
+        account_gateway: AccountGateway | None = None,
+        whoami_cache: WhoAmICache | None = None,
     ) -> None:
         self._agent_loop = agent_loop
         self._gateway = gateway or HttpIdentityGateway()
         self._credentials = credentials
+        self._account_gateway = account_gateway
+        self._whoami_cache = whoami_cache
         self._lock = asyncio.Lock()
 
     async def read(self) -> IdentityView | None:
@@ -74,20 +99,122 @@ class IdentityController:
         result = await self._agent_loop.identity_cache.resolve(
             base_url=provider.api_base, credentials=credentials, gateway=self._gateway
         )
-        return _to_view(result) if result is not None else None
+        if result is None:
+            return None
+        include_tenant = await trusts_identity_tenant(
+            credentials, base_url=provider.api_base
+        )
+        account_context: WhoAmIResult | None = None
+        if not include_tenant and await _is_oidc_credential(
+            credentials, base_url=provider.api_base
+        ):
+            account_context = await self._read_oidc_account_context(credentials)
+        return _to_view(
+            result, include_tenant=include_tenant, account_context=account_context
+        )
+
+    async def _read_oidc_account_context(
+        self, credentials: PlatformCredentialProvider
+    ) -> WhoAmIResult | None:
+        try:
+            async with asyncio.timeout(_ACCOUNT_CONTEXT_TIMEOUT_SECONDS):
+                return await self._fetch_oidc_account_context(credentials)
+        except Exception as exc:
+            logger.debug(
+                "Failed to resolve OIDC account context for identity/read (%s); omitting tenant",
+                type(exc).__name__,
+            )
+            return None
+
+    async def _fetch_oidc_account_context(
+        self, credentials: PlatformCredentialProvider
+    ) -> WhoAmIResult | None:
+        console_base_url = self._agent_loop.config.console_base_url
+        if isinstance(self._account_gateway, SharedAccountGateway):
+            return await self._account_gateway.resolve_cached(
+                base_url=console_base_url,
+                credentials=credentials,
+                timeout=_ACCOUNT_CONTEXT_TIMEOUT_SECONDS,
+            )
+        if self._account_gateway is not None:
+            if self._whoami_cache is not None:
+                return await self._whoami_cache.resolve(
+                    base_url=console_base_url,
+                    credentials=credentials,
+                    gateway=self._account_gateway,
+                    timeout=_ACCOUNT_CONTEXT_TIMEOUT_SECONDS,
+                )
+            return await self._account_gateway.read(
+                base_url=console_base_url,
+                credentials=credentials,
+                timeout=_ACCOUNT_CONTEXT_TIMEOUT_SECONDS,
+            )
+        if self._whoami_cache is not None:
+            principal = await credential_principal(credentials, console_base_url)
+            if principal is not None:
+                return self._whoami_cache.peek(
+                    base_url=console_base_url, principal=principal
+                )
+        return None
 
 
-def _to_view(result: IdentityResult) -> IdentityView:
-    workspace = (
-        IdentityEntityView(id=result.workspace.id, name=result.workspace.name)
-        if result.workspace
-        else None
+async def _is_oidc_credential(
+    credentials: PlatformCredentialProvider, *, base_url: str
+) -> bool:
+    if isinstance(credentials, ResolvedCredentialProvider):
+        return credentials.snapshot.kind == "oidc_id_token"
+    if isinstance(credentials, CachedPrincipal):
+        principal = credentials.cached_principal()
+        if isinstance(principal, str) and is_user_principal(principal):
+            return True
+    try:
+        async with asyncio.timeout(_ACCOUNT_CONTEXT_TIMEOUT_SECONDS):
+            snapshot = await resolve_snapshot(credentials, base_url)
+    except Exception:
+        return False
+    return (
+        isinstance(snapshot, PlatformCredentialSnapshot)
+        and snapshot.kind == "oidc_id_token"
     )
-    organization = (
-        IdentityEntityView(id=result.organization.id, name=result.organization.name)
-        if result.organization
-        else None
-    )
+
+
+def _entity_view(
+    entity_id: str | None, entity_name: str | None
+) -> IdentityEntityView | None:
+    resolved_id = entity_id.strip() if entity_id else ""
+    resolved_name = entity_name.strip() if entity_name else ""
+    if not resolved_id or not resolved_name:
+        return None
+    return IdentityEntityView(id=resolved_id, name=resolved_name)
+
+
+def _to_view(
+    result: IdentityResult,
+    *,
+    include_tenant: bool = False,
+    account_context: WhoAmIResult | None = None,
+) -> IdentityView:
+    if include_tenant:
+        workspace = (
+            IdentityEntityView(id=result.workspace.id, name=result.workspace.name)
+            if result.workspace
+            else None
+        )
+        organization = (
+            IdentityEntityView(id=result.organization.id, name=result.organization.name)
+            if result.organization
+            else None
+        )
+    elif account_context is not None:
+        workspace = _entity_view(
+            account_context.workspace_id, account_context.workspace_name
+        )
+        organization = _entity_view(
+            account_context.organization_id, account_context.organization_name
+        )
+    else:
+        workspace = None
+        organization = None
     return IdentityView(
         id=result.id,
         email=result.email,

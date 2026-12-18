@@ -39,6 +39,7 @@ checksum_for() {
     "gh-${gh_version}-darwin-x86_64")  echo "794ab3aa580edf3849ff5a4f11b3e5179953958d97a6b71d7ca6fddc043c8e43" ;;
     "gh-${gh_version}-darwin-aarch64") echo "1489f762f2e0d49aa5fd8a7cf652faae5f8ac9212612b78c3180cbd88d00db25" ;;
     "gh-${gh_version}-windows-x86_64") echo "dca453982f9d826e3fdc104942f5533d334488809e54a9ae184e83cda36df4d4" ;;
+    "gh-${gh_version}-windows-aarch64") echo "fcb33a42ea0191925cef03683083e2dc7d46601a7f5d1597c2c140a7cf621f22" ;;
     "glab-${glab_version}-linux-x86_64")   echo "2c7ad8639f121c97cecc4bd02dca731b5dede0b10a4c4810ee08b73bdd551356" ;;
     "glab-${glab_version}-linux-aarch64")  echo "490f19e65df08a41b090f6325e76abb28521c98a8339e33793eab739a05ed28a" ;;
     "glab-${glab_version}-darwin-x86_64")  echo "528a477efcb6c8984463ae63e64edfe7e6614c3a6e38ff0cc90a52ae098805e0" ;;
@@ -135,14 +136,21 @@ case "${os}-${arch}" in
     gh_archive="gh_${gh_version}_windows_amd64.zip"
     glab_archive="glab_${glab_version}_windows_amd64.zip"
     ;;
+  windows-aarch64)
+    gh_archive="gh_${gh_version}_windows_arm64.zip"
+    # glab 1.62.0 has no Windows arm64 build: the artifact detector uses a glab on PATH instead.
+    glab_archive=""
+    ;;
   *)
-    echo "No CLI binaries for target ${os}-${arch}; supported: linux-x86_64, linux-aarch64, darwin-x86_64, darwin-aarch64, windows-x86_64." >&2
+    echo "No CLI binaries for target ${os}-${arch}; supported: linux-x86_64, linux-aarch64, darwin-x86_64, darwin-aarch64, windows-x86_64, windows-aarch64." >&2
     exit 1
     ;;
 esac
 
 download_and_extract "gh" "${gh_version}" "${gh_base_url}/${gh_archive}" "${gh_archive}"
-download_and_extract "glab" "${glab_version}" "${glab_base_url}/${glab_archive}" "${glab_archive}"
+if [ -n "${glab_archive}" ]; then
+  download_and_extract "glab" "${glab_version}" "${glab_base_url}/${glab_archive}" "${glab_archive}"
+fi
 
 echo "CLI binaries ready in ${dest_dir}:"
 ls -la "${dest_dir}"

@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 from typing import IO, Any
 
+from vibe.core.session.session_lease import sweep_session_leases
 from vibe.core.utils.file_lock import acquire_file_lock, release_file_lock
 from vibe.utils.io import atomic_write_bytes
 from vibe.utils.platform import PRIVATE_DIRECTORY_MODE
@@ -147,9 +148,6 @@ def is_locked(lock_path: Path) -> bool:
 
 
 def _leases(root: Path) -> dict[str, int | None]:
-    # The harness is loaded with the first session host, not with this module.
-    from mistralai_vibe_local_harness.vibe._storage import sweep_session_leases
-
     return sweep_session_leases(root)
 
 

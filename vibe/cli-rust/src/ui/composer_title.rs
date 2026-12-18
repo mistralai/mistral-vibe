@@ -141,6 +141,15 @@ pub fn bottom_hint(app: &App) -> Line<'static> {
     }
 }
 
+/// Keys on a box's bottom border, right-aligned, ending on the border's last cell.
+pub(crate) fn border_hint(hints: &[crate::hints::Hint]) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(super::hint_line::spans(hints));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled("─", theme::border_style()));
+    Line::from(spans).right_aligned()
+}
+
 /// The bottom-border keys while navigation mode is on the chips, the title or the footer.
 fn nav_hints(app: &App) -> Line<'static> {
     let Some(hints) = crate::rail::nav::hints(app) else {

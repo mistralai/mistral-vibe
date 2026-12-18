@@ -4,7 +4,8 @@ use serde_json::json;
 
 use vibe_rs::app::App;
 use vibe_rs::server::PublicSessionArtifact;
-use vibe_rs::ui::footer_fit::elide_path;
+use vibe_rs::ui::footer_fit::{elide_path, fit, Inputs};
+use vibe_rs::ui::footer_gauge::Usage;
 
 use crate::support::bottom_bar_row;
 
@@ -65,6 +66,26 @@ fn narrowing_turns_gauges_into_levels_before_the_cwd_shortens() {
         "only then the cwd shortens"
     );
     assert_eq!(row(20), "…/cli-rust  ctx ▁ 4%");
+}
+
+#[test]
+fn the_usage_gauge_never_hides_so_its_navigation_letter_always_lands() {
+    for width in 0..80 {
+        let fitted = fit(Inputs {
+            width,
+            cwd: "~/work/dashboard/vibe/cli-rust",
+            lead: 0,
+            quit: None,
+            tokens: (23_000, 600_000),
+            context_unmeasured: false,
+            usage: Some(Usage {
+                percent: 42.0,
+                payg: true,
+            }),
+        });
+
+        assert!(!fitted.usage.is_empty(), "width {width}");
+    }
 }
 
 #[test]

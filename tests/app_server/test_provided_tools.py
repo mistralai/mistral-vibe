@@ -121,6 +121,7 @@ from vibe.core.tools.base import ToolPermission
 from vibe.core.tools.builtins.todo import TodoConfig
 from vibe.core.tools.manager import ToolManager
 from vibe.core.tools.permissions import PermissionStore
+from vibe.utils import AgentEntrypoint
 
 _Executor = Callable[[RustProvidedToolCallAction], Awaitable[RustEvent]]
 
@@ -474,15 +475,33 @@ def test_the_pull_request_list_tools_are_offered_on_their_own() -> None:
 
 
 @pytest.mark.parametrize(
-    ("monitoring", "sandboxed", "offered"),
-    [(True, False, True), (False, False, False), (True, True, False)],
+    ("monitoring", "entrypoint", "sandboxed", "headless", "offered"),
+    [
+        (True, "cli", False, False, True),
+        (True, "desktop", False, False, True),
+        (False, "cli", False, False, False),
+        (True, "cli", True, False, False),
+        (True, "programmatic", False, True, False),
+        (True, "cli", False, True, False),
+        (True, "acp", False, False, False),
+        (True, "unknown", False, False, False),
+    ],
 )
-def test_the_pull_request_list_tools_need_monitoring_and_no_sandbox(
-    monitoring: bool, sandboxed: bool, offered: bool
+def test_the_pull_request_list_tools_are_offered_only_where_a_session_lists_pull_requests(
+    monitoring: bool,
+    entrypoint: AgentEntrypoint,
+    sandboxed: bool,
+    headless: bool,
+    offered: bool,
 ) -> None:
     config = build_test_vibe_config(enable_pr_monitoring=monitoring)
 
-    assert pull_request_list_tools_offered(config, sandboxed=sandboxed) is offered
+    assert (
+        pull_request_list_tools_offered(
+            config, entrypoint=entrypoint, sandboxed=sandboxed, headless=headless
+        )
+        is offered
+    )
 
 
 @pytest.mark.asyncio
@@ -1956,6 +1975,30 @@ async def test_start_session_remembers_the_session_it_started(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("link", "owed"), [("attached", ["server-1"]), ("detached", [])]
+)
+async def test_only_an_attached_session_owes_its_starter_a_report(
+    tmp_path: Path, link: str, owed: list[str]
+) -> None:
+    async def answer(params: SessionSpawnParams) -> SessionSpawnResponse:
+        return SessionSpawnResponse(session_id="server-1", title=params.title)
+
+    reported: list[str] = []
+
+    def origin(_session_id: str) -> SessionSpawnOrigin:
+        return replace(
+            _parent_in_a_managed_worktree(_session_id), report_owed=reported.append
+        )
+
+    await _executor(
+        tmp_path, session_spawner=_FakeSpawner(answer), session_origin=origin
+    )(_start_session("start", prompt="Fix it", placement="new_worktree", link=link))
+
+    assert reported == owed
+
+
+@pytest.mark.asyncio
 async def test_start_session_starts_the_session_on_the_callers_agent(
     tmp_path: Path,
 ) -> None:
@@ -2117,9 +2160,12 @@ async def test_start_session_without_a_spawner_is_a_correctable_tool_failure(
 class _Turn:
     """Counts the sessions a turn starts, as the adapter does."""
 
-    def __init__(self, *, started_by: str | None = None, starts: int = 0) -> None:
+    def __init__(
+        self, *, started_by: str | None = None, starts: int = 0, subagent: bool = False
+    ) -> None:
         self.started_by = started_by
         self.starts = starts
+        self.subagent = subagent
 
     def origin(
         self, hops: int, pace_hops: Callable[[], Awaitable[None]] | None = None
@@ -2130,6 +2176,7 @@ class _Turn:
             settings=parent.settings,
             hops=hops,
             started_by=self.started_by,
+            subagent=self.subagent,
             turn_starts=self.starts,
             count_turn_start=self.count,
             pace_hops=pace_hops,
@@ -2175,6 +2222,34 @@ async def test_a_session_another_one_started_cannot_start_sessions(
     assert isinstance(refused, RustToolFailedEvent)
     assert "Do the task here" in refused.result.error.message
     assert refused.result.error.details == {"reason": "session_depth"}
+    assert len(spawner.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_cannot_start_sessions(tmp_path: Path) -> None:
+    """*Prepare*: A session the user started, and a subagent it spawned.
+    *Do*: Call start_session from each.
+    *Assert*: The session starts one; the subagent's fails back to the model
+    with a reason the client can read, without reaching the client.
+    """
+    spawner = _FakeSpawner()
+
+    allowed = await _start_from(tmp_path, spawner, _Turn())
+    refused = await _start_from(tmp_path, spawner, _Turn(subagent=True))
+
+    assert isinstance(allowed, RustToolSucceededEvent)
+    assert isinstance(refused, RustToolFailedEvent)
+    assert "A subagent cannot start sessions" in refused.result.error.message
+    assert refused.result.error.details == {"reason": "session_depth"}
+    assert len(spawner.requests) == 1
+
+    nested = await _start_from(
+        tmp_path, spawner, _Turn(subagent=True, started_by="parent-1")
+    )
+
+    assert isinstance(nested, RustToolFailedEvent)
+    assert "A subagent cannot start sessions" in nested.result.error.message
+    assert nested.result.error.details == {"reason": "session_depth"}
     assert len(spawner.requests) == 1
 
 

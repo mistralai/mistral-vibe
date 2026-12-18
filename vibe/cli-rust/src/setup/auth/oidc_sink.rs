@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -12,6 +12,7 @@ use super::oidc::SETUP_OIDC_CANCEL;
 use super::rpc::SetupError;
 use super::sign_in_flow::{SignInEvent, StoredApiKeyRemoval};
 use crate::server::{CliAuthMechanism, Client};
+use crate::ui_event::{Sender as UiSender, UiEvent};
 use crate::work::Work;
 
 #[derive(Debug, Deserialize)]
@@ -37,24 +38,20 @@ pub struct OidcPoll {
     pub status: OidcStatus,
     pub authorization_url: Option<String>,
     pub detail: Option<String>,
-    #[serde(default)]
     pub error_type: Option<String>,
-    #[serde(default)]
     pub error_reason: Option<String>,
-    #[serde(default)]
     pub verification_uri: Option<String>,
-    #[serde(default)]
     pub verification_uri_complete: Option<String>,
-    #[serde(default)]
     pub user_code: Option<String>,
-    #[serde(default)]
     pub expires_in: Option<u64>,
     #[serde(default)]
-    pub cli_auth_mechanism: Option<String>,
+    pub fallback_reason: Option<String>,
     #[serde(default)]
+    pub cli_auth_mechanism: Option<String>,
     pub stored_api_key_removal: Option<String>,
     #[serde(default)]
     pub shell_api_key_preserved: bool,
+    pub storage_notice: Option<String>,
 }
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -82,43 +79,36 @@ impl OidcFailure {
         }
     }
 
+    fn new(message: impl Into<String>, error_type: &str, error_reason: &str) -> Self {
+        Self {
+            message: message.into(),
+            error_type: Some(error_type.into()),
+            error_reason: Some(error_reason.into()),
+        }
+    }
+
     pub(super) fn from_setup_error(error: SetupError) -> Self {
         match error {
-            SetupError::Unavailable => Self {
-                message: "This app-server does not support OIDC sign-in.".into(),
-                error_type: Some("client_error".into()),
-                error_reason: Some("unavailable".into()),
-            },
-            SetupError::Failed(message) => Self {
-                message,
-                error_type: Some("client_error".into()),
-                error_reason: Some("rpc_error".into()),
-            },
+            SetupError::Unavailable => Self::new(
+                "This app-server does not support OIDC sign-in.",
+                "client_error",
+                "unavailable",
+            ),
+            SetupError::Failed(message) => Self::new(message, "client_error", "rpc_error"),
         }
     }
 
     pub(super) fn expired(is_device_flow: bool) -> Self {
-        Self {
-            message: if is_device_flow {
-                "Device sign-in expired.".to_owned()
-            } else {
-                "Browser sign-in expired.".to_owned()
-            },
-            error_type: Some("unexpected_error".into()),
-            error_reason: Some(if is_device_flow {
-                "timeout".into()
-            } else {
-                "browser_timeout".into()
-            }),
-        }
+        let (msg, reason) = if is_device_flow {
+            ("Device sign-in expired.", "timeout")
+        } else {
+            ("Browser sign-in expired.", "browser_timeout")
+        };
+        Self::new(msg, "unexpected_error", reason)
     }
 
     pub(super) fn cancelled() -> Self {
-        Self {
-            message: "Sign-in cancelled.".to_owned(),
-            error_type: Some("cancelled".into()),
-            error_reason: Some("cancelled".into()),
-        }
+        Self::new("Sign-in cancelled.", "cancelled", "cancelled")
     }
 }
 
@@ -126,6 +116,7 @@ pub(super) struct PollCompletion {
     pub cli_auth_mechanism: Option<CliAuthMechanism>,
     pub stored_api_key_removal: Option<StoredApiKeyRemoval>,
     pub shell_api_key_preserved: bool,
+    pub storage_notice: Option<String>,
 }
 
 impl From<CancelCompletion> for PollCompletion {
@@ -134,22 +125,47 @@ impl From<CancelCompletion> for PollCompletion {
             cli_auth_mechanism: Some(value.cli_auth_mechanism),
             stored_api_key_removal: value.stored_api_key_removal,
             shell_api_key_preserved: value.shell_api_key_preserved,
+            storage_notice: value.storage_notice,
         }
     }
 }
 
-pub(super) struct CancelCompletion {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelCompletion {
     pub cli_auth_mechanism: CliAuthMechanism,
     pub stored_api_key_removal: Option<StoredApiKeyRemoval>,
     pub shell_api_key_preserved: bool,
+    pub storage_notice: Option<String>,
 }
 
 /// Dropping this handle cancels the in-flight OIDC migration attempt on the server.
-pub struct OidcCancel(pub(super) Option<oneshot::Sender<Work>>);
+pub struct OidcCancel {
+    pub(super) cancel: Option<oneshot::Sender<Work>>,
+    pub(super) done: Option<oneshot::Receiver<()>>,
+}
+
+impl OidcCancel {
+    pub(super) fn from_channels(
+        (cancel, done): (oneshot::Sender<Work>, oneshot::Receiver<()>),
+    ) -> Self {
+        Self {
+            cancel: Some(cancel),
+            done: Some(done),
+        }
+    }
+
+    /// Signal cancellation and return the completion receiver for bounded exit teardown.
+    pub fn cancel_and_take_done(mut self) -> Option<oneshot::Receiver<()>> {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(Work::start());
+        }
+        self.done.take()
+    }
+}
 
 impl Drop for OidcCancel {
     fn drop(&mut self) {
-        if let Some(cancel) = self.0.take() {
+        if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(Work::start());
         }
     }
@@ -162,7 +178,7 @@ pub(super) struct Attempt {
 
 impl Attempt {
     /// Cancel on the server and report if the attempt had already completed and rebound.
-    pub async fn cancel_and_check(&mut self, busy: &mut Option<Work>) -> Option<CancelCompletion> {
+    pub async fn cancel_and_check(&mut self, busy: &mut Option<Work>) -> Option<PollCompletion> {
         let id = self.id.take()?;
         let mut reply = self
             .client
@@ -176,7 +192,7 @@ impl Attempt {
                 reply.await.ok()?.ok()?
             }
         };
-        parse_cancel_completion(&value)
+        parse_cancel_completion(&value).map(Into::into)
     }
 
     /// Bounded variant for error paths: returns after `CLEANUP_TIMEOUT` so UI errors surface, while finishing any late rebind in the background.
@@ -184,26 +200,20 @@ impl Attempt {
         &mut self,
         busy: &mut Option<Work>,
         tx: EventSink,
-    ) -> Option<CancelCompletion> {
+    ) -> Option<PollCompletion> {
         let id = self.id.take()?;
         let mut reply = self
             .client
             .send_now(SETUP_OIDC_CANCEL, json!({"attemptId": id}))
             .ok()?;
         match timeout(CLEANUP_TIMEOUT, &mut reply).await {
-            Ok(res) => parse_cancel_completion(&res.ok()?.ok()?),
+            Ok(res) => parse_cancel_completion(&res.ok()?.ok()?).map(Into::into),
             Err(_) => {
                 busy.take();
                 crate::work::spawn_daemon(async move {
-                    if let Ok(Ok(value)) = reply.await {
-                        if let Some(done) = parse_cancel_completion(&value) {
-                            let _ = tx
-                                .send(SignInEvent::OidcCompleted {
-                                    cli_auth_mechanism: Some(done.cli_auth_mechanism),
-                                    stored_api_key_removal: done.stored_api_key_removal,
-                                    shell_api_key_preserved: done.shell_api_key_preserved,
-                                })
-                                .await;
+                    if let Ok(Ok(val)) = reply.await {
+                        if let Some(done) = parse_cancel_completion(&val) {
+                            let _ = tx.send_completed(done.into()).await;
                         }
                     }
                 });
@@ -213,38 +223,33 @@ impl Attempt {
     }
 }
 
-fn parse_cancel_completion(value: &serde_json::Value) -> Option<CancelCompletion> {
-    let cli_auth_mechanism = value
-        .get("cliAuthMechanism")
-        .and_then(serde_json::Value::as_str)
-        .and_then(CliAuthMechanism::from_wire)?;
-    let stored_api_key_removal = value
-        .get("storedApiKeyRemoval")
-        .and_then(serde_json::Value::as_str)
-        .and_then(StoredApiKeyRemoval::from_wire);
-    let shell_api_key_preserved = value
-        .get("shellApiKeyPreserved")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+pub fn parse_cancel_completion(value: &Value) -> Option<CancelCompletion> {
+    let str_field = |k| value.get(k).and_then(Value::as_str);
     Some(CancelCompletion {
-        cli_auth_mechanism,
-        stored_api_key_removal,
-        shell_api_key_preserved,
+        cli_auth_mechanism: str_field("cliAuthMechanism").and_then(CliAuthMechanism::from_wire)?,
+        stored_api_key_removal: str_field("storedApiKeyRemoval")
+            .and_then(StoredApiKeyRemoval::from_wire),
+        shell_api_key_preserved: value
+            .get("shellApiKeyPreserved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        storage_notice: str_field("storageNotice").map(str::to_owned),
     })
 }
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            // Queue cancellation now; only its acknowledgement needs a bounded task.
-            if let Ok(reply) = self
-                .client
-                .send_now(SETUP_OIDC_CANCEL, json!({"attemptId": id}))
-            {
-                crate::work::spawn(async move {
-                    let _ = timeout(CLEANUP_TIMEOUT, reply).await;
-                });
-            }
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        // Queue cancellation now; only its acknowledgement needs a bounded task.
+        if let Ok(reply) = self
+            .client
+            .send_now(SETUP_OIDC_CANCEL, json!({"attemptId": id}))
+        {
+            crate::work::spawn(async move {
+                let _ = timeout(CLEANUP_TIMEOUT, reply).await;
+            });
         }
     }
 }
@@ -252,10 +257,8 @@ impl Drop for Attempt {
 #[derive(Clone)]
 pub(super) enum EventSink {
     Wizard(mpsc::Sender<SignInEvent>),
-    Migration {
-        tx: crate::ui_event::Sender,
-        generation: u64,
-    },
+    Migration { tx: UiSender, generation: u64 },
+    Recovery { tx: UiSender, generation: u64 },
 }
 
 impl EventSink {
@@ -264,22 +267,33 @@ impl EventSink {
             cli_auth_mechanism: done.cli_auth_mechanism,
             stored_api_key_removal: done.stored_api_key_removal,
             shell_api_key_preserved: done.shell_api_key_preserved,
+            storage_notice: done.storage_notice,
         })
         .await
     }
 
     pub(super) async fn send(&self, event: SignInEvent) -> Result<(), OidcFailure> {
-        match self {
-            Self::Wizard(tx) => tx.send(event).await.map_err(|_| OidcFailure::cancelled()),
-            Self::Migration { tx, generation } => tx
-                .send(crate::ui_event::UiEvent::OidcMigration(
-                    crate::oidc_migration::Event {
-                        generation: *generation,
-                        event,
-                    },
-                ))
-                .await
-                .map_err(|_| OidcFailure::cancelled()),
+        let sent = match self {
+            Self::Wizard(tx) => tx.send(event).await.is_ok(),
+            Self::Migration { tx, generation: g } => {
+                let ev = crate::oidc_migration::Event {
+                    generation: *g,
+                    event,
+                };
+                tx.send(UiEvent::OidcMigration(ev)).await.is_ok()
+            }
+            Self::Recovery { tx, generation: g } => {
+                let ev = crate::oidc_recovery::Event {
+                    generation: *g,
+                    event,
+                };
+                tx.send(UiEvent::OidcRecovery(ev)).await.is_ok()
+            }
+        };
+        if sent {
+            Ok(())
+        } else {
+            Err(OidcFailure::cancelled())
         }
     }
 }

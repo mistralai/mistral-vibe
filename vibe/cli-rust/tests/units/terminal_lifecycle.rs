@@ -65,17 +65,21 @@ fn question(app: &mut App) {
 fn completed_and_failed_turns_keep_unpaused_queue_working() {
     for status in ["completed", "failed"] {
         let mut app = app();
-        message_queue::sync(&mut app, &queue(false));
+        message_queue::sync(&mut app, &stub(), &queue(false));
         completed(&mut app, status);
         assert_title_without_bell(&mut app, ">> Vibe");
-        assert!(matches!(app.session.status, Status::Ready), "{status}");
+        // The loader keeps running until the server starts or pauses the queue: no idle flicker.
+        assert!(
+            matches!(app.session.status, Status::Generating { .. }),
+            "{status}"
+        );
     }
 }
 
 #[test]
 fn paused_queue_does_not_hide_genuine_completion() {
     let mut app = app();
-    message_queue::sync(&mut app, &queue(true));
+    message_queue::sync(&mut app, &stub(), &queue(true));
     completed(&mut app, "completed");
     assert_eq!(
         vibe_rs::terminal_notifier::title(&app),
@@ -90,7 +94,7 @@ fn paused_queue_does_not_hide_genuine_completion() {
 fn interrupted_turn_does_not_ring_and_keeps_remaining_queue_working() {
     for paused in [false, true] {
         let mut app = app();
-        message_queue::sync(&mut app, &queue(paused));
+        message_queue::sync(&mut app, &stub(), &queue(paused));
         completed(&mut app, "interrupted");
         assert_title_without_bell(&mut app, if paused { "Vibe" } else { ">> Vibe" });
         assert!(matches!(app.session.status, Status::Ready));
@@ -135,7 +139,7 @@ fn queue_updates_pause_and_resume_work_without_a_bell() {
 fn resuming_a_paused_queue_restores_the_running_title_without_a_bell() {
     let mut app = app();
     app.set_status(Status::Ready);
-    message_queue::sync(&mut app, &queue(true));
+    message_queue::sync(&mut app, &stub(), &queue(true));
     assert_title_without_bell(&mut app, "Vibe");
     message_queue::resume(&mut app, &stub());
     assert!(!app.queue.paused);
@@ -146,7 +150,7 @@ fn resuming_a_paused_queue_restores_the_running_title_without_a_bell() {
 fn removing_the_last_queued_turn_restores_idle_without_a_bell() {
     let mut app = app();
     app.set_status(Status::Ready);
-    message_queue::sync(&mut app, &queue(false));
+    message_queue::sync(&mut app, &stub(), &queue(false));
     app.queue.selected = Some("next-message".into());
     message_queue::remove_selected(&mut app, &stub());
     assert!(app.queue.is_empty());
@@ -198,7 +202,7 @@ fn queue_transitions_preserve_open_dialog_titles_without_a_bell() {
         app.terminal_notifier.set_focus(true);
         show_dialog(&mut app);
         app.terminal_notifier.set_focus(false);
-        message_queue::sync(&mut app, &queue(false));
+        message_queue::sync(&mut app, &stub(), &queue(false));
         completed(&mut app, "completed");
         assert_title_without_bell(&mut app, "? Vibe");
         notify(

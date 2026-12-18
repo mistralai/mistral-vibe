@@ -39,6 +39,10 @@ collecte = "collecte"
 # (mistralai_vibe_local_harness/vibe/_mcp_models.py), not a misspelling of
 # "unparsable".
 unparseable = "unparseable"
+# Vim mode (vibe/cli-rust/src/vim/): the `viw` key sequence (select inner word)
+# and Vim's `bck_word` function its word objects port, not "view"/"back".
+viw = "viw"
+bck = "bck"
 
 [default.extend-identifiers]
 # macOS pasteboard four-char-code for the PNG flavor — required verbatim

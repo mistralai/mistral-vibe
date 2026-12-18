@@ -151,12 +151,21 @@ def fetch_remote(
 ) -> Any:
     """Fetch an SSH/HTTPS remote under the shared untrusted-repository policy."""
     secure = prepare_secure_fetch(repo, remote, allow_file=allow_file)
-    return repo.git.fetch(
-        "--no-recurse-submodules",
-        "--no-auto-maintenance",
-        secure.url,
-        *refspecs,
+    # execute() rather than repo.git.fetch(), which would turn
+    # start_new_session into a git option. Its own session lets a timeout kill
+    # the ssh or credential helper git starts, which hold its pipes. Windows
+    # ignores it.
+    return repo.git.execute(
+        [
+            repo.git.GIT_PYTHON_GIT_EXECUTABLE,
+            "fetch",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            secure.url,
+            *refspecs,
+        ],
         env=secure.env,
+        start_new_session=True,
         **kwargs,
     )
 

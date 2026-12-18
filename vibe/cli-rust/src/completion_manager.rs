@@ -43,6 +43,7 @@ enum ActiveCompletion {
 }
 
 pub fn input_changed(app: &mut App) {
+    crate::vim::exit_visual(app);
     app.completion.dirs.retry_failed();
     app.completion.dismissed = false;
     app.completion.selected = 0;
@@ -64,7 +65,8 @@ pub fn reset_for_recall(app: &mut App) {
 
 pub fn refresh(app: &mut App) {
     app.chat_input.sync_mentions();
-    if app.completion.dismissed {
+    // The /btw box takes plain questions: no command or file menu.
+    if app.completion.dismissed || app.side_question.typing || !crate::vim::allows_completion(app) {
         app.completion.entries.clear();
         return;
     }

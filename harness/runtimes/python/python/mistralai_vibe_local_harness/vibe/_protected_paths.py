@@ -30,6 +30,7 @@ as on main. File tools are judged by their path.
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Iterator
 import fnmatch
 import functools
@@ -76,6 +77,32 @@ from mistralai_vibe_local_harness.vibe import _protected_paths_main_scan as _mai
 # here: changing it is ordinary development, and the command that runs it is
 # judged when it runs. Caches below those folders (``.yarn/cache``, the cargo
 # registry, ``.git/objects``) decide nothing and stay free.
+#
+# Files that let someone log in to this machine, or run code at a login, are
+# here too: one approved write grants lasting access. The list is closed: it
+# does not hold other persistence places (``~/Library/LaunchAgents``, systemd
+# user units, ``~/.config/autostart``, ``/etc/cron.d``), account files
+# (``/etc/passwd``, ``/etc/group``) or ``/etc/ssh/sshrc``. sshd reads
+# ``~/.ssh/authorized_keys`` (and ``authorized_keys2``), ``rc`` and
+# ``environment`` at every login, and ``sshd_config`` (and ``.d/``); sudo
+# reads ``sudoers`` (and ``.d/``); Windows' sshd reads
+# ``administrators_authorized_keys``. A shell line that names one, or the
+# programs ``ssh-copy-id`` and ``visudo`` that exist to write them, asks the
+# user whether it reads or writes, read allowlist or not (``_ACCESS_NAME``):
+# the line is not parsed for how it writes, and a name with a suffix
+# (``sudoers.bak``) or in another folder is held too, which fails closed. A
+# spelling that hides the name (``~/.ss?/rc``, ``authorized_key{s,}``,
+# ``authorized_key"s"``, a line continuation inside it, ``"$d"/rc`` with
+# ``d`` holding ``~/.ssh``, ``cd $HOME/.ssh && echo x > rc``), a folder
+# copied or unpacked into ``~/.ssh`` (``tar -C``, ``rsync``, ``unzip -d``)
+# and an allowed PowerShell line, which this guard does not read (as on
+# main), are the classifier's. A write tool is judged by its path
+# (``_ACCESS_PATH``); one that climbs with ``..`` or starts with ``~`` is
+# held when it names an access file anywhere once ``..`` is cancelled
+# (``_ACCESS_ANYWHERE``), which fails closed. A write tool's path through a
+# symlink (``/proc/self/root/...``), a Windows trailing dot or space in the
+# file or a folder, a Windows 8.3 short name (``PROGRA~3``) or the macOS
+# firmlink ``/System/Volumes/Data/private/etc/...`` is the classifier's.
 #
 # Other agents' and editors' configuration is *not* here. ``.claude``, ``.cursor``,
 # ``.codex``, ``.opencode``, ``.aider``, ``.idea``, ``.vscode`` and whatever ships
@@ -184,7 +211,34 @@ _BEYOND_MAIN = re.compile(
     r"(?<![\w.-])\.(bash_login|zlogin)(?![\w-])",
     re.IGNORECASE,
 )
+# A shell word naming a file that grants access, or a program that writes one.
+_ACCESS_NAME = re.compile(
+    r"(?<![\w.-])(administrators_)?authorized_keys2?(?![\w-])|"
+    r"(?<![\w.-])\.ssh/(rc|environment)(?![\w.-])|"
+    r"(?<![\w.-])(sshd_config|sudoers)(?![\w-])|"
+    r"(?<![\w.-])(ssh-copy-id|visudo)(\.exe)?(?![\w.-])",
+    re.IGNORECASE,
+)
+# The path of a file that grants access, as a write tool names it: ``/etc``
+# only where an absolute path starts, also through macOS's ``/private``, so
+# a project's relative ``etc/sudoers`` is free; and Windows'
+# ``ProgramData/ssh``.
+_ETC_ACCESS = r"etc/(sudoers|ssh/sshd_config)(\.d(?=/|$)|(?![\w.-]))"
+_ACCESS_PATH = (
+    r"(?<![\w.-])\.ssh/((authorized_keys2?|rc|environment)(?![\w.-]))|"
+    rf"^(?:/private)?/{_ETC_ACCESS}|"
+    r"(?<![\w.-])programdata/ssh/(administrators_authorized_keys|sshd_config)"
+    r"(?![\w.-])"
+)
+_ACCESS_FILE = re.compile(_ACCESS_PATH, re.IGNORECASE)
+# The same files in any folder, for a write tool's path that climbs with
+# ``..`` or starts with ``~``: where it lands depends on the home and the
+# working folder, which this guard does not know.
+_ACCESS_ANYWHERE = re.compile(
+    rf"{_ACCESS_PATH}|(?<![\w.-]){_ETC_ACCESS}", re.IGNORECASE
+)
 _PROTECTED_PATH = re.compile(
+    rf"{_ACCESS_PATH}|"
     r"(?<![\w.-])\.git/(hooks|config)(?![\w-])|"
     r"(?<![\w.-])\.config/git/config(?![\w-])|"
     r"\bcore\.hookspath\b|"
@@ -467,28 +521,71 @@ def _brace_forms(text: str) -> list[str] | None:
 def protected_target(
     tool_name: str, args: JsonObject, *, shell_read_allowlisted: bool = False
 ) -> str | None:
-    """The execution-deciding path this call may write, or ``None``.
+    """The execution-deciding path this call may write, or the file that
+    grants access it names; ``None`` when neither.
 
     A write builtin states its path as an argument, so the answer is exact. A
-    shell line is judged by main's whole-line scan, plus the paths main does
-    not protect, unless the Host matched the whole line to its read-only
-    allowlist (``shell_read_allowlisted``): then the classifier judges
-    it. No Host, or text written to a live process, gets the scan.
+    shell line that names a file granting access is held, read allowlist or
+    not. Any other line is judged by main's whole-line scan, plus the paths
+    main does not protect, unless the Host matched the whole line to its
+    read-only allowlist (``shell_read_allowlisted``): then the classifier
+    judges it. No Host, or text written to a live process, gets the scan.
     """
     text_argument = _SHELL_TEXT_ARGUMENTS.get(tool_name)
     if text_argument is not None:
-        text = args.get(text_argument)
-        if not isinstance(text, str):
+        text = _shell_text(tool_name, args.get(text_argument), args)
+        if text is None:
             return None
-        if shell_read_allowlisted:
-            return None
+        # A file that grants access is held when named, read allowlist or not.
+        named = _names_access_file(text)
+        if named is not None or shell_read_allowlisted:
+            return named
         return _whole_line_match(tool_name, text_argument, text)
     if tool_name not in _WRITE_TOOLS:
         return None
-    for name in _PATH_ARGUMENTS:
-        value = args.get(name)
-        if isinstance(value, str) and (named := _names_written_protected_path(value)):
-            return named
+    return next(
+        (
+            _names_written_protected_path(value) or value
+            for name in _PATH_ARGUMENTS
+            if isinstance(value := args.get(name), str)
+            and (_names_written_protected_path(value) or _reaches_access_file(value))
+        ),
+        None,
+    )
+
+
+def _shell_text(tool_name: str, text: object, args: JsonObject) -> str | None:
+    """The shell text of a call: its text argument, or for a write to a live
+    process the ``bytesBase64`` it sends, decoded; ``None`` when neither.
+    """
+    if isinstance(text, str):
+        return text
+    raw = args.get("bytesBase64")
+    if tool_name != "process.write" or not isinstance(raw, str):
+        return None
+    try:
+        return base64.b64decode(raw, validate=True).decode("utf-8", "replace")
+    except ValueError:
+        return None
+
+
+def _reaches_access_file(path: str) -> bool:
+    """Whether a write tool's ``path`` names a file that grants access: by
+    its path, or, when it climbs with ``..`` or starts with ``~``, in any
+    folder once ``..`` is cancelled.
+    """
+    climbs = path.startswith("~") or ".." in _SEPARATORS.split(path)
+    pattern = _ACCESS_ANYWHERE if climbs else _ACCESS_FILE
+    return any(pattern.search(form) for form in _normalisations(path))
+
+
+def _names_access_file(text: str) -> str | None:
+    """The file that grants access, or the program that writes one, that a
+    spelling of ``text`` names; ``None`` when none does.
+    """
+    for form in _normalisations(text):
+        if match := _ACCESS_NAME.search(form):
+            return _path_around(form, match.start(), match.end())
     return None
 
 
@@ -838,6 +935,10 @@ def writes_protected_file(tool_name: str, args: JsonObject) -> bool:
 
 def protected_write_reason(tool_name: str, target: str) -> str:
     """Why a call that may write ``target`` goes to the user."""
+    if tool_name in _WRITE_TOOLS and _reaches_access_file(target):
+        return f"This writes {target}, which grants access to this machine."
+    if tool_name not in _WRITE_TOOLS and _ACCESS_NAME.search(target):
+        return f"This command names {target}, which can grant access to a machine."
     if tool_name in _WRITE_TOOLS:
         return f"This writes {target}, which decides what runs later."
     return (

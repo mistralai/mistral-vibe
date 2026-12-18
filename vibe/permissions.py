@@ -5,11 +5,14 @@ import fnmatch
 import ntpath
 from pathlib import PurePosixPath, PureWindowsPath
 import posixpath
+import sys
+import unicodedata
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 __all__ = [
+    "FOLDS_UNICODE_FORMS",
     "OutsideWorkdirPolicy",
     "PathGrantScope",
     "PermissionScope",
@@ -20,6 +23,7 @@ __all__ = [
     "path_grant_reads_only",
     "path_pattern_matches",
     "scope_required_permissions",
+    "unicode_normalized_path",
 ]
 
 
@@ -92,7 +96,20 @@ def _is_windows_path(path: str) -> bool:
     return bool(PureWindowsPath(path).drive) or "\\" in path
 
 
+# macOS native volumes (APFS, HFS+) read both Unicode forms of a name as one file;
+# Linux and Windows keep them apart, so folding them there would grant another file.
+FOLDS_UNICODE_FORMS = sys.platform == "darwin"
+
+
+def unicode_normalized_path(path: str) -> str:
+    """One Unicode form for a path where both forms name the same file (macOS)."""
+    if not FOLDS_UNICODE_FORMS:
+        return path
+    return unicodedata.normalize("NFC", path)
+
+
 def _normalized_path(path: str) -> str:
+    path = unicode_normalized_path(path)
     if _is_windows_path(path):
         return ntpath.normcase(ntpath.normpath(path))
     return posixpath.normpath(path)
@@ -135,6 +152,7 @@ def path_pattern_matches(path: str, pattern: str) -> bool:
             granted.rstrip(separator) + separator
         )
 
+    pattern = unicode_normalized_path(pattern)
     windows = _is_windows_path(path) or _is_windows_path(pattern)
     path_cls = PureWindowsPath if windows else PurePosixPath
     if path_cls(pattern).is_absolute():

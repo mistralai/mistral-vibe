@@ -91,7 +91,8 @@ pub fn needs_auth_read(app: &App, model: &str) -> bool {
         .is_none_or(|cached| cached.auth.is_none())
 }
 
-fn read(app: &mut App, client: &Arc<Client>) {
+/// Re-read the account for the active model; its answer lands in [`apply`].
+pub fn read(app: &mut App, client: &Arc<Client>) {
     let Some(session_id) = app.session.session_id.clone() else {
         return;
     };

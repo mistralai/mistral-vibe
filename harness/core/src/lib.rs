@@ -31,6 +31,8 @@ mod node_binding;
 mod public_interface_tests;
 #[cfg(feature = "python-binding")]
 mod python_binding;
+#[cfg(any(feature = "python-binding", test))]
+mod saved_versions;
 
 #[cfg(feature = "python-binding")]
 #[pymodule]

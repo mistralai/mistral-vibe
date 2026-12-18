@@ -2456,6 +2456,7 @@ async def collect_bash(
     timeout_seconds: int,
     output_encoding: str = "utf-8",
     timeout_advice: str = "",
+    on_output: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Wait for a spawned command and return its decoded output.
 
@@ -2469,12 +2470,33 @@ async def collect_bash(
     printed until then, with ``timed_out`` set, and its note ends with
     ``timeout_advice``, if any. The process group is always killed, on
     success, timeout or cancellation.
+
+    ``on_output``, when given, receives the output while the command runs, as
+    it is read: stdout and stderr in the order their reads return, each
+    decoded with ``output_encoding`` and whole, as a character split across
+    two reads arrives with the second. Text of one stream that follows the
+    other's unterminated line starts on a line of its own, as the result
+    keeps the streams apart. It sees every byte, also past
+    ``MAX_OUTPUT_BYTES``, and must not raise. The result is the same with or
+    without it.
     """
     stdout = _OutputCapture("stdout")
     stderr = _OutputCapture("stderr")
+    joined = None if on_output is None else _JoinedOutput(on_output)
     readers = asyncio.ensure_future(
         asyncio.gather(
-            _capture(process.stdout, stdout), _capture(process.stderr, stderr)
+            _capture(
+                process.stdout,
+                stdout,
+                None if joined is None else joined.stdout,
+                output_encoding,
+            ),
+            _capture(
+                process.stderr,
+                stderr,
+                None if joined is None else joined.stderr,
+                output_encoding,
+            ),
         )
     )
     exited = asyncio.ensure_future(process.wait())
@@ -2707,13 +2729,57 @@ class _OutputCapture:
         )
 
 
+class _JoinedOutput:
+    """Passes stdout and stderr on to one ``on_output`` as their reads return.
+
+    Text of one stream that follows the other's unterminated line starts on a
+    line of its own: joined bare, the two would show a line the command never
+    printed.
+    """
+
+    def __init__(self, on_output: Callable[[str], None]) -> None:
+        self._on_output = on_output
+        self._last_stream: str | None = None
+        self._ends_line = True
+
+    def stdout(self, text: str) -> None:
+        self._pass_on("stdout", text)
+
+    def stderr(self, text: str) -> None:
+        self._pass_on("stderr", text)
+
+    def _pass_on(self, stream: str, text: str) -> None:
+        switched = self._last_stream is not None and self._last_stream != stream
+        if switched and not self._ends_line:
+            text = f"\n{text}"
+        self._last_stream = stream
+        self._ends_line = text.endswith("\n")
+        self._on_output(text)
+
+
 async def _capture(
-    reader: asyncio.StreamReader | None, capture: _OutputCapture
+    reader: asyncio.StreamReader | None,
+    capture: _OutputCapture,
+    on_output: Callable[[str], None] | None = None,
+    encoding: str = "utf-8",
 ) -> None:
     if reader is None:
         return
+    decoder = (
+        None
+        if on_output is None
+        else codecs.getincrementaldecoder(encoding)(errors="replace")
+    )
     while chunk := await reader.read(65_536):
         capture.feed(chunk)
+        if on_output is not None and decoder is not None:
+            text = decoder.decode(chunk)
+            if text:
+                on_output(text)
+    if on_output is not None and decoder is not None:
+        text = decoder.decode(b"", final=True)
+        if text:
+            on_output(text)
 
 
 def _decode_head(raw: bytes, encoding: str) -> str:

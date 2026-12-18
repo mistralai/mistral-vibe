@@ -109,8 +109,8 @@ pub fn low_disk() -> Runs {
     )]
 }
 
-/// `Archive 4 active sessions inactive for 30+ days  ·  frees about 1.8 GB →`; `1 folder too large
-/// to check  ·  review →` when only such folders are left to clean up.
+/// `Archive 4 active sessions inactive for 30+ days  ·  frees about 1.8 GB →`; `1 broken worktree
+/// to review  ·  review →` when only broken worktrees are left to clean up.
 pub fn suggestion(snapshot: &StorageSnapshot, kind: ReviewKind, highlighted: bool) -> Runs {
     let (base, dim, bold) = styles(highlighted);
     let suggested = review::suggestion(snapshot, kind);
@@ -127,7 +127,7 @@ pub fn suggestion(snapshot: &StorageSnapshot, kind: ReviewKind, highlighted: boo
         ),
         ReviewKind::Cleanup => leftovers::suggestion_text(snapshot),
     };
-    if kind == ReviewKind::Cleanup && leftovers::only_unverified(snapshot) {
+    if kind == ReviewKind::Cleanup && leftovers::only_broken(snapshot) {
         return vec![run(text, base), run("  ·  review", dim), run(" →", base)];
     }
     let estimate = review::suggested_estimate(snapshot, kind);

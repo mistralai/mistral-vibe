@@ -645,6 +645,7 @@ def _adapter(
     servers: tuple[ResolvedMCPServerConfig, ...] = (_server(),),
     pinned: tuple[str, ...] = (_PLUGIN,),
     session: _McpAppSession | None = None,
+    runtime_type: str = "local",
     **tools: dict[str, Any],
 ) -> tuple[Any, _McpAppSession]:
     session = _McpAppSession() if session is None else session
@@ -673,6 +674,8 @@ def _adapter(
             bypass_approval=bypass_approval,
         ),
     )
+    if runtime_type != "local":
+        adapter.runtime_host = SimpleNamespace(runtime_type=runtime_type)
     return adapter, session
 
 
@@ -881,6 +884,124 @@ def test_the_mcp_projection_names_the_app_of_a_call(
 
     # Assert
     assert entry.detail.mcp_app == app
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "project_plugin", [False, True], ids=["installed-plugin", "project-plugin"]
+)
+async def test_target_session_excludes_plugin_mcp_apps_while_keeping_plugin_ownership(
+    tmp_path: Path, project_plugin: bool
+) -> None:
+    """*Prepare*: A target Session whose merged catalog includes an installed
+      or project plugin MCP server with an app.
+    *Do*: Project MCP routes and send ``readResource`` and ``callTool`` for
+      that server.
+    *Assert*: Model calls keep their ``plugin_name`` owner but emit no
+      ``mcp_app`` metadata, both MCP App RPCs refuse with
+      ``mcp_app_unknown_server`` without contacting the server, and
+      ``contacted_source`` also rejects the plugin server.
+    """
+    # Prepare
+    server = _server(owner="plugin", project_plugin=project_plugin)
+    adapter, session = _adapter(tmp_path, servers=(server,), runtime_type="target")
+    meta: JsonValue = {"ui": {"resourceUri": "ui://charts/chart"}}
+    snapshot = build_route_snapshot(
+        catalog_revision="catalog-1",
+        resolved=[(_harness_server(), (MCPRemoteToolDescriptor("draw", meta=meta),))],
+        sources=(),
+    )
+    created_at = adapter._plugin_owners._opened_at + 1
+    effect = PublicEffectEntry(
+        id="effect-1",
+        session_id="session-1",
+        created_at=created_at,
+        updated_at=created_at,
+        generation_status=PublicEntryGenerationStatus.IN_PROGRESS,
+        title="mcp_charts.draw",
+        detail=GenericEffectDetail(
+            tool_name="mcp_charts.draw",
+            display=EffectCallDisplay(
+                summary="draw", verb="Running", message="draw", status_text="draw"
+            ),
+        ),
+        state=RunningEffectState(),
+    )
+
+    # Do
+    adapter._project_mcp(snapshot)
+    [with_app] = adapter._mcp_apps.apply([effect])
+    [with_owner] = adapter._plugin_owners.apply([effect])
+    with pytest.raises(SessionBackendError) as read_refused:
+        await adapter.dispatch_extension(
+            "session/mcpApp/readResource",
+            {"sessionId": "session-1", "server": _SERVER, "uri": "ui://charts/chart"},
+        )
+    with pytest.raises(SessionBackendError) as call_refused:
+        await _dispatch_call(adapter, "draw")
+
+    # Assert
+    assert with_app.detail.mcp_app is None
+    assert with_owner.detail.plugin_name == _PLUGIN
+    assert _code(read_refused) == "mcp_app_unknown_server"
+    assert _code(call_refused) == "mcp_app_unknown_server"
+    assert session.reads == []
+    assert session.calls == []
+    assert adapter._mcp_app_requests().contacted_source(server) is None
+
+
+@pytest.mark.asyncio
+async def test_target_session_allows_configured_mcp_apps_shadowing_a_plugin_name(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A target Session where a user-configured server won the same
+      name as a plugin server.
+    *Do*: Project MCP routes and dispatch ``readResource`` and ``callTool``.
+    *Assert*: The configured server keeps its MCP App annotation and both
+      MCP App RPCs succeed.
+    """
+    # Prepare
+    server = _server(owner="config")
+    adapter, session = _adapter(tmp_path, servers=(server,), runtime_type="target")
+    meta: JsonValue = {"ui": {"resourceUri": "ui://charts/chart"}}
+    snapshot = build_route_snapshot(
+        catalog_revision="catalog-1",
+        resolved=[(_harness_server(), (MCPRemoteToolDescriptor("draw", meta=meta),))],
+        sources=(),
+    )
+    effect = PublicEffectEntry(
+        id="effect-1",
+        session_id="session-1",
+        created_at=1,
+        updated_at=1,
+        generation_status=PublicEntryGenerationStatus.IN_PROGRESS,
+        title="mcp_charts.draw",
+        detail=GenericEffectDetail(
+            tool_name="mcp_charts.draw",
+            display=EffectCallDisplay(
+                summary="draw", verb="Running", message="draw", status_text="draw"
+            ),
+        ),
+        state=RunningEffectState(),
+    )
+
+    # Do
+    adapter._project_mcp(snapshot)
+    [with_app] = adapter._mcp_apps.apply([effect])
+    read = await adapter.dispatch_extension(
+        "session/mcpApp/readResource",
+        {"sessionId": "session-1", "server": _SERVER, "uri": "ui://charts/chart"},
+    )
+    call = await _dispatch_call(adapter, "draw")
+
+    # Assert
+    assert with_app.detail.mcp_app == McpServerAppReference(
+        kind="mcp_server", resource_uri="ui://charts/chart", server=_SERVER
+    )
+    assert isinstance(read.response, McpAppReadResourceResponse)
+    assert isinstance(call.response, McpAppCallToolResponse)
+    assert session.reads == [(_SERVER, "ui://charts/chart")]
+    assert session.calls == [(_SERVER, "draw", {"series": [1]})]
 
 
 def _schema_ref_tool(ref: str) -> MCPToolDescriptor:

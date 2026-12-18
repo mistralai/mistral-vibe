@@ -281,6 +281,7 @@ fn validate_hook_bindings(config: &HarnessConfig) -> Result<(), String> {
             (
                 HookPoint::PreAgentTurn
                 | HookPoint::PreLlmCall
+                | HookPoint::PostCompaction
                 | HookPoint::PostLlmCall
                 | HookPoint::PostAgentTurn,
                 HookSelector::ToolKeys { .. },

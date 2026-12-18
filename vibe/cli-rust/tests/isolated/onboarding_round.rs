@@ -123,7 +123,7 @@ async fn the_live_missing_key_verdict_is_typed_and_names_the_provider() {
     // typed exit instead, so the run must continue past the event.
     let mut app = vibe_rs::app::App::default();
     let (config_tx, _config_rx) = tokio::sync::mpsc::channel(1);
-    assert!(!apply_startup_event(
+    apply_startup_event(
         &mut app,
         &client,
         &config_tx,
@@ -131,7 +131,8 @@ async fn the_live_missing_key_verdict_is_typed_and_names_the_provider() {
             provider: "mistral".into(),
             env_key: Some("MISTRAL_API_KEY".into()),
         },
-    ));
+    );
+    assert!(matches!(app.session.status, vibe_rs::app::Status::Starting));
 }
 
 // ---------------------------------------------------------------------------

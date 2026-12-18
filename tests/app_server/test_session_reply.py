@@ -4595,22 +4595,24 @@ async def test_an_approval_whose_close_was_missed_is_forgotten_with_its_turn(
     # Prepare
     _asks_approval(respx_mock, then="Checked.")
     peers = _Peers()
-    host = _host(tmp_path, peers, asks=True)
     monkeypatch.setattr(
         _session_follower.SessionFollower,
         "report_callback_resolved",
         lambda _self, _raw, *_args, **_kwargs: None,
     )
+    host = _host(tmp_path, peers, asks=True)
+    try:
+        # Do
+        child = await _bot_task(host)
+        await _until(lambda: bool(peers.bot_approvals))
+        await _approve(child)
+        await _settled(child)
 
-    # Do
-    child = await _bot_task(host)
-    await _until(lambda: bool(peers.bot_approvals))
-    await _approve(child)
-    await _settled(child)
-
-    # Assert
-    assert [p.state for p in peers.bot_approvals] == ["pending"]
-    assert child._bot_approvals == {} and child._bot_approvals_told == {}
+        # Assert
+        assert [p.state for p in peers.bot_approvals] == ["pending"]
+        assert child._bot_approvals == {} and child._bot_approvals_told == {}
+    finally:
+        await host.shutdown()
 
 
 def _asks_approval(

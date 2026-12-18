@@ -211,6 +211,30 @@ def test_the_template_is_neither_a_session_checkout_nor_managed(repo: Path) -> N
     assert ManagedWorktree.at(template) is None
 
 
+def test_the_template_follows_the_remote_default_beside_a_local_namesake(
+    repo: Path,
+) -> None:
+    remote_main = _git(repo, "rev-parse", "refs/remotes/origin/main")
+    _git(
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "local",
+    )
+    _git(repo, "branch", "origin/main")
+
+    with WorktreeRepository.open(repo) as repository:
+        refresh(repo, repository.bucket)
+        template = templates_root() / repository.bucket
+
+    assert _git(template, "rev-parse", "HEAD") == remote_main
+
+
 def test_the_flag_off_creates_as_before(repo: Path) -> None:
     with WorktreeRepository.open(repo) as repository:
         created = repository.prepare("plain")
@@ -678,3 +702,32 @@ def test_linux_btrfs_probe_cleanup_error_still_falls_back_to_reflink(
     monkeypatch.setattr(shutil, "rmtree", rmtree_refuses_subvols)
 
     assert copy_on_write._detect_strategy() is _linux._REFLINK
+
+
+def test_template_refresh_runs_in_the_scheduling_session_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The refresh runs git on its own thread: the session's git, so its
+    # environment, must come along.
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        current_session_environment,
+        using_session_environment,
+    )
+
+    seen: list[SessionEnvironment | None] = []
+    refreshes: dict[str, threading.Thread] = {}
+    monkeypatch.setattr(copy_on_write, "_refreshes", refreshes)
+    monkeypatch.setattr(copy_on_write, "_backend", lambda: _linux)
+    monkeypatch.setattr(
+        copy_on_write,
+        "refresh",
+        lambda *_args: seen.append(current_session_environment()),
+    )
+    client = SessionEnvironment.from_client({"PATH": str(tmp_path)}, tmp_path)
+
+    with using_session_environment(client):
+        copy_on_write.schedule_refresh(tmp_path, "session-bucket", None)
+    refreshes["session-bucket"].join(timeout=10)
+
+    assert seen == [client]

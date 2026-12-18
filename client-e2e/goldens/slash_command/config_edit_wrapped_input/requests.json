@@ -8,7 +8,7 @@
      "path": "/disabled_tools",
      "targetLayer": "user-toml",
      "value": [
-      "connector_githuXb.retrieve_pull_request_informationY"
+      "connector_github.retrXieve_pull_request_informationY"
      ]
     }
    ],

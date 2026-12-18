@@ -118,6 +118,8 @@ class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter 
 
     def configure_waiting_turn_steer(self, steered: Callable[[], None]) -> None: ...
 
+    def configure_model_wait_wake_source(self, source: Callable[[], bool]) -> None: ...
+
     async def start_turn(
         self, params: object, *, content_meta: JsonObject | None = None
     ) -> object: ...
@@ -261,9 +263,7 @@ class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter 
 
     async def read_plugin_lock(self) -> PluginLockV1: ...
 
-    # MCP Apps of the session's MCP servers (``McpAppServerSession``). Gaps to
-    # remove (HAR-1419): direct runtime calls, until the Session API has a
-    # procedure for an app's requests to its server.
+    # MCP Apps of the session's MCP servers (``McpAppServerSession``).
 
     async def mcp_server_tools(
         self, server_name: str

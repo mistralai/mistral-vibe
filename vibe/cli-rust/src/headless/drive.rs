@@ -194,7 +194,7 @@ fn turn_outcome(stop_reason: Option<TurnStop>) -> RunOutcome {
 /// wire in lower case, as the app server's `TurnErrorCode` StrEnum values.
 pub fn turn_error_outcome(code: Option<&str>) -> RunOutcome {
     match code {
-        Some("invalid_api_key") | Some("invalid_model") | Some("pricing_unavailable") => {
+        Some("invalid_api_key" | "sign_in_expired" | "invalid_model" | "pricing_unavailable") => {
             RunOutcome::ConfigError
         }
         Some("context_too_long") | Some("response_too_long") => RunOutcome::Length,

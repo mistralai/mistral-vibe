@@ -80,9 +80,13 @@ def _new_process(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     observability.shutdown()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def collectors(monkeypatch: pytest.MonkeyPatch) -> list[_Collector]:
-    """Each OTLP span exporter Vibe builds from now on."""
+    """Each OTLP span exporter Vibe builds from now on.
+
+    Autouse: a real exporter retries the unreachable ``_ENDPOINT`` with backoff
+    until the teardown's shutdown, which then eats most of the test's timeout.
+    """
     built: list[_Collector] = []
 
     def build(**kwargs: Any) -> _Collector:

@@ -114,6 +114,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalRuntimeAdapterConfig,
     ProviderRetrySink,
     ToolApprovalMode,
+    ToolOutputSink,
 )
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SANDBOX_UNAVAILABLE_CODE,
@@ -128,6 +129,7 @@ from mistralai_vibe_local_harness.vibe._shell_tools import (
     ShellSession,
     execute_shell_tool,
 )
+from mistralai_vibe_local_harness.vibe._shown_context import show_context
 from mistralai_vibe_local_harness.vibe._skill_tools import execute_skill_tool
 from mistralai_vibe_local_harness.vibe._smart_approve import (
     CLASSIFIER_PROMPT_VERSION,
@@ -566,6 +568,14 @@ def merge_hook_handlers(builtins: HookHandlers, foreign: HookHandlers) -> HookHa
     )
 
 
+# A session's hook handlers, its foreign binding ids, and the sinks its hook
+# bindings allow, as ``configure_hooks`` takes them; see
+# ``streams_provisional_content`` and ``streams_tool_output``.
+type HookConfiguration = tuple[
+    HookHandlers, frozenset[str], CompletionDeltaSink | None, ToolOutputSink | None
+]
+
+
 type PublicHistoryEntrySink = Callable[[list[JsonObject]], Awaitable[None]]
 
 
@@ -632,6 +642,26 @@ def streams_provisional_content(
         return False
 
     return not any(withholds(binding) for binding in hook_bindings)
+
+
+def streams_tool_output(
+    hook_bindings: Sequence[RustHarnessHookBinding], foreign_ids: frozenset[str]
+) -> bool:
+    """Whether a session may show a bash command's output while it runs.
+
+    A user's ``post_tool_call`` hook may rewrite a call's result, for example
+    to redact it, so a session whose Core carries such a binding shows only
+    the result the hook returns, never the raw output on the way. Only foreign
+    bindings, the user's own hooks (see ``foreign_binding_ids``), count: the
+    Host's builtin ones are product code that adds to a result rather than
+    hides it, and the Host binds some in every session. As in
+    ``streams_provisional_content``, only the bindings this session's Core
+    carries count.
+    """
+    return not any(
+        binding.point == "post_tool_call" and binding.id in foreign_ids
+        for binding in hook_bindings
+    )
 
 
 type ProvidedToolExecutor = Callable[[RustProvidedToolCallAction], Awaitable[RustEvent]]
@@ -841,6 +871,7 @@ class _LocalActionState:
         self._gate_sink: tuple[GateSink, EffectEntryIdOf] | None = None
         self._retry_sink: ProviderRetrySink | None = None
         self._delta_sink: CompletionDeltaSink | None = None
+        self._tool_output_sink: ToolOutputSink | None = None
         self._project_roots_for: tuple[Path, ...] | None = None
         self._project_roots: list[str] = []
         self._refresh_project_roots()
@@ -1070,23 +1101,32 @@ class _LocalActionState:
     def bind_completion_delta_sink(self, sink: CompletionDeltaSink) -> None:
         self._delta_sink = sink
 
+    def bind_tool_output_sink(self, sink: ToolOutputSink) -> None:
+        """Show a bash command's output through ``sink`` while it runs."""
+        self._tool_output_sink = sink
+
     @property
-    def hook_configuration(
-        self,
-    ) -> tuple[HookHandlers, frozenset[str], CompletionDeltaSink | None]:
+    def hook_configuration(self) -> HookConfiguration:
         """Return the replaceable hook state used by lifecycle rollback."""
-        return self._hook_handlers, self._foreign_binding_ids, self._delta_sink
+        return (
+            self._hook_handlers,
+            self._foreign_binding_ids,
+            self._delta_sink,
+            self._tool_output_sink,
+        )
 
     def configure_hooks(
         self,
         handlers: HookHandlers,
         foreign_binding_ids: frozenset[str],
         completion_delta_sink: CompletionDeltaSink | None,
+        tool_output_sink: ToolOutputSink | None,
     ) -> None:
         """Replace idle-session hook routing and provisional-output policy."""
         self._hook_handlers = handlers
         self._foreign_binding_ids = foreign_binding_ids
         self._delta_sink = completion_delta_sink
+        self._tool_output_sink = tool_output_sink
 
     async def _emit_notice(self, notice: HookNoticeData) -> None:
         # Notices are a UI side-channel: a sink failure must never change a hook's outcome
@@ -1163,7 +1203,7 @@ class _LocalActionState:
                     logger.debug("Model execution capture failed", exc_info=True)
             return await execute_completion(
                 action,
-                self._messages,
+                show_context(self._messages),
                 self._tools,
                 config,
                 retry_sink=self._retry_sink,
@@ -1242,6 +1282,7 @@ class _LocalActionState:
                             background_processes=self._runs_background_processes(),
                             command_environment=self._config.command_environment,
                         ),
+                        output_sink=self._tool_output_sink,
                     ),
                     action.action_id,
                 )

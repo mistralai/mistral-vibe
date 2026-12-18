@@ -3,14 +3,6 @@
 use crate::app::App;
 use crate::server::PublicSessionState;
 
-/// Move onto `state`'s session with the background processes, loops and subagents it owns.
-pub fn adopt_session(app: &mut App, state: &PublicSessionState) {
-    app.set_session_id(state.session.id.clone());
-    app.subagents.seed_snapshot(state.child_sessions.clone());
-    adopt_state(app, state);
-    crate::loops::adopt_state(app, state);
-}
-
 /// Follow the running background processes a session state reports, and what
 /// a running wait waits for.
 pub fn adopt_state(app: &mut App, state: &PublicSessionState) {

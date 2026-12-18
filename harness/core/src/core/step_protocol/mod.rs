@@ -423,7 +423,8 @@ fn hook_result_content(result: &HookResult) -> Vec<&ContentBlock> {
         )
         | HookResult::PreToolCall(PreToolCallOutput::Skip { reason: content }) => content,
         HookResult::PostToolCall { tool_result } => tool_result.content(),
-        HookResult::PreLlmCall(PreLlmCallOutput::Continue)
+        HookResult::PostCompaction(_)
+        | HookResult::PreLlmCall(PreLlmCallOutput::Continue)
         | HookResult::PostLlmCall(CompletionHookOutput::Accept {
             acceptance: AgentCompletionAcceptance::Candidate,
         })

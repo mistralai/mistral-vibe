@@ -46,7 +46,10 @@ from vibe.setup.auth._auth_mechanism import clear_auth_mechanism_cache
 from vibe.setup.auth._cli_oidc_platform_credentials import (
     clear_default_cli_tenant_resolver,
 )
-from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
+from vibe.setup.auth._oidc_credentials import (
+    clear_oidc_token_cache,
+    reset_oidc_ssh_fallback_warning,
+)
 from vibe.utils import keyring as keyring_utils
 from vibe.utils.platform import resolve_windows_shell_on
 from vibe.utils.token_store import TOKEN_STORE_ENV_VAR, reset_token_store_state
@@ -271,6 +274,7 @@ def _disable_os_keyring(_fixture_dirs: Path) -> Generator[None]:
         keyring.set_keyring(_EmptyKeyring())
         keyring_utils.clear_api_key_keyring_cache()
         clear_oidc_token_cache()
+        reset_oidc_ssh_fallback_warning()
         clear_default_cli_tenant_resolver()
         clear_auth_mechanism_cache()
         reset_token_store_state()
@@ -283,6 +287,7 @@ def _disable_os_keyring(_fixture_dirs: Path) -> Generator[None]:
             vibe_schema._ENV_VALUE_ORIGINS.clear()
             keyring_utils.clear_api_key_keyring_cache()
             clear_oidc_token_cache()
+            reset_oidc_ssh_fallback_warning()
             clear_default_cli_tenant_resolver()
             clear_auth_mechanism_cache()
             reset_token_store_state()
@@ -356,6 +361,7 @@ def config_dir(monkeypatch: pytest.MonkeyPatch, _fixture_dirs: Path) -> Path:
         "vibe.core.paths._vibe_home.LOCAL_MANAGED_DIR",
         GlobalPath(lambda: tmp_path / "managed"),
     )
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
 
     return config_dir
 
@@ -530,6 +536,10 @@ def _mock_platform(monkeypatch: pytest.MonkeyPatch) -> None:
         return
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setenv("SHELL", "/bin/sh")
+    if not hasattr(time, "CLOCK_BOOTTIME") and hasattr(time, "CLOCK_MONOTONIC_RAW"):
+        monkeypatch.setattr(
+            time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC_RAW, raising=False
+        )
 
 
 @pytest.fixture(autouse=True)

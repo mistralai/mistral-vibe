@@ -312,3 +312,18 @@ pub fn with_picker() -> App {
     vibe_rs::theme_picker::open(&mut app);
     app
 }
+
+/// A manual compaction in flight, as a direct `/compact` leaves it.
+pub fn compacting(app: &mut App) -> vibe_rs::operation::Operation {
+    let operation = vibe_rs::operation::Operation {
+        kind: vibe_rs::operation::Kind::Compact {
+            holds_prompts: false,
+        },
+        session_id: app.session.session_id.clone().unwrap_or_default(),
+        ticket: 0,
+        turn_id: None,
+        overdue: false,
+    };
+    app.operation = Some(operation.clone());
+    operation
+}

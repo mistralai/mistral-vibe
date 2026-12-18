@@ -8,7 +8,9 @@ import functools
 import gc
 import logging
 import os
+from pathlib import Path
 import sys
+import time
 import types
 from typing import Any, cast
 from unittest.mock import patch
@@ -21,6 +23,7 @@ from sentry_sdk.envelope import Envelope
 from sentry_sdk.transport import Transport
 from sentry_sdk.types import Event, Hint
 
+from vibe.app_server._background_worker import BackgroundWorkerOutdatedError
 from vibe.observability.sentry import (
     CLI_CRASH_REPORT_DSN_ENV,
     _before_send,
@@ -30,8 +33,10 @@ from vibe.observability.sentry import (
     capture_sentry_exception,
     claim_cli_crash_report_dsn,
     cli_crash_reporting_available,
+    hold_crash_reports,
     init_cli_sentry,
     init_sentry,
+    release_held_crash_reports,
     report_unhandled_asyncio_errors,
 )
 
@@ -110,6 +115,16 @@ def test_before_send_drops_a_full_disk_wrapped_in_another_error():
         hint = cast(Hint, {"exc_info": (RuntimeError, wrapped, None)})
 
     assert _before_send_cli(cast(Event, {}), hint) is None
+
+
+def test_before_send_drops_a_background_worker_removed_by_an_update():
+    error = BackgroundWorkerOutdatedError()
+    record = logging.LogRecord(
+        "vibe", logging.ERROR, __file__, 1, "Failed to clear", None, None
+    )
+    hint = cast(Hint, {"exc_info": (type(error), error, None), "log_record": record})
+
+    assert _before_send(cast(Event, {}), hint) is None
 
 
 def test_before_send_drops_a_write_to_a_read_only_file_system():
@@ -407,3 +422,55 @@ def test_init_sentry_stays_disabled(init_mock):
 
 def _init(*, enabled: bool) -> bool:
     return init_cli_sentry(enabled=enabled, headless=True, tags={})
+
+
+def _hold_one_report(directory: Path) -> None:
+    assert hold_crash_reports(directory, headless=True, tags={})
+    capture_sentry_exception(
+        RuntimeError("config failed"), fatal=False, tags={"vibe_boundary": "test"}
+    )
+
+
+def test_reports_held_before_the_gate_are_sent_once_it_allows_them(
+    sentry_events, tmp_path: Path
+):
+    held = tmp_path / "crash-reports" / "held"
+    _hold_one_report(held)
+    assert sentry_events == []
+    assert len(list(held.glob("*.envelope"))) == 1
+
+    assert init_sentry(enabled=True, headless=True, tags={})
+    release_held_crash_reports(held)
+
+    exception = cast(dict[str, Any], sentry_events[0])["exception"]
+    assert exception["values"][0]["value"] == "config failed"
+    assert list(held.glob("*.envelope")) == []
+
+
+def test_a_release_deletes_writes_cut_off_over_an_hour_ago(
+    sentry_events, tmp_path: Path
+):
+    held = tmp_path / "crash-reports" / "held"
+    _hold_one_report(held)
+    abandoned = held / "abandoned.partial"
+    in_flight = held / "in-flight.partial"
+    abandoned.write_bytes(b"half")
+    in_flight.write_bytes(b"half")
+    two_hours_ago = time.time() - 2 * 60 * 60
+    os.utime(abandoned, (two_hours_ago, two_hours_ago))
+
+    assert init_sentry(enabled=True, headless=True, tags={})
+    release_held_crash_reports(held)
+
+    assert not abandoned.exists()
+    assert in_flight.exists()
+
+
+def test_error_logs_are_not_held_before_the_gate(sentry_events, tmp_path: Path):
+    held = tmp_path / "crash-reports" / "held"
+    secret = "ghp_" + "FAKESECRET0123"
+    assert hold_crash_reports(held, headless=True, tags={})
+
+    logging.getLogger("vibe.config").error("config rejected token=%s", secret)
+
+    assert list(held.glob("*.envelope")) == []

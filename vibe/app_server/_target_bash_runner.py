@@ -4,12 +4,14 @@ Runs host shell commands directly on the event loop without occupying a worker
 thread while waiting, keeping ``sandbox_helpers`` shell resolution, workspace
 validation, timeout, output bounds, and result formatting while reusing the
 private POSIX process-group, POSIX two-pipe in-memory capture, and Windows Job
-Object lifecycle helpers.
+Object lifecycle helpers. On POSIX, a call whose clients follow its result sees
+the command's output while it runs (see ``_LiveOutput``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import codecs
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 import os
@@ -19,10 +21,20 @@ import tempfile
 import time
 from typing import IO, Protocol
 
+from mistralai.vibe.harness.runtime.capabilities import (
+    ActionResultReporter,
+    ProvidedToolInvocationSucceeded,
+)
+from mistralai.vibe.harness.runtime.sandbox.partial_results import (
+    call_partial_results_target,
+)
 from mistralai.vibe.harness.sandbox_helpers import (
     DEFAULT_BASH_TIMEOUT_SECONDS,
     MAX_BASH_CAPTURED_OUTPUT_BYTES,
     MAX_BASH_OUTPUT_BYTES,
+)
+from mistralai.vibe.harness.sandbox_helpers.partial_result_frames import (
+    FRAME_INTERVAL_SECONDS,
 )
 from mistralai.vibe.harness.sandbox_helpers.results import (
     SandboxToolError,
@@ -37,7 +49,9 @@ from mistralai.vibe.harness.sandbox_helpers.shell import (
     windows_command_args,
 )
 from mistralai.vibe.harness.sandbox_helpers.workspace import get_trusted_workspace
+from pydantic import JsonValue
 
+from vibe.app_server._effect_output_cap import EFFECT_OUTPUT_TEXT_MAX_CHARS
 from vibe.app_server._posix_output_capture import PosixOutputCapture
 from vibe.app_server._posix_output_discard import DiscardHandoffError
 from vibe.app_server._process._posix_process_group import (
@@ -52,6 +66,12 @@ _KILL_GRACE_SECONDS = 1.0
 _CAPTURED_OUTPUT_LIMIT_BYTES = MAX_BASH_CAPTURED_OUTPUT_BYTES
 _LEFTOVER_WRITER_GRACE_SECONDS = 0.2
 _WINDOWS_OUTPUT_CHECK_INTERVAL_SECONDS = 0.01
+_LIVE_OUTPUT_MAX_BYTES = EFFECT_OUTPUT_TEXT_MAX_CHARS
+"""The most bytes of one stream, and characters of its command, a running
+command publishes. It bounds memory and each publication; the projection caps the text clients see, both streams
+together, at ``EFFECT_OUTPUT_TEXT_MAX_CHARS``. A sandboxed command shows less
+(the helper's ``MAX_PROCESS_OUTPUT_BYTES``): its frames cross a sandbox's stderr,
+where this output stays in the app server."""
 
 _WINDOWS_SHELLS: dict[str, WindowsCommandShell | None] = {
     "unix": None,
@@ -69,23 +89,39 @@ class _ManagedProcess(Protocol):
     def release_on_exit(self) -> bool: ...
 
 
-async def run_target_bash(request: Mapping[str, object]) -> SandboxToolResponse:
+async def run_target_bash(
+    request: Mapping[str, object], *, env: Mapping[str, str] | None = None
+) -> SandboxToolResponse:
     """Run a target Session foreground ``bash`` request asynchronously."""
     try:
-        workspace, command, timeout, command_spec = _parse_bash_request(request)
+        env_dict = None if env is None else dict(env)
+        workspace, command, timeout, command_spec = _parse_bash_request(
+            request, env=env_dict
+        )
         if is_windows():
             return await _run_windows(
                 command=command,
                 command_spec=command_spec,
                 workspace=workspace,
                 timeout=timeout,
+                env=env_dict,
             )
-        return await _run_posix(
-            command=command,
-            command_spec=command_spec,
-            workspace=workspace,
-            timeout=timeout,
-        )
+        live_output = _LiveOutput.open(command)
+        completed = False
+        try:
+            response = await _run_posix(
+                command=command,
+                command_spec=command_spec,
+                workspace=workspace,
+                timeout=timeout,
+                env=env_dict,
+                on_output=None if live_output is None else live_output.feed,
+            )
+            completed = True
+            return response
+        finally:
+            if live_output is not None:
+                await live_output.aclose(send_unsent=completed)
     except SandboxToolError as error:
         return build_sandbox_tool_response(
             failure=build_sandbox_tool_failure(
@@ -94,8 +130,99 @@ async def run_target_bash(request: Mapping[str, object]) -> SandboxToolResponse:
         )
 
 
+class _LiveOutput:
+    """A running command's output so far, shown as its call's partial results.
+
+    The target Harness gives a built-in call whose result clients follow an
+    ``ActionResultReporter`` as its partial results target. ``feed`` takes the
+    output as the capture reads it, and a task publishes the whole output so
+    far, as the sandbox helper's frames do (``command``, ``stdout`` and
+    ``stderr``), and as often (``FRAME_INTERVAL_SECONDS``), starting one
+    interval in, so a command that ends sooner shows only its result. The
+    command and each stream show at most ``_LIVE_OUTPUT_MAX_BYTES``; the result
+    keeps its own limits and replaces what was shown. Once a command that showed
+    output ended, what it printed last is shown too, so a client that only
+    appends to the shown output, as ACP editors do, holds all of it. The model
+    reads only the result, and a publication that fails is logged by the
+    reporter, never failing the call.
+    """
+
+    def __init__(self, reporter: ActionResultReporter, command: str) -> None:
+        self._reporter = reporter
+        self._command = command[:_LIVE_OUTPUT_MAX_BYTES]
+        self._shown = {"stdout": "", "stderr": ""}
+        self._room = dict.fromkeys(self._shown, _LIVE_OUTPUT_MAX_BYTES)
+        self._decoders = {
+            stream: codecs.getincrementaldecoder("utf-8")(errors="replace")
+            for stream in self._shown
+        }
+        self._fed = asyncio.Event()
+        self._unsent = False
+        self._published = False
+        # Held while a publication runs, so the last one never cuts it short.
+        self._publishing = asyncio.Lock()
+        self._task = asyncio.create_task(self._publish())
+
+    @classmethod
+    def open(cls, command: str) -> _LiveOutput | None:
+        """The live output of the call that runs now, if its host shows one."""
+        reporter = call_partial_results_target()
+        if not isinstance(reporter, ActionResultReporter):
+            return None
+        return cls(reporter, command)
+
+    def feed(self, stream: str, data: bytes) -> None:
+        room = self._room[stream]
+        if room <= 0:
+            return
+        kept = data[:room]
+        self._room[stream] = room - len(kept)
+        if text := self._decoders[stream].decode(kept):
+            self._shown[stream] += text
+            self._unsent = True
+            self._fed.set()
+
+    async def aclose(self, *, send_unsent: bool) -> None:
+        """Stop publishing; with ``send_unsent``, show what is not yet shown,
+        after the publication that runs, if any, when some output was shown.
+        """
+        try:
+            if send_unsent:
+                async with self._publishing:
+                    self._task.cancel()
+        finally:
+            # An interrupted command stops showing at once. The task ends
+            # before the call does, even when the close itself is cancelled.
+            await _cancel_and_join_uninterruptibly((self._task,))
+        if not send_unsent or not self._published:
+            return
+        for stream, decoder in self._decoders.items():
+            # Past the limit, a cut character is the limit's, not the command's.
+            if self._room[stream] > 0 and (text := decoder.decode(b"", final=True)):
+                self._shown[stream] += text
+                self._unsent = True
+        if self._unsent:
+            await self._show()
+
+    async def _publish(self) -> None:
+        while True:
+            await asyncio.sleep(FRAME_INTERVAL_SECONDS)
+            await self._fed.wait()
+            self._fed.clear()
+            async with self._publishing:
+                await self._show()
+
+    async def _show(self) -> None:
+        shown: JsonValue = {"command": self._command, **self._shown}
+        self._unsent = False
+        self._published = True
+        await self._reporter.update(
+            ProvidedToolInvocationSucceeded(structured_content=shown)
+        )
+
+
 def _parse_bash_request(
-    request: Mapping[str, object],
+    request: Mapping[str, object], *, env: dict[str, str] | None = None
 ) -> tuple[Path, str, int, str | list[str]]:
     workspace = get_trusted_workspace(request)
     command = request.get("command")
@@ -105,20 +232,25 @@ def _parse_bash_request(
     if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout < 1:
         raise ValueError("timeout_seconds must be a positive integer")
     command_spec = _in_command_shell(
-        command, request.get("command_environment", "unix")
+        command, request.get("command_environment", "unix"), env=env
     )
     return workspace, command, timeout, command_spec
 
 
 async def _run_windows(
-    *, command: str, command_spec: str | list[str], workspace: Path, timeout: int
+    *,
+    command: str,
+    command_spec: str | list[str],
+    workspace: Path,
+    timeout: int,
+    env: dict[str, str] | None = None,
 ) -> SandboxToolResponse:
     with (
         tempfile.TemporaryFile() as stdout_file,
         tempfile.TemporaryFile() as stderr_file,
     ):
         managed = await _spawn_managed(
-            command_spec, cwd=workspace, stdout=stdout_file, stderr=stderr_file
+            command_spec, cwd=workspace, env=env, stdout=stdout_file, stderr=stderr_file
         )
         ordinary_exit = released = timed_out = output_limit_reached = False
         try:
@@ -200,19 +332,26 @@ async def _await_windows_exit_or_limit(
 
 
 async def _run_posix(
-    *, command: str, command_spec: str | list[str], workspace: Path, timeout: int
+    *,
+    command: str,
+    command_spec: str | list[str],
+    workspace: Path,
+    timeout: int,
+    env: dict[str, str] | None = None,
+    on_output: Callable[[str, bytes], None] | None = None,
 ) -> SandboxToolResponse:
     capture = PosixOutputCapture.open(
         asyncio.get_running_loop(),
         limit_bytes=_CAPTURED_OUTPUT_LIMIT_BYTES,
         max_output_bytes=MAX_BASH_OUTPUT_BYTES,
+        on_output=on_output,
     )
     managed: _ManagedProcess | None = None
     ordinary_exit = released = timed_out = output_limit_reached = False
     try:
         capture.start_reading()
         managed = await _spawn_posix_managed(
-            command_spec, workspace=workspace, capture=capture
+            command_spec, workspace=workspace, capture=capture, env=env
         )
         exit_observed = False
 
@@ -327,13 +466,18 @@ async def _finish_posix_capture(capture: PosixOutputCapture) -> tuple[bool, str 
 
 
 async def _spawn_posix_managed(
-    command_spec: str | list[str], *, workspace: Path, capture: PosixOutputCapture
+    command_spec: str | list[str],
+    *,
+    workspace: Path,
+    capture: PosixOutputCapture,
+    env: dict[str, str] | None = None,
 ) -> _ManagedProcess:
     try:
         try:
             return await _spawn_managed(
                 command_spec,
                 cwd=workspace,
+                env=env,
                 stdout=capture.stdout_write_fd,
                 stderr=capture.stderr_write_fd,
             )
@@ -348,11 +492,14 @@ async def _spawn_managed(
     command_spec: str | list[str],
     *,
     cwd: Path,
+    env: dict[str, str] | None = None,
     stdout: int | IO[bytes],
     stderr: int | IO[bytes],
 ) -> _ManagedProcess:
     spawn_task = asyncio.create_task(
-        _start_managed_process(command_spec, cwd=cwd, stdout=stdout, stderr=stderr)
+        _start_managed_process(
+            command_spec, cwd=cwd, env=env, stdout=stdout, stderr=stderr
+        )
     )
     try:
         return await asyncio.shield(spawn_task)
@@ -374,6 +521,7 @@ async def _start_managed_process(
     command_spec: str | list[str],
     *,
     cwd: Path,
+    env: dict[str, str] | None = None,
     stdout: int | IO[bytes],
     stderr: int | IO[bytes],
 ) -> _ManagedProcess:
@@ -383,6 +531,7 @@ async def _start_managed_process(
             return await spawn_in_windows_job(
                 argv,
                 cwd=cwd,
+                env=env,
                 stdout=stdout,
                 stderr=stderr,
                 cleanup_timeout_seconds=_KILL_GRACE_SECONDS,
@@ -390,7 +539,7 @@ async def _start_managed_process(
         except FileNotFoundError as error:
             raise SandboxToolError("shell_not_found", str(error)) from error
     return await spawn_posix_process_group(
-        command_spec, cwd=cwd, stdout=stdout, stderr=stderr
+        command_spec, cwd=cwd, env=env, stdout=stdout, stderr=stderr
     )
 
 
@@ -523,7 +672,9 @@ async def _cancel_and_join_uninterruptibly(
         raise asyncio.CancelledError
 
 
-def _in_command_shell(command: str, command_environment: object) -> str | list[str]:
+def _in_command_shell(
+    command: str, command_environment: object, *, env: dict[str, str] | None = None
+) -> str | list[str]:
     if (
         not isinstance(command_environment, str)
         or command_environment not in _WINDOWS_SHELLS
@@ -531,10 +682,14 @@ def _in_command_shell(command: str, command_environment: object) -> str | list[s
         raise ValueError("command_environment must be unix, git_bash, or powershell")
     if is_windows():
         try:
-            return windows_command_args(command, _WINDOWS_SHELLS[command_environment])
+            return windows_command_args(
+                command, _WINDOWS_SHELLS[command_environment], env=env
+            )
         except FileNotFoundError as error:
             raise SandboxToolError("shell_not_found", str(error)) from error
-    return f"exec {shlex.quote(resolve_command_shell())} -c {shlex.quote(command)}"
+    return (
+        f"exec {shlex.quote(resolve_command_shell(env=env))} -c {shlex.quote(command)}"
+    )
 
 
 def _read_start_and_end(handle: IO[bytes]) -> tuple[str, bool]:

@@ -77,3 +77,23 @@ fn a_verified_copy_shows_the_plain_notice_and_an_unverified_one_adds_the_hint() 
     );
     assert_eq!(copied(), ["selected text", "selected text"]);
 }
+
+#[test]
+fn a_mouse_selection_in_the_config_text_box_copies_once_on_release() {
+    recording(true);
+    let mut app = App::default();
+    app.session.startup_config.autocopy_to_clipboard = true;
+    let loaded = vibe_rs::config_fields::parse(&serde_json::json!({"fields": [
+        {"name": "note", "path": "/note", "kind": "str", "value": "copy me"}
+    ]}));
+    vibe_rs::config::apply_loaded(&mut app, loaded);
+    let field = app.config_screen.fields[0].clone();
+    vibe_rs::config_edit::open(&mut app, field);
+    let edit = app.config_screen.edit.as_mut().unwrap();
+    edit.anchor = Some(0);
+    edit.cursor = 4;
+
+    vibe_rs::config_edit::release(&mut app);
+
+    assert_eq!(copied(), ["copy"]);
+}

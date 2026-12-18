@@ -26,6 +26,7 @@ from vibe.permissions import (
     path_grant_pattern,
     path_grant_pattern_matches,
     path_pattern_matches,
+    unicode_normalized_path,
 )
 from vibe.utils.paths import (
     normalize_windows_input_path,
@@ -96,10 +97,12 @@ def resolve_path_permission(
 
     Returns NEVER on denylist match, ALWAYS on allowlist match, None otherwise.
     """
-    file_str = str(_make_absolute(path_str, workspace.cwd).resolve())
+    file_str = unicode_normalized_path(
+        str(_make_absolute(path_str, workspace.cwd).resolve())
+    )
 
     for pattern in _with_resolved_path_globs(denylist):
-        if fnmatch.fnmatch(file_str, pattern):
+        if fnmatch.fnmatch(file_str, unicode_normalized_path(pattern)):
             return PermissionContext(permission=ToolPermission.NEVER)
 
     for pattern in with_resolved_path_grants(allowlist, workspace):

@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 import os
 from pathlib import Path
 import re
@@ -32,10 +32,12 @@ from vibe.core.git.remote import (
     names_github_repository,
 )
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
+from vibe.core.utils.process_tree import kill_process_tree
 from vibe.observability.logging import logger
 from vibe.utils.platform import (
     configure_git_python_executable,
     git_python_import_environment,
+    session_git_executable,
 )
 
 _GIT_USAGE_ERROR_STATUS = 129
@@ -116,38 +118,59 @@ class _GitPython:
     no_such_path_error: type[NoSuchPathError]
 
 
-def _require_git_executable(cwd: Path | None = None) -> None:
-    if configure_git_python_executable(cwd=cwd) is None:
-        raise GitUnavailableError(
-            "Git operations require a trusted Git executable. Install Git or set "
-            "GIT_PYTHON_GIT_EXECUTABLE to an absolute path."
-        )
-
-
-def _git_python() -> _GitPython:
-    executable = configure_git_python_executable()
+def _require_git_executable(cwd: Path | None = None) -> str:
+    executable = session_git_executable(cwd=cwd)
     if executable is None:
         raise GitUnavailableError(
             "Git operations require a trusted Git executable. Install Git or set "
             "GIT_PYTHON_GIT_EXECUTABLE to an absolute path."
         )
+    return executable
+
+
+def _git_python(cwd: Path | None = None) -> _GitPython:
+    """GitPython, with ``repo`` opening repositories that run the git of the
+    session running here, as found for work in ``cwd``.
+
+    GitPython's own pin, ``Git.GIT_PYTHON_GIT_EXECUTABLE``, is one per process:
+    on a shared server, another terminal's git. It stays the process's, for the
+    import and the few GitPython paths that ignore a repository's git.
+    """
+    executable = _require_git_executable(cwd)
+    # Without a git of its own, the process imports with the session's.
+    pinned = configure_git_python_executable()
     try:
-        with git_python_import_environment(executable):
+        with git_python_import_environment(pinned or executable):
             from git import Git, InvalidGitRepositoryError, Repo, refresh
             from git.exc import GitCommandError, GitCommandNotFound, NoSuchPathError
     except ImportError as e:
         raise GitUnavailableError("Git operations require git to be installed.") from e
     try:
-        if Git.GIT_PYTHON_GIT_EXECUTABLE != executable:
-            refresh(executable)
+        if pinned is not None and Git.GIT_PYTHON_GIT_EXECUTABLE != pinned:
+            refresh(pinned)
     except (GitCommandNotFound, PermissionError) as e:
         raise GitUnavailableError("Git operations require git to be installed.") from e
     return _GitPython(
-        repo=Repo,
+        repo=_repo_running(executable, Git, Repo),
         invalid_git_repository_error=InvalidGitRepositoryError,
         git_command_error=GitCommandError,
         no_such_path_error=NoSuchPathError,
     )
+
+
+@lru_cache(maxsize=16)
+def _repo_running(executable: str, git: type[Git], repo: type[Repo]) -> type[Repo]:
+    """``Repo`` whose commands run ``executable``: GitPython reads the
+    executable off each command's ``Git`` object, falling back to the class.
+    """
+
+    class _ExecutableGit(git):
+        GIT_PYTHON_GIT_EXECUTABLE = executable
+
+    class _ExecutableRepo(repo):
+        GitCommandWrapperType = _ExecutableGit
+
+    return _ExecutableRepo
 
 
 def import_git_python() -> None:
@@ -453,8 +476,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         trust_store: TrustedFoldersManager | None = None,
         trust_root: Path | None = None,
     ) -> Self:
-        _require_git_executable(base)
-        git = _git_python()
+        git = _git_python(base)
         try:
             return cls(
                 git.repo(base, search_parent_directories=True),
@@ -470,8 +492,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     # repository it is linked to, so the commit read is that worktree's HEAD.
     @classmethod
     def head_commit_at(cls, target: Path) -> str:
-        _require_git_executable(target)
-        git = _git_python()
+        git = _git_python(target)
         try:
             repo = git.repo(target)
         except (git.invalid_git_repository_error, git.no_such_path_error) as e:
@@ -816,6 +837,10 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     def remote_default_branch_ref(self, remote: str = _DEFAULT_REMOTE) -> str | None:
         """The remote-tracking ref for the remote's default branch.
 
+        Fully qualified (``refs/remotes/<remote>/<branch>``): a local branch or
+        tag named ``<remote>/<branch>`` makes the short name ambiguous, and git
+        refuses it as a start point.
+
         None when the remote is absent, or when its HEAD is not recorded
         locally, which is the case for clones made with --single-branch.
         """
@@ -823,13 +848,12 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
             ref = self._repo.git.symbolic_ref("--quiet", f"refs/remotes/{remote}/HEAD")
         except self._gitpy.git_command_error:
             return None
-        prefix = "refs/remotes/"
-        return ref[len(prefix) :] if ref.startswith(prefix) else None
+        return ref if ref.startswith("refs/remotes/") else None
 
     def remote_branch_ref(
         self, branch: str, remote: str = _DEFAULT_REMOTE
     ) -> str | None:
-        """``<remote>/<branch>``, fetched fresh when the remote answers.
+        """``refs/remotes/<remote>/<branch>``, fetched fresh when the remote answers.
 
         A failed fetch falls back to the tip last fetched, as the default
         branch does, so a branch the clone already knew is still continued.
@@ -837,8 +861,8 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         """
         with suppress(GitError):
             self.fetch_branch(remote, branch)
-        ref = f"{remote}/{branch}"
-        return ref if self._has_ref(f"refs/remotes/{ref}") else None
+        ref = f"refs/remotes/{remote}/{branch}"
+        return ref if self._has_ref(ref) else None
 
     def fetch_branch(self, remote: str, branch: str) -> None:
         # Use an explicit destination refspec so callers see the fetched tip
@@ -865,8 +889,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         try:
             _, stderr = proc.communicate(timeout=_FETCH_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired as e:
-            proc.kill()
-            proc.communicate()
+            kill_process_tree(proc, process_group=True)
             raise GitError(
                 f"Timed out fetching {remote}/{branch} after {_FETCH_TIMEOUT_SECONDS}s."
             ) from e

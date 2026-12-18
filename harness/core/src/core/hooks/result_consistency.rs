@@ -23,24 +23,39 @@ pub(crate) fn post_tool_call_warning(
     original: &ToolResult,
     hooked: &ToolResult,
 ) -> Option<Observation> {
-    if hooked == original || !views_agree(original) || views_agree(hooked) {
-        return None;
-    }
     let tool = call.hook_tool_key().qualified_name;
+    let (code, message) = post_tool_call_result_inconsistency(&tool, original, hooked)?;
     Some(Observation::Warning {
         turn_id: Some(turn_id.to_string()),
-        code: WarningCode::PostToolCallResultInconsistent,
-        message: format!(
-            "A post_tool_call hook returned a result for `{tool}` whose content no longer holds \
-             its structured_content. The model and programs can read different values; the \
-             result is used as returned."
-        ),
+        code,
+        message,
         details: serde_json::json!({
             "call_id": call.call_id,
             "tool": tool,
             "hook_binding_ids": hook_binding_ids,
         }),
     })
+}
+
+/// The code and the sentence of the warning above for a result of `tool`, or
+/// `None` when the post-tool-call hooks left its views as they found them. A
+/// Runtime that runs a tool call outside the Turns reports the same warning.
+pub(crate) fn post_tool_call_result_inconsistency(
+    tool: &str,
+    original: &ToolResult,
+    hooked: &ToolResult,
+) -> Option<(WarningCode, String)> {
+    if hooked == original || !views_agree(original) || views_agree(hooked) {
+        return None;
+    }
+    Some((
+        WarningCode::PostToolCallResultInconsistent,
+        format!(
+            "A post_tool_call hook returned a result for `{tool}` whose content no longer holds \
+             its structured_content. The model and programs can read different values; the \
+             result is used as returned."
+        ),
+    ))
 }
 
 /// Whether `content` carries `structured_content`, as MCP asks of a tool that

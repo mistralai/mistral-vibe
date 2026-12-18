@@ -14,7 +14,7 @@ from pydantic import Field
 from vibe.app_server._connection_protocol import CliAuthMechanism
 from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._model import ProtocolModel
-from vibe.app_server.protocol import ProtocolErrorCode
+from vibe.app_server.protocol import ProtocolErrorCode, RuntimeSnapshot
 from vibe.observability.logging import logger
 from vibe.setup.auth._auth_mechanism import (
     AuthMechanism,
@@ -27,7 +27,10 @@ from vibe.setup.auth._auth_mechanism import (
 from vibe.setup.auth._oidc_config import OidcError
 
 if TYPE_CHECKING:
-    from vibe.setup.auth._oidc_credentials import OidcTokens
+    from vibe.setup.auth._oidc_credentials import (
+        OidcTenant as StoredOidcTenant,
+        OidcTokens,
+    )
     from vibe.setup.auth._oidc_service import OidcService
 
 type StoredApiKeyRemoval = Literal[
@@ -68,6 +71,7 @@ class OidcSelectTenantParams(ProtocolModel):
     organization_id: str = ""
     workspace_id: str = ""
     attempt_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    session_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class OidcSelectTenantResponse(ProtocolModel):
@@ -80,6 +84,9 @@ class OidcSelectTenantResponse(ProtocolModel):
         default=None, exclude_if=lambda value: value is None
     )
     shell_api_key_preserved: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    runtime: RuntimeSnapshot | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -219,7 +226,11 @@ async def cleanup_migrated_api_key(
         has_unremovable_env_file_api_key,
         remove_stored_api_key,
     )
-    from vibe.setup.auth.whoami import clear_all_cached_whoami, clear_cached_whoami
+    from vibe.setup.auth.whoami import (
+        clear_all_cached_whoami,
+        clear_api_key_scope,
+        clear_cached_whoami,
+    )
 
     env_var = DEFAULT_MISTRAL_API_ENV_KEY
     should_remove = (
@@ -265,6 +276,8 @@ async def cleanup_migrated_api_key(
     try:
         if old_principal is not None:
             await asyncio.to_thread(clear_cached_whoami, old_principal)
+            if removal == "removed":
+                await asyncio.to_thread(clear_api_key_scope, old_principal)
         else:
             await asyncio.to_thread(clear_all_cached_whoami)
     except Exception as exc:
@@ -417,6 +430,11 @@ async def list_oidc_tenants_response(
 
 
 def validate_select_tenant_params(params: OidcSelectTenantParams) -> tuple[str, str]:
+    if params.attempt_id is not None and params.session_id is not None:
+        raise RequestFailure(
+            ProtocolErrorCode.INVALID_PARAMS,
+            "attemptId and sessionId cannot both be set",
+        )
     org_id = params.organization_id.strip()
     ws_id = params.workspace_id.strip()
     if bool(org_id) != bool(ws_id):
@@ -438,16 +456,46 @@ async def persist_selected_oidc_tenant(
     on_credentials_changed: Callable[[], None] | None,
     *,
     expected_tokens: OidcTokens | None = None,
+    on_tokens_replaced: Callable[[OidcTokens], None] | None = None,
+    on_tenant_persisted: Callable[[OidcTokens, StoredOidcTenant, int], None]
+    | None = None,
 ) -> tuple[str, str]:
     from vibe.setup.auth._cli_oidc_platform_credentials import (
         clear_default_cli_tenant_resolver,
+        default_cli_tenant_resolver,
+        principal_for_tokens,
     )
     from vibe.setup.auth._oidc_credentials import (
         OidcCredentialStore,
         OidcTenant as StoredOidcTenant,
+        oidc_session_generation,
     )
+    from vibe.setup.auth.whoami import clear_cached_whoami
 
     org_id, ws_id = validate_select_tenant_params(params)
+    if params.session_id is not None:
+        from vibe.setup.auth._oidc_tenant import (
+            ORGANIZATION_ENV,
+            WORKSPACE_ENV,
+            TenantSelection,
+        )
+
+        env_selection = TenantSelection.from_env()
+        env_vars = [
+            name
+            for name, value in (
+                (ORGANIZATION_ENV, env_selection.organization_id),
+                (WORKSPACE_ENV, env_selection.workspace_id),
+            )
+            if value
+        ]
+        if env_vars:
+            names = " and ".join(env_vars)
+            if len(env_vars) > 1:
+                detail = f"{names} are set and override /org. Unset them first."
+            else:
+                detail = f"{names} is set and overrides /org. Unset it first."
+            raise RequestFailure(ProtocolErrorCode.CONFLICT, detail)
 
     store: OidcCredentialStore = (
         getattr(service, "store", None) or OidcCredentialStore()
@@ -462,15 +510,95 @@ async def persist_selected_oidc_tenant(
         raise OidcError("OIDC session changed; retry sign-in")
 
     if org_id:
-        saved = await asyncio.to_thread(
-            store.save_tenant,
-            tokens,
-            StoredOidcTenant(selection="", organization_id=org_id, workspace_id=ws_id),
-            bump_session_generation=True,
+        audience = tokens.audience or (
+            client.config.audience if client is not None else ""
         )
+        old_principal = principal_for_tokens(
+            tokens, default_cli_tenant_resolver(), audience=audience
+        )
+        persisted_tenant = StoredOidcTenant(
+            selection="", organization_id=org_id, workspace_id=ws_id
+        )
+
+        def _persist() -> tuple[bool, int]:
+            ok = store.save_tenant(
+                tokens, persisted_tenant, bump_session_generation=True
+            )
+            return ok, oidc_session_generation()
+
+        save_task = asyncio.create_task(asyncio.to_thread(_persist))
+        try:
+            saved, persisted_generation = await asyncio.shield(save_task)
+        except asyncio.CancelledError:
+            saved, persisted_generation = await save_task
+            if saved and on_tenant_persisted is not None:
+                on_tenant_persisted(tokens, persisted_tenant, persisted_generation)
+            raise
         if not saved:
             raise OidcError("OIDC session changed; retry sign-in")
+        if on_tenant_persisted is not None:
+            on_tenant_persisted(tokens, persisted_tenant, persisted_generation)
         clear_default_cli_tenant_resolver()
-        if on_credentials_changed is not None:
+        if on_tokens_replaced is not None:
+            on_tokens_replaced(tokens)
+        elif on_credentials_changed is not None:
             on_credentials_changed()
+        if old_principal is not None:
+            await asyncio.to_thread(clear_cached_whoami, old_principal)
     return org_id, ws_id
+
+
+async def rollback_persisted_oidc_tenant(
+    service: OidcService,
+    previous_tokens: OidcTokens,
+    *,
+    expected_generation: int,
+    persisted_tenant: StoredOidcTenant | None = None,
+    on_credentials_changed: Callable[[], None] | None,
+    on_tokens_replaced: Callable[[OidcTokens], None] | None = None,
+) -> bool:
+    """Restore ``previous_tokens.tenant`` when an in-session switch fails after persist."""
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        clear_default_cli_tenant_resolver,
+        default_cli_tenant_resolver,
+        principal_for_tokens,
+    )
+    from vibe.setup.auth._oidc_credentials import OidcCredentialStore
+    from vibe.setup.auth.whoami import clear_cached_whoami
+
+    store: OidcCredentialStore = (
+        getattr(service, "store", None) or OidcCredentialStore()
+    )
+    current = await store.reload()
+    if (
+        current is None
+        or not current.same_session(previous_tokens)
+        or current.tenant == previous_tokens.tenant
+        or (persisted_tenant is not None and current.tenant != persisted_tenant)
+    ):
+        return False
+    client = getattr(service, "client", None)
+    audience = current.audience or (
+        client.config.audience if client is not None else ""
+    )
+    failed_principal = principal_for_tokens(
+        current, default_cli_tenant_resolver(), audience=audience
+    )
+    restored = await asyncio.to_thread(
+        store.save_tenant,
+        previous_tokens,
+        previous_tokens.tenant,
+        expected_generation=expected_generation,
+        expected_tenant=persisted_tenant,
+        bump_session_generation=True,
+    )
+    if not restored:
+        return False
+    clear_default_cli_tenant_resolver()
+    if on_tokens_replaced is not None:
+        on_tokens_replaced(current)
+    elif on_credentials_changed is not None:
+        on_credentials_changed()
+    if failed_principal is not None:
+        await asyncio.to_thread(clear_cached_whoami, failed_principal)
+    return True

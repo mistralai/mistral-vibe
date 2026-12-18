@@ -18,6 +18,7 @@ import respx
 
 from tests.app_server.backend_contract.conftest import (
     connect_backend_contract_client,
+    read_session,
     refused,
     stop_session,
     until_idle,
@@ -28,11 +29,13 @@ from vibe.app_server._runtime_host_port import (
     TARGET_JOURNAL,
     TARGET_RUNTIME_UNSUPPORTED,
 )
+from vibe.app_server._session_capabilities import LOCAL_SESSION_CAPABILITIES
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.models import TextContentBlock
 from vibe.app_server.protocol import (
     AgentConfig,
     ClientCapabilities,
+    LoopsCreateParams,
     ProtocolErrorCode,
     SessionContinueParams,
     SessionForkParams,
@@ -155,6 +158,41 @@ async def local_session(
         await _run_turn(client, session_id, "persist me")
         await stop_session(client, session_id)
     return session_id
+
+
+@pytest.mark.asyncio
+async def test_a_local_session_reports_that_it_supports_everything(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    cwd: Path,
+    model: None,
+) -> None:
+    # Prepare
+    monkeypatch.delenv(_OPT_IN, raising=False)
+
+    # Do
+    async with _client(process_services) as client:
+        started = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(cwd))),
+            )
+        )
+        session_id = started.state.session.id
+        await _run_turn(client, session_id, "hi")
+        await client.request(
+            "loops/create",
+            LoopsCreateParams(session_id=session_id, interval="30s", prompt="again"),
+        )
+        read = await read_session(client, session_id)
+        await stop_session(client, session_id)
+    async with _client(process_services) as client:
+        closed = await read_session(client, session_id)
+
+    # Assert
+    assert started.state.session.capabilities == LOCAL_SESSION_CAPABILITIES
+    assert read.state.session.capabilities == LOCAL_SESSION_CAPABILITIES
+    assert closed.state.session.capabilities == LOCAL_SESSION_CAPABILITIES
 
 
 @pytest.mark.asyncio

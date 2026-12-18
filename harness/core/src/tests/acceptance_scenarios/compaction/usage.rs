@@ -23,14 +23,19 @@ fn turn_usage(input_tokens: u64, output_tokens: u64) -> Value {
     })
 }
 
-fn manual_compaction_completed(action: &Value, summary: &str) -> Value {
+pub(super) fn manual_compaction_completed(action: &Value, summary: &str) -> Value {
     let mut compacted = context_compacted("", action, summary);
     compacted["turn_id"] = Value::Null;
     compacted["trigger"] = json!("manual");
     compacted
 }
 
-fn run_text_turn(runtime: &mut SynchronousRuntime, turn_id: &str, request: &str, answer: &str) {
+pub(super) fn run_text_turn(
+    runtime: &mut SynchronousRuntime,
+    turn_id: &str,
+    request: &str,
+    answer: &str,
+) {
     let completion = runtime
         .apply(
             user_message(turn_id, request, "queue"),

@@ -5,7 +5,6 @@ from collections.abc import Iterator
 import errno
 from io import BytesIO
 import json
-import logging
 import os
 from pathlib import Path
 import signal
@@ -15,9 +14,11 @@ from typing import Any, cast
 
 import pytest
 
+from tests.app_server._loop_errors import error_logs, own_loop_errors
 from tests.stubs.thread_signals import sigterm_another_thread_once_the_loop_waits
 from vibe.app_server import _termination, stdio
 from vibe.app_server._host import HostRequestHandler
+from vibe.app_server._otel import ProcessOtel
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess, create_harness_server
 from vibe.app_server._session_backend_port import SessionBackendHost
@@ -423,11 +424,15 @@ async def test_a_sigtermed_stdio_server_closes_as_on_the_end_of_its_stdin(
         servers.append(_EchoUntilEnd(transport))
         return servers[-1]
 
-    exits: list[int] = []
+    steps: list[str] = []
+
     monkeypatch.setattr(
         "vibe.app_server._serving.create_harness_server", create_harness_server
     )
-    monkeypatch.setattr(_termination, "_exit_now", exits.append)
+    monkeypatch.setattr(
+        _termination, "_exit_now", lambda code: steps.append(f"exit:{code}")
+    )
+    monkeypatch.setattr(ProcessOtel, "shutdown", lambda _self: steps.append("otel"))
     serving = asyncio.create_task(
         stdio.serve_stdio(reader=stdin, writer=BytesIO(), end_on_sigterm=True)
     )
@@ -438,7 +443,7 @@ async def test_a_sigtermed_stdio_server_closes_as_on_the_end_of_its_stdin(
     async with asyncio.timeout(5):
         await serving
     assert servers[0].closed
-    assert exits == [TERMINATED_EXIT_CODE]
+    assert steps == ["otel", f"exit:{TERMINATED_EXIT_CODE}"]
     # The real process exits instead: the loop would wait for the read.
     stdin.released.set()
 
@@ -507,34 +512,36 @@ async def test_a_client_gone_mid_sigterm_shutdown_lets_every_channel_finish_it(
         with ending_on_sigterm(transport, exit_process=exits.append) as ending:
             await serve_multiplexed(ending, create_channel)
 
-    serving = asyncio.create_task(serve())
-    try:
-        await _wait_for(lambda: len(shutting_down) == 2)
-        # The first write after the client quit stops the writer: every later
-        # send fails, the close acknowledgements included.
-        async with asyncio.timeout(5):
-            while True:
-                try:
-                    await transport.send({"jsonrpc": "2.0", "method": "ping"})
-                except RuntimeError:
-                    break
-                await asyncio.sleep(0.01)
+    with own_loop_errors() as loop_errors:
+        serving = asyncio.create_task(serve())
+        try:
+            await _wait_for(lambda: len(shutting_down) == 2)
+            # The first write after the client quit stops the writer: every later
+            # send fails, the close acknowledgements included.
+            async with asyncio.timeout(5):
+                while True:
+                    try:
+                        await transport.send({"jsonrpc": "2.0", "method": "ping"})
+                    except RuntimeError:
+                        break
+                    await asyncio.sleep(0.01)
 
-        os.kill(os.getpid(), signal.SIGTERM)
-        await _wait_for(lambda: "1 done" in shutdowns)
-        await shutting_down["2"].wait()
-        flushed.set()
-        async with asyncio.timeout(5):
-            await serving
-    finally:
-        flushed.set()
-        # A failure before the SIGTERM must not leave its handler installed.
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
-        stdin.released.set()
+            os.kill(os.getpid(), signal.SIGTERM)
+            await _wait_for(lambda: "1 done" in shutdowns)
+            await shutting_down["2"].wait()
+            flushed.set()
+            async with asyncio.timeout(5):
+                await serving
+        finally:
+            flushed.set()
+            # A failure before the SIGTERM must not leave its handler installed.
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
+            stdin.released.set()
 
     assert shutdowns == ["1 done", "2 done"]
-    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert loop_errors == []
+    assert error_logs(caplog) == []
     assert exits == [TERMINATED_EXIT_CODE]
 
 

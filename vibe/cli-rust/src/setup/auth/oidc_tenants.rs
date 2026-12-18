@@ -168,8 +168,9 @@ pub(super) async fn start_for_run(
     deadline: Instant,
     remove_stored_api_key: bool,
     defer_api_key_cleanup: bool,
+    trigger: Option<&str>,
 ) -> Result<(OidcStart, bool), OidcFailure> {
-    let params = start_params(None, remove_stored_api_key, defer_api_key_cleanup);
+    let params = start_params(None, remove_stored_api_key, defer_api_key_cleanup, trigger);
     let first = timeout_at(deadline, client.request_err(SETUP_OIDC_START, params))
         .await
         .map_err(|_| OidcFailure::expired(false))?;
@@ -180,7 +181,7 @@ pub(super) async fn start_for_run(
         Err(ref err) if defer_api_key_cleanup && is_unknown_param(err, "deferApiKeyCleanup") => {
             let fallback = timeout_at(
                 deadline,
-                start_with_options(client, None, remove_stored_api_key, false),
+                start_with_options(client, None, remove_stored_api_key, false, trigger),
             )
             .await
             .map_err(|_| OidcFailure::expired(false))?
@@ -217,6 +218,7 @@ pub(super) async fn finalize_migration_tenants(
                         tenants: list.tenants,
                         current: list.current,
                         suggested: list.suggested,
+                        storage_notice: fallback.storage_notice,
                     })
                     .await;
             }
@@ -239,6 +241,7 @@ pub(super) async fn finalize_migration_tenants(
                 shell_api_key_preserved: res
                     .shell_api_key_preserved
                     .unwrap_or(fallback.shell_api_key_preserved),
+                storage_notice: fallback.storage_notice,
             })
             .await
         }
@@ -250,6 +253,7 @@ pub(super) async fn finalize_migration_tenants(
                     tenants: list.tenants,
                     current: list.current,
                     suggested: list.suggested,
+                    storage_notice: fallback.storage_notice,
                 })
                 .await?;
                 return tx

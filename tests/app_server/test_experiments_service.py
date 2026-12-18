@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import time
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -377,3 +378,180 @@ async def test_opting_out_drops_the_shared_eval_from_disk(config_dir: Path) -> N
     await fresh.evaluate(await _key())
     assert len(client.calls) == 1
     await fresh.close()
+
+
+@pytest.mark.asyncio
+async def test_confirm_live_refreshes_disk_cached_eval_and_handles_rollback_and_outage(
+    config_dir: Path,
+) -> None:
+    forced = EvalResponse.model_validate({
+        "features": {"vibe_cli_oidc_migration_mode": {"defaultValue": "forced"}}
+    })
+    rolled_back = EvalResponse.model_validate({
+        "features": {"vibe_cli_oidc_migration_mode": {"defaultValue": "soft"}}
+    })
+
+    # Populate disk cache from an earlier process.
+    earlier = _service(_Client([forced]))
+    first = await earlier.evaluate(await _key("vibe-cli"))
+    assert first.from_cache is False
+    await earlier.close()
+
+    # New process loads disk cache (from_cache=True); confirm_live fetches live.
+    live_client = _Client([forced])
+    fresh = _service(live_client)
+    key = await _key("vibe-cli")
+    cached = await fresh.evaluate(key)
+    assert cached.from_cache is True
+    assert len(live_client.calls) == 0
+
+    confirmed = await fresh.confirm_live(key)
+    assert confirmed is not None
+    assert confirmed.from_cache is False
+    assert confirmed.response == forced
+    assert len(live_client.calls) == 1
+
+    # Already live in memory: a second confirm_live makes no extra request.
+    again = await fresh.confirm_live(key)
+    assert again is not None
+    assert again.from_cache is False
+    assert len(live_client.calls) == 1
+    await fresh.close()
+
+    # Kill-switch rollback: fresh process confirms live and immediately sees "soft".
+    rollback_client = _Client([rolled_back])
+    after_rollback = _service(rollback_client)
+    key2 = await _key("vibe-cli")
+    assert (await after_rollback.evaluate(key2)).from_cache is True
+    live_soft = await after_rollback.confirm_live(key2)
+    assert live_soft is not None
+    assert live_soft.from_cache is False
+    assert live_soft.response == rolled_back
+    assert len(rollback_client.calls) == 1
+    await after_rollback.close()
+
+    # Re-seed disk with "forced", then simulate GrowthBook outage: confirm_live returns None.
+    reseed = _service(_Client([forced]))
+    await reseed.evaluate(await _key("vibe-cli"))
+    await reseed.close()
+
+    offline_client = _Client([None])
+    offline = _service(offline_client)
+    key3 = await _key("vibe-cli")
+    still_cached = await offline.evaluate(key3)
+    assert still_cached.from_cache is True
+    assert await offline.confirm_live(key3) is None
+    assert (await offline.evaluate(key3)).from_cache is True
+    await offline.close()
+
+
+@pytest.mark.asyncio
+async def test_confirm_live_recovers_after_prior_failure_without_double_retrying_in_flight(
+    config_dir: Path,
+) -> None:
+    forced = EvalResponse.model_validate({
+        "features": {"vibe_cli_oidc_migration_mode": {"defaultValue": "forced"}}
+    })
+    now = [time.time()]
+
+    earlier = _service(_Client([forced]), clock=lambda: now[0])
+    await earlier.evaluate(await _key("vibe-cli"))
+    await earlier.close()
+
+    # Advance past refresh_after_s so evaluate() kicks off a background refresh.
+    now[0] += 15 * 60
+    client = _Client([None, forced])
+    client.release = asyncio.Event()
+    service = _service(client, clock=lambda: now[0])
+    key = await _key("vibe-cli")
+    cached = await service.evaluate(key)
+    assert cached.from_cache is True
+
+    # An in-flight refresh that fails returns None without immediately retrying.
+    confirm_task = asyncio.create_task(service.confirm_live(key))
+    await asyncio.sleep(0)
+    client.release.set()
+    assert await confirm_task is None
+    assert len(client.calls) == 1
+
+    # A subsequent session within the backoff window still gets one fresh live attempt.
+    recovered = await service.confirm_live(key)
+    assert recovered is not None
+    assert recovered.from_cache is False
+    assert recovered.response == forced
+    assert len(client.calls) == 2
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_confirm_live_uses_full_experiments_fetch_timeout_by_default(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vibe.app_server._experiments_service as service_module
+    from vibe.app_server._experiments_service import EXPERIMENTS_FETCH_TIMEOUT_S
+
+    forced = EvalResponse.model_validate({
+        "features": {"vibe_cli_oidc_migration_mode": {"defaultValue": "forced"}}
+    })
+
+    # Seed the on-disk cache from an earlier process.
+    earlier = _service(_Client([forced]))
+    await earlier.evaluate(await _key("vibe-cli"))
+    await earlier.close()
+
+    # A fresh process holds the disk copy. Simulate an 8s identity+whoami wait
+    # during settled() — longer than a 5s budget, within EXPERIMENTS_FETCH_TIMEOUT_S (15s).
+    live_client = _Client([forced])
+    service = _service(live_client)
+    key = await _key("vibe-cli")
+    assert (await service.evaluate(key)).from_cache is True
+
+    fake_monotonic = [100.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: fake_monotonic[0])
+
+    settled_timeouts: list[float] = []
+    real_settled = service._cache.settled
+
+    async def _slow_settled(k: ExperimentsKey, *, timeout_s: float) -> bool:
+        settled_timeouts.append(timeout_s)
+        fake_monotonic[0] += 8.0
+        return await real_settled(k, timeout_s=timeout_s)
+
+    wait_for_timeouts: list[float | None] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _recording_wait_for(aw: Any, timeout: float | None = None) -> Any:
+        wait_for_timeouts.append(timeout)
+        return await real_wait_for(aw, timeout=timeout)
+
+    monkeypatch.setattr(service._cache, "settled", _slow_settled)
+    monkeypatch.setattr(service_module.asyncio, "wait_for", _recording_wait_for)
+
+    confirmed = await service.confirm_live(key)
+    assert confirmed is not None
+    assert confirmed.from_cache is False
+    assert settled_timeouts == [EXPERIMENTS_FETCH_TIMEOUT_S]
+    assert EXPERIMENTS_FETCH_TIMEOUT_S > 8.0
+    assert wait_for_timeouts == [pytest.approx(EXPERIMENTS_FETCH_TIMEOUT_S - 8.0)]
+    assert len(live_client.calls) == 1
+    await service.close()
+
+    # If settled() exhausts the full EXPERIMENTS_FETCH_TIMEOUT_S budget,
+    # confirm_live returns None without issuing a refresh.
+    reseed = _service(_Client([forced]))
+    await reseed.evaluate(await _key("vibe-cli"))
+    await reseed.close()
+
+    exhausted_client = _Client([forced])
+    exhausted = _service(exhausted_client)
+    key2 = await _key("vibe-cli")
+    assert (await exhausted.evaluate(key2)).from_cache is True
+
+    async def _exhausting_settled(k: ExperimentsKey, *, timeout_s: float) -> bool:
+        fake_monotonic[0] += timeout_s
+        return False
+
+    monkeypatch.setattr(exhausted._cache, "settled", _exhausting_settled)
+    assert await exhausted.confirm_live(key2) is None
+    assert len(exhausted_client.calls) == 0
+    await exhausted.close()

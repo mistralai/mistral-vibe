@@ -1011,8 +1011,6 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         await self.ensure_open()
 
         def moved(current: AgentConfig) -> AgentConfig:
-            if current.workdir is None:
-                target_unsupported("Moving a Session saved without its folder")
             return current.model_copy(update={"workdir": workdir})
 
         # No idle admission: the target lands a move written during a Turn

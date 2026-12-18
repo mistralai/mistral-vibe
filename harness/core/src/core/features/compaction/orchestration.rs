@@ -5,10 +5,12 @@
 //! `turn.rs` routes completion events here and applies the resolution each
 //! step returns to the turn.
 
+use super::request_size::corrected_model_input_tokens;
 use super::request_size::{
     RequestMeasurements, compaction_inputs, corrected_request_tokens,
     estimate_agent_request_tokens, record_compacted,
 };
+use super::{AcceptedCompaction, CompactionResolution};
 use super::{
     CompactionAttemptResolution, CompactionLimits, CompactionRequest, CompactionStartResolution,
     CompactionTooLarge, EstimateCorrection, PendingCompaction, fail_compaction_or_fall_back,
@@ -19,11 +21,16 @@ use crate::core::action_id;
 use crate::core::config::HarnessConfig;
 use crate::core::error::CoreError;
 use crate::core::features::usage::record_committed_usage;
+use crate::core::hooks::{
+    HookPoint, HookResult, PendingPostCompaction, PostCompactionInput, PostCompactionOutput,
+};
 use crate::core::prompt::generated_system_prompt;
 use crate::core::state::HarnessState;
+use crate::core::state::hook_binding_ids;
 use crate::core::step_protocol::{CandidateDiscardCause, Observation, Outcome, WarningCode};
 use crate::core::tools::resolved::ResolvedTools;
 use crate::core::wire::completion::CompletionCandidate;
+use crate::core::wire::content::ContentBlock;
 use crate::core::wire::message::{Message, StoredMessage};
 use crate::core::wire::tool::ProtocolError;
 
@@ -107,7 +114,11 @@ pub(crate) fn finish_summary_request(
     state: &mut HarnessState,
     pending: PendingCompaction,
     reply: Result<CompletionCandidate, ProtocolError>,
-) -> Result<(Outcome, CompactionAttemptResolution), CoreError> {
+) -> Result<(Outcome, SummaryResolution), CoreError> {
+    let bindings = hook_binding_ids(state, HookPoint::PostCompaction, None);
+    let before = (!bindings.is_empty())
+        .then(|| corrected_model_input_tokens(state))
+        .transpose()?;
     // A Session that has ended no Turn of its own, such as one created from a labelled
     // conversation, labels its compacted group with the latest label the context held.
     let compacted_turn_id = pending
@@ -146,14 +157,172 @@ pub(crate) fn finish_summary_request(
             (Outcome::quiet(), resolution)
         }
     };
-    if let CompactionAttemptResolution::Compacted { usage, .. } = &resolution {
-        state
-            .context
-            .label_compacted_turn(compacted_turn_id.as_deref());
-        record_compacted(state);
-        record_committed_usage(state, usage.as_ref());
+    let next = match resolution {
+        CompactionAttemptResolution::Retry(pending) => SummaryResolution::Retry(pending),
+        CompactionAttemptResolution::Resolve(resolution) => SummaryResolution::Resolved(resolution),
+        CompactionAttemptResolution::Compacted {
+            completed,
+            mut outcome,
+            input_reduced,
+        } => {
+            state
+                .context
+                .label_compacted_turn(compacted_turn_id.as_deref());
+            record_compacted(state);
+            record_committed_usage(state, completed.usage.as_ref());
+            let resolution = if let Some(tokens_before) = before {
+                let pending = PendingPostCompaction {
+                    input: PostCompactionInput {
+                        compaction_threshold: state
+                            .config()
+                            .settings
+                            .context
+                            .compaction_threshold(),
+                        compaction_id: completed.compaction_id,
+                        trigger: completed.trigger,
+                        attempt: completed.attempt,
+                        summary: completed.summary,
+                        tokens_before,
+                        tokens_after: corrected_model_input_tokens(state)?,
+                    },
+                    bindings,
+                    usage: completed.usage,
+                    summary_action_id: completed.action_id,
+                };
+                CompactionResolution::RunHooks {
+                    pending: Box::new(pending),
+                    outcome,
+                    input_reduced,
+                }
+            } else {
+                outcome.observations.insert(
+                    0,
+                    completed.observation(state.active().map(|a| a.turn_id.clone())),
+                );
+                resume(state, outcome, input_reduced)
+            };
+            SummaryResolution::Resolved(Box::new(resolution))
+        }
+    };
+    Ok((outcome, next))
+}
+
+pub(crate) enum SummaryResolution {
+    Retry(PendingCompaction),
+    Resolved(Box<CompactionResolution>),
+}
+
+impl AcceptedCompaction {
+    pub(crate) fn observation(self, turn_id: Option<String>) -> Observation {
+        Observation::ContextCompacted {
+            turn_id,
+            action_id: self.action_id,
+            compaction_id: self.compaction_id,
+            trigger: self.trigger,
+            attempt: self.attempt,
+            summary: self.summary,
+            usage: self.usage,
+        }
     }
-    Ok((outcome, resolution))
+}
+
+impl PendingPostCompaction {
+    /// A hook can be abandoned, but its summary has already replaced history.
+    pub(crate) fn accepted(&self) -> AcceptedCompaction {
+        AcceptedCompaction {
+            action_id: self.summary_action_id.clone(),
+            compaction_id: self.input.compaction_id.clone(),
+            trigger: self.input.trigger,
+            attempt: self.input.attempt,
+            summary: self.input.summary.clone(),
+            usage: self.usage.clone(),
+        }
+    }
+}
+
+fn resume(state: &HarnessState, outcome: Outcome, input_reduced: bool) -> CompactionResolution {
+    if state.active().is_some() {
+        CompactionResolution::ContinueTurn {
+            outcome,
+            input_reduced,
+        }
+    } else {
+        CompactionResolution::ReturnIdle { outcome }
+    }
+}
+
+pub(crate) fn finish_compaction_hook(
+    state: &mut HarnessState,
+    pending: PendingPostCompaction,
+    result: Result<HookResult, ProtocolError>,
+) -> Result<CompactionResolution, CoreError> {
+    let turn_id = state.active().map(|a| a.turn_id.clone());
+    let mut outcome = Outcome::quiet();
+    outcome.observe(pending.accepted().observation(turn_id.clone()));
+    let additions = match result {
+        Ok(HookResult::PostCompaction(PostCompactionOutput::Continue { additions })) => {
+            if additions.len() != pending.bindings.len()
+                || additions
+                    .iter()
+                    .flatten()
+                    .any(|text| text.trim().is_empty())
+            {
+                Err("invalid_post_compaction_result".to_string())
+            } else {
+                Ok(additions)
+            }
+        }
+        Err(error) => Err(error.code),
+        _ => return Err(CoreError::invalid_state(state.command_state())),
+    };
+    let additions = match additions {
+        Ok(additions) => additions,
+        Err(code) => {
+            outcome.observe(Observation::Warning {
+                turn_id,
+                code: WarningCode::PostCompactionHookFailed,
+                message: "Post-compaction hook failed; keeping the rebuilt context.".into(),
+                details: serde_json::json!({"code": code, "hook_binding_ids": pending.bindings}),
+            });
+            return Ok(resume(state, outcome, false));
+        }
+    };
+    // Measure the whole request, including each injected message's wrapper.
+    let settings = &state.config().settings.context;
+    let limit = settings
+        .compaction_threshold()
+        .unwrap_or(settings.model_facts.context_window);
+    let baseline = pending.input.tokens_after;
+    let budget = super::context::hook_room(
+        limit.saturating_sub(baseline),
+        state.config().settings.turn.post_compaction_context_percent,
+    );
+    let ceiling = baseline + budget;
+    let mut exhausted = budget == 0;
+    for (binding, addition) in pending.bindings.iter().zip(additions) {
+        let Some(text) = addition else { continue };
+        if !exhausted {
+            let previous = state.context.clone();
+            let message = StoredMessage::injected(Message::context(vec![ContentBlock::text(text)]));
+            if turn_id.is_some() {
+                state.context.push_in_current_turn(message);
+            } else {
+                state.context.push_before_next_turn(message)?;
+            }
+            let size = corrected_model_input_tokens(state)?;
+            if size < limit && size <= ceiling {
+                continue;
+            }
+            state.context = previous;
+            exhausted = true;
+        }
+        outcome.observe(Observation::Warning {
+            turn_id: turn_id.clone(), code: WarningCode::PostCompactionContextSkipped,
+            message: format!("Skipped context from {binding}: post-compaction budget exceeded."),
+            details: serde_json::json!({"hook_binding_id": binding, "budget_tokens": ceiling - baseline}),
+        });
+    }
+    Ok(resume(state, outcome, false))
 }
 
 /// The provider refused a summary request as too long.

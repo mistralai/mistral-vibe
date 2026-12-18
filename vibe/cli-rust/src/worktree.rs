@@ -91,11 +91,6 @@ pub fn track_entry(app: &mut App, params: &Value) {
     }
 }
 
-/// Track a snapshot's worktree.
-pub fn adopt_state(app: &mut App, state: &PublicSessionState) {
-    track_state(app, state);
-}
-
 /// Track the session's worktree from a snapshot's history page, falling back
 /// to the session state's reported worktree when the page misses the effect.
 /// A page miss never drops a tracked worktree (the server keeps the last

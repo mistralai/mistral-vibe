@@ -12,6 +12,12 @@ pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Leading bytes kept from an oversized frame, enough to read its id.
 const PREFIX_MAX: usize = 4096;
 
+/// Buffer capacity kept once a large frame has drained.
+const TAIL_KEEP: usize = 64 * 1024;
+
+#[cfg(test)]
+mod tests;
+
 type Writer = mpsc::UnboundedSender<Option<String>>;
 
 /// Stdout bytes not yet split into frames, plus the oversized frame being skipped.
@@ -64,6 +70,10 @@ impl Frames {
             self.tail = Vec::new();
             self.searched = 0;
         }
+        // A drained large frame leaves its capacity behind; a frame still filling keeps it.
+        if self.tail.len() <= TAIL_KEEP && self.tail.capacity() > TAIL_KEEP {
+            self.tail.shrink_to(TAIL_KEEP);
+        }
         frames
     }
 
@@ -95,9 +105,7 @@ impl Skipped {
         tracing::error!(len = self.len, ?dropped, "frame exceeds MAX_FRAME; dropped");
         match dropped {
             Some(Dropped::Response(id)) => {
-                if let Some(tx) = pending.take(id) {
-                    let _ = tx.send(Err(RequestFailure::FrameTooLarge(self.len)));
-                }
+                pending.deliver(id, Err(RequestFailure::FrameTooLarge(self.len)));
             }
             Some(Dropped::Request(id)) => {
                 let message = format!("Request too large for the client ({} bytes)", self.len);

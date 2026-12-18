@@ -125,8 +125,8 @@ def with_grant_scope(
     no approval of their own. Writes, "always" answers, and prompts without the
     classifier behind them keep the exact path. A smart prompt that reaches a
     credential store, or any prompt naming a secret-bearing file, is answered
-    for this call only; a command that may read secret files it never names is
-    never kept for good.
+    for this call only; a command that may read secret files it never names, or
+    an edit with nothing to scope it to, is never kept for good.
     """
     widens = _widens(detail)
     required = detail.required_permissions
@@ -160,7 +160,11 @@ def with_grant_scope(
             if choice is not ApprovalDecisionType.APPROVE_PERMANENTLY
         ]
     unscoped_shell = detail.effect.tool_name in _SHELL_TOOLS and not required
-    if any(_unpersistable_command(permission) for permission in required) or (
+    # Saved, an unscoped edit grant would be accept-edits in every project.
+    never_saved = grants_every_workspace_edit(detail.effect.tool_name, required) or any(
+        _unpersistable_command(permission) for permission in required
+    )
+    if never_saved or (
         smart
         and (
             _exact_call_only(detail)
@@ -554,6 +558,13 @@ def exact_call_scopes(
             )
         ]
     return [GrantScope(kind=GrantScopeKind.TOOL)]
+
+
+def grants_every_workspace_edit(
+    tool_name: str, granted: Sequence[RequiredPermission]
+) -> bool:
+    """Whether a grant covers every workspace edit: saved, it is accept-edits."""
+    return tool_name in _EDIT_TOOLS and not granted
 
 
 def tool_grant_kind(tool_name: str) -> GrantScopeKind:

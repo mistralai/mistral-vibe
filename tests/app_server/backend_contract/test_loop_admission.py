@@ -399,3 +399,53 @@ async def test_the_runner_keeps_a_run_requested_while_an_occurrence_starts(
         if not firing.done():
             firing.cancel()
         await asyncio.gather(firing, return_exceptions=True)
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_due_loop_waits_for_a_manual_shell_command_started_while_it_prepares(
+    backend_contract_session: AppServerSession,
+    opened_backends: list[UnifiedHarnessBackendAdapter],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A due loop; a `!` command starts while its turn prepares.
+    *Do*: Fire it, then fire it again once the command ended.
+    *Assert*: The first fire conflicts without starting a turn and leaves the
+    loop due; the second starts its turn.
+    """
+    # Prepare
+    backend = opened_backends[0]
+    store = backend.cron_scheduler()
+    await store.replace([
+        ScheduledPrompt(
+            id="loop", prompt="check", interval_seconds=30, created_at=0, next_fire_at=0
+        )
+    ])
+    scheduled = await store.due()
+    assert scheduled is not None
+    prepare = backend._prepared_turn_params
+
+    async def shell_starts(
+        params: TurnStartParams, *, inject_skill: bool
+    ) -> tuple[TurnStartParams, InputReport]:
+        backend._running_shells = 1
+        return await prepare(params, inject_skill=inject_skill)
+
+    started = AsyncMock(return_value=_loop_turn_started())
+    monkeypatch.setattr(backend, "_prepared_turn_params", shell_starts)
+    monkeypatch.setattr(backend._session, "start_scheduled_turn", started)
+
+    # Do
+    with pytest.raises(SessionBackendError) as held:
+        await backend._start_scheduled_loop(scheduled)
+    started_during = started.await_count
+    current = await store.due()
+    backend._running_shells = 0
+    monkeypatch.setattr(backend, "_prepared_turn_params", prepare)
+    assert current is not None
+    await backend._start_scheduled_loop(current)
+
+    # Assert
+    assert held.value.code is ProtocolErrorCode.CONFLICT
+    assert started_during == 0
+    started.assert_awaited_once()

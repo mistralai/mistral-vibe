@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::actions::{plural, status};
+use super::clean_progress::Tracker;
 use super::model::{space, Estimate, Space};
 use super::outcome::{apply_answer, kept_row};
 use super::{report, request, warn, View};
@@ -26,8 +27,6 @@ pub struct Item {
     pub bytes: Option<u64>,
     /// Created outside Vibe (no claim record).
     pub unmanaged: bool,
-    /// Too large to check that nothing uses it: offered unchecked, out of the suggestion.
-    pub unverified: bool,
     /// A managed worktree whose Git checkout is broken: removed without a snapshot, offered unchecked.
     pub broken: bool,
 }
@@ -38,8 +37,8 @@ pub(super) struct Pending {
     selected: usize,
     estimate: Estimate,
     items: Vec<Item>,
-    /// When the snapshot the cleanup started from was measured: a newer one already shows the removal.
     measured_at: u64,
+    pub(super) progress: Tracker,
 }
 
 /// Every offered leftover, worktrees first, sized from the same snapshot.
@@ -57,7 +56,6 @@ pub fn items(snapshot: &StorageSnapshot) -> Vec<Item> {
             path: worktree.map_or_else(|| id.clone(), |w| w.path.clone()),
             bytes: worktree.and_then(|w| w.bytes),
             unmanaged: worktree.is_some_and(|w| !w.managed),
-            unverified: !broken && cleanup.unverified_worktree_ids.contains(id),
             broken,
         }
     };
@@ -77,21 +75,20 @@ pub fn items(snapshot: &StorageSnapshot) -> Vec<Item> {
         path: folder.path.clone(),
         bytes: Some(folder.bytes),
         unmanaged: false,
-        unverified: folder.unverified,
         broken: false,
     });
     worktrees.chain(broken).chain(folders).collect()
 }
 
-/// Any leftover to offer, even only unchecked items: the review is where they show.
+/// Any leftover to offer, even only broken worktrees: the review is where they show.
 pub fn offered(snapshot: &StorageSnapshot) -> bool {
     !items(snapshot).is_empty()
 }
 
-/// Only unchecked items (broken worktrees or unverified folders) are left: no count or size on the entry.
-pub fn only_unverified(snapshot: &StorageSnapshot) -> bool {
+/// Only broken worktrees (unchecked by default) are left: no count or size on the entry.
+pub fn only_broken(snapshot: &StorageSnapshot) -> bool {
     let items = items(snapshot);
-    !items.is_empty() && items.iter().all(|item| item.unverified || item.broken)
+    !items.is_empty() && items.iter().all(|item| item.broken)
 }
 
 /// The selected items' sizes; `at_least` when a selected worktree is not measured yet.
@@ -109,30 +106,16 @@ fn sum<'a>(items: impl Iterator<Item = &'a Item>) -> Estimate {
 /// `Clean up 2 leftover worktrees and 1 folder`, counting checked items only.
 pub fn suggestion_text(snapshot: &StorageSnapshot) -> String {
     let cleanup = &snapshot.leftover_cleanup;
-    if only_unverified(snapshot) {
-        let all = items(snapshot);
-        let broken = all.iter().filter(|item| item.broken).count();
-        let unverified = all.iter().filter(|item| item.unverified).count();
-        return match (broken, unverified) {
-            (b, 0) => plural(b, "broken worktree to review", "broken worktrees to review"),
-            (0, u) => match all.iter().any(|item| item.worktree) {
-                true => plural(u, "item too large to check", "items too large to check"),
-                false => plural(u, "folder too large to check", "folders too large to check"),
-            },
-            (b, u) => plural(
-                b + u,
-                "item to review in worktrees",
-                "items to review in worktrees",
-            ),
-        };
+    if only_broken(snapshot) {
+        let broken = cleanup.broken_worktree_ids.len();
+        return plural(
+            broken,
+            "broken worktree to review",
+            "broken worktrees to review",
+        );
     }
-    let worktrees = cleanup
-        .worktree_ids
-        .iter()
-        .filter(|id| !cleanup.unverified_worktree_ids.contains(id))
-        .count();
-    let folders = cleanup.unknown_folders.iter().filter(|f| !f.unverified);
-    let folders = folders.count();
+    let worktrees = cleanup.worktree_ids.len();
+    let folders = cleanup.unknown_folders.len();
     let what = match (worktrees, folders) {
         (w, 0) => plural(w, "leftover worktree", "leftover worktrees"),
         (0, f) => plural(f, "leftover folder", "leftover folders"),
@@ -169,32 +152,31 @@ pub fn begin(app: &mut App) -> Option<StorageLeftoversCleanParams> {
         warn(app, "Select at least one item to clean up.");
         return None;
     }
+    let ids = |keep: fn(&Item) -> bool| {
+        chosen
+            .iter()
+            .filter(|i| keep(i))
+            .map(|i| i.id.clone())
+            .collect()
+    };
+    let operation_id = uuid::Uuid::new_v4().to_string();
     let params = StorageLeftoversCleanParams {
-        worktree_ids: chosen
-            .iter()
-            .filter(|item| item.worktree && !item.broken)
-            .map(|item| item.id.clone())
-            .collect(),
-        broken_worktree_ids: chosen
-            .iter()
-            .filter(|item| item.worktree && item.broken)
-            .map(|item| item.id.clone())
-            .collect(),
-        folder_ids: chosen
-            .iter()
-            .filter(|item| !item.worktree)
-            .map(|item| item.id.clone())
-            .collect(),
+        operation_id: operation_id.clone(),
+        worktree_ids: ids(|item| item.worktree && !item.broken),
+        broken_worktree_ids: ids(|item| item.worktree && item.broken),
+        folder_ids: ids(|item| !item.worktree),
     };
     let count = plural(chosen.len(), "item", "items");
+    let busy = format!("Cleaning up {count}…");
     app.storage.cleanup = Some(Pending {
         offered: review.order.len(),
         selected: chosen.len(),
         estimate: sum(chosen.into_iter()),
         items,
         measured_at,
+        progress: Tracker::new(operation_id, busy.clone()),
     });
-    app.storage.busy = Some(format!("Cleaning up {count}…"));
+    app.storage.busy = Some(busy);
     Some(params)
 }
 
@@ -217,14 +199,20 @@ pub fn cleaned(app: &mut App, answer: Result<StorageLeftoversCleanResponse, Stri
             removed: answer.removed.len(),
             kept: answer.kept.len(),
             estimated: pending.estimate.bytes,
+            cancelled: answer.cancelled,
         },
     );
     let removed: HashSet<&String> = answer.removed.iter().collect();
     let freed = sum(pending.items.iter().filter(|i| removed.contains(&i.id)));
-    if !removed.is_empty() {
+    let summary = (!removed.is_empty()).then(|| {
         let items = plural(removed.len(), "item", "items");
-        let freed = space(Space::Freed, Some(freed));
-        status(app, &format!("Cleaned up {items}. {freed}"));
+        format!("Cleaned up {items}. {}", space(Space::Freed, Some(freed)))
+    });
+    match (answer.cancelled, summary) {
+        (true, Some(text)) => status(app, &format!("Cleanup cancelled. {text}")),
+        (true, None) => status(app, "Cleanup cancelled."),
+        (false, Some(text)) => status(app, &text),
+        (false, None) => {}
     }
     let snapshot = app.storage.usage.snapshot.as_ref();
     let text = kept_text(&answer.kept, snapshot, ("item", "items"));
@@ -249,7 +237,7 @@ pub fn kept_text(
 }
 
 /// `<repo>/<folder>` for a worktree with a repository name, else the id's last segment.
-fn kept_name(id: &str, snapshot: Option<&StorageSnapshot>) -> String {
+pub(super) fn kept_name(id: &str, snapshot: Option<&StorageSnapshot>) -> String {
     let worktree = snapshot.and_then(|s| s.worktrees.iter().find(|w| w.id == id));
     let repo = worktree.and_then(|w| w.repo_name.as_deref());
     let folder = id.rsplit('/').find(|part| !part.is_empty()).unwrap_or(id);
@@ -267,7 +255,6 @@ fn reason(reason: &str) -> &str {
         "not_found" => "already gone",
         "unsafe" => "not safe to remove",
         "error" => "could not be removed",
-        "too_large_to_check" => "too large to check that nothing uses it",
         other => other,
     }
 }
@@ -278,15 +265,12 @@ fn drop_removed(app: &mut App, removed: &HashSet<&String>, measured_at: u64) {
         let cleanup = &mut snapshot.leftover_cleanup;
         cleanup.worktree_ids.retain(|id| !removed.contains(id));
         cleanup
-            .unverified_worktree_ids
-            .retain(|id| !removed.contains(id));
-        cleanup
             .broken_worktree_ids
             .retain(|id| !removed.contains(id));
         cleanup.unknown_folders.retain(|f| !removed.contains(&f.id));
         snapshot.worktrees.retain(|w| !removed.contains(&w.id));
         let left = items(snapshot);
-        let verified = left.iter().filter(|item| !item.unverified && !item.broken);
-        snapshot.leftover_cleanup.reclaimable_bytes = sum(verified).bytes;
+        let default_items = left.iter().filter(|item| !item.broken);
+        snapshot.leftover_cleanup.reclaimable_bytes = sum(default_items).bytes;
     });
 }

@@ -11,7 +11,7 @@ use crate::server::{StorageUsage, StorageUsageUpdated};
 /// `storage/usage/updated`: a starting scan marks the numbers refreshing, a finished one replaces them.
 pub fn on_updated(app: &mut App, params: &Value) {
     let update: StorageUsageUpdated = crate::utils::json::read(params);
-    if !app.storage.open {
+    if !app.storage.open && app.storage.cleanup.is_none() {
         return;
     }
     app.storage.refreshing = update.usage.refreshing();

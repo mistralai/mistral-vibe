@@ -21,9 +21,10 @@ pub fn before_key(app: &mut App, key: &KeyEvent) -> Option<(Snapshot, bool)> {
     None
 }
 
-pub fn restore(app: &mut App, action: &Action) {
+/// Undo or redo; with `at_start`, redo too leaves the caret where the change began.
+pub fn restore(app: &mut App, action: &Action, at_start: bool) {
     let redo = *action == Action::Redo;
-    if !app.chat_input.restore_edit(redo) {
+    if !app.chat_input.restore_edit_at(redo, at_start) {
         return;
     }
     input::reset_history_state(app);

@@ -23,7 +23,11 @@ async fn slash_commands_during_starting_are_deferred() {
 
         submission::submit(&mut app, &stub(), &config_tx);
 
-        assert_eq!(app.pending_command.as_deref(), Some(command), "{command}");
+        assert_eq!(
+            vibe_rs::commands::waiting::next_command(&app),
+            Some(command),
+            "{command}"
+        );
         assert!(
             app.chat_input.input.is_empty(),
             "{command}: input should be cleared"
@@ -42,23 +46,36 @@ async fn exit_while_starting_quits_at_once() {
         let exit = submission::submit(&mut app, &stub(), &config_tx);
 
         assert!(exit, "{typed} should quit while starting");
-        assert!(app.pending_command.is_none(), "{typed}");
+        assert!(
+            vibe_rs::commands::waiting::next_command(&app).is_none(),
+            "{typed}"
+        );
     }
 }
 
-/// A single slot: a command typed while starting replaces the one already waiting.
+/// Commands typed while starting all wait, and run in the order they were typed once Vibe has started.
 #[tokio::test]
-async fn the_last_command_replaces_the_previous_one() {
+async fn commands_typed_while_starting_run_in_order() {
+    use vibe_rs::commands::waiting::{self, Waiting};
     let mut app = with_status(Status::Starting);
     let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
     let client = stub();
 
     app.chat_input.load_full_text("/help".to_owned());
     submission::submit(&mut app, &client, &config_tx);
-    app.chat_input.load_full_text("/status".to_owned());
+    app.chat_input.load_full_text("/config".to_owned());
     submission::submit(&mut app, &client, &config_tx);
 
-    assert_eq!(app.pending_command.as_deref(), Some("/status"));
+    let typed = [
+        Waiting::Command("/help".into()),
+        Waiting::Command("/config".into()),
+    ];
+    assert!(app.waiting.iter().eq(typed.iter()));
+    app.session.status = Status::Ready;
+    assert!(waiting::flush(&mut app, &client, &config_tx));
+    assert!(app.waiting.is_empty());
+    assert!(!app.view.transcript.is_empty(), "/help ran");
+    assert!(app.config_screen.open, "then /config");
 }
 
 /// The queue header rows on a 120-column terminal, trailing blanks trimmed.
@@ -272,7 +289,10 @@ async fn ctrl_c_cancels_the_queued_message_not_the_command() {
     send_key(&mut app, ctrl('c'));
 
     assert!(app.queue.items.is_empty(), "the queued prompt goes");
-    assert_eq!(app.pending_command.as_deref(), Some("/model"));
+    assert_eq!(
+        vibe_rs::commands::waiting::next_command(&app),
+        Some("/model")
+    );
     assert_eq!(
         header_rows(&mut app),
         ["» Waiting — /model runs once Vibe has started · Esc to cancel it"]
@@ -286,7 +306,7 @@ async fn esc_cancels_the_waiting_command() {
 
     press(&mut app, KeyCode::Esc);
 
-    assert!(app.pending_command.is_none());
+    assert!(vibe_rs::commands::waiting::next_command(&app).is_none());
     assert_eq!(app.queue.items.len(), 1, "the queued prompt stays");
     assert_eq!(
         header_rows(&mut app),
@@ -298,11 +318,14 @@ async fn esc_cancels_the_waiting_command() {
 #[test]
 fn a_failed_start_drops_the_deferred_command() {
     let mut app = with_status(Status::Starting);
-    app.pending_command = Some("/model".to_owned());
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/model".to_owned(),
+        ));
 
     app.set_status(Status::Failed);
 
-    assert!(app.pending_command.is_none());
+    assert!(vibe_rs::commands::waiting::next_command(&app).is_none());
 }
 
 /// A regular prompt (not a slash command) during `Starting` goes through the
@@ -315,7 +338,10 @@ async fn regular_prompt_during_starting_is_not_deferred() {
 
     submission::submit(&mut app, &stub(), &config_tx);
 
-    assert!(app.pending_command.is_none(), "prompts are not deferred");
+    assert!(
+        vibe_rs::commands::waiting::next_command(&app).is_none(),
+        "prompts are not deferred"
+    );
     assert!(!app.queue.is_empty(), "prompt should be queued");
 }
 
@@ -329,7 +355,7 @@ async fn command_during_ready_is_not_deferred() {
     submission::submit(&mut app, &stub(), &config_tx);
 
     assert!(
-        app.pending_command.is_none(),
+        vibe_rs::commands::waiting::next_command(&app).is_none(),
         "command should not be deferred when Ready"
     );
 }
@@ -341,12 +367,15 @@ async fn flush_pending_executes_deferred_help() {
     let mut app = with_status(Status::Ready);
     let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
 
-    app.pending_command = Some("/help".to_owned());
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/help".to_owned(),
+        ));
     let before = app.view.transcript.revision();
-    submission::flush_pending(&mut app, &stub(), &config_tx);
+    vibe_rs::commands::waiting::flush(&mut app, &stub(), &config_tx);
 
     assert!(
-        app.pending_command.is_none(),
+        vibe_rs::commands::waiting::next_command(&app).is_none(),
         "the pending command should be flushed"
     );
     assert!(
@@ -365,11 +394,14 @@ async fn flush_pending_replay_against_stub_does_not_panic() {
     app.command_tx = Some(command_tx);
     let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
 
-    app.pending_command = Some("/whoami".to_owned());
-    submission::flush_pending(&mut app, &stub(), &config_tx);
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/whoami".to_owned(),
+        ));
+    vibe_rs::commands::waiting::flush(&mut app, &stub(), &config_tx);
 
     assert!(
-        app.pending_command.is_none(),
+        vibe_rs::commands::waiting::next_command(&app).is_none(),
         "the pending command should be flushed"
     );
     let answer = tokio::time::timeout(std::time::Duration::from_secs(5), command_rx.recv()).await;
@@ -389,12 +421,16 @@ fn generating() -> Status {
 #[tokio::test]
 async fn a_command_typed_during_a_turn_waits_for_it() {
     let mut app = with_status(generating());
+    app.session.active_turn_id = Some("t-1".into());
     let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
     app.chat_input.load_full_text("/config".to_owned());
 
     submission::submit(&mut app, &stub(), &config_tx);
 
-    assert_eq!(app.pending_command.as_deref(), Some("/config"));
+    assert_eq!(
+        vibe_rs::commands::waiting::next_command(&app),
+        Some("/config")
+    );
     assert!(app.chat_input.input.is_empty());
     assert_eq!(notice_text(&app), None);
     assert_eq!(
@@ -409,16 +445,26 @@ async fn the_waiting_command_runs_once_the_turn_ends() {
     let mut app = with_status(generating());
     let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
     let client = stub();
-    app.pending_command = Some("/config".to_owned());
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/config".to_owned(),
+        ));
     app.chat_input.input = "unfinished thought".to_owned();
 
-    assert!(!submission::flush_pending(&mut app, &client, &config_tx));
-    assert_eq!(app.pending_command.as_deref(), Some("/config"));
+    assert!(!vibe_rs::commands::waiting::flush(
+        &mut app, &client, &config_tx
+    ));
+    assert_eq!(
+        vibe_rs::commands::waiting::next_command(&app),
+        Some("/config")
+    );
 
     app.session.status = Status::Ready;
-    assert!(submission::flush_pending(&mut app, &client, &config_tx));
+    assert!(vibe_rs::commands::waiting::flush(
+        &mut app, &client, &config_tx
+    ));
 
-    assert!(app.pending_command.is_none());
+    assert!(vibe_rs::commands::waiting::next_command(&app).is_none());
     assert!(app.config_screen.open);
     assert_eq!(app.chat_input.input, "unfinished thought");
 }
@@ -433,11 +479,21 @@ async fn the_waiting_command_waits_for_an_active_goal() {
     }))
     .unwrap();
     vibe_rs::goal::adopt(&mut app, Some(Box::new(goal)), true);
-    app.pending_command = Some("/clear".to_owned());
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/clear".to_owned(),
+        ));
 
-    assert!(!submission::flush_pending(&mut app, &stub(), &config_tx));
+    assert!(!vibe_rs::commands::waiting::flush(
+        &mut app,
+        &stub(),
+        &config_tx
+    ));
 
-    assert_eq!(app.pending_command.as_deref(), Some("/clear"));
+    assert_eq!(
+        vibe_rs::commands::waiting::next_command(&app),
+        Some("/clear")
+    );
     let headers = header_rows(&mut app);
     assert!(
         headers[0].starts_with("» Waiting — /clear runs after the goal"),
@@ -449,10 +505,13 @@ async fn the_waiting_command_waits_for_an_active_goal() {
 #[tokio::test]
 async fn esc_cancels_the_waiting_command_before_the_turn() {
     let mut app = with_status(generating());
-    app.pending_command = Some("/config".to_owned());
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/config".to_owned(),
+        ));
 
     press(&mut app, KeyCode::Esc);
-    assert!(app.pending_command.is_none());
+    assert!(vibe_rs::commands::waiting::next_command(&app).is_none());
     assert!(matches!(app.session.status, Status::Generating { .. }));
 
     press(&mut app, KeyCode::Esc);
@@ -463,11 +522,15 @@ async fn esc_cancels_the_waiting_command_before_the_turn() {
 #[tokio::test]
 async fn tab_interrupts_the_turn_and_runs_the_waiting_command() {
     let mut app = with_status(generating());
-    app.pending_command = Some("/config".to_owned());
+    app.session.active_turn_id = Some("t-1".into());
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/config".to_owned(),
+        ));
 
     press(&mut app, KeyCode::Tab);
 
-    assert!(app.pending_command.is_none());
+    assert!(vibe_rs::commands::waiting::next_command(&app).is_none());
     assert!(matches!(app.session.status, Status::Ready));
     assert!(app.config_screen.open);
 }
@@ -476,11 +539,17 @@ async fn tab_interrupts_the_turn_and_runs_the_waiting_command() {
 #[tokio::test]
 async fn tab_leaves_a_command_deferred_while_starting() {
     let mut app = with_status(Status::Starting);
-    app.pending_command = Some("/config".to_owned());
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/config".to_owned(),
+        ));
 
     press(&mut app, KeyCode::Tab);
 
-    assert_eq!(app.pending_command.as_deref(), Some("/config"));
+    assert_eq!(
+        vibe_rs::commands::waiting::next_command(&app),
+        Some("/config")
+    );
 }
 
 /// Between a goal's turns the session looks idle, but Tab cannot run the command the goal holds, nor offer to.
@@ -492,11 +561,17 @@ async fn tab_leaves_a_command_waiting_for_an_active_goal() {
     }))
     .unwrap();
     vibe_rs::goal::adopt(&mut app, Some(Box::new(goal)), true);
-    app.pending_command = Some("/clear".to_owned());
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/clear".to_owned(),
+        ));
 
     press(&mut app, KeyCode::Tab);
 
-    assert_eq!(app.pending_command.as_deref(), Some("/clear"));
+    assert_eq!(
+        vibe_rs::commands::waiting::next_command(&app),
+        Some("/clear")
+    );
     let headers = header_rows(&mut app);
     assert!(!headers[0].contains("Tab to run it now"), "{headers:?}");
 }
@@ -505,13 +580,19 @@ async fn tab_leaves_a_command_waiting_for_an_active_goal() {
 #[tokio::test]
 async fn tab_leaves_the_command_while_the_todo_panel_takes_esc() {
     let mut app = with_status(generating());
-    app.pending_command = Some("/config".to_owned());
+    app.waiting
+        .push_back(vibe_rs::commands::waiting::Waiting::Command(
+            "/config".to_owned(),
+        ));
     app.todo_sidebar.open = true;
     app.todo_sidebar.visible = true;
 
     press(&mut app, KeyCode::Tab);
 
-    assert_eq!(app.pending_command.as_deref(), Some("/config"));
+    assert_eq!(
+        vibe_rs::commands::waiting::next_command(&app),
+        Some("/config")
+    );
     assert!(matches!(app.session.status, Status::Generating { .. }));
     let headers = header_rows(&mut app);
     assert!(
@@ -539,12 +620,12 @@ async fn flush_pending_without_commands_preserves_dismissed_completions() {
         "popup should be dismissed"
     );
 
-    submission::flush_pending(&mut app, &stub(), &config_tx);
+    vibe_rs::commands::waiting::flush(&mut app, &stub(), &config_tx);
 
     assert!(
         !completion_manager::is_open(&app),
         "a Ready with no deferred commands must not reopen the dismissed popup"
     );
     assert_eq!(app.chat_input.full_text(), "/he");
-    assert!(app.pending_command.is_none());
+    assert!(vibe_rs::commands::waiting::next_command(&app).is_none());
 }

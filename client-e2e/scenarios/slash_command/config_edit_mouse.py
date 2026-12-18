@@ -7,6 +7,6 @@ from e2e.app_server.scenario import Timeline, take_snapshot
 timeline: Timeline = [
     "/config\r",
     "\r",
-    "\x1b[<0;25;18M\x1b[<0;25;18m",
+    "\x1b[<0;96;11M\x1b[<0;96;11m",
     take_snapshot(),
 ]

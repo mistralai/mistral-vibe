@@ -52,8 +52,8 @@ fn equal_scores_keep_the_server_order() {
 }
 
 #[test]
-fn empty_query_keeps_popular_then_advanced_without_ranking() {
-    let app = app_with(
+fn empty_query_lists_the_open_group_in_server_order() {
+    let mut app = app_with(
         &[
             ("z_advanced", "", false),
             ("popular_b", "", true),
@@ -62,10 +62,20 @@ fn empty_query_keeps_popular_then_advanced_without_ranking() {
         ],
         "  ",
     );
+    assert_eq!(names(&app), ["popular_b", "popular_a"]);
+    app.config_screen.group_list.select(1);
     assert_eq!(
         names(&app),
-        ["popular_b", "popular_a", "z_advanced", "a_advanced"]
+        ["z_advanced", "popular_b", "a_advanced", "popular_a"],
+        "popular settings stay in their own group too"
     );
+}
+
+#[test]
+fn search_matches_the_readable_label() {
+    let mut app = app_with(&[("autocopy_to_clipboard", "", false)], "onsel");
+    app.config_screen.fields[0].label = "Copy on select".into();
+    assert_eq!(names(&app), ["autocopy_to_clipboard"]);
 }
 
 #[test]

@@ -1,4 +1,5 @@
-"""The program an MCP stdio server starts, looked up on the PATH it starts with.
+"""The program an MCP stdio server starts: a bare name looked up on the PATH
+it starts with, a relative path taken under the folder it starts in.
 
 Kept apart from the transport, which imports the MCP SDK: the Runtime looks a
 server's program up without starting anything.
@@ -13,6 +14,7 @@ import sys
 from typing import Final
 
 from mistralai_vibe_local_harness.vibe._mcp_models import MCPCommandNotFound
+from mistralai_vibe_local_harness.vibe._windows_path import absolute_path_folders
 
 # The MCP SDK's own order on Windows (``get_windows_executable_command``): the
 # name as written, then its common script and executable forms.
@@ -27,8 +29,51 @@ def names_a_path(command: str) -> bool:
     return os.sep in command or (os.altsep is not None and os.altsep in command)
 
 
+def names_a_relative_path(command: str) -> bool:
+    """Whether ``command`` is written as a path its working folder completes.
+
+    Only a path with neither a drive nor a root: on Windows, ``C:tools\\mcp``
+    is completed from this process's folder on ``C:``, and ``\\tools\\mcp`` from
+    its current drive, never from the server's folder, so both are left as
+    written, as an absolute path is.
+    """
+    path = Path(command)
+    return names_a_path(command) and not path.drive and not path.root
+
+
+def working_folder(cwd: Path | None) -> str:
+    """The folder a stdio server starts in, by an absolute path: its
+    ``cwd``, or this process's.
+
+    Absolute, so a program found under it names the same file once the
+    server has started in it: under a relative ``cwd``, ``rel/./mcp.sh``
+    would name ``rel/rel/mcp.sh``. Completed as the system enters ``cwd``:
+    on POSIX not normalized, as a ``..`` there follows the symbolic link
+    before it; on Windows by ``abspath``, as Win32 removes a ``..`` by its
+    text and completes a path on a drive but not its folder (``C:tools``),
+    or with a root but no drive (``\\tools``), from this process's.
+    """
+    try:
+        if cwd is None:
+            return os.getcwd()
+        folder = str(cwd)
+        if sys.platform == "win32":
+            return os.path.abspath(folder)
+        return folder if os.path.isabs(folder) else os.path.join(os.getcwd(), folder)
+    except OSError:
+        # This process's folder is gone: nothing under it can start.
+        return str(cwd) if cwd is not None else os.curdir
+
+
 def not_found_message(command: str) -> str:
     return f"MCP stdio server command {command!r} was not found on the session PATH"
+
+
+def path_not_found_message(command: str, folder: str) -> str:
+    return (
+        f"MCP stdio server command {command!r} was not found in its working"
+        f" folder {folder!r}"
+    )
 
 
 def stdio_command(command: str, search_path: str | None) -> str:
@@ -44,6 +89,26 @@ def stdio_command(command: str, search_path: str | None) -> str:
     if sys.platform == "win32":
         return _windows_program(command, search_path)
     return _posix_program(command, search_path)
+
+
+def path_program(command: str, folder: str) -> str:
+    """The absolute path of the file ``command``, written as a relative path,
+    names under ``folder``, the server's working folder.
+
+    Its descriptors, its pooled process and its start use this path, so
+    servers started in different folders never share one. Left as written,
+    ``CreateProcess`` would complete it under this process's working
+    directory on Windows. A path that names no file there is refused, as a
+    bare name its search path does not find.
+    """
+    if sys.platform == "win32":
+        found = _windows_find(command, [folder])
+    else:
+        path = os.path.join(folder, command)
+        found = path if os.path.isfile(path) else None
+    if found is None:
+        raise MCPCommandNotFound(path_not_found_message(command, folder))
+    return found
 
 
 def _posix_program(command: str, search_path: str) -> str:
@@ -93,16 +158,13 @@ def _runs(path: str) -> bool:
 
 
 def _windows_program(command: str, search_path: str) -> str:
-    # Each folder by its own path: given a bare name, ``shutil.which`` on
-    # Windows searches the process working directory first. A relative
-    # folder would name one under it too.
-    folders = [
-        folder
-        for folder in (entry.strip('"') for entry in search_path.split(os.pathsep))
-        # Not ``os.path.isabs``: on Windows a folder with a root but no drive
-        # is on this process's current drive.
-        if Path(folder).is_absolute()
-    ]
+    if found := _windows_find(command, absolute_path_folders(search_path)):
+        return found
+    raise MCPCommandNotFound(not_found_message(command))
+
+
+def _windows_find(command: str, folders: list[str]) -> str | None:
+    """The first form of ``command`` in ``folders``, as the MCP SDK tries them."""
     for suffix in _windows_suffixes():
         for folder in folders:
             path = os.path.join(folder, command + suffix)
@@ -111,7 +173,7 @@ def _windows_program(command: str, search_path: str) -> str:
                     return path
             elif found := shutil.which(path):
                 return found
-    raise MCPCommandNotFound(not_found_message(command))
+    return None
 
 
 def _windows_suffixes() -> tuple[str, ...]:
@@ -131,4 +193,12 @@ def _windows_suffixes() -> tuple[str, ...]:
     )
 
 
-__all__ = ["names_a_path", "not_found_message", "stdio_command"]
+__all__ = [
+    "names_a_path",
+    "names_a_relative_path",
+    "not_found_message",
+    "path_not_found_message",
+    "path_program",
+    "stdio_command",
+    "working_folder",
+]

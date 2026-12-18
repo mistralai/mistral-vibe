@@ -21,6 +21,8 @@ pub enum Look {
     Own,
     /// A text input a click places the caret in: the I-beam, no hover.
     Caret,
+    /// A `/btw` thread's rail, which folds the thread: drawn heavy and bold.
+    Rail,
 }
 
 /// A hovered click target: how it looks and the rows it tints.
@@ -157,11 +159,15 @@ fn option(app: &mut App, target: MouseTarget, at: (u16, u16)) -> Option<Hover> {
         MouseTarget::Approval => &app.approval.list,
         MouseTarget::McpOAuth => &app.mcp_oauth.list,
         MouseTarget::ConnectorAuth => &app.connector_auth.list,
+        MouseTarget::OidcRecovery => &app.oidc_recovery.list,
         MouseTarget::OidcMigration => app.oidc_migration.list_at(at),
+        MouseTarget::OrgPicker => app.org_picker.list_at(at),
         _ => mouse::option_list(app, target)?,
     };
     let option = list.index_at(at)?;
-    let own = option == list.selected() || target == MouseTarget::SubagentList;
+    // The chosen save target is a radio dot, not a bar, so it takes the tint like the others.
+    let bar = option == list.selected() && target != MouseTarget::ConfigTargets;
+    let own = bar || target == MouseTarget::SubagentList;
     let look = if own { Look::Own } else { Look::Tint };
     hover(look, list.rows_of(option))
 }
@@ -189,6 +195,9 @@ fn transcript(app: &App, area: Rect, at: (u16, u16)) -> Option<Hover> {
     if let Some(link) = app.view.link_hitmap.iter().find(|link| link.contains(at)) {
         return Some(hand(link_rows(link)));
     }
+    if let Some(rail) = side_rail(&app.view.outline_hitmap, at) {
+        return Some(rail);
+    }
     // The banner cat replays its animation on a click, a hidden easter egg: no hover hints it.
     if (app.view.banner_cat_area).is_some_and(|cat| cat.contains(at.into())) {
         return None;
@@ -205,6 +214,20 @@ fn transcript(app: &App, area: Rect, at: (u16, u16)) -> Option<Hover> {
         area,
         at,
     )
+}
+
+/// A `/btw` thread's rail: every row of it, on every entry of the thread.
+fn side_rail(outlines: &[crate::ui::transcript::Outline], at: (u16, u16)) -> Option<Hover> {
+    let key = &outlines.iter().find(|outline| outline.contains(at))?.key;
+    crate::side_question::row_thread(key)?;
+    let rows = outlines
+        .iter()
+        .filter(|outline| outline.key == *key)
+        .flat_map(|outline| {
+            let x = outline.columns.start;
+            outline.rows.clone().map(move |y| Rect::new(x, y, 1, 1))
+        });
+    hover(Look::Rail, rows.collect())
 }
 
 /// The sessions preview: a link, or a foldable entry.
@@ -275,10 +298,10 @@ fn composer(app: &App, at: (u16, u16)) -> Option<Hover> {
     mode_at(app, at).then(|| hand(vec![app.view.mode_area]))
 }
 
-/// The footer's sessions and copy-path buttons, and its context gauge, which paints its own hover.
+/// The footer's sessions and copy-path buttons, and its gauges, which paint their own hover.
 fn bottom_bar(app: &App, at: (u16, u16)) -> Option<Hover> {
     use crate::rail::nav::{self, Chrome};
-    use crate::ui::bottom_bar::{link_at, tokens_at, BarLinkAction};
+    use crate::ui::bottom_bar::{link_at, tokens_at, usage_at, BarLinkAction};
     if let Some(link) = link_at(app, at) {
         // Navigation focus already paints the cwd as a button; a second paint would undo it, so it only shows the hand.
         let focused = nav::focused(app) == Some(Chrome::Cwd);
@@ -287,11 +310,10 @@ fn bottom_bar(app: &App, at: (u16, u16)) -> Option<Hover> {
         }
         return hover(Look::Button, vec![link.area]);
     }
-    let gauge = app.view.footer_tokens_area;
-    tokens_at(app, at).then(|| Hover {
-        look: Look::Own,
-        rows: vec![gauge],
-    })
+    if tokens_at(app, at) {
+        return Some(hand(vec![app.view.footer_tokens_area]));
+    }
+    usage_at(app, at).then(|| hand(vec![app.view.footer_usage_area]))
 }
 
 /// The full-changelog link under the notes, and the links in them, which paint their own hover.

@@ -247,6 +247,9 @@ mod stale_cursor_over_a_stream {
     use vibe_rs::server::{Client, Notification, PublicSessionState};
     use vibe_rs::ui_event::UiEvent;
 
+    use crate::feedback_support::{notice_text, warnings};
+    use crate::support::{message, redraw};
+
     struct Harness {
         app: App,
         client: Arc<Client>,
@@ -353,6 +356,13 @@ mod stale_cursor_over_a_stream {
                 "data": {"reason": "cursor_stale", "anchorCursor": null}});
             self.send(json!({"jsonrpc": "2.0", "id": request["id"], "error": error}))
                 .await;
+        }
+
+        async fn start_rewind_page(&mut self) -> Value {
+            vibe_rs::rewind::command(&mut self.app, &self.client);
+            assert!(self.app.rewind.older);
+            vibe_rs::older_history::load_older_history_page(&mut self.app, &self.client);
+            self.request("session/history/list").await
         }
     }
 
@@ -465,19 +475,6 @@ mod stale_cursor_over_a_stream {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_refusal_ends_the_wait_of_a_rewind_for_the_page() {
-        let mut harness = Harness::new();
-        harness.app.rewind.older = true;
-        vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
-        let page = harness.request("session/history/list").await;
-
-        harness.refuse(&page).await;
-        harness.pump().await;
-
-        assert!(!harness.app.rewind.older);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn paging_tries_again_once_the_recovery_read_gave_up() {
         let mut harness = Harness::new();
         vibe_rs::resync::on_resync(&mut harness.app, &harness.client);
@@ -522,5 +519,152 @@ mod stale_cursor_over_a_stream {
                 .await,
             "the refused cursor was asked a third time"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_or_failed_page_cancels_rewind_command_without_no_message_warning() {
+        let mut refused = Harness::new();
+        let page = refused.start_rewind_page().await;
+        refused.refuse(&page).await;
+        refused.pump().await;
+        assert!(!refused.app.rewind.older);
+        assert!(warnings(&refused.app).is_empty());
+
+        // Calling /rewind again while that cursor is still refused warns instead of waiting.
+        vibe_rs::rewind::command(&mut refused.app, &refused.client);
+        assert!(!refused.app.rewind.older);
+        assert_eq!(warnings(&refused.app), ["No message to rewind to."]);
+
+        let mut failed = Harness::new();
+        let page = failed.start_rewind_page().await;
+        failed.fail(&page).await;
+        failed.pump().await;
+        assert!(!failed.app.rewind.older);
+        assert_eq!(
+            notice_text(&failed.app),
+            Some("Failed to load older messages.")
+        );
+        assert!(warnings(&failed.app).is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rewind_command_pages_past_a_large_promptless_page() {
+        let mut harness = Harness::new();
+        let first = harness.start_rewind_page().await;
+        assert_eq!(first["params"]["page"]["cursor"], "c0");
+
+        let items: Vec<_> = (0..30)
+            .map(|i| {
+                message(
+                    &format!("a{i}"),
+                    "assistant",
+                    &format!("work {i}\n\nmore {i}"),
+                )
+            })
+            .collect();
+        harness
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": first["id"],
+                "result": {"items": items, "nextCursor": "c1"},
+            }))
+            .await;
+        harness.pump().await;
+        assert!(harness.app.rewind.older);
+        assert!(harness.app.view.transcript_cache.preparing_history());
+
+        // Advance mounting and scroll easing frames as redraw_frame does.
+        for _ in 0..30 {
+            let mounting = harness
+                .app
+                .view
+                .transcript_cache
+                .advance_history(&harness.app.view.transcript);
+            harness.app.view.scroll = vibe_rs::utils::scroll::ease_scroll(
+                harness.app.view.scroll,
+                harness.app.view.scroll_target,
+            );
+            redraw(&mut harness.app);
+            vibe_rs::older_history::load_older_history_page(&mut harness.app, &harness.client);
+            if !mounting && harness.app.view.scroll == harness.app.view.scroll_target {
+                break;
+            }
+        }
+        assert!(
+            harness.app.view.at_top,
+            "top pin must survive multi-frame mounting"
+        );
+        let second = harness.request("session/history/list").await;
+        assert_eq!(second["params"]["page"]["cursor"], "c1");
+
+        harness
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": second["id"],
+                "result": {"items": [message("u1", "user", "fix it")], "nextCursor": null},
+            }))
+            .await;
+        harness.pump().await;
+        let read = harness.request("session/rewind/read").await;
+        assert_eq!(read["params"]["entryId"], "u1");
+        assert!(!harness.app.rewind.older);
+        assert_eq!(harness.app.view.top_pin, None);
+        assert!(warnings(&harness.app).is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cursor_mismatch_and_session_switch_do_not_stall_or_leak_rewind() {
+        let mut mismatch = Harness::new();
+        let stale = mismatch.start_rewind_page().await;
+        // A newer snapshot clears the cursor before the in-flight page returns.
+        let replaced: PublicSessionState = serde_json::from_value(json!({
+            "eventId": 2,
+            "session": {"id": "s"},
+            "history": [message("m1", "assistant", "updated")],
+        }))
+        .unwrap();
+        mismatch.app.view.transcript.load_snapshot(&replaced);
+        mismatch
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": stale["id"],
+                "result": {"items": [], "nextCursor": null},
+            }))
+            .await;
+        mismatch.pump().await;
+        assert!(!mismatch.app.rewind.older);
+        assert_eq!(mismatch.app.view.top_pin, None);
+
+        // Mid-switch landing (switch::start before adopt) must not warn or reopen rewind.
+        let mut switching = Harness::new();
+        let old_page = switching.start_rewind_page().await;
+        switching.app.sessions_page.busy = Some("s2".into());
+        vibe_rs::sessions_page::actions::after_trust_open(
+            &mut switching.app,
+            &switching.client,
+            "s2".into(),
+            0,
+            vibe_rs::trust_gate::Outcome::Trusted,
+        );
+        assert!(vibe_rs::sessions_page::switching(&switching.app));
+        assert!(!switching.app.rewind.older);
+        assert_eq!(switching.app.view.top_pin, None);
+        switching
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": old_page["id"],
+                "result": {"items": [], "nextCursor": null},
+            }))
+            .await;
+        switching.pump().await;
+        assert!(!switching.app.rewind.older);
+        assert!(warnings(&switching.app).is_empty());
+
+        // Adopting a different session ID clears any pending rewind wait via set_session_id.
+        let mut adopted = Harness::new();
+        let _ = adopted.start_rewind_page().await;
+        adopted.app.set_session_id("s2".into());
+        assert!(!adopted.app.rewind.older);
+        assert_eq!(adopted.app.view.top_pin, None);
     }
 }

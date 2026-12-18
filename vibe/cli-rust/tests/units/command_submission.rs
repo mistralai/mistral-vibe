@@ -78,11 +78,14 @@ async fn branch_forks_at_once_while_busy_but_waits_for_a_running_job() {
             .contains(&"session/fork".to_owned()));
     }
     let mut harness = Wired::ready();
-    harness.app.compacting = true;
+    crate::support::compacting(&mut harness.app);
 
     assert!(!harness.submit("/branch"));
 
-    assert_eq!(harness.app.pending_command.as_deref(), Some("/branch"));
+    assert_eq!(
+        vibe_rs::commands::waiting::next_command(&harness.app),
+        Some("/branch")
+    );
     assert!(harness.app.chat_input.full_text().is_empty());
     assert!(!harness
         .sent_methods()
@@ -190,7 +193,10 @@ async fn integration_changes_wait_for_a_running_turn() {
             &harness.config_tx
         ));
 
-        assert_eq!(harness.app.pending_command.as_deref(), Some(command));
+        assert_eq!(
+            vibe_rs::commands::waiting::next_command(&harness.app),
+            Some(command)
+        );
         assert!(harness.app.chat_input.full_text().is_empty());
         assert_eq!(notice_text(&harness.app), None);
     }
@@ -200,16 +206,19 @@ async fn integration_changes_wait_for_a_running_turn() {
 async fn settings_wait_for_a_running_job_while_read_only_commands_still_run() {
     for command in ["/theme", "/proxy-setup"] {
         let mut harness = Wired::ready();
-        harness.app.compacting = true;
+        crate::support::compacting(&mut harness.app);
 
         assert!(!harness.submit(command));
 
-        assert_eq!(harness.app.pending_command.as_deref(), Some(command));
+        assert_eq!(
+            vibe_rs::commands::waiting::next_command(&harness.app),
+            Some(command)
+        );
         assert!(!harness.app.theme_picker.open);
         assert_eq!(notice_text(&harness.app), None);
     }
     let mut harness = Wired::ready();
-    harness.app.compacting = true;
+    crate::support::compacting(&mut harness.app);
 
     assert!(!harness.submit("/help"));
 
@@ -262,6 +271,19 @@ async fn whoami_shows_a_loading_line_only_while_it_reads_the_identity() {
         methods.contains(&"providerAuth/read".to_owned()),
         "the credential source is always read fresh"
     );
+}
+
+#[tokio::test]
+async fn usage_opens_its_app_and_reads_the_account_fresh_even_when_cached() {
+    let mut harness = Wired::ready();
+    let model = harness.app.session.startup_config.active_model.clone();
+    harness.app.whoami.store(model, AccountReads::default());
+
+    assert!(!harness.submit("/usage"));
+
+    assert_eq!(harness.app.focus(), vibe_rs::focus::Focus::UsageApp);
+    let methods = harness.sent_methods().await;
+    assert!(methods.contains(&"account/read".to_owned()), "{methods:?}");
 }
 
 #[tokio::test]

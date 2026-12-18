@@ -1221,7 +1221,7 @@ def _target_session(transport: Any, tmp_path: Path) -> Any:
         provider=None,
         pins=cast(Any, None),
         observations=cast(Any, object()),
-        mcp=cast(Any, None),
+        mcp=cast(Any, SimpleNamespace(namespaces_verified=True)),
         connectors=cast(Any, None),
     )
 

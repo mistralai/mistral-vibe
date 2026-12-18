@@ -175,7 +175,10 @@ impl Step {
 pub(crate) fn turn_outcome(state: &HarnessState) -> Option<&TurnOutcome> {
     match &state.turn {
         TurnState::Terminal { outcome, .. } => Some(outcome),
-        TurnState::Idle | TurnState::Compacting { .. } | TurnState::Active(_) => None,
+        TurnState::Idle
+        | TurnState::PostCompaction(_)
+        | TurnState::Compacting { .. }
+        | TurnState::Active(_) => None,
     }
 }
 
@@ -285,6 +288,7 @@ pub(crate) fn config() -> HarnessConfig {
             turn: TurnSettings {
                 max_iterations: Some(8),
                 max_identical_tool_failures: None,
+                post_compaction_context_percent: None,
                 output_limit_recovery: Default::default(),
             },
             context: ContextSettings {
@@ -423,6 +427,7 @@ pub(crate) fn awaiting_action_id(state: &HarnessState) -> String {
     };
     match &active.phase {
         ActivePhase::AwaitingCompletion { action_id } => action_id.clone(),
+        ActivePhase::PostCompaction(hook) => hook.id(),
         ActivePhase::AwaitingCompaction { pending } => pending.action_id().to_string(),
         ActivePhase::AwaitingHook { pending } => pending.action_id().to_string(),
         ActivePhase::AwaitingToolBatch { batch, .. } => batch

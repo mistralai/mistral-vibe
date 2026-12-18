@@ -7,10 +7,17 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--internal-output-discard"]:
 
     raise SystemExit(_output_discard_main(sys.argv[2:]))
 
+if __name__ == "__main__" and sys.argv[1:]:
+    from mistralai.vibe.harness._frozen_helpers import dispatch_frozen_helper
+
+    if (exit_code := dispatch_frozen_helper()) is not None:
+        raise SystemExit(exit_code)
+
 import argparse
 import asyncio
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import selectors
 import stat
 from typing import TYPE_CHECKING
@@ -27,7 +34,7 @@ from vibe.core.config._self_hosted import (
 )
 from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.harness_files import init_harness_files_manager
-from vibe.core.paths import LOG_FILE, bootstrap_vibe_home
+from vibe.core.paths import LOG_FILE, VIBE_HOME, bootstrap_vibe_home
 from vibe.core.telemetry.build_metadata import build_launch_context
 from vibe.core.utils.windows_asyncio import silence_proactor_transport_teardown_warnings
 from vibe.observability.logging import init_file_logging
@@ -35,6 +42,7 @@ from vibe.utils.platform import is_windows
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
+    from vibe.core.config.orchestrator import ConfigOrchestrator
 
 # Read by vibe-rs; an env var rather than a flag so an older vibe-rs ignores it.
 SETUP_ENTRYPOINT_ENV = "VIBE_SETUP_ENTRYPOINT"
@@ -74,21 +82,114 @@ def _run_setup() -> None:
     )
 
 
-def _start_crash_reporting(config: VibeConfigSchema) -> None:
+def _crash_reporting_tags() -> dict[str, str]:
+    return build_launch_context(
+        agent_entrypoint="acp",
+        agent_version=__version__,
+        client_name="vibe_acp",
+        client_version=__version__,
+    ).sentry_tags()
+
+
+def _crash_reports_root() -> Path:
+    return VIBE_HOME.path / "crash-reports"
+
+
+def _held_crash_reports_dir() -> Path:
+    from vibe.observability.held_reports import held_reports_dir
+
+    return held_reports_dir(_crash_reports_root() / "vibe-acp", os.getcwd(), os.environ)
+
+
+def _hold_crash_reports() -> None:
+    """Until the config gate is known, crash reports wait on disk."""
+    from vibe.observability.sentry import hold_crash_reports
+
+    try:
+        hold_crash_reports(
+            _held_crash_reports_dir(), headless=True, tags=_crash_reporting_tags()
+        )
+    except Exception:
+        pass  # error reporting disabled
+
+
+def _stop_holding_crash_reports() -> None:
     from vibe.observability.sentry import init_sentry
 
-    log_self_hosted_services(config)
     try:
-        init_sentry(
-            enabled=crash_reports_allowed(config),
-            headless=True,
-            tags=build_launch_context(
-                agent_entrypoint="acp",
-                agent_version=__version__,
-                client_name="vibe_acp",
-                client_version=__version__,
-            ).sentry_tags(),
+        init_sentry(enabled=False, headless=True, tags={})
+    except Exception:
+        pass  # error reporting disabled
+
+
+def _report_startup_failure(error: BaseException, *, fatal: bool) -> None:
+    from vibe.observability.sentry import capture_sentry_exception
+
+    capture_sentry_exception(error, fatal=fatal, tags={"vibe_boundary": "acp_startup"})
+
+
+class ConfigLoadError(Exception):
+    """A config that failed to load, without its values: they can hold secrets."""
+
+
+def _without_values(error: BaseException) -> ConfigLoadError:
+    """Keeps the type, and a validation error's field paths and error types."""
+    from pydantic import ValidationError
+
+    link: BaseException | None = error
+    while link is not None and not isinstance(link, ValidationError):
+        link = link.__cause__ or link.__context__
+    detail = type(error).__name__
+    if link is not None:
+        fields = link.errors(include_input=False, include_url=False)
+        detail += ": " + ", ".join(
+            f"{'.'.join(map(str, field['loc']))} {field['type']}" for field in fields
         )
+    return ConfigLoadError(detail).with_traceback(error.__traceback__)
+
+
+def _apply_held_org_config(orchestrator: ConfigOrchestrator[VibeConfigSchema]) -> bool:
+    """Applies the org's enforced config held on disk, never fetched, so the
+    gate sees an org opt-out. False when that config's state is unknown.
+    """
+    from vibe.app_server._admin_config import apply_held_admin_config
+    from vibe.app_server._org_config_service import OrgConfigService
+
+    async def apply() -> bool:
+        key = OrgConfigService.key_for(orchestrator)
+        if key is None:
+            # Without a Mistral provider no org applies; with one but no
+            # credential, its account is not known yet.
+            return orchestrator.config.get_mistral_provider() is None
+        service = OrgConfigService()
+        try:
+            held = await service.load(key)
+            if held is None:
+                return False
+            _tried, failure = await apply_held_admin_config(orchestrator, held)
+            return failure is None
+        finally:
+            await service.close()
+
+    try:
+        return asyncio.run(apply())
+    except Exception:
+        return False
+
+
+def _start_crash_reporting(config: VibeConfigSchema, *, org_config_known: bool) -> None:
+    from vibe.observability.held_reports import discard
+    from vibe.observability.sentry import init_sentry, release_held_crash_reports
+
+    log_self_hosted_services(config)
+    enabled = crash_reports_allowed(config)
+    try:
+        init_sentry(enabled=enabled, headless=True, tags=_crash_reporting_tags())
+        if not enabled:
+            discard(_crash_reports_root())
+        # Sent only once the org's config is known: it can turn them off.
+        elif org_config_known:
+            release_held_crash_reports(_held_crash_reports_dir())
     except Exception:
         pass  # error reporting disabled
 
@@ -117,6 +218,18 @@ def _unusable_stdio() -> str | None:
     if not _selector_accepts(sys.stdin.fileno()):
         return "stdin cannot be polled"
     return None
+
+
+def _load_config_and_start_crash_reporting() -> ConfigOrchestrator | None:
+    try:
+        orchestrator = asyncio.run(build_default_orchestrator())
+    except Exception as error:
+        # Held, like every report of a launch whose config never loads.
+        _report_startup_failure(_without_values(error), fatal=False)
+        return None
+    org_config_known = _apply_held_org_config(orchestrator)
+    _start_crash_reporting(orchestrator.config, org_config_known=org_config_known)
+    return orchestrator
 
 
 def main() -> None:
@@ -178,20 +291,16 @@ def main() -> None:
     init_harness_files_manager("user", "project")
     init_file_logging(LOG_FILE.path)
 
-    from vibe.acp.agent import run_acp_server
     from vibe.core.config import load_dotenv_values
 
     environ_before_dotenv_load = os.environ.copy()
     load_dotenv_values()
+    # After the `.env` load, whose `VIBE_*` values key the held reports.
+    _hold_crash_reports()
 
-    try:
-        orchestrator = asyncio.run(build_default_orchestrator())
-        config = orchestrator.config
-    except Exception:
-        config = None
+    from vibe.acp.agent import run_acp_server
 
-    if config is not None:
-        _start_crash_reporting(config)
+    orchestrator = _load_config_and_start_crash_reporting()
 
     # The Unified Harness is the required default runtime. Fail before the
     # ACP server starts serving: a missing or incompatible Runtime must abort
@@ -199,8 +308,12 @@ def main() -> None:
     # on the live protocol.
     try:
         require_experimental_harness()
+        if orchestrator is None:
+            # Startup is over and no gate came: hold no more than its failures.
+            _stop_holding_crash_reports()
         run_acp_server(environ_before_dotenv_load=environ_before_dotenv_load)
     except ExperimentalHarnessUnavailableError as e:
+        _report_startup_failure(e, fatal=True)
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 

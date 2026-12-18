@@ -75,7 +75,9 @@ def _binding(
     lock: PluginLockV1, skills: dict[str, tuple[str, str]] | None = None
 ) -> SimpleNamespace:
     resolved = {
-        n: SimpleNamespace(name=n, description=d, skill_path=Path(p))
+        n: SimpleNamespace(
+            name=n, description=d, skill_path=Path(p), model_invocable=True, metadata={}
+        )
         for n, (d, p) in (skills or {}).items()
     }
     return SimpleNamespace(

@@ -150,8 +150,8 @@ pub enum Event {
 pub fn open(app: &mut App, client: &Arc<Client>, trigger: Trigger) {
     // The server is opening a session the page picked or a `/clear` replaces:
     // the page waits for it rather than leave the server on a session the
-    // screen no longer shows.
-    if switching(app) || crate::commands::clear::in_flight(app) {
+    // screen no longer shows, unless the clear is overdue.
+    if switching(app) || crate::commands::clear::blocks(app) {
         return;
     }
     let page = &mut app.sessions_page;
@@ -291,7 +291,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
 
 /// Whether the current session can be left now: no turn, job, queue or shell command.
 pub fn idle(app: &App) -> bool {
-    crate::commands::submission::accepts_idle_command(app)
+    crate::commands::gate::idle(app)
 }
 
 /// Adopt `state` as the attached session and leave the page: shared by open and new.

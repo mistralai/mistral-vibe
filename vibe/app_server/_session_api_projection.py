@@ -33,7 +33,7 @@ from bisect import bisect_left, insort
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 from pydantic import JsonValue, ValidationError
 
@@ -72,6 +72,7 @@ from mistralai_vibe_local_harness.vibe._session_api_entries import (
     TOOL_CALL_SUFFIX,
 )
 from vibe.app_server._approval_timeout import TIMEOUT_REASON_PREFIX
+from vibe.app_server._effect_output_cap import capped_output_append
 from vibe.app_server._message_source import (
     TurnOpener,
     already_started_before,
@@ -186,6 +187,25 @@ class EntryChange:
 
 
 @dataclass(frozen=True, slots=True)
+class _StreamedShellOutput:
+    """A running target ``bash`` call's output so far, in the order it came.
+
+    The target runtime streams a running call's partial result as its separate
+    ``stdout`` and ``stderr`` so far. Joining them stdout first would rewrite
+    the shown text whenever stderr grows before stdout does, so clients would
+    get a replace instead of an append to follow live.
+    """
+
+    stdout: str
+    """The call's ``stdout`` so far, as its last partial result held it."""
+    stderr: str
+    """The call's ``stderr`` so far, as its last partial result held it."""
+    text: str
+    last_stream: Literal["stdout", "stderr"] | None
+    """The stream ``text`` ends with, None while it is empty."""
+
+
+@dataclass(frozen=True, slots=True)
 class _KeptProjection:
     """Inputs and projected public entries of one API entry across resets."""
 
@@ -277,6 +297,9 @@ class ApiHistoryProjection:
         self._order: list[tuple[int, str]] = []
         self._slots: dict[str, list[PublicHistoryEntry]] = {}
         self._results: dict[str, ToolResultHistoryEntry] = {}
+        # The output of each running target bash call, by tool call ID, as the
+        # last reset read it and its partial results came since.
+        self._streamed: dict[str, _StreamedShellOutput] = {}
         self._calls: dict[str, str] = {}
         # The input that started each Turn the page holds, by Turn ID.
         self._openers: dict[str, TurnOpener] = {}
@@ -299,6 +322,10 @@ class ApiHistoryProjection:
         return [self._entries[entry_id] for _, entry_id in self._order]
 
     @property
+    def oldest_index(self) -> int | None:
+        return min((entry.index for entry in self._entries.values()), default=None)
+
+    @property
     def raw_entries(self) -> list[JsonObject]:
         """The runtime-format records of the page, in order."""
         entries: list[JsonObject] = []
@@ -307,6 +334,12 @@ class ApiHistoryProjection:
             if raw is not None:
                 entries.append(raw)
         return entries
+
+    def tool_call(self, tool_call_id: str) -> ToolCallHistoryEntry | None:
+        """The ``ToolCallHistoryEntry`` for ``tool_call_id``, if held in this page."""
+        entry_id = self._calls.get(tool_call_id)
+        entry = self._entries.get(entry_id) if entry_id is not None else None
+        return entry if isinstance(entry, ToolCallHistoryEntry) else None
 
     @property
     def history(self) -> list[PublicHistoryEntry]:
@@ -327,6 +360,7 @@ class ApiHistoryProjection:
         self._order = []
         self._slots = {}
         self._results = {}
+        streamed, self._streamed = self._streamed, {}
         self._calls = {}
         self._openers = {}
         self._inputs = {}
@@ -339,6 +373,11 @@ class ApiHistoryProjection:
             self._record_input(entry)
             if isinstance(entry, ToolResultHistoryEntry):
                 self._results[entry.tool_call_id] = entry
+                # A running call keeps the order its output came in, and its
+                # later partials extend what this read shows.
+                if (kept := streamed.get(entry.tool_call_id)) is not None:
+                    self._streamed[entry.tool_call_id] = kept
+                self._record_streamed(entry)
         kept_slots: dict[str, _KeptProjection] | None = (
             {} if self._read_projections is not None else None
         )
@@ -376,6 +415,7 @@ class ApiHistoryProjection:
         self._record_input(entry)
         if isinstance(entry, ToolResultHistoryEntry):
             self._results[entry.tool_call_id] = entry
+            self._record_streamed(entry)
             call_id = self._calls.get(entry.tool_call_id)
             changes = [] if call_id is None else self._reproject(self._entries[call_id])
             if replaced is not None and entry.turn_id is not None:
@@ -558,6 +598,25 @@ class ApiHistoryProjection:
                 changes.extend(self._reproject(entry))
         return changes
 
+    def _record_streamed(self, result: ToolResultHistoryEntry) -> None:
+        """Follow the output of ``result``'s call while it runs; forget it once it ends."""
+        if result.generation_status != "generating":
+            self._streamed.pop(result.tool_call_id, None)
+            return
+        streamed = _streamed_shell_output(
+            self._streamed.get(result.tool_call_id), result.result
+        )
+        if streamed is None:
+            self._streamed.pop(result.tool_call_id, None)
+            return
+        self._streamed[result.tool_call_id] = streamed
+
+    def _streamed_text(self, entry: HistoryEntry) -> str | None:
+        if not isinstance(entry, ToolCallHistoryEntry):
+            return None
+        streamed = self._streamed.get(entry.tool_call_id)
+        return None if streamed is None else streamed.text
+
     def _raw_for(self, entry: HistoryEntry) -> JsonObject | None:
         result = None
         if isinstance(entry, ToolCallHistoryEntry):
@@ -571,6 +630,7 @@ class ApiHistoryProjection:
             result,
             message_source(entry, opener),
             self._input_before(entry),
+            streamed_output=self._streamed_text(entry),
         )
 
     def _project(
@@ -591,7 +651,16 @@ class ApiHistoryProjection:
         asks_user = (
             isinstance(entry, ToolCallHistoryEntry) and entry.name == USER_QUESTION
         )
-        if reuse and not asks_user and self._read_projections is not None:
+        # A running call's streamed output is this projection's own: neither
+        # taken from an earlier read nor kept for a later one.
+        streamed_output = self._streamed_text(entry)
+        cacheable = (
+            reuse
+            and not asks_user
+            and streamed_output is None
+            and self._read_projections is not None
+        )
+        if cacheable and self._read_projections is not None:
             kept = self._read_projections.get(
                 entry.id,
                 self._session_id,
@@ -603,13 +672,20 @@ class ApiHistoryProjection:
             )
             if kept is not None:
                 return None, list(kept.history), kept
-        raw = _raw_entry(entry, self._session_id, result, source, input_entry_id)
+        raw = _raw_entry(
+            entry,
+            self._session_id,
+            result,
+            source,
+            input_entry_id,
+            streamed_output=streamed_output,
+        )
         history = self._public(raw)
         if isinstance(entry, ToolCallHistoryEntry):
             history.extend(self._public(self._settled_question(entry, result)))
         kept_projection = (
             None
-            if not reuse or asks_user or self._read_projections is None
+            if not cacheable
             else _KeptProjection(
                 entry=entry,
                 result=result,
@@ -693,9 +769,15 @@ def _raw_entry(
     result: ToolResultHistoryEntry | None,
     source: PublicMessageSource | None,
     input_entry_id: str | None = None,
+    *,
+    streamed_output: str | None = None,
 ) -> JsonObject | None:
-    """``entry``'s runtime-format record, with ``input_entry_id`` unless its annotations name one."""
-    raw = _raw_record(entry, session_id, result, source)
+    """``entry``'s runtime-format record, with ``input_entry_id`` unless its annotations name one.
+
+    ``streamed_output`` is a running target bash call's output so far, in the
+    order it came (``_StreamedShellOutput``).
+    """
+    raw = _raw_record(entry, session_id, result, source, streamed_output)
     if (
         raw is not None
         and input_entry_id is not None
@@ -735,10 +817,11 @@ def _raw_record(  # noqa: PLR0911 - one return per entry type
     session_id: str,
     result: ToolResultHistoryEntry | None,
     source: PublicMessageSource | None,
+    streamed_output: str | None,
 ) -> JsonObject | None:
     match entry:
         case ToolCallHistoryEntry():
-            return _raw_effect(entry, session_id, result)
+            return _raw_effect(entry, session_id, result, streamed_output)
         case AgentResultContextMessageHistoryEntry():
             return _raw_agent_result(entry, session_id)
         case MessageHistoryEntry():
@@ -802,6 +885,9 @@ def _raw_record(  # noqa: PLR0911 - one return per entry type
     return None
 
 
+_VIBE_CHECKPOINT_KINDS = {"resume": "resumed"}
+
+
 def _raw_checkpoint(
     entry: CheckpointHistoryEntry, session_id: str
 ) -> JsonObject | None:
@@ -809,11 +895,17 @@ def _raw_checkpoint(
         # A move during a Turn is ``enter_worktree``'s, which shows no row on a
         # local Session: clients follow it from ``cwd``.
         return None
-    kind = annotation(entry.annotations, CHECKPOINT_KIND)
+    annotated = annotation(entry.annotations, CHECKPOINT_KIND)
+    api_kind = str(entry.checkpoint_kind)
+    kind = (
+        annotated
+        if isinstance(annotated, str)
+        else _VIBE_CHECKPOINT_KINDS.get(api_kind, api_kind)
+    )
     return {
         **_base(entry, session_id),
         "type": "checkpoint",
-        "kind": kind if isinstance(kind, str) else str(entry.checkpoint_kind),
+        "kind": kind,
         **_checkpoint_body(entry),
     }
 
@@ -1120,7 +1212,10 @@ def _tool_name(call: ToolCallHistoryEntry) -> str:
 
 
 def _raw_effect(
-    call: ToolCallHistoryEntry, session_id: str, result: ToolResultHistoryEntry | None
+    call: ToolCallHistoryEntry,
+    session_id: str,
+    result: ToolResultHistoryEntry | None,
+    streamed_output: str | None = None,
 ) -> JsonObject:
     entry_id = call.id.removesuffix(":call")
     name = _tool_name(call)
@@ -1139,7 +1234,10 @@ def _raw_effect(
         dict(raw_state)
         if isinstance(raw_state, dict)
         else _unannotated_state(
-            name, result, provided=call.tool_kind in _PROVIDED_TOOL_KINDS
+            name,
+            result,
+            streamed_output,
+            provided=call.tool_kind in _PROVIDED_TOOL_KINDS,
         )
     )
     if not display and (card := _spawn_card(call, state)) is not None:
@@ -1231,11 +1329,26 @@ _PROVIDED_TOOL_KINDS = frozenset({"mcp", "connector"})
 
 
 def _unannotated_state(
-    tool_name: str, result: ToolResultHistoryEntry | None, *, provided: bool = False
+    tool_name: str,
+    result: ToolResultHistoryEntry | None,
+    streamed_output: str | None = None,
+    *,
+    provided: bool = False,
 ) -> JsonObject:
-    """A call's state read from a result without Vibe state (target runtime)."""
-    if result is None or result.generation_status == "generating":
+    """A call's state read from a result without Vibe state (target runtime).
+
+    A running bash call shows its output so far: ``streamed_output`` when its
+    partial results were followed, else the partial result it has now.
+    """
+    if result is None:
         return {"status": "running"}
+    if result.generation_status == "generating":
+        output = (
+            streamed_output
+            if streamed_output is not None
+            else _shell_output_text(result.result)
+        )
+        return {"status": "running", **({"outputText": output} if output else {})}
     settled: JsonObject = {"durationMs": result.duration_ms or 0}
     if (text := _shell_output_text(result.result)) is not None:
         settled["outputText"] = text
@@ -1292,8 +1405,10 @@ _VIBE_RELOCATION_DETAILS = {"workdir": "cwd", "previousWorkdir": "previousCwd"}
 
 
 def _vibe_checkpoint_details(entry: CheckpointHistoryEntry) -> Any:
-    """The checkpoint's details, a move's under the names Vibe clients read."""
+    """The checkpoint's details, shaped as Vibe clients read them."""
     details = entry.details
+    if entry.checkpoint_kind == "resume" and details is None:
+        return {}
     if entry.checkpoint_kind != "relocation" or not isinstance(details, dict):
         return details
     return {
@@ -1309,6 +1424,50 @@ def _shell_output_text(output: JsonValue) -> str | None:
     if not isinstance(stdout, str) or not isinstance(stderr, str):
         return None
     return ShellEffectOutput(stdout=stdout, stderr=stderr).transcript
+
+
+def _streamed_shell_output(
+    previous: _StreamedShellOutput | None, partial: JsonValue
+) -> _StreamedShellOutput | None:
+    """The output of a running bash call after its partial result ``partial``.
+
+    Each partial result holds the call's whole ``stdout`` and ``stderr`` so
+    far, so what each gained since ``previous`` is appended, stdout first. A
+    gain that follows the other stream's unterminated line starts on a line
+    of its own, as a settled transcript separates the streams. A partial
+    result that is not a bash one gives None; one whose stdout or stderr no
+    longer starts with what ``previous`` held starts over from its own text.
+    """
+    if not isinstance(partial, dict):
+        return None
+    stdout, stderr = partial.get("stdout"), partial.get("stderr")
+    if not isinstance(stdout, str) or not isinstance(stderr, str):
+        return None
+    if (
+        previous is None
+        or not stdout.startswith(previous.stdout)
+        or not stderr.startswith(previous.stderr)
+    ):
+        text = capped_output_append("", _shell_output_text(partial) or "")
+        last = "stderr" if stderr else "stdout" if stdout else None
+        return _StreamedShellOutput(stdout, stderr, text, last)
+    shown, last = previous.text, previous.last_stream
+    gained = ""
+    gains: tuple[tuple[Literal["stdout", "stderr"], str], ...] = (
+        ("stdout", stdout[len(previous.stdout) :]),
+        ("stderr", stderr[len(previous.stderr) :]),
+    )
+    for stream, gain in gains:
+        if not gain:
+            continue
+        switched = last is not None and last != stream
+        if switched and not (gained or shown).endswith("\n"):
+            gained += "\n"
+        gained += gain
+        last = stream
+    return _StreamedShellOutput(
+        stdout, stderr, shown + capped_output_append(shown, gained), last
+    )
 
 
 def _base(entry: HistoryEntryBase, session_id: str) -> JsonObject:

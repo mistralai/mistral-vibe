@@ -14,7 +14,10 @@ from vibe.utils.platform import (
     configure_git_python_executable,
     is_windows,
     resolve_git_executable,
+    resolve_ssh_executable,
+    session_git_executable,
 )
+from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 
 def _git_name() -> str:
@@ -35,6 +38,8 @@ def _clear_git_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ProgramFiles(x86)", raising=False)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     monkeypatch.setattr(platform_module, "_pinned_git_executable", None)
+    monkeypatch.setattr(platform_module, "_session_gits", {})
+    monkeypatch.setattr(platform_module, "_import_writes", {})
 
 
 def test_automatic_resolution_skips_project_and_relative_path_entries(
@@ -274,5 +279,129 @@ def test_git_works_after_a_package_upgrade_deletes_the_pinned_version(
     link.symlink_to(new_git)
     old_git.unlink()
 
-    repo_module.GitRepo.open(project)
+    with repo_module.GitRepo.open(project) as reopened:
+        assert reopened.run("rev-parse", "--git-dir") == ".git"
     assert git_module.Git(str(project)).rev_parse("--git-dir") == ".git"
+
+
+def _client(path: str, cwd: Path, **variables: str) -> SessionEnvironment:
+    return SessionEnvironment.from_client({"PATH": path, **variables}, cwd)
+
+
+def test_session_git_is_the_one_on_the_client_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    process_git = _make_executable(tmp_path / "process-bin" / _git_name())
+    client_git = _make_executable(tmp_path / "client-bin" / _git_name())
+    monkeypatch.setenv("PATH", str(process_git.parent))
+
+    with using_session_environment(_client(str(client_git.parent), project)):
+        assert session_git_executable(cwd=project) == str(client_git.resolve())
+    assert session_git_executable(cwd=project) == str(process_git.resolve())
+
+
+def test_client_without_git_never_gets_the_process_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    process_git = _make_executable(tmp_path / "process-bin" / _git_name())
+    monkeypatch.setenv("PATH", str(process_git.parent))
+    configure_git_python_executable(cwd=project)
+
+    with using_session_environment(_client(str(tmp_path / "empty-bin"), project)):
+        assert session_git_executable(cwd=project) is None
+
+
+def test_session_git_skips_the_project_and_the_client_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    client_folder = tmp_path / "client-project"
+    project.mkdir()
+    in_project = _make_executable(project / "bin" / _git_name())
+    in_client_folder = _make_executable(client_folder / "bin" / _git_name())
+    trusted_git = _make_executable(tmp_path / "trusted-bin" / _git_name())
+    monkeypatch.setenv("PATH", "")
+    path = os.pathsep.join((".", str(in_project.parent), str(in_client_folder.parent)))
+
+    with using_session_environment(_client(path, client_folder)):
+        assert session_git_executable(cwd=project) is None
+    with using_session_environment(
+        _client(f"{path}{os.pathsep}{trusted_git.parent}", client_folder)
+    ):
+        assert session_git_executable(cwd=project) == str(trusted_git.resolve())
+
+
+def test_process_git_override_wins_and_a_client_override_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    client_git = _make_executable(tmp_path / "client-bin" / _git_name())
+    portable_git = _make_executable(tmp_path / "portable" / _git_name())
+    other_git = _make_executable(tmp_path / "other" / _git_name())
+    client = _client(
+        str(client_git.parent), project, GIT_PYTHON_GIT_EXECUTABLE=str(other_git)
+    )
+
+    with using_session_environment(client):
+        assert session_git_executable(cwd=project) == str(client_git.resolve())
+    monkeypatch.setenv("GIT_PYTHON_GIT_EXECUTABLE", str(portable_git))
+    with using_session_environment(client):
+        assert session_git_executable(cwd=project) == str(portable_git.resolve())
+
+
+def test_session_git_is_found_again_once_its_file_is_gone(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    first = _make_executable(tmp_path / "first-bin" / _git_name())
+    second = _make_executable(tmp_path / "second-bin" / _git_name())
+    path = os.pathsep.join((str(first.parent), str(second.parent)))
+
+    with using_session_environment(_client(path, project)):
+        assert session_git_executable(cwd=project) == str(first.resolve())
+        first.unlink()
+        assert session_git_executable(cwd=project) == str(second.resolve())
+
+
+def test_ssh_is_the_one_on_the_client_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    ssh_name = "ssh.exe" if is_windows() else "ssh"
+    process_ssh = _make_executable(tmp_path / "process-bin" / ssh_name)
+    client_ssh = _make_executable(tmp_path / "client-bin" / ssh_name)
+    monkeypatch.setenv("PATH", str(process_ssh.parent))
+
+    with using_session_environment(_client(str(client_ssh.parent), project)):
+        assert resolve_ssh_executable(cwd=project) == str(client_ssh.resolve())
+    with using_session_environment(_client(str(tmp_path / "empty"), project)):
+        assert resolve_ssh_executable(cwd=project) is None
+
+
+def test_a_session_never_takes_the_git_gitpython_imports_with_for_an_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # GitPython's import holds its executable in the process environment for a
+    # moment; on a server without git, that is the importing session's.
+    project = tmp_path / "project"
+    project.mkdir()
+    importing_git = _make_executable(tmp_path / "importing-bin" / _git_name())
+    client_git = _make_executable(tmp_path / "client-bin" / _git_name())
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delitem(sys.modules, "git")
+
+    with platform_module.git_python_import_environment(str(importing_git)):
+        assert os.environ["GIT_PYTHON_GIT_EXECUTABLE"] == str(importing_git)
+        with using_session_environment(_client(str(client_git.parent), project)):
+            assert session_git_executable(cwd=project) == str(client_git.resolve())
+        assert configure_git_python_executable(cwd=project) is None
+    assert "GIT_PYTHON_GIT_EXECUTABLE" not in os.environ
+    # A reader that read the variable during the import, and checks after it.
+    monkeypatch.setenv("GIT_PYTHON_GIT_EXECUTABLE", str(importing_git))
+    with using_session_environment(_client(str(client_git.parent), project)):
+        assert session_git_executable(cwd=project) == str(client_git.resolve())

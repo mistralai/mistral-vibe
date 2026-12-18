@@ -277,6 +277,9 @@ async def classify_tool_call(
     """
     factory = classifier_factory or default_tool_risk_classifier
     temperature, top_p = _classifier_sampling(config.active_model, classify_model)
+    reasoning, picks_own_sampling = _classifier_card(
+        config.active_model, classify_model
+    )
     # Classify with the least reasoning the classifier model takes; thinking="off"
     # leaves a model with unknown levels without a reasoning field.
     # config.model is re-derived from active_model, so model= alone is ignored.
@@ -290,7 +293,8 @@ async def classify_tool_call(
                 thinking="off",
                 top_p=top_p,
                 max_output_tokens=None,
-                reasoning=_classifier_reasoning(config.active_model, classify_model),
+                reasoning=reasoning,
+                picks_own_sampling=picks_own_sampling,
                 request_thinking=REASONING_LOWEST,
                 pricing=config.classifier_pricing,
             ),
@@ -355,15 +359,20 @@ async def _classify_safely(
     return result
 
 
-def _classifier_reasoning(
+def _classifier_card(
     session: LocalModelRoute, classify_model: str
-) -> ReasoningSupport | None:
-    # The session route's levels belong to the session model; another model uses
-    # its own known levels, or none.
+) -> tuple[ReasoningSupport | None, bool]:
+    """Return the classifier model's reasoning levels and whether it picks its own sampling.
+
+    The session route's facts belong to the session model; another model uses
+    its known row's, or none.
+    """
     if classify_model == session.model:
-        return session.reasoning
+        return session.reasoning, session.picks_own_sampling
     known = find_known_model(classify_model)
-    return None if known is None else known.reasoning
+    if known is None:
+        return None, False
+    return known.reasoning, known.picks_own_sampling
 
 
 def _classifier_sampling(

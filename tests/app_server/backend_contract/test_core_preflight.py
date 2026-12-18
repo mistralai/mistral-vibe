@@ -135,6 +135,41 @@ async def test_an_org_config_core_refuses_falls_back_to_the_users_config(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("target_model", "backend_contract_persistent_config")
+async def test_an_org_config_core_refuses_keeps_the_runtime_it_selects(
+    runtime: str,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    org_server: FakeOrgConfigServer,
+    workspace: Path,
+) -> None:
+    # Prepare: the org config selects the runtime the user's config does not.
+    selected = "local" if runtime == "target" else "target"
+    org_server.serve(
+        f"experimental_target_runtime = {str(selected == 'target').lower()}\n"
+        + _REFUSED
+    )
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    reported: list[tuple[str, Any]] = []
+    report = UnifiedHarnessBackendAdapter.report_org_config
+
+    def recording(backend: UnifiedHarnessBackendAdapter, outcome: Any) -> None:
+        reported.append((backend.runtime_host.runtime_type, outcome))
+        report(backend, outcome)
+
+    monkeypatch.setattr(UnifiedHarnessBackendAdapter, "report_org_config", recording)
+
+    # Do
+    async with _client(process_services) as client:
+        await _start(client, workspace)
+
+    # Assert
+    [(opened_on, org_config)] = reported
+    assert opened_on == selected
+    assert org_config.outcome.outcome is AdminConfigOutcome.APPLY_FAILED
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("target_model", "backend_contract_persistent_config")
 async def test_a_config_write_core_refuses_is_not_saved(
     runtime: str, process_services: ProcessServices, config_dir: Path, workspace: Path
 ) -> None:

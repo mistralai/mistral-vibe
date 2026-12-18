@@ -838,7 +838,7 @@ fn invalid_runtime_builtin_output_preserves_the_exact_failure() {
         committed["result"]["error"],
         json!({
             "code": "runtime_builtin_output_schema_mismatch",
-            "message": "Runtime built-in file_system.write_file returned structured content that does not satisfy its Core-owned output schema: [] is not of type \"object\"",
+            "message": "Runtime built-in file_system.write_file returned structured content that does not satisfy its Core-owned output schema: the array value is not of type \"object\"",
             "retryable": false,
             "details": null,
         })

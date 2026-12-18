@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import asyncio.subprocess as aio_subprocess
+from collections.abc import Mapping
 import contextlib
 import json
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 import platform
 import sys
 import tempfile
+import time
 
 
 def fail(message: str) -> None:
@@ -256,6 +258,88 @@ async def smoke_binary(binary: Path) -> None:
             fail(f"{failure}\nstderr: {stderr}")
 
 
+def smoke_frozen_process_helper(binary: Path) -> None:
+    try:
+        from mistralai.vibe.harness.sandbox_helpers import processes
+    except ModuleNotFoundError as exc:
+        if os.environ.get("VIBE_SMOKE_ALLOW_NO_HARNESS") != "1" or exc.name not in {
+            "mistralai",
+            "mistralai.vibe",
+            "mistralai.vibe.harness",
+        }:
+            raise
+        print("SKIP: frozen process helper (harness package not installed)")
+        return
+
+    cmd_env, cmd = (
+        ("powershell", "Write-Output vibe-frozen-smoke")
+        if platform.system() == "Windows"
+        else ("unix", "printf vibe-frozen-smoke")
+    )
+    had_frozen = "frozen" in sys.__dict__
+    prev_frozen = sys.__dict__.get("frozen")
+    prev_executable = sys.executable
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        base: dict[str, object] = {
+            "session_id": "smoke",
+            "limit": 4,
+            "state_root": Path(tmp) / "state",
+        }
+        disposed = False
+
+        def call(op: str, **req: object) -> Mapping[str, object]:
+            reply = processes.execute(op, {**base, **req})
+            if reply.get("ok") is True and isinstance(
+                result := reply.get("result"), dict
+            ):
+                return result
+            raise RuntimeError(f"{op} failed: {reply!r}")
+
+        sys.executable = str(binary.resolve())
+        sys.__dict__["frozen"] = True
+        try:
+            pid = str(
+                call(
+                    "process_start",
+                    action_id="smoke",
+                    call_id="smoke",
+                    command=cmd,
+                    command_environment=cmd_env,
+                    cwd=tmp,
+                )["processId"]
+            )
+            out, cursor, status, deadline = "", 0, None, time.monotonic() + 60.0
+            while "vibe-frozen-smoke" not in out and time.monotonic() < deadline:
+                page = call(
+                    "process_output", process_id=pid, cursor=cursor, wait_ms=2000
+                )
+                out += str(page.get("output", ""))
+                cursor = int(str(page.get("nextCursor", cursor)))
+                status = page.get("status")
+                if status != "running" and not page.get("hasMore"):
+                    break
+            if "vibe-frozen-smoke" not in out:
+                raise RuntimeError(f"unexpected output (status={status!r}): {out!r}")
+            dispose_result = call("process_dispose", targets={})
+            disposed = True
+            if dispose_result.get("shutdownConfirmed") is not True:
+                raise RuntimeError("process_dispose did not confirm shutdown")
+            print("PASS: frozen process helper lifecycle")
+        except Exception as error:
+            fail(f"frozen process helper smoke test failed: {error}")
+        finally:
+            try:
+                if not disposed:
+                    with contextlib.suppress(Exception):
+                        processes.execute("process_dispose", {**base, "targets": {}})
+            finally:
+                if had_frozen:
+                    sys.__dict__["frozen"] = prev_frozen
+                else:
+                    sys.__dict__.pop("frozen", None)
+                sys.executable = prev_executable
+
+
 def require_bundled_winpty(binary_dir: Path) -> None:
     winpty_dir = binary_dir / "_internal" / "winpty"
     has_extension = any(winpty_dir.glob("_winpty*.pyd"))
@@ -286,6 +370,7 @@ def main() -> None:
         binary.chmod(0o755)
 
     asyncio.run(smoke_binary(binary))
+    smoke_frozen_process_helper(binary)
 
 
 if __name__ == "__main__":

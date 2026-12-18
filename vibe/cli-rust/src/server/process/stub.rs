@@ -33,6 +33,37 @@ impl Client {
         Self::stub_recording(false)
     }
 
+    /// A `Client` that answers each request using `responder`, handing written frames to the returned receiver.
+    #[doc(hidden)]
+    pub fn stub_with_responder<F>(mut responder: F) -> (Self, mpsc::UnboundedReceiver<Value>)
+    where
+        F: FnMut(&Value) -> Option<Result<Value, super::RequestFailure>> + Send + 'static,
+    {
+        let (to_writer, mut writer_rx) = mpsc::unbounded_channel::<Option<String>>();
+        let (frames_tx, frames_rx) = mpsc::unbounded_channel();
+        let pending = Pending::default();
+        let answers = pending.clone();
+        crate::work::spawn_daemon(async move {
+            while let Some(Some(frame)) = writer_rx.recv().await {
+                let Ok(frame) = serde_json::from_str::<Value>(&frame) else {
+                    continue;
+                };
+                let id = frame.get("id").and_then(Value::as_u64);
+                let response = responder(&frame);
+                let _ = frames_tx.send(frame);
+                if let Some(id) = id {
+                    match response {
+                        Some(res) => answers.deliver(id, res),
+                        None => {
+                            answers.remove(id);
+                        }
+                    }
+                }
+            }
+        });
+        (Self::with_writer(to_writer, pending), frames_rx)
+    }
+
     /// A `Client` handing each written frame to the returned receiver, and answering every request with `null` when `answering`.
     fn stub_recording(answering: bool) -> (Self, mpsc::UnboundedReceiver<Value>) {
         let (to_writer, mut writer_rx) = mpsc::unbounded_channel::<Option<String>>();
@@ -44,14 +75,13 @@ impl Client {
                 let Ok(frame) = serde_json::from_str::<Value>(&frame) else {
                     continue;
                 };
-                let responder = frame
+                let id = frame
                     .get("id")
                     .and_then(Value::as_u64)
-                    .filter(|_| answering)
-                    .and_then(|id| answers.take(id));
+                    .filter(|_| answering);
                 let _ = frames_tx.send(frame);
-                if let Some(responder) = responder {
-                    let _ = responder.send(Ok(Value::Null));
+                if let Some(id) = id {
+                    answers.deliver(id, Ok(Value::Null));
                 }
             }
         });

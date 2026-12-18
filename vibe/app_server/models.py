@@ -68,6 +68,7 @@ from vibe.app_server._effect_models import (
     effect_input_json as effect_input_json,
 )
 from vibe.app_server._model import ProtocolModel
+from vibe.app_server._session_capabilities import SessionCapabilities
 from vibe.app_server._vibe_annotations import USER_DISPLAY_CONTENT
 from vibe.config_values import ThinkingLevel
 from vibe.permissions import PathGrantScope, RequiredPermission
@@ -131,6 +132,13 @@ class AccountBudgetView(ProtocolModel):
     payg_enabled: bool = False
 
 
+class OidcRecoveryKind(StrEnum):
+    """Server-owned 401 -> OIDC sign-in recovery reason (ADR 0002 / ADR 0014)."""
+
+    STORED_API_KEY = auto()
+    EXPIRED_SIGN_IN = auto()
+
+
 class AccountView(ProtocolModel):
     status: AccountStatus
     plan: AccountPlanView | None = None
@@ -140,6 +148,12 @@ class AccountView(ProtocolModel):
     budget: AccountBudgetView | None = None
     offer_oidc_migration: bool = Field(
         default=False, exclude_if=lambda value: not value
+    )
+    oidc_migration_mode: Literal["soft", "forced"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    oidc_recovery: OidcRecoveryKind | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
     organization_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -502,12 +516,25 @@ class TurnErrorCode(StrEnum):
     # The sign-in could not be checked, as while the computer sleeps, so no
     # request was sent. The same request may pass once it can be.
     CREDENTIAL_UNAVAILABLE = auto()
+    # The active Mistral account sign-in (CLI OIDC) expired or was revoked.
+    SIGN_IN_EXPIRED = auto()
 
 
 class PublicError(ProtocolModel):
     message: str
     code: str | None = None
     details: JsonValue = None
+    # Server-owned 401 -> OIDC recovery eligibility (ADR 0002 / ADR 0014);
+    # omitted when not applicable.
+    oidc_recovery: OidcRecoveryKind | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    def http_status(self) -> int | None:
+        """Extract an HTTP status code from ``details["httpStatus"]``, if present."""
+        details = self.details if isinstance(self.details, dict) else {}
+        value = details.get("httpStatus")
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 class TokenUsage(ProtocolModel):
@@ -1379,6 +1406,13 @@ class PublicSession(ProtocolModel):
     # Set when the session can be read and forked here but takes no turn;
     # omitted otherwise so old clients and old servers keep working (ADR 0014).
     read_only_reason: ReadOnlyReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # What the session supports, whichever runtime runs it. Carried by the
+    # states a session is opened or read with, not by listing rows; omitted
+    # otherwise so old clients and old servers keep working (ADR 0014): a client
+    # without it gates nothing and lets the server refuse.
+    capabilities: SessionCapabilities | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

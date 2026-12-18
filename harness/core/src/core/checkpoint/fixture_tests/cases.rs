@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 
 use super::{CONFIG_SECRET, FixtureCase};
@@ -165,7 +167,7 @@ fn align_synthetic_turn_context(state: &mut HarnessState) {
     let committed_or_terminal = match &state.turn {
         TurnState::Active(active) => !active.is_awaiting_pre_agent_hook(),
         TurnState::Terminal { .. } => true,
-        TurnState::Idle | TurnState::Compacting { .. } => false,
+        TurnState::Idle | TurnState::PostCompaction(_) | TurnState::Compacting { .. } => false,
     };
     if committed_or_terminal {
         state
@@ -375,6 +377,7 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
         delivered_steering: 0,
         input_reduced: false,
         program_calls: Vec::new(),
+        connector_guidance_shown: BTreeSet::new(),
     });
     // An earlier reply measured the estimate as short by a quarter.
     state.estimate_correction =
@@ -439,6 +442,7 @@ fn pre_agent_hook_state(
         delivered_steering: 0,
         input_reduced: false,
         program_calls: Vec::new(),
+        connector_guidance_shown: BTreeSet::new(),
     });
     state
 }
@@ -499,6 +503,7 @@ fn committed_turn(turn_id: &str, delivered_steering: u32) -> ActiveTurn {
         delivered_steering,
         input_reduced: false,
         program_calls: Vec::new(),
+        connector_guidance_shown: BTreeSet::new(),
     }
 }
 
@@ -544,6 +549,7 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
         delivered_steering: 0,
         input_reduced: false,
         program_calls: Vec::new(),
+        connector_guidance_shown: BTreeSet::new(),
     });
     state
 }
@@ -609,6 +615,7 @@ fn tool_batch_state() -> HarnessState {
             },
             stopped: true,
         }],
+        connector_guidance_shown: BTreeSet::from(["github".to_string()]),
     });
     state.pending_input = PendingInput::try_from_parts(
         vec![
@@ -667,6 +674,7 @@ fn skill_read_state() -> HarnessState {
         delivered_steering: 0,
         input_reduced: false,
         program_calls: Vec::new(),
+        connector_guidance_shown: BTreeSet::new(),
     });
     state
 }

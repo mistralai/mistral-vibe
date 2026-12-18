@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::summary::Refused;
 use super::Event;
 use crate::app::App;
+use crate::operation::Operation;
 use crate::server::{method, Client, PublicSessionState, RpcError};
 
 /// Ask whether rewinding to `messages[index]` would restore files; the panel
@@ -115,7 +116,7 @@ pub(super) fn summarize(
     scope: super::summary::Scope,
     stop_processes: bool,
 ) {
-    if super::busy(app) {
+    if super::busy(app) || app.operation.is_some() {
         return super::wait_for_the_job(app, "summarize");
     }
     let (Some(target), Some(session_id)) = (
@@ -136,7 +137,9 @@ pub(super) fn summarize(
     // The panel stays shut until the answer, as for a rewind: it could send another cut.
     app.rewind.sending = true;
     // Prompts and commands wait, as for a compaction, until the history is cut.
-    app.compacting = true;
+    let Some(operation) = crate::operation::begin(app, crate::operation::Kind::Summarize) else {
+        return;
+    };
     let status_id = crate::commands::submission::new_message_id();
     crate::transcript::local::add_progress_status(
         &mut app.view.transcript,
@@ -163,12 +166,12 @@ pub(super) fn summarize(
                     .map_err(|_| "Summary returned no session state.".to_owned())
             }
             Err(error) => {
-                return summary_refused(error, status_id, session_id, refused, stop_processes);
+                return summary_refused(error, status_id, operation, refused, stop_processes);
             }
         };
         Event::Summarized {
             status_id,
-            old_session_id: session_id,
+            operation,
             scope,
             state,
         }
@@ -180,21 +183,21 @@ pub(super) fn summarize(
 fn summary_refused(
     error: RpcError,
     status_id: String,
-    old_session_id: String,
+    operation: Operation,
     refused: Refused,
     stop_processes: bool,
 ) -> Event {
     match super::stop::running_commands(&error) {
         Some(commands) if !stop_processes => Event::SummaryProcessesRunning {
             status_id,
-            old_session_id,
+            operation,
             refused: Box::new(refused),
             commands,
             message: error.message,
         },
         _ => Event::Summarized {
             status_id,
-            old_session_id,
+            operation,
             scope: refused.scope,
             state: Err(error.message),
         },

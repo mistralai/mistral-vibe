@@ -54,6 +54,7 @@ fn answer(app: &mut App, outcome: Result<(), String>, error_type: Option<&'stati
         outcome,
         error_type,
         config: None,
+        cli_auth_mechanism: None,
     };
     provider_key::apply_event(app, &stub(), event);
 }
@@ -207,6 +208,7 @@ fn an_answer_after_cancel_does_not_record_a_second_done() {
         outcome: Ok(()),
         error_type: None,
         config: None,
+        cli_auth_mechanism: None,
     };
     provider_key::apply_event(&mut app, &stub(), event);
     let recorded = drain(&mut rx);

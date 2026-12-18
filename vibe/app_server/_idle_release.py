@@ -7,6 +7,8 @@ and free its memory and lease:
   is released after ``IDLE_SESSION_RELEASE_GRACE_S`` with ``reason="idle"``.
 - Either is released after ``ARCHIVED_SESSION_RELEASE_GRACE_S`` once archived,
   by the user, another session or itself: a quick restore keeps it.
+- Beyond ``max_resident_sessions`` of them in the process, the least recently
+  used idle ones are released at once, with ``reason="idle"`` (``_resident_sessions``).
 
 The client closes the channel rather than the server so requests sent before
 reading ``session/released`` are answered first.
@@ -19,6 +21,7 @@ from collections.abc import Awaitable, Callable
 import logging
 from typing import Literal
 
+from vibe.app_server import _resident_sessions
 from vibe.app_server._scheduled_loop_registry import keeps_open_for_loops
 from vibe.app_server._session_backend_port import (
     SessionBackend,
@@ -63,6 +66,7 @@ REQUESTS_A_VIEW_SENDS = PROCESS_SUBSCRIBE_REQUESTS | frozenset({
     "session/markAsUnseen",
     "session/pendingCallbacks/read",
     "session/read",
+    "session/sideQuestion",
     "session/states/subscribe",
     "session/suggestPrompt",
     "session/turn/queue/read",
@@ -131,10 +135,16 @@ class IdleSessionRelease:
         idle: Callable[[], Awaitable[bool]],
         release: Callable[[ReleaseReason], Awaitable[None]],
         received: Callable[[], object],
+        residents: _resident_sessions.ResidentSessions | None = None,
+        resident_cap: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
         self._idle = idle
         self._release = release
         self._received = received
+        self._residents = residents
+        self._resident_cap = resident_cap
+        self.last_used = 0.0
+        self.released = False
         self._open = False
         self._view_only = False
         self._idle_enabled = False
@@ -142,18 +152,24 @@ class IdleSessionRelease:
         self._archived = False
         self._timer: asyncio.Task[None] | None = None
 
+    @property
+    def shown(self) -> bool:
+        return self._viewing
+
     def opened(self, *, viewing: bool, idle_enabled: bool) -> None:
         self._open = True
         self._view_only = viewing
         self._idle_enabled = idle_enabled
         self._viewing = viewing
         self._rearm()
+        self._enforce_cap()
 
     def reopened(self, *, idle_enabled: bool) -> None:
         self._open = True
         self._view_only = False
         self._idle_enabled = idle_enabled
         self._rearm()
+        self._enforce_cap()
 
     def viewing(self, viewing: bool) -> None:
         self._viewing = viewing
@@ -192,6 +208,8 @@ class IdleSessionRelease:
             self._rearm()
 
     def stop(self) -> None:
+        if self._residents is not None:
+            self._residents.discard(self)
         self._open = False
         self._view_only = False
         self._idle_enabled = False
@@ -200,6 +218,10 @@ class IdleSessionRelease:
         self._cancel()
 
     def _rearm(self) -> None:
+        self._touch()
+        self._arm()
+
+    def _arm(self) -> None:
         self._cancel()
         if not self._open or self._viewing:
             return
@@ -216,6 +238,56 @@ class IdleSessionRelease:
                     reason="idle", grace_s=self._grace(IDLE_SESSION_RELEASE_GRACE_S)
                 )
             )
+
+    def _touch(self) -> None:
+        kept = self.released
+        self.released = False
+        self.last_used = asyncio.get_running_loop().time()
+        residents = self._residents
+        if residents is None:
+            return
+        if self._open and self._idle_enabled:
+            residents.add(self)
+            if kept:
+                self._enforce_cap()
+        else:
+            residents.discard(self)
+
+    def used_within_minimum_idle(self) -> bool:
+        return (
+            asyncio.get_running_loop().time() - self.last_used
+            < _resident_sessions.RESIDENT_MIN_IDLE_S
+        )
+
+    def resident_cap(self) -> Callable[[], Awaitable[int]] | None:
+        return self._resident_cap
+
+    def _enforce_cap(self) -> None:
+        if self._residents is not None and self._open and self._idle_enabled:
+            self._residents.enforce()
+
+    async def release_if_idle(self) -> bool:
+        if not self._open or not self._idle_enabled or self._viewing or self.released:
+            return False
+        if self._view_only or not await self._check_idle():
+            return False
+        if self._viewing or not self._open or self.released:
+            return False
+        if self.used_within_minimum_idle():
+            return False
+        self._cancel()
+        self.released = True
+        logger.info("Releasing an idle session over the resident cap")
+        try:
+            await self._release("idle")
+        except Exception:
+            logger.warning("Could not release an idle session", exc_info=True)
+            self.released = False
+            self._arm()
+            return False
+        # A client that kept it for a crossing request gets the idle check again.
+        self._arm()
+        return True
 
     def _grace(self, grace_s: float) -> float:
         return ARCHIVED_SESSION_RELEASE_GRACE_S if self._archived else grace_s
@@ -267,11 +339,13 @@ class IdleSessionRelease:
             return
         self._timer = None
         logger.info("Releasing an idle session: %s", reason)
+        self.released = True
         try:
             await self._release(reason)
         except Exception:
             logger.warning("Could not release an idle session", exc_info=True)
+            self.released = False
         # A client that kept it for a crossing request gets another check after
         # a further grace with no viewer.
         if self._timer is None:
-            self._rearm()
+            self._arm()

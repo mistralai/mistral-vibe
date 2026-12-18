@@ -30,10 +30,11 @@ pub struct PublicTurn {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct TurnError {
     pub code: Option<String>,
     pub message: Option<String>,
+    pub oidc_recovery: Option<String>,
 }
 
 impl PublicTurn {

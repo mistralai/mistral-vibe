@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
+use super::gauge::Gauge;
 use crate::app::App;
 use crate::selection;
 use crate::server::Client;
-use crate::ui::bottom_bar::{link_at, tokens_at, BarLinkAction};
+use crate::ui::bottom_bar::{link_at, BarLinkAction};
 
 pub(super) fn event(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
     let at = (event.column, event.row);
@@ -38,9 +39,11 @@ fn click(app: &mut App, client: &Arc<Client>, press: (u16, u16), at: (u16, u16))
     let action = link_at(app, at)
         .filter(|link| link.area.contains(press.into()))
         .map(|link| link.action.clone());
-    let gauge = tokens_at(app, press) && tokens_at(app, at);
+    let gauge = Gauge::ALL
+        .into_iter()
+        .find(|gauge| gauge.at(app, press) && gauge.at(app, at));
     // A click that acts ends the chain, so the next click acts again instead of selecting a word.
-    if action.is_some() || gauge {
+    if action.is_some() || gauge.is_some() {
         app.selection.bottom_bar = None;
         app.selection.chain = Default::default();
     }
@@ -56,14 +59,8 @@ fn click(app: &mut App, client: &Arc<Client>, press: (u16, u16), at: (u16, u16))
         }
         None => {}
     }
-    // The context gauge toggles `/context`, a side-channel read that also works while a turn generates.
-    if !gauge {
-        return;
-    }
-    if app.context_app.open {
-        crate::context_app::close(app);
-    } else {
-        crate::context_app::open(app, client);
-        crate::telemetry::slash_command_clicked(app, "/context", "footer");
+    // A gauge toggles its app, a side-channel read that also works while a turn generates.
+    if let Some(gauge) = gauge {
+        gauge.toggle(app, client);
     }
 }

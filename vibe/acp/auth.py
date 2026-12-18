@@ -576,6 +576,8 @@ class AcpAuthController:
                 meta["verificationUri"] = poll.verification_uri
             if poll.verification_uri_complete:
                 meta["verificationUriComplete"] = poll.verification_uri_complete
+        if poll.fallback_reason is not None:
+            meta["fallbackReason"] = poll.fallback_reason
         return AuthenticateResponse(field_meta={"browser-auth-delegated": meta})
 
     async def _complete_delegated_oidc(

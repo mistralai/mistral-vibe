@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 
 import httpx2
+from pydantic import ValidationError
 import pytest
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
@@ -88,6 +89,61 @@ def test_explicit_model_settings_are_the_facts() -> None:
     assert facts.agent.input_modalities == _TEXT_AND_IMAGE
     assert facts.agent.compaction_threshold == 90_000
     assert facts.warnings == ()
+
+
+def test_a_models_image_count_wins_over_the_table_and_the_default() -> None:
+    """*Prepare*: Mistral Large 4, which the Mistral API table caps at 100 images,
+    declaring 12, and a compaction model declaring none.
+    *Do*: Compile the session's facts on a server that is not Mistral's public API.
+    *Assert*: The agent model takes its declared 12; the compaction model takes the
+    Mistral format's default 8.
+    """
+    # Prepare
+    agent = _model("mistral-large-4", max_images=12)
+    compaction = _model("custom-model")
+
+    # Do
+    facts = compile_session_model_facts(_provider(), agent, compaction)
+
+    # Assert
+    assert (facts.agent.max_images, facts.compaction.max_images) == (12, 8)
+
+
+@pytest.mark.parametrize(
+    ("api_base", "expected"),
+    [("https://api.mistral.ai/v1", 100), ("https://llm.example.com/v1", 8)],
+    ids=["public-api", "self-hosted"],
+)
+def test_the_mistral_api_table_holds_on_mistrals_public_api_only(
+    api_base: str, expected: int
+) -> None:
+    """*Prepare*: Mistral Large 4 with no image count and no model card, on Mistral's
+    public API and on a self-hosted server.
+    *Do*: Compile the session's facts.
+    *Assert*: The public API takes the Mistral API table's 100; the self-hosted server
+    takes the Mistral format's default 8.
+    """
+    # Prepare
+    provider = _provider().model_copy(update={"api_base": api_base})
+    model = _model("mistral-large-4")
+
+    # Do
+    facts = compile_session_model_facts(provider, model, model)
+
+    # Assert
+    assert (facts.agent.max_images, facts.compaction.max_images) == (expected, expected)
+
+
+@pytest.mark.parametrize("max_images", [0, 2**32], ids=["zero", "above-core"])
+def test_an_image_count_core_cannot_read_is_refused(max_images: int) -> None:
+    """*Prepare*: A model config whose image count is 0, or above the largest count
+    Core reads (a u32).
+    *Do*: Build it.
+    *Assert*: Validation refuses it.
+    """
+    # Do / Assert
+    with pytest.raises(ValidationError, match="max_images"):
+        _model("mistral-large-4", max_images=max_images)
 
 
 def test_an_unset_window_is_guessed_with_a_warning() -> None:
@@ -289,6 +345,22 @@ def test_a_narrowed_level_set_is_the_reasoning_support() -> None:
     assert facts.agent_reasoning is not None
     assert facts.agent_reasoning.levels == ("high",)
     assert facts.agent_reasoning.can_turn_off is True
+
+
+def test_only_mistral_large_4_picks_its_own_sampling() -> None:
+    """*Prepare*: Mistral Large 4 as the agent's model, Mistral Large 2512 as the
+    compaction model.
+    *Do*: Compile the session's facts.
+    *Assert*: Only the agent's route leaves temperature and top_p to its model.
+    """
+    # Do
+    facts = compile_session_model_facts(
+        _provider(), _model("mistral-large-4-0"), _model("mistral-large-2512")
+    )
+
+    # Assert
+    assert facts.agent_picks_own_sampling is True
+    assert facts.compaction_picks_own_sampling is False
 
 
 def test_the_default_level_set_leaves_reasoning_unknown() -> None:

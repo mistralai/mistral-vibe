@@ -242,13 +242,15 @@ def _env_file_holds_mistral_api_key() -> bool:
 
 
 def _has_cached_keyring_api_key() -> bool:
-    """Whether the OS keyring holds a legacy ``MISTRAL_API_KEY``."""
+    """Whether the OS keyring holds a legacy ``MISTRAL_API_KEY``, as
+    ``keyring_has_api_key`` tells it: on macOS, without reading the secret.
+    """
     from keyring.errors import KeyringError
 
-    from vibe.utils.keyring import probe_api_key_from_keyring
+    from vibe.utils.keyring import keyring_has_api_key
 
     try:
-        return bool(probe_api_key_from_keyring(_MISTRAL_API_KEY_ENV))
+        return keyring_has_api_key(_MISTRAL_API_KEY_ENV)
     except KeyringError:
         return False
 
@@ -260,8 +262,8 @@ def _keyring_holds_mistral_api_key() -> bool | None:
     On an app server's loop the keyring is never read there (``KeyringReads``):
     the probe runs on a thread, under a name of its own so it is never taken
     for a read of the key itself, and until it has answered once nothing is
-    known. It reads as ``_has_cached_keyring_api_key`` does: an unreadable
-    keyring is no key, and a miss is never cached for the resolving reads.
+    known. It reads as ``_has_cached_keyring_api_key`` does: a keyring that
+    cannot be searched is no key, and a miss is never cached for the resolving reads.
     Elsewhere, ``_has_cached_keyring_api_key`` itself.
     """
     from vibe.utils.api_keys import process_keyring_reads

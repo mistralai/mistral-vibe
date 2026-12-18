@@ -177,6 +177,39 @@ class TestSetupTracingRedaction:
             == expected
         )
 
+    def test_strict_redacts_system_instructions_while_default_redacts_email(
+        self,
+    ) -> None:
+        attrs = {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.system_instructions": "Contact admin@example.com for help.",
+        }
+        cfg = OtelSpanExporterConfig(endpoint="https://x/v1/traces")
+        exported: dict[OtelRedactionMode, dict[str, object]] = {}
+        for mode in (OtelRedactionMode.STRICT, OtelRedactionMode.DEFAULT):
+            collector = _CollectingExporter()
+            with patch(
+                "opentelemetry.exporter.otlp.proto.http.trace_exporter.OTLPSpanExporter",
+                return_value=collector,
+            ):
+                exporter = tracing.build_span_exporter(cfg, mode)
+            provider = TracerProvider()
+            provider.add_span_processor(SimpleSpanProcessor(exporter))
+            with provider.get_tracer("test").start_as_current_span(
+                "chat", attributes=attrs
+            ):
+                pass
+            exported[mode] = dict(collector.spans[0].attributes)
+
+        assert exported[OtelRedactionMode.STRICT] == {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.system_instructions": "[REDACTED]",
+        }
+        assert exported[OtelRedactionMode.DEFAULT] == {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.system_instructions": "Contact [REDACTED] for help.",
+        }
+
 
 class TestAgentSpan:
     @pytest.mark.asyncio

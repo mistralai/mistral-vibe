@@ -3549,12 +3549,12 @@ async def test_child_adoption_commit_rollback_and_gate_opened_at_and_recovery_re
         orig_emit = api_path._emit_adopted_child_events_locked
         fail_once = True
 
-        def flaky_emit(cid: str, cread: Any, cstate: Any) -> list[Any]:
+        def flaky_emit(cid: str, cread: Any, cstate: Any, **kw: Any) -> list[Any]:
             nonlocal fail_once
             if cid == child_id and fail_once:
                 fail_once = False
                 raise RuntimeError("transient emit failure")
-            return orig_emit(cid, cread, cstate)
+            return orig_emit(cid, cread, cstate, **kw)
 
         monkeypatch.setattr(api_path, "_emit_adopted_child_events_locked", flaky_emit)
 

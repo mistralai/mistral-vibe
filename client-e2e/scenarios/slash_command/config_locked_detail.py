@@ -15,7 +15,8 @@ handshake = {
 # Open the row, then try to type, Tab and save: nothing is written.
 timeline: Timeline = ["/config\r", "\r", "x", "\t", "\r", take_snapshot()]
 screen_contains = (
-    "Set by your administrator: you can't change it here.",
+    "Set by your administrator.",
+    "You can't change it here.",
     "your administrator",
     "Esc back",
 )

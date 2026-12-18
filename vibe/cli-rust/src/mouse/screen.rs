@@ -1,5 +1,6 @@
 //! The screen-selection fallback: a press no surface selected from selects from the painted frame.
 
+use super::MouseTarget;
 use crate::app::App;
 use crate::selection::{self, region};
 
@@ -11,12 +12,19 @@ pub(super) fn press(app: &mut App, at: (u16, u16)) {
             .press_owner
             .is_some_and(|owner| region::get(app, owner).contains(at))
             || region::chrome_at(app, at));
+    let pane = super::region_at(app, at);
     if app.view.mouse.capture.is_none()
         || app.selection.drag.is_some()
         || claimed
+        || pane.is_some_and(|(target, _)| selects_its_own_text(target))
         || !selection::screen::selectable(app, at)
     {
         return;
     }
-    selection::screen::press(app, at, super::region_at(app, at));
+    selection::screen::press(app, at, pane);
+}
+
+/// Text boxes that keep their own caret and selection, which scroll with their text.
+fn selects_its_own_text(target: MouseTarget) -> bool {
+    matches!(target, MouseTarget::ConfigInput)
 }

@@ -31,10 +31,12 @@ from vibe.app_server._missing_model_warnings import MissingModelWarnings
 from vibe.app_server._model_catalog_service import ModelCatalogService
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._org_config_service import OrgConfigService
+from vibe.app_server._otel import ProcessOtel
 from vibe.app_server._platform_credential_lenders import PlatformCredentialLenders
 from vibe.app_server._pull_request_cache import close_pull_request_cache
 from vibe.app_server._released_session_gc import ReleasedSessionCollector
 from vibe.app_server._remote_value_service import AccountKey
+from vibe.app_server._resident_sessions import ResidentSessions
 from vibe.app_server._scheduled_loop_registry import ScheduledLoopRegistry
 from vibe.app_server._session_config_cache import SessionConfigCache
 from vibe.app_server._session_hosts import SessionHosts
@@ -143,6 +145,9 @@ class ProcessServices:
     settled_callbacks: SettledCallbacksStore = field(
         default_factory=SettledCallbacksStore
     )
+    # The sessions open for clients that can reopen them, so the least recently
+    # used idle ones beyond the cap are released whichever channel holds them.
+    resident_sessions: ResidentSessions = field(default_factory=ResidentSessions)
     scheduled_loops: ScheduledLoopRegistry = field(
         default_factory=ScheduledLoopRegistry
     )
@@ -155,6 +160,7 @@ class ProcessServices:
     released_session_gc: ReleasedSessionCollector = field(
         default_factory=ReleasedSessionCollector
     )
+    otel: ProcessOtel = field(default_factory=ProcessOtel)
 
     def invalidate_account(
         self, principal: str | None, *, account: AccountKey | None = None
@@ -173,6 +179,7 @@ class ProcessServices:
         self.skill_catalog.invalidate_principal(target)
         self.session_configs.invalidate_principal(target)
         self.mcp_authentication.invalidate_principal(target)
+        self.open_sessions.refresh_experiments_for_auth_change()
 
     def __post_init__(self) -> None:
         self.org_config.on_changed(lambda _key: self.config_changes.publish())
@@ -269,6 +276,7 @@ class ProcessServices:
         self.released_session_gc.close()
         # Off the loop: stopping the request waits for its process to exit.
         await asyncio.to_thread(self.keep_awake.close)
+        self.resident_sessions.close()
         try:
             await self.turns_in_flight_peers.close()
             await self.settled_callbacks.close()
@@ -294,7 +302,10 @@ class ProcessServices:
             self.workspace_assets.clear()
             self.plugin_stores.clear()
         finally:
-            await self.background.close()
+            try:
+                await self.background.close()
+            finally:
+                await self.otel.close()
 
 
 __all__ = ["ProcessServices", "StartupTiming"]

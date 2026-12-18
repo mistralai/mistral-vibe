@@ -116,6 +116,8 @@ from vibe.acp.exceptions import (
     from_app_server_error,
     from_public_error,
     is_disk_unwritable,
+    is_network_failure,
+    is_prompt_input_refusal,
     is_session_busy,
     is_usage_limit,
 )
@@ -276,9 +278,25 @@ async def _turn_error_reply(
     if is_usage_limit(error):
         return from_public_error(error, await _allowance_reset_at(session))
     reply = from_public_error(error)
-    if isinstance(reply, InternalError):
+    if not isinstance(reply, InternalError):
+        return reply
+    if is_network_failure(error):
+        logger.warning(
+            "ACP turn failed, the model API is unreachable: %s", error.message
+        )
+    else:
         _report_unmapped_turn_error(failure)
     return reply
+
+
+def _logged_by_app_server(error: AppServerResponseError) -> bool:
+    # Only the app server's crash branches set exceptionType, and they log at error level.
+    data = error.error.data
+    return (
+        error.error.code is ProtocolErrorCode.INTERNAL_ERROR
+        and isinstance(data, dict)
+        and "exceptionType" in data
+    )
 
 
 def _report_unexpected_error(error: Exception, acp_method: str) -> None:
@@ -293,11 +311,52 @@ def _report_unexpected_error(error: Exception, acp_method: str) -> None:
             "ACP %s failed, the disk is full or read-only: %s", acp_method, error
         )
         return
+    if isinstance(error, AppServerResponseError) and _logged_by_app_server(error):
+        logger.warning("ACP %s failed in the app server: %s", acp_method, error)
+        return
     capture_sentry_exception(
         error,
         fatal=False,
         tags={"vibe_boundary": "acp_request_handler", "acp_method": acp_method},
     )
+
+
+def _report_background_failure(
+    error: Exception, session: AcpSession, message: str, *, tags: dict[str, str]
+) -> None:
+    if isinstance(error, ConnectionError | AppServerConnectionClosed):
+        logger.info(
+            "%s, connection closed session_id=%s: %s", message, session.id, error
+        )
+        return
+    if isinstance(error, AppServerResponseError) and is_disk_unwritable(error.error):
+        logger.warning(
+            "%s, the disk is full or read-only session_id=%s: %s",
+            message,
+            session.id,
+            error,
+        )
+        return
+    logger.warning("%s session_id=%s: %s", message, session.id, error, exc_info=error)
+    # RequestError and ValidationError are answers from the editor, not crashes.
+    if isinstance(error, RequestError | ValidationError):
+        return
+    capture_sentry_exception(error, fatal=False, tags=tags)
+
+
+async def _deny_unanswered_callback(
+    session: AcpSession, callback: PublicCallbackEntry
+) -> None:
+    # Without an answer, the turn would wait for this callback forever.
+    try:
+        await session.app_server.deny_callback(callback)
+    except Exception as exc:
+        logger.warning(
+            "Failed to deny unanswered callback session_id=%s callback_id=%s: %s",
+            session.id,
+            callback.callback_id,
+            exc,
+        )
 
 
 def _report_unmapped_turn_error(error: AppServerTurnError) -> None:
@@ -312,6 +371,11 @@ def _report_unmapped_turn_error(error: AppServerTurnError) -> None:
         },
         fingerprint=["acp-turn-internal", code],
     )
+
+
+def _require_session_id(session_id: str) -> None:
+    if not session_id:
+        raise InvalidRequestError("A session ID is required to open a session")
 
 
 @contextmanager
@@ -487,6 +551,7 @@ def _early_stop_reason(turn: PublicTurn | None) -> StopReason | None:
 
 def _project_acp_mcp_servers(
     servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer],
+    cwd: Path,
 ) -> list[SessionMCPServer]:
     projected: list[SessionMCPServer] = []
     for server in servers:
@@ -509,6 +574,7 @@ def _project_acp_mcp_servers(
                         command=server.command,
                         args=server.args,
                         env={variable.name: variable.value for variable in server.env},
+                        cwd=str(cwd),
                     )
                 )
             case SseMcpServer():
@@ -665,6 +731,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         oidc_poll_interval: float = OIDC_POLL_SECONDS,
     ) -> None:
         self.sessions: dict[str, AcpSession] = {}
+        # Saved sessions this process is resuming, set once each is in `sessions`.
+        self._resuming: dict[str, asyncio.Event] = {}
         self.client_capabilities: ClientCapabilities | None = None
         self.client_info: Implementation | None = None
         self._harness_host = LocalHarnessHost()
@@ -862,6 +930,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None,
         additional_directories: list[str] | None,
     ) -> LoadSessionResponse:
+        _require_session_id(session_id)
         # An editor reloads a thread it already has open: reuse that session,
         # and any turn it runs, instead of opening it a second time.
         session = self.sessions.get(session_id)
@@ -894,6 +963,39 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None = None,
     ) -> AcpSession:
+        if not isinstance(intent, ResumeSessionIntent):
+            return await self._open_acp_session(
+                cwd,
+                intent,
+                acp_session_id=acp_session_id,
+                workspace_roots=workspace_roots,
+                mcp_servers=mcp_servers,
+            )
+        resuming = asyncio.Event()
+        self._resuming[intent.session_id] = resuming
+        try:
+            return await self._open_acp_session(
+                cwd,
+                intent,
+                acp_session_id=acp_session_id,
+                workspace_roots=workspace_roots,
+                mcp_servers=mcp_servers,
+            )
+        finally:
+            resuming.set()
+            if self._resuming.get(intent.session_id) is resuming:
+                del self._resuming[intent.session_id]
+
+    async def _open_acp_session(
+        self,
+        cwd: Path,
+        intent: NewSessionIntent | ResumeSessionIntent,
+        *,
+        acp_session_id: str | None,
+        workspace_roots: list[str] | None,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+        | None,
+    ) -> AcpSession:
         client_tool_handler = AcpClientToolHandler(self.client)
         try:
             disabled_tools = (
@@ -908,7 +1010,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                         cwd=str(cwd),
                         workspace_roots=workspace_roots or [],
                         disabled_tools=disabled_tools,
-                        mcp_servers=_project_acp_mcp_servers(mcp_servers or []),
+                        mcp_servers=_project_acp_mcp_servers(mcp_servers or [], cwd),
                     ),
                     session=intent,
                     client_tool_handler=client_tool_handler,
@@ -1028,12 +1130,40 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         await self._command_controller.message(session, message)
 
     async def _forward_unsolicited_events(self, session: AcpSession) -> None:
+        # Keeps draining the app server's queue: once full, it blocks the session.
         try:
             async for event in session.app_server.events():
-                await self._forward_event(session, event)
-                if isinstance(event, TurnCompleted):
-                    self._send_usage_update(session)
+                try:
+                    await self._forward_event(session, event)
+                    if isinstance(event, TurnCompleted):
+                        self._send_usage_update(session)
+                except Exception as exc:
+                    _report_background_failure(
+                        exc,
+                        session,
+                        f"Failed to forward {type(event).__name__}",
+                        tags={
+                            "vibe_boundary": "acp_unsolicited_event",
+                            "app_server_event": type(event).__name__,
+                        },
+                    )
+                    # A disconnected editor gave no answer: session/stop settles the callback.
+                    if (
+                        isinstance(event, CallbackRequested)
+                        and not isinstance(exc, ConnectionError)
+                        and not self._client_connection_closed()
+                    ):
+                        await _deny_unanswered_callback(session, event.callback)
                 session.unsolicited_event_arrived()
+        except Exception as exc:
+            _report_background_failure(
+                exc,
+                session,
+                "Unsolicited event stream failed",
+                tags={"vibe_boundary": "acp_unsolicited_events"},
+            )
+        else:
+            logger.info("Unsolicited event stream ended session_id=%s", session.id)
         finally:
             session.unsolicited_events_ended()
 
@@ -1103,9 +1233,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         message_id: str,
         display: UserDisplayContent | None,
     ) -> _TurnInput:
-        prepared = await session.app_server.resources.workspace.prepare_prompt(
-            content.text, title_content=content.title_content
-        )
+        try:
+            prepared = await session.app_server.resources.workspace.prepare_prompt(
+                content.text, title_content=content.title_content
+            )
+        except AppServerResponseError as exc:
+            if is_prompt_input_refusal(exc.error):
+                raise InvalidRequestError(exc.error.message) from exc
+            raise
         return _TurnInput(
             text=prepared.prompt_text,
             client_message_id=message_id,
@@ -1268,6 +1403,10 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 reply := from_app_server_error(exc.error), InternalError
             ):
                 raise reply from exc
+            if isinstance(exc, AppServerResponseError) and is_prompt_input_refusal(
+                exc.error
+            ):
+                raise InvalidRequestError(exc.error.message) from exc
             _report_unexpected_error(exc, "session/prompt")
             raise InternalError(str(exc)) from exc
         finally:
@@ -1307,6 +1446,9 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             other_turn_ran = await session.wait_for_other_turn(backoff=backoff)
             if session.prompt_cancelled:
                 return False
+            if session.app_server.turn_active:
+                # The wait gave up on a turn whose end no event will report.
+                raise TurnAlreadyRunningError
             if other_turn_ran:
                 unexplained_conflicts = 0
             try:
@@ -1596,11 +1738,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 case "model", str(model) if model.strip():
                     # The app-server resolves the name, a catalog alias included,
                     # and refuses a model it does not offer.
+                    # Session-only: the saved default and other sessions keep theirs.
                     await session.app_server.resources.config.write_model(
-                        model_alias=model
+                        model_alias=model, session_only=True
                     )
                 case "thinking", str(level) if level.strip():
-                    await session.app_server.resources.config.set_thinking(level)
+                    await session.app_server.resources.config.set_thinking(
+                        level, session_only=True
+                    )
                 case "max_turns", str(raw):
                     await session.app_server.resources.sessions.update_settings(
                         max_turns=int(raw)
@@ -1647,15 +1792,27 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None,
         kwargs: dict[str, Any],
     ) -> ForkSessionResponse:
-        source = self._get_session(session_id)
+        if (resuming := self._resuming.get(session_id)) is not None:
+            await resuming.wait()
+        source = self._find_live_session(session_id)
         try:
             params = ForkSessionParams.model_validate(kwargs)
-            fork = await source.app_server.resources.sessions.fork(
-                params.message_id, attach=False
-            )
+            if source is not None:
+                fork = await source.app_server.resources.sessions.fork(
+                    params.message_id, attach=False
+                )
+            else:
+                # The read answers not found for an unknown id; the fork does not.
+                host = await self._host_resources()
+                await host.read_session(session_id, history_limit=1)
+                fork = await host.fork_session(session_id, entry_id=params.message_id)
         except ValidationError as exc:
             raise InvalidRequestError(f"Invalid fork parameters: {exc}") from exc
         except AppServerResponseError as exc:
+            if source is None and exc.error.code is ProtocolErrorCode.NOT_FOUND:
+                raise SessionNotFoundError(session_id) from exc
+            if source is None and is_session_busy(exc.error):
+                raise SessionOpenElsewhereError(session_id) from exc
             raise InvalidRequestError(exc.error.message) from exc
         child = await self._create_session(
             Path(cwd),
@@ -1694,6 +1851,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None,
     ) -> ResumeSessionResponse:
+        _require_session_id(session_id)
         if session_id not in self.sessions:
             session = await self._create_session(
                 Path(cwd),
@@ -2416,13 +2574,16 @@ def run_acp_server(
 
     def handle_sigterm(_signum: int, _frame: Any) -> None:
         nonlocal terminating
-        if (
-            terminating
-            or server is None
-            or server.done()
-            or server.get_loop().is_closed()
-        ):
+        if server is None:
             raise KeyboardInterrupt
+        # Past the first SIGTERM, raising would interrupt the shutdown itself.
+        if server.done() or server.get_loop().is_closed():
+            # The teardown can wait on worker threads: let the next SIGTERM end it.
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)
+            return
+        if terminating:
+            server.get_loop().call_soon_threadsafe(server.cancel)
+            return
         terminating = True
         # Cancel the server from the loop rather than raise here: raised while
         # another task runs, the interrupt is stored on that task and re-raised
@@ -2436,6 +2597,10 @@ def run_acp_server(
         asyncio.run(serve())
     except asyncio.CancelledError:
         if not terminating:
+            raise
+    except BaseExceptionGroup as group:
+        # Cancelled close steps, collected together by the runtime close.
+        if not terminating or group.split(asyncio.CancelledError)[1] is not None:
             raise
     except KeyboardInterrupt:
         with suppress(Exception):

@@ -1104,8 +1104,8 @@ async def test_a_session_both_runtimes_list_is_listed_once(
     target = await _saved(monkeypatch, process_services, cwd, target=True)
     list_sessions = TargetRuntimeHost.list_sessions
 
-    async def also_local(host: TargetRuntimeHost) -> list[Any]:
-        listed = await list_sessions(host)
+    async def also_local(host: TargetRuntimeHost, **kwargs: Any) -> list[Any]:
+        listed = await list_sessions(host, **kwargs)
         copies = [
             replace(item, session=item.session.model_copy(update={"id": local}))
             for item in listed
@@ -1278,7 +1278,9 @@ async def test_a_short_id_of_a_local_and_a_target_session_is_refused_as_ambiguou
 
     # Assert
     assert error.code is ProtocolErrorCode.INVALID_PARAMS
-    assert error.message == f"Unified session ID is ambiguous: {target[-8:]}"
+    assert error.message == (
+        f"Session ID is ambiguous: {target[-8:]}. Use the full session ID."
+    )
 
 
 @pytest.mark.asyncio

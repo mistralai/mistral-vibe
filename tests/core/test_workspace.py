@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
+import unicodedata
+
+import pytest
 
 from vibe.core.tools.utils import is_path_within_workdir
 from vibe.core.workspace import Workspace
+import vibe.permissions as permissions_module
 
 
 def test_the_working_directory_is_authorised_without_being_a_project_root(
@@ -50,3 +55,32 @@ def test_relative_paths_still_resolve_against_the_working_directory(
 
     assert is_path_within_workdir("file.txt", workspace=workspace)
     assert not is_path_within_workdir("../file.txt", workspace=workspace)
+
+
+_Form = Literal["NFC", "NFD"]
+
+
+@pytest.mark.parametrize(("root_form", "path_form"), [("NFD", "NFC"), ("NFC", "NFD")])
+def test_an_accented_working_directory_allows_either_unicode_form_of_its_paths(
+    tmp_path: Path, root_form: _Form, path_form: _Form, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(permissions_module, "FOLDS_UNICODE_FORMS", True)
+    folder = "Veille s\u00e9curitaire"
+    root = tmp_path / unicodedata.normalize(root_form, folder)
+    workspace = Workspace(cwd=root, authorized_roots=(root,))
+    path = tmp_path / unicodedata.normalize(path_form, folder) / "a.md"
+
+    assert is_path_within_workdir(str(path), workspace=workspace)
+
+
+@pytest.mark.parametrize(("root_form", "path_form"), [("NFD", "NFC"), ("NFC", "NFD")])
+def test_the_other_unicode_form_is_outside_where_the_file_system_keeps_them_apart(
+    tmp_path: Path, root_form: _Form, path_form: _Form, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(permissions_module, "FOLDS_UNICODE_FORMS", False)
+    folder = "Veille s\u00e9curitaire"
+    root = tmp_path / unicodedata.normalize(root_form, folder)
+    workspace = Workspace(cwd=root, authorized_roots=(root,))
+    path = tmp_path / unicodedata.normalize(path_form, folder) / "a.md"
+
+    assert not is_path_within_workdir(str(path), workspace=workspace)

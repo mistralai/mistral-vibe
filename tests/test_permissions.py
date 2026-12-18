@@ -3,11 +3,14 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
+from typing import Literal
+import unicodedata
 
 import pytest
 
 from vibe.core.tools.utils import resolve_path_permission, with_resolved_path_grants
 from vibe.core.workspace import Workspace
+import vibe.permissions as permissions_module
 from vibe.permissions import path_grant_pattern_matches, path_pattern_matches
 
 
@@ -234,3 +237,74 @@ def test_relative_allowlist_does_not_authorize_path_suffix(tmp_path: Path) -> No
     )
 
     assert result is None
+
+
+_ACCENTED_NFC = "/Users/j/Veille s\u00e9curitaire"
+_ACCENTED_NFD = unicodedata.normalize("NFD", _ACCENTED_NFC)
+
+
+_Form = Literal["NFC", "NFD"]
+
+
+@pytest.fixture
+def folds_unicode_forms(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(permissions_module, "FOLDS_UNICODE_FORMS", True)
+
+
+@pytest.fixture
+def keeps_unicode_forms_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(permissions_module, "FOLDS_UNICODE_FORMS", False)
+
+
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize(
+    ("path_root", "pattern_root"),
+    [(_ACCENTED_NFD, _ACCENTED_NFC), (_ACCENTED_NFC, _ACCENTED_NFD)],
+)
+@pytest.mark.parametrize(
+    "pattern",
+    ["vibe-path:directory_recursive:{root}", "vibe-path:exact:{root}/a.md", "{root}/*"],
+)
+def test_path_patterns_match_either_unicode_form_of_an_accented_path(
+    path_root: str, pattern_root: str, pattern: str
+) -> None:
+    assert path_pattern_matches(f"{path_root}/a.md", pattern.format(root=pattern_root))
+
+
+@pytest.mark.usefixtures("keeps_unicode_forms_apart")
+@pytest.mark.parametrize(
+    ("path_root", "pattern_root"),
+    [(_ACCENTED_NFD, _ACCENTED_NFC), (_ACCENTED_NFC, _ACCENTED_NFD)],
+)
+@pytest.mark.parametrize(
+    "pattern",
+    ["vibe-path:directory_recursive:{root}", "vibe-path:exact:{root}/a.md", "{root}/*"],
+)
+def test_path_patterns_keep_unicode_forms_apart_where_the_file_system_does(
+    path_root: str, pattern_root: str, pattern: str
+) -> None:
+    assert not path_pattern_matches(
+        f"{path_root}/a.md", pattern.format(root=pattern_root)
+    )
+
+
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize(
+    ("path_form", "pattern_form"), [("NFD", "NFC"), ("NFC", "NFD")]
+)
+def test_a_denylist_entry_covers_either_unicode_form_of_an_accented_path(
+    tmp_path: Path, path_form: _Form, pattern_form: _Form
+) -> None:
+    folder = "Veille s\u00e9curitaire"
+    path = tmp_path / unicodedata.normalize(path_form, folder) / "secret.env"
+    denied = tmp_path / unicodedata.normalize(pattern_form, folder) / "*.env"
+
+    result = resolve_path_permission(
+        str(path),
+        workspace=_workspace_beside(tmp_path),
+        allowlist=[],
+        denylist=[str(denied)],
+    )
+
+    assert result is not None
+    assert result.permission == "never"

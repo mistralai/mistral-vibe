@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx2
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -10,6 +10,8 @@ import pytest
 
 from tests.app_server._helpers import setup_client
 from tests.conftest import build_test_vibe_config
+from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._setup_oidc import SetupOidcHandler
 from vibe.core.tracing import setup_tracing
 from vibe.setup.auth import _oidc_runtime
 from vibe.setup.auth._cli_oidc_platform_credentials import (
@@ -22,19 +24,65 @@ from vibe.utils.http import VibeAsyncHTTPClient
 
 
 @pytest.mark.asyncio
-async def test_oidc_mode_rejects_key_submission_without_writing(
-    monkeypatch, tokens, process_services
+async def test_oidc_header_rpc_uses_fresh_token_and_checks_destination(
+    monkeypatch, tokens
 ):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
+    handler = SetupOidcHandler()
+    response = await handler.dispatch(
+        "setup/oidc-headers",
+        {"url": "wss://api.mistral.ai/v1/audio/transcriptions/realtime"},
+    )
+    assert response.model_dump()["headers"] == {
+        "Authorization": f"Bearer {tokens.id_token.get_secret_value()}",
+        "x-external-organization-id": "org",
+    }
+    with pytest.raises(RequestFailure, match="destination"):
+        await handler.dispatch(
+            "setup/oidc-headers", {"url": "https://attacker.example"}
+        )
+
+
+@pytest.mark.asyncio
+async def test_oidc_header_rpc_is_flag_gated(monkeypatch):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    with pytest.raises(RequestFailure, match="disabled"):
+        await SetupOidcHandler().dispatch(
+            "setup/oidc-headers", {"url": "https://api.mistral.ai"}
+        )
+
+
+@pytest.mark.asyncio
+async def test_oidc_header_rpc_sanitizes_unexpected_errors(monkeypatch, tokens):
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "oidc_headers",
+        AsyncMock(side_effect=RuntimeError("secret-token")),
+    )
+    with pytest.raises(RequestFailure) as error:
+        await SetupOidcHandler().dispatch(
+            "setup/oidc-headers", {"url": "https://api.mistral.ai"}
+        )
+    assert "secret-token" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_oidc_mode_stores_a_submitted_key(monkeypatch, tokens, process_services):
+    """A key stays a usable credential while OIDC is enabled.
+
+    The marker outranks keys only once an OIDC session is stored, so storing
+    one is as legitimate as the console custom domain's own persistence.
+    """
     client, client_transport, server_transport = await setup_client(
         process_services=process_services
     )
     try:
         with patch("vibe.app_server._setup.persist_api_key") as persist:
-            with pytest.raises(Exception, match="OIDC mode requires browser sign-in"):
-                await client.request(
-                    "setup/store-credential", {"provider": "mistral", "apiKey": "key"}
-                )
-            persist.assert_not_called()
+            persist.return_value = "completed"
+            await client.request(
+                "setup/store-credential", {"provider": "mistral", "apiKey": "key"}
+            )
+            persist.assert_called_once()
     finally:
         await client_transport.close()
         await server_transport.close()
@@ -152,7 +200,7 @@ async def test_connector_gateway_resolves_the_connection_credential_per_call(
     monkeypatch.setattr(adapter, "_harness_connector_selection", lambda value: value)
     with patch.object(adapter, "HarnessConnectorGatewayClient") as gateway:
         adapter._configure_host_connectors(host, context, MagicMock(), MagicMock())
-        host.configure_connectors.call_args.args[2]()
+        host.configure_connectors.call_args.args[2](lambda: None)
     resolve = gateway.call_args.kwargs["headers_resolver"]
     headers = await resolve("https://api.mistral.ai/v1/connectors-gateway/c/mcp")
     assert headers["Authorization"] == f"Bearer {tokens.id_token.get_secret_value()}"

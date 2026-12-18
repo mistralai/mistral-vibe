@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from e2e.app_server.events import assistant_msg, turn_completed, turn_started, user_msg
 from e2e.app_server.scenario import Timeline, take_snapshot
-from scenarios.sticky_prompt._turns import tall_reply
+from scenarios.sticky_prompt._turns import WHEEL_UP, tall_reply
 
 _PROMPT = " ".join(f"word{index:03d}" for index in range(1, 81))
 _STEER = user_msg("also check the docs", entry_id="steer-1")
@@ -21,7 +21,7 @@ STEERED_TURN: Timeline = [
     turn_completed(),
 ]
 
-timeline: Timeline = [*STEERED_TURN, take_snapshot(), _CLICK_STEER]
+timeline: Timeline = [*STEERED_TURN, WHEEL_UP * 3, take_snapshot(), _CLICK_STEER]
 
 # The click brings the steer just under the one-row prompt pinned above it.
 screen_rows = {1: "─" * 118, 2: "", 3: "↳ also check the docs"}

@@ -89,7 +89,7 @@ def compile_route_profile(
         model,
         adapter_capabilities(config),
         explicit,
-        mistral_public_api=_is_public_mistral_api(config.base_url),
+        mistral_public_api=is_public_mistral_api(config.base_url),
     )
 
 
@@ -101,7 +101,7 @@ _MISTRAL_API_HOSTS = frozenset({
 })
 
 
-def _is_public_mistral_api(base_url: str) -> bool:
+def is_public_mistral_api(base_url: str) -> bool:
     """Whether ``base_url`` is a public server of Mistral's API; a URL with no
     readable origin is not one.
     """

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{actions, bulk, review, suggestions, ReviewKind, Target, View};
+use super::{actions, bulk, clean_progress, review, suggestions, ReviewKind, Target, View};
 use crate::app::App;
 use crate::server::{Client, StorageRefreshParams};
 
@@ -16,7 +16,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         return;
     }
     if app.storage.busy.is_some() {
-        return busy_key(app, key);
+        return busy_key(app, client, key);
     }
     if app.storage.confirm.is_some() {
         return confirm_key(app, client, key);
@@ -28,9 +28,13 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
     }
 }
 
-/// While an action runs, Esc closes the panel and the action keeps running; while a bulk archive
-/// waits for its scan, Esc stops waiting and writes the result.
-fn busy_key(app: &mut App, key: KeyEvent) {
+/// While an action runs, Esc closes the panel and the action keeps running; `c` cancels an active
+/// leftover cleanup; while a bulk archive waits for its scan, Esc stops waiting and writes the result.
+fn busy_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
+    if key.code == KeyCode::Char('c') && clean_progress::cancellable(app) {
+        clean_progress::cancel(app, client);
+        return;
+    }
     if key.code != KeyCode::Esc {
         return;
     }
@@ -138,7 +142,7 @@ fn open_review(app: &mut App, kind: ReviewKind) {
     app.storage.view = View::Review;
 }
 
-/// `a`: check every offered item except broken worktrees and folders too large to check, or clear once they all are.
+/// `a`: check every offered item except broken worktrees, or clear once they all are.
 fn select_all(app: &mut App) {
     let Some(snapshot) = app.storage.usage.snapshot.as_ref() else {
         return;

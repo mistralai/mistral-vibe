@@ -147,6 +147,10 @@ pub(crate) enum WarningCode {
     /// `structured_content` into one whose `content` does not. Core uses the
     /// result as returned.
     PostToolCallResultInconsistent,
+    /// An addition was skipped because the shared hook budget ran out.
+    PostCompactionContextSkipped,
+    /// The hook failed or its additions were invalid; the rebuilt history is kept.
+    PostCompactionHookFailed,
     /// Pre-tool-call hooks returned arguments that do not satisfy the tool's
     /// input schema. The call fails without running.
     PreToolCallArgumentsInvalid,

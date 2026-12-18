@@ -25,7 +25,7 @@ import tempfile
 import time
 from typing import Any
 
-from scripts.perf import home as home_mod
+from scripts.perf import home as home_mod, shared_probe
 from scripts.perf.budget.fake_model import _chunk, _read_request, _send_json
 from scripts.perf.client import CATALOGUE_CHANNEL, AppServer, JsonObject
 from scripts.perf.launch import Launcher
@@ -33,7 +33,7 @@ from scripts.perf.launch import Launcher
 PERF_DIR = Path(__file__).resolve().parent
 FAKE_MCP_PATH = PERF_DIR / "fake_mcp.py"
 
-SCENARIOS = ("empty", "history", "first_send", "stdio_mcp", "subagents")
+SCENARIOS = ("empty", "history", "first_send", "stdio_mcp", "subagents", "resident")
 LOCAL_ONLY_SCENARIOS = {
     "stdio_mcp": "target runtime does not support stdio MCP servers in Vibe yet",
     "first_send": "the target runtime keeps no chunk plans: this measures what the local store keeps once it publishes",
@@ -43,13 +43,19 @@ TARGET_ONLY_SCENARIOS = {
 }
 # Not in a default run: they take minutes each and have their own knobs (``SubagentLoadSpec``,
 # ``TargetMemorySpec``).
-OPT_IN_SCENARIOS = ("subagent_memory", "subagent_busy", "target_memory")
+OPT_IN_SCENARIOS = (
+    "subagent_memory",
+    "subagent_busy",
+    "subagent_cycles",
+    "target_memory",
+)
 # The module of each opt-in scenario: `run_scenario(name, ...)`, `render_section(name, sc)` and
 # `render_compare(name, ...)`, imported when the scenario runs or is rendered. A new opt-in
 # scenario is one line here and its module.
 OPT_IN_MODULES = {
     "subagent_memory": "scripts.perf.shared_subagents",
     "subagent_busy": "scripts.perf.shared_subagents",
+    "subagent_cycles": "scripts.perf.shared_subagents",
     "target_memory": "scripts.perf.shared_target_memory",
 }
 PERF_PROBE_FEATURES = "loop,gil,gc,process,threads"
@@ -57,6 +63,13 @@ DEFAULT_COUNTS = (1, 10, 20)
 DEFAULT_MCP_COUNTS = (1, 10)
 DEFAULT_SUBAGENT_COUNTS = (1, 5)
 DEFAULT_SUBAGENTS = 3
+DEFAULT_RESIDENT_SESSIONS = 4
+DEFAULT_RESIDENT_CAP = 2
+PROBE_RESIDENT_MIN_IDLE_S = 0.2
+PER_SESSION = ("UnifiedSessionContext", "SessionApiFeed")
+PER_AGENT = ("ApiHistoryProjection",)
+RESIDENT_RELEASE_TIMEOUT_S = 30.0
+RESIDENT_QUIET_S = 2.0
 DEFAULT_TURNS = 200
 DEFAULT_MCP_SERVERS = 3
 SNAPSHOT_TIMEOUT_S = 60.0
@@ -66,6 +79,7 @@ SETTLE_DELAY_S = 0.2
 SUBAGENT_SETTLE_TIMEOUT_S = 60.0
 SUBAGENT_QUIET_S = 1.0
 POST_CLOSE_DELAY_S = 0.5
+CLOSED_COLLECT_TIMEOUT_S = 90.0
 
 _BOOT = (
     "import sys; sys.path.insert(0, {perf!r}); "
@@ -76,25 +90,30 @@ _BOOT = (
 
 
 SUBAGENT_HISTORIES = ("small", "large", "tools")
+MIN_SUBAGENT_CYCLES = 3
 
 
 @dataclass(frozen=True)
 class SubagentLoadSpec:
-    """Knobs of the ``subagent_memory`` and ``subagent_busy`` scenarios.
+    """Knobs of the ``subagent_memory``, ``subagent_cycles`` and ``subagent_busy`` scenarios.
 
     ``tools`` is the ``large`` history with a ``run_typescript`` call in every child turn,
     which starts the child's script runtime.
+
+    Both runtimes get the same idle phase. The target runtime releases an idle Session after
+    60 s on its own, so the local runtime's unload delay matches it and the phase outlasts it.
     """
 
     memory_counts: tuple[int, ...] = (1, 5, 32)
     histories: tuple[str, ...] = ("small", "large")
     large_rounds: int = 6
     large_reply_bytes: int = 100_000
-    idle_unload_s: float | None = 20.0
-    idle_s: float = 25.0
+    idle_unload_s: float | None = 60.0
+    idle_s: float = 75.0
     relief: bool = False
     busy_counts: tuple[int, ...] = (1, 5, 16)
     busy_s: float = 20.0
+    cycles: int = 5
 
     def __post_init__(self) -> None:
         unknown = [h for h in self.histories if h not in SUBAGENT_HISTORIES]
@@ -148,6 +167,8 @@ class SharedSpec:
     mcp_servers: int = DEFAULT_MCP_SERVERS
     subagent_counts: tuple[int, ...] = DEFAULT_SUBAGENT_COUNTS
     subagents: int = DEFAULT_SUBAGENTS
+    resident_sessions: int = DEFAULT_RESIDENT_SESSIONS
+    resident_cap: int = DEFAULT_RESIDENT_CAP
     traced: bool = False
     subagent_load: SubagentLoadSpec = SubagentLoadSpec()
     target_memory: TargetMemorySpec = TargetMemorySpec()
@@ -159,6 +180,17 @@ class SharedSpec:
             raise ValueError(f"mcp_servers must be positive, got {self.mcp_servers}")
         if self.subagents <= 0:
             raise ValueError(f"subagents must be positive, got {self.subagents}")
+        if not 0 < self.resident_cap < self.resident_sessions:
+            raise ValueError(
+                "resident_cap must be positive and below resident_sessions, got "
+                f"{self.resident_cap} and {self.resident_sessions}"
+            )
+        cycles = self.subagent_load.cycles
+        if "subagent_cycles" in self.scenarios and cycles < MIN_SUBAGENT_CYCLES:
+            # Growth is measured from the second cycle on: the first loads what lives on.
+            raise ValueError(
+                f"subagent cycles must be at least {MIN_SUBAGENT_CYCLES}, got {cycles}"
+            )
 
 
 def parse_counts(text: str) -> tuple[int, ...]:
@@ -228,19 +260,22 @@ def parse_ps_tree_with_comm(text: str, root_pid: int) -> dict[str, Any]:
     }
 
 
-def parse_lsof_fds(text: str) -> tuple[int, dict[str, int]]:
-    fd_types: Counter[str] = Counter()
-    total = 0
-    cur_fd: str | None = None
+def parse_lsof_fds(
+    text: str, leave_out: str | None = None
+) -> tuple[int, dict[str, int]]:
+    """Count the numbered fds of ``lsof -F ftn`` by type, without the one open on ``leave_out``."""
+    fds: dict[str, list[str]] = {}
+    current: list[str] | None = None
     for line in text.splitlines():
-        if line.startswith("f"):
-            cur_fd = line[1:]
-        elif line.startswith("t") and cur_fd is not None:
-            if cur_fd.isdigit():
-                fd_types[line[1:]] += 1
-                total += 1
-            cur_fd = None
-    return total, dict(sorted(fd_types.items()))
+        field, value = line[:1], line[1:]
+        if field == "f":
+            current = fds.setdefault(value, ["", ""]) if value.isdigit() else None
+        elif field == "t" and current is not None:
+            current[0] = value
+        elif field == "n" and current is not None:
+            current[1] = value
+    kinds = [kind for kind, name in fds.values() if kind and name != leave_out]
+    return len(kinds), dict(sorted(Counter(kinds).items()))
 
 
 def classify_linux_fd_target(target: str) -> str:
@@ -255,7 +290,11 @@ def classify_linux_fd_target(target: str) -> str:
     return "OTHER"
 
 
-def sample_open_fds(pid: int) -> tuple[int | None, dict[str, int]]:
+def sample_open_fds(
+    pid: int, leave_out: Path | None = None
+) -> tuple[int | None, dict[str, int]]:
+    """The fds ``pid`` holds, by type, without the one open on ``leave_out`` (the probe's own)."""
+    left_out = os.path.realpath(leave_out) if leave_out is not None else None
     proc_fd = Path(f"/proc/{pid}/fd")
     if proc_fd.is_dir():
         fd_types: Counter[str] = Counter()
@@ -264,24 +303,26 @@ def sample_open_fds(pid: int) -> tuple[int | None, dict[str, int]]:
             for entry in os.listdir(proc_fd):
                 if not entry.isdigit():
                     continue
-                total += 1
                 try:
                     target = os.readlink(proc_fd / entry)
                 except OSError:
                     fd_types["OTHER"] += 1
                 else:
+                    if target == left_out:
+                        continue
                     fd_types[classify_linux_fd_target(target)] += 1
+                total += 1
             return total, dict(sorted(fd_types.items()))
     with suppress(OSError, subprocess.SubprocessError):
         out = subprocess.run(
-            ["lsof", "-n", "-P", "-p", str(pid), "-F", "ft"],
+            ["lsof", "-n", "-P", "-p", str(pid), "-F", "ftn"],
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
         ).stdout
         if out:
-            return parse_lsof_fds(out)
+            return parse_lsof_fds(out, left_out)
     return None, {}
 
 
@@ -571,9 +612,13 @@ class _SharedDriver:
         self._step = 0
         self._turn_done: dict[tuple[str, str], asyncio.Event] = {}
         self._turn_errors: dict[tuple[str, str], JsonObject] = {}
+        self.released: list[str] = []
         self.app.on_notification.append(self._on_notification)
 
     def _on_notification(self, channel: str, method: str, params: JsonObject) -> None:
+        if method == "session/released":
+            self.released.append(channel)
+            return
         if method != "turn/completed":
             return
         turn = params.get("turn") or {}
@@ -585,8 +630,12 @@ class _SharedDriver:
             self._turn_errors[key] = turn
         self._turn_done.setdefault(key, asyncio.Event()).set()
 
-    async def init_channel(self, channel: str) -> None:
-        await self.app.initialize(channel, timeout=RPC_TIMEOUT_S)
+    async def init_channel(
+        self, channel: str, *, extra_capabilities: dict[str, Any] | None = None
+    ) -> None:
+        await self.app.initialize(
+            channel, extra_capabilities=extra_capabilities, timeout=RPC_TIMEOUT_S
+        )
 
     async def _wait_or_exit(
         self, event: asyncio.Event, *, timeout: float, what: str
@@ -637,34 +686,51 @@ class _SharedDriver:
         if key in self._turn_errors:
             raise RuntimeError(f"turn failed on ch={channel}: {self._turn_errors[key]}")
 
-    async def snapshot(self, *, relief: bool = False) -> dict[str, Any]:
+    async def snapshot(
+        self, *, relief: bool = False, drain_timers: bool = False
+    ) -> dict[str, Any]:
         assert self.control_dir is not None
         pid = self.app.pid
         assert pid is not None
-        self._step += 1
-        req = self.control_dir / f"request-{pid}-{self._step:04d}.json"
-        ans = req.with_name(req.name.replace("request-", "snapshot-"))
-        part = req.with_suffix(".pending")
-        part.write_text(json.dumps({"relief": relief}))
-        os.replace(part, req)
-        deadline = time.monotonic() + SNAPSHOT_TIMEOUT_S
-        while not ans.exists():
-            if not self.app.alive:
-                raise RuntimeError("app server exited before answering snapshot")
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"timed out waiting for {ans.name}")
-            await asyncio.sleep(0.02)
-        probe = json.loads(ans.read_text())
-        if "error" in probe:
-            raise RuntimeError(f"shared probe error: {probe['error']}")
+        probe = await self._ask({"relief": relief, "drain_timers": drain_timers})
         os_tree = sample_os_tree(pid)
-        fd_total, fd_types = sample_open_fds(pid)
+        fd_total, fd_types = sample_open_fds(
+            pid, leave_out=self.control_dir / shared_probe.DOORBELL
+        )
         if fd_total is not None:
             probe["open_fds"] = fd_total
         probe["open_fd_types"] = fd_types
         if probe.get("threads") is None:
             probe["threads"] = sample_threads(pid)
         probe["os_tree"] = os_tree
+        return probe
+
+    async def collect(self) -> dict[str, Any]:
+        """A full collection in the server: its duration, unreachable objects and live objects."""
+        return await self._ask({"collect_only": True})
+
+    async def _ask(self, options: dict[str, Any]) -> dict[str, Any]:
+        assert self.control_dir is not None
+        self._step += 1
+        req = self.control_dir / f"request-{self.app.pid}-{self._step:04d}.json"
+        ans = req.with_name(req.name.replace("request-", "snapshot-"))
+        part = req.with_suffix(".pending")
+        part.write_text(json.dumps(options))
+        os.replace(part, req)
+        shared_probe.ring(self.control_dir)
+        deadline = time.monotonic() + SNAPSHOT_TIMEOUT_S
+        while not ans.exists():
+            if not self.app.alive:
+                raise RuntimeError("app server exited before answering snapshot")
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"timed out waiting for {ans.name}: the probe sleeps until a byte reaches "
+                    f"{self.control_dir / shared_probe.DOORBELL}"
+                )
+            await asyncio.sleep(0.02)
+        probe = json.loads(ans.read_text())
+        if "error" in probe:
+            raise RuntimeError(f"shared probe error: {probe['error']}")
         return probe
 
 
@@ -695,7 +761,7 @@ async def _spawn_driver(
     if cpu_pin is not None:
         cmd = ["taskset", "-c", str(cpu_pin), *cmd]
 
-    extra: dict[str, str] = {"HOME": str(vibe_home.parent)}
+    extra: dict[str, str] = {"HOME": str(vibe_home.parent), **(extra_env or {})}
     if control_dir is not None:
         extra["VIBE_SHARED_PROBE_DIR"] = str(control_dir)
         extra["VIBE_SHARED_PROBE_TRACED"] = "1" if traced else "0"
@@ -1194,6 +1260,147 @@ async def run_scenario_subagents(
     )
 
 
+async def snapshot_once_closed(
+    snapshot: Callable[[], Awaitable[dict[str, Any]]],
+    *,
+    timeout_s: float,
+    poll_s: float = 0.5,
+) -> dict[str, Any]:
+    """The first snapshot at which no closed session's objects are left.
+
+    The app server collects closed sessions at most once every
+    ``ReleasedSessionCollector.MIN_INTERVAL_S``. The resident scenario closes in
+    two batches, the released channels then the rest, so the second batch's
+    sessions outlive a snapshot taken a fixed delay after the last close. Its
+    clients also declare ``idleSessionRelease``: on Python 3.12 a timer cancelled
+    with the session keeps its context, and through it the session, until the
+    time it was set for has passed, which is about 45 s.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        taken = await snapshot()
+        counts = taken.get("class_counts", {})
+        held = {
+            name: counts[name]
+            for name in (*PER_SESSION, *PER_AGENT)
+            if counts.get(name)
+        }
+        if not held:
+            return taken
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"closed sessions still held after {timeout_s}s: {held}")
+        await asyncio.sleep(poll_s)
+
+
+async def run_scenario_resident(
+    launcher: Launcher, workdir: Path, spec: SharedSpec, *, scratch_root: Path
+) -> dict[str, Any]:
+    """``spec.resident_sessions`` idle sessions over a cap of ``spec.resident_cap``.
+
+    Each channel's client declares ``idleSessionRelease``. The surplus is released
+    through ``session/released``, the oldest first, and the client closes those channels.
+    Too few releases are left to the ``resident_sessions_after_release`` budget; a
+    wrong order or too many fails here.
+    """
+    sessions, cap = spec.resident_sessions, spec.resident_cap
+    model = SharedFakeModel()
+    vibe_home = scratch_root / "vibe_home"
+    control = scratch_root / "control"
+    vibe_home.mkdir(parents=True)
+    control.mkdir(parents=True)
+    driver: _SharedDriver | None = None
+    snapshots: dict[str, dict[str, Any]] = {}
+    try:
+        port = await model.start()
+        (vibe_home / "config.toml").write_text(
+            f"max_resident_sessions = {cap}\n{make_config(port)}"
+        )
+        driver = await _spawn_driver(
+            launcher,
+            vibe_home,
+            workdir,
+            scratch_root / "server.stderr",
+            control_dir=control,
+            traced=spec.traced,
+            extra_env={
+                "VIBE_SHARED_PROBE_RESIDENT_MIN_IDLE_S": str(PROBE_RESIDENT_MIN_IDLE_S)
+            },
+        )
+        await driver.init_channel(CATALOGUE_CHANNEL)
+        await asyncio.sleep(SETTLE_DELAY_S)
+        snapshots["0_sessions"] = await driver.snapshot()
+
+        channels: list[str] = []
+        t0 = time.monotonic()
+        for idx in range(1, sessions + 1):
+            ch = driver.app.new_channel()
+            await driver.init_channel(
+                ch, extra_capabilities={"idleSessionRelease": True}
+            )
+            res = await driver.app.request(
+                ch,
+                "session/start",
+                {"agentConfig": {"cwd": str(workdir), "autoApprove": True}},
+                timeout=RPC_TIMEOUT_S,
+            )
+            await driver.run_turn(
+                ch, str(res["state"]["session"]["id"]), f"Hello {idx}"
+            )
+            channels.append(ch)
+        step_walls = {f"{sessions}_sessions": time.monotonic() - t0}
+        snapshots[f"{sessions}_sessions"] = await driver.snapshot()
+
+        deadline = time.monotonic() + RESIDENT_RELEASE_TIMEOUT_S
+        while len(driver.released) < sessions - cap and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(RESIDENT_QUIET_S)
+        released = list(driver.released)
+        if len(released) > sessions - cap:
+            raise RuntimeError(
+                f"channels {released} were released over a cap of {cap}, expected "
+                f"only the {sessions - cap} least recently used"
+            )
+        if released != channels[: len(released)]:
+            raise RuntimeError(
+                f"channels {released} were released over a cap of {cap}, not the "
+                f"least recently used first: {channels[: len(released)]}"
+            )
+        for ch in released:
+            await driver.close_channel(ch)
+        await asyncio.sleep(POST_CLOSE_DELAY_S)
+        snapshots["after_release"] = await driver.snapshot()
+        if driver.released != released:
+            raise RuntimeError(
+                f"channels {driver.released[len(released) :]} were released after "
+                f"{RESIDENT_RELEASE_TIMEOUT_S}s over a cap of {cap}, too late to count"
+            )
+
+        for ch in channels:
+            if ch not in released:
+                await driver.close_channel(ch)
+        snapshots["after_close"] = await snapshot_once_closed(
+            driver.snapshot, timeout_s=CLOSED_COLLECT_TIMEOUT_S
+        )
+        result = finalize_scenario(
+            name="resident",
+            counts=(sessions,),
+            snapshots=snapshots,
+            step_walls=step_walls,
+            extra={
+                "model_requests": model.request_count,
+                "resident_sessions": sessions,
+                "resident_cap": cap,
+                "released_sessions": len(released),
+            },
+        )
+        result["summary"]["resident_sessions_after_release"] = sessions - len(released)
+        return result
+    finally:
+        if driver is not None:
+            await driver.app.stop(close_first=True)
+        await model.close()
+
+
 def _dump_scratch_logs(scratch: Path) -> None:
     for log in sorted(scratch.rglob("*.stderr")):
         tail = log.read_text(errors="replace")[-4000:]
@@ -1252,6 +1459,10 @@ async def run_variant(launcher: Launcher, spec: SharedSpec) -> dict[str, Any]:
                 )
             elif name == "subagents":
                 scenarios[name] = await run_scenario_subagents(
+                    launcher, workdir, spec, scratch_root=sc_root
+                )
+            elif name == "resident":
+                scenarios[name] = await run_scenario_resident(
                     launcher, workdir, spec, scratch_root=sc_root
                 )
             elif name in OPT_IN_SCENARIOS:
@@ -1318,7 +1529,9 @@ def _render_scenario_section(
 
     snapshots = sc["snapshots"]
     steps = sc.get("steps", {})
-    for key in ["0_sessions", *(f"{n}_sessions" for n in sc["counts"]), "after_close"]:
+    keys = ["0_sessions", *(f"{n}_sessions" for n in sc["counts"])]
+    keys += [key for key in ("after_release", "after_close") if key in snapshots]
+    for key in keys:
         snap = snapshots[key]
         tree = snap["os_tree"]
         step = steps.get(key)
@@ -1345,6 +1558,13 @@ def _render_scenario_section(
             row.insert(3, _fmt_num(snap.get("traced_mib")))
         lines.append("| " + " | ".join(row) + " |")
     lines.append("")
+    if name == "resident":
+        lines.extend([
+            f"Released {sc['released_sessions']} of "
+            f"{sc['resident_sessions'] - sc['resident_cap']} sessions over the "
+            f"cap; {sc['summary']['resident_sessions_after_release']} still resident.",
+            "",
+        ])
 
     peak_key = f"{sc['counts'][-1]}_sessions"
     peak = snapshots[peak_key]

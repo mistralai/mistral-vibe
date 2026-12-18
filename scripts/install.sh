@@ -198,13 +198,31 @@ function report_vibe() {
     echo "  vibe-acp"
 }
 
+# uv understands `+gil` Python requests from 0.9.8 on. An unparsable version
+# counts as recent.
+function uv_supports_gil_request() {
+    local version
+    version=$(uv --version 2>/dev/null | awk '{print $2}' || true)
+    [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]] || return 0
+    local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}"
+    ((major > 0 || minor > 9 || (minor == 9 && patch >= 8)))
+}
+
 # Install on the GIL-enabled build of Python 3.14 (Vibe supports 3.12+): since
 # 3.14, uv may select a free-threaded (no-GIL) interpreter without an explicit
 # request, and the locked dependencies ship no cp314t wheels. uv cannot download
 # a `+gil` request, so seed a managed GIL 3.14 first when no local one satisfies it.
+# A uv older than 0.9.8 cannot parse `+gil`: request 3.13 there, where uv never
+# picks a free-threaded build by default.
 function uv_tool_gil() {
     local subcommand="$1"
     shift
+    if ! uv_supports_gil_request; then
+        warning "Your uv is older than 0.9.8, so Vibe will run on Python 3.13."
+        warning "To use Python 3.14, run 'uv self update' (or update uv with the tool that installed it), then run this script again."
+        uv tool "$subcommand" --python 3.13 "$@"
+        return
+    fi
     uv tool "$subcommand" --python cpython-3.14+gil "$@" 2>/dev/null ||
         { uv python install cpython-3.14 && uv tool "$subcommand" --python cpython-3.14+gil "$@"; }
 }

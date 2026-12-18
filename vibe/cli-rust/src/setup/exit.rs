@@ -32,6 +32,7 @@ pub struct SetupCompletion {
     pub warnings: Vec<String>,
     pub saved: Option<SavedCredential>,
     pub shell_key_override: Option<String>,
+    pub storage_notice: Option<String>,
 }
 
 /// The completed-setup exit message: highlights the quoted `"vibe"` in green
@@ -142,6 +143,15 @@ pub fn warnings_message(warnings: &[String]) -> Option<String> {
     (!warnings.is_empty()).then(|| warnings.concat())
 }
 
+/// Pre-TUI warning lines for an interactive wizard run, including any OIDC storage fallback notice.
+pub fn outcome_warnings(outcome: &SetupCompletion) -> Option<String> {
+    let mut parts = outcome.warnings.clone();
+    if let Some(notice) = &outcome.storage_notice {
+        parts.push(format!("\n{notice}\n"));
+    }
+    warnings_message(&parts)
+}
+
 /// Print the wizard's continue-anyway warnings on the real terminal before
 /// the TUI takes over: suspend the alternate
 /// screen, print, re-enter, and clear so the next frame paints in full.
@@ -215,6 +225,11 @@ pub fn setup_exit_message(outcome: &SetupCompletion) -> String {
                 outcome.saved.as_ref(),
             ));
         }
+    }
+    if let Some(notice) = &outcome.storage_notice {
+        message.push('\n');
+        message.push_str(notice);
+        message.push('\n');
     }
     message
 }

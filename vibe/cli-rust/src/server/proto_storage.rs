@@ -146,8 +146,6 @@ pub struct StorageLeftoverCleanup {
     #[serde(deserialize_with = "lenient")]
     pub worktree_ids: Vec<String>,
     #[serde(deserialize_with = "lenient")]
-    pub unverified_worktree_ids: Vec<String>,
-    #[serde(deserialize_with = "lenient")]
     pub broken_worktree_ids: Vec<String>,
     #[serde(deserialize_with = "lenient")]
     pub unknown_folders: Vec<StorageLeftoverFolder>,
@@ -161,14 +159,13 @@ pub struct StorageLeftoverFolder {
     pub id: String,
     pub path: String,
     pub bytes: u64,
-    /// Too large to check that nothing uses it: listed, left out of `reclaimableBytes`.
-    pub unverified: bool,
 }
 
 /// `storage/leftovers/clean` params: the server checks each item again.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageLeftoversCleanParams {
+    pub operation_id: String,
     pub worktree_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub broken_worktree_ids: Vec<String>,
@@ -183,6 +180,35 @@ pub struct StorageLeftoversCleanResponse {
     pub removed: Vec<String>,
     #[serde(deserialize_with = "lenient")]
     pub kept: Vec<StorageLeftoverKept>,
+    pub cancelled: bool,
+}
+
+/// `storage/leftovers/clean/progress` notification params.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StorageLeftoversCleanProgress {
+    pub operation_id: String,
+    pub phase: String,
+    pub item_index: u64,
+    pub item_count: u64,
+    pub item_id: Option<String>,
+    pub entries_checked: u64,
+    pub removed_count: u64,
+    pub kept_count: u64,
+}
+
+/// `storage/leftovers/clean/cancel` params.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageLeftoversCleanCancelParams {
+    pub operation_id: String,
+}
+
+/// `storage/leftovers/clean/cancel` answer.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StorageLeftoversCleanCancelResponse {
+    pub cancelled: bool,
 }
 
 /// `storage/sessions/delete` params: the server deletes each session, then the worktrees no session claims.
@@ -210,7 +236,7 @@ pub struct StorageSessionsDeleteResponse {
 }
 
 /// A kept item and why; a session's `reason` is `in_use`, `not_found` or `error`, a folder's also
-/// `claimed`, `kept_dirty`, `unsafe` or `too_large_to_check`.
+/// `claimed`, `kept_dirty` or `unsafe`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StorageLeftoverKept {

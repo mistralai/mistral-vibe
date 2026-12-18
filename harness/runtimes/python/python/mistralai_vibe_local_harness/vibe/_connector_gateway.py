@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from http import HTTPStatus
+import json
 import logging
 import time
 from typing import TYPE_CHECKING
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe._http_pool import HttpTransportPool
 
 from mistralai_vibe_local_harness.vibe._connector_models import (
+    ConnectorMetadataSource,
     ConnectorNormalizedResult,
     ConnectorRuntimeFailure,
     JsonObject,
@@ -38,6 +40,11 @@ from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
 logger = logging.getLogger(__name__)
 _tracer = trace.get_tracer(__name__)
 
+# The gateway records this header on the usage of the call.
+_METADATA_HEADER = "x-metadata"
+# Keys that identify one model call; a connector call sends the Session's keys only.
+_PER_CALL_METADATA_KEYS = frozenset({"call_type", "message_id"})
+
 
 class ConnectorGatewayClient:
     """Calls connector tools through the gateway.
@@ -47,7 +54,7 @@ class ConnectorGatewayClient:
     exception fails the call as ``connector_authorization_required``.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - explicit keyword-only gateway dependencies
         self,
         *,
         base_url: str,
@@ -60,10 +67,12 @@ class ConnectorGatewayClient:
         user_agent: str | None = None,
         http_transport_pool: HttpTransportPool | None = None,
         client_info: MCPClientInfo | None = None,
+        metadata: ConnectorMetadataSource | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._headers_resolver = headers_resolver
+        self._metadata = metadata
         self._http_policy = MCPHTTPTransportPolicy(
             enable_system_trust_store=enable_system_trust_store,
             client_certificate=client_certificate,
@@ -74,6 +83,8 @@ class ConnectorGatewayClient:
         self._startup_timeout_s = startup_timeout_s
         self._tool_timeout_s = tool_timeout_s
         self._closed = False
+        # A source that keeps failing would warn on each call; after the first warning it logs at debug.
+        self._metadata_failed = False
 
     async def call(
         self,
@@ -188,6 +199,29 @@ class ConnectorGatewayClient:
                 raise
             except Exception:
                 raise connector_authorization_required() from None
+        try:
+            metadata = self._metadata() if self._metadata is not None else None
+            session_metadata = {
+                key: value
+                for key, value in (metadata or {}).items()
+                if key not in _PER_CALL_METADATA_KEYS
+            }
+            attribution = (
+                {_METADATA_HEADER: json.dumps(session_metadata, separators=(",", ":"))}
+                if session_metadata
+                else {}
+            )
+        except Exception as error:
+            # Metadata only attributes the call: a failing source must not fail it.
+            log = logger.debug if self._metadata_failed else logger.warning
+            self._metadata_failed = True
+            log(
+                "Connector call metadata unavailable for session %s, sending none: %s",
+                session_id,
+                type(error).__name__,
+            )
+            attribution = {}
+        headers = {**headers, **attribution}
         authorization = MCPAuthorizationSnapshot(
             headers=headers,
             connection_revision="connector-gateway/v1",

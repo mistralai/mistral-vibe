@@ -23,7 +23,6 @@ fn rows(message: &str, suffix: &str, expanded: bool) -> Vec<String> {
         in_progress: false,
         local: false,
         expanded,
-        stream_delta: None,
     };
     let mut lines = LinkedLines::default();
     push_effect(&mut lines, &effect, view, None, 0, WIDTH, None);
@@ -90,7 +89,6 @@ fn running(message: &str, suffix: &str) -> LinkedLines {
         in_progress: true,
         local: false,
         expanded: false,
-        stream_delta: None,
     };
     let mut lines = LinkedLines::default();
     push_effect(&mut lines, &effect, view, None, 0, WIDTH, None);

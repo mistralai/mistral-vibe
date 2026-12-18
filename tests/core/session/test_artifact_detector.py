@@ -366,7 +366,7 @@ class TestResolveCheckedOutPr:
                 "pr",
                 "view",
                 "--json",
-                "url,headRefName,isCrossRepository",
+                "url,headRefName,isCrossRepository,state",
                 "-R",
                 "o/r",
                 "--",
@@ -463,7 +463,7 @@ class TestResolveCheckedOutPr:
             "pr",
             "view",
             "--json",
-            "url,headRefName,isCrossRepository",
+            "url,headRefName,isCrossRepository,state",
             "--",
             "5",
         )
@@ -597,6 +597,7 @@ class TestResolveOwnBranchPr:
                     "url": "https://github.com/o/r/pull/9",
                     "headRefName": "fix/login",
                     "isCrossRepository": False,
+                    "state": "OPEN",
                 },
                 "https://github.com/o/r/pull/9",
             ),
@@ -606,12 +607,17 @@ class TestResolveOwnBranchPr:
                     "url": "https://github.com/o/r/pull/9",
                     "headRefName": "fix/login",
                     "isCrossRepository": True,
+                    "state": "OPEN",
                 },
                 None,
             ),
             (
                 "github",
-                {"url": "https://github.com/o/r/pull/9", "headRefName": "fix/login"},
+                {
+                    "url": "https://github.com/o/r/pull/9",
+                    "headRefName": "fix/login",
+                    "state": "OPEN",
+                },
                 None,
             ),
             (
@@ -620,6 +626,7 @@ class TestResolveOwnBranchPr:
                     "url": "https://github.com/o/r/pull/9",
                     "headRefName": "other",
                     "isCrossRepository": False,
+                    "state": "OPEN",
                 },
                 None,
             ),
@@ -630,6 +637,7 @@ class TestResolveOwnBranchPr:
                     "source_branch": "fix/login",
                     "source_project_id": 7,
                     "target_project_id": 7,
+                    "state": "opened",
                 },
                 "https://gitlab.com/g/p/-/merge_requests/4",
             ),
@@ -640,6 +648,7 @@ class TestResolveOwnBranchPr:
                     "source_branch": "fix/login",
                     "source_project_id": 8,
                     "target_project_id": 7,
+                    "state": "opened",
                 },
                 None,
             ),
@@ -648,6 +657,7 @@ class TestResolveOwnBranchPr:
                 {
                     "web_url": "https://gitlab.com/g/p/-/merge_requests/4",
                     "source_branch": "fix/login",
+                    "state": "opened",
                 },
                 None,
             ),
@@ -682,6 +692,78 @@ class TestResolveOwnBranchPr:
         assert run.await_args is not None
         assert run.await_args.args[0][-2:] == ["--", "fix/login"]
         assert run.await_args.kwargs["cwd"] == "/worktree"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "state", "expected"),
+        [
+            ("github", "OPEN", True),
+            ("github", "MERGED", False),
+            ("github", "CLOSED", False),
+            ("github", None, False),
+            ("gitlab", "opened", True),
+            ("gitlab", "merged", False),
+            ("gitlab", "closed", False),
+            ("gitlab", "locked", False),
+        ],
+    )
+    async def test_only_an_open_pull_request_counts(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: Literal["github", "gitlab"],
+        state: str | None,
+        expected: bool,
+    ):
+        view: dict[str, object] = (
+            {
+                "url": "https://github.com/o/r/pull/9",
+                "headRefName": "fix/login",
+                "isCrossRepository": False,
+                "isDraft": True,
+            }
+            if provider == "github"
+            else {
+                "web_url": "https://gitlab.com/g/p/-/merge_requests/4",
+                "source_branch": "fix/login",
+                "source_project_id": 7,
+                "target_project_id": 7,
+                "draft": True,
+            }
+        )
+        if state is not None:
+            view["state"] = state
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: f"/usr/bin/{name}",
+        )
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector._run_cli",
+            AsyncMock(return_value=json.dumps(view).encode()),
+        )
+
+        detected = await resolve_own_branch_pr(provider, "fix/login", "/worktree")
+
+        assert (detected is not None) == expected
+
+    @pytest.mark.asyncio
+    async def test_a_checked_out_pull_request_counts_whatever_its_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: f"/usr/bin/{name}",
+        )
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector._run_cli",
+            AsyncMock(
+                return_value=b'{"url": "https://github.com/o/r/pull/9", "state": "MERGED"}'
+            ),
+        )
+
+        detected = await resolve_checked_out_pr(_gh("9"), "/repo")
+
+        assert detected is not None
+        assert detected.number == 9
 
 
 class TestExtractPrFromOutput:

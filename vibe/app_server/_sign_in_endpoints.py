@@ -19,10 +19,9 @@ from urllib.parse import urlsplit, urlunsplit
 from vibe.core.config import VibeConfigSchema, build_default_orchestrator
 from vibe.core.config._defaults import (
     DEFAULT_MISTRAL_API_ENV_KEY,
-    DEFAULT_MISTRAL_SERVER_URL,
     DEFAULT_VIBE_BASE_URL,
-    PUBLIC_REGIONAL_MISTRAL_API_HOSTS,
 )
+from vibe.core.config._self_hosted import is_public_mistral_api
 from vibe.core.config._vibe_base_url import (
     resolve_vibe_base_url,
     vibe_base_url_from_api_base,
@@ -40,10 +39,6 @@ from vibe.setup.auth._oidc_config import (
 )
 
 _REASON = "sign-in-endpoints"
-_PUBLIC_API_HOSTS = frozenset({
-    urlsplit(DEFAULT_MISTRAL_SERVER_URL).netloc,
-    *PUBLIC_REGIONAL_MISTRAL_API_HOSTS,
-})
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +61,7 @@ class SignInEndpoints:
 
     @property
     def is_public_api(self) -> bool:
-        return _on_public_api(self.api_base)
+        return is_public_mistral_api(self.api_base)
 
     def audience_for(self, target: PlatformCredentialTarget) -> str | None:
         """The audience to ask Desktop for on ``target``: this sign-in's, as
@@ -158,7 +153,7 @@ async def apply_sign_in_endpoints(
     an edit to it in ``config.toml`` reaches the sessions built after it, not
     the ones already open.
     """
-    if endpoints is None or _on_public_api(endpoints.api_base):
+    if endpoints is None or is_public_mistral_api(endpoints.api_base):
         return
     moved = [
         provider.model_copy(update={"api_base": endpoints.api_base}).model_dump(
@@ -167,7 +162,7 @@ async def apply_sign_in_endpoints(
         for provider in orchestrator.config.providers
         if provider.backend is Backend.MISTRAL
         and not provider.preserve_api_base
-        and _on_public_api(provider.api_base)
+        and is_public_mistral_api(provider.api_base)
     ]
     failures: list[BaseException] = []
     for provider in moved:
@@ -214,15 +209,6 @@ def _chat_left_on_mistral(config: VibeConfigSchema, signed_in_chat: str) -> bool
         resolved == signed_in_chat.rstrip("/")
         and config.vibe_base_url.rstrip("/") == DEFAULT_VIBE_BASE_URL
     )
-
-
-def _on_public_api(api_base: str) -> bool:
-    try:
-        parts = urlsplit(api_base.strip())
-    except ValueError:
-        return False
-    netloc = parts.netloc.lower().removesuffix(":443")
-    return parts.scheme == "https" and netloc in _PUBLIC_API_HOSTS
 
 
 __all__ = [

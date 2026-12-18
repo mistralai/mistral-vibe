@@ -53,7 +53,7 @@ fn replacement_before_enqueue_answer_updates_in_place() {
 }
 
 #[test]
-fn consumed_edit_restores_the_draft_when_the_queue_empties() {
+fn an_edit_whose_prompt_leaves_restores_the_draft_when_the_queue_empties() {
     let mut app = App::default();
     app.queue.items.push(queued("message-1", "original"));
     app.queue.selected = Some("message-1".to_string());
@@ -64,6 +64,7 @@ fn consumed_edit_restores_the_draft_when_the_queue_empties() {
     assert!(message_queue::turn_started(&mut app, &stub(), "queue-1"));
     message_queue::end_edit(&mut app, &stub());
 
+    assert!(!app.queue.editing);
     assert_eq!(app.chat_input.input, "draft");
 }
 
@@ -296,4 +297,35 @@ fn turn_started_requeues_an_unsent_prompt_without_an_in_flight_replace() {
         app.queue.items[0].server_message_id,
         app.queue.items[0].message_id
     );
+}
+
+/// An interrupted head whose replacement the server reports consumed is still interrupted when its turn starts.
+#[test]
+fn an_interrupted_head_consumed_by_its_replacement_is_still_interrupted() {
+    let mut app = App::default();
+    app.session.session_id = Some("sess".into());
+    app.session.status = vibe_rs::app::Status::Generating {
+        since: vibe_rs::clock::now(),
+    };
+    let mut head = queued("a", "first");
+    head.replacing = true;
+    let mut follow_up = queued("b", "second");
+    follow_up.server_message_id = "a".into();
+    follow_up.replacing = true;
+    app.queue.items = vec![head, follow_up];
+    vibe_rs::commands::submission::interrupt_turn(&mut app, &stub());
+
+    let consumed = replacement(
+        "a",
+        1,
+        &[("a", "first"), ("b", "second")],
+        ReplacementOutcome::Consumed,
+    );
+    message_queue::apply_event(&mut app, &stub(), consumed);
+
+    assert!(
+        app.queue.items.is_empty(),
+        "the consumed group left the queue"
+    );
+    assert!(message_queue::take_cancel(&mut app, Some("queue-1"), false));
 }

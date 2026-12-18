@@ -15,6 +15,7 @@ from tests.app_server.backend_contract.conftest import (
     connect_backend_contract_host,
 )
 from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._session_capabilities import LOCAL_SESSION_CAPABILITIES
 from vibe.app_server.models import (
     CompletedEffectState,
     PublicEffectEntry,
@@ -625,6 +626,38 @@ async def test_loop_mutations_reach_the_subscribed_session_state(
         await asyncio.wait_for(reported(2), timeout=5)
         assert await loops.clear() == 2
         await asyncio.wait_for(reported(0), timeout=5)
+    finally:
+        events.cancel()
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_the_subscribed_session_state_keeps_its_capabilities_through_updates(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: An attached session subscribed to its events.
+    *Do*: Run a turn, then create a loop.
+    *Assert*: Every state update still carries the session's capabilities.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        side_effect=lambda _request: backend_contract_mistral_response("Done")
+    )
+    session = backend_contract_session
+    events = asyncio.create_task(anext(session.events()))
+    try:
+        # Do
+        async for _ in session.act("hi"):
+            pass
+        await session.resources.loops.create("10m", "Build watch")
+        async with asyncio.timeout(5):
+            while not session.state.session.loops:
+                await asyncio.sleep(0.01)
+
+        # Assert
+        assert session.state.session.capabilities == LOCAL_SESSION_CAPABILITIES
     finally:
         events.cancel()
 

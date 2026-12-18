@@ -7,6 +7,8 @@ import stat
 import subprocess
 from textwrap import dedent
 
+import pytest
+
 INSTALL_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "install.sh"
 
 
@@ -491,11 +493,11 @@ def _write_recording_uv(path: Path, *, fail_install_until_seeded: bool) -> None:
         echo "${{UV_SYSTEM_CERTS-unset}}" >>"${{UV_FAKE_SYSTEM_CERTS_LOG:-/dev/null}}"
 
         case "$*" in
-          "--version") echo "uv 0.test" ;;
+          "--version") echo "uv ${{UV_FAKE_VERSION:-0.test}}" ;;
           "--color never tool dir --bin") echo "$tool_bin_dir" ;;
-          "--color never tool list") echo "No tools installed" ;;
+          "--color never tool list") echo "${{UV_FAKE_TOOL_LIST:-No tools installed}}" ;;
           "python install cpython-3.14") touch "$state" ;;
-          "tool install --python cpython-3.14+gil --force mistral-vibe")
+          "tool install --python cpython-3.14+gil --force mistral-vibe"|"tool install --python 3.13 --force mistral-vibe"|"tool upgrade --python cpython-3.14+gil mistral-vibe"|"tool upgrade --python 3.13 mistral-vibe")
             if {fail_when}; then
               echo "error: No interpreter found for cpython-3.14+gil-any-any-any" >&2
               exit 1
@@ -536,6 +538,55 @@ def test_install_pins_the_gil_build_of_python_314(tmp_path: Path) -> None:
     assert result.returncode == 0
     invocations = log.read_text().splitlines()
     assert "tool install --python cpython-3.14+gil --force mistral-vibe" in invocations
+
+
+@pytest.mark.parametrize(
+    ("uv_version", "python_request"),
+    [
+        ("0.7.3 (Homebrew 2025-05-07)", "3.13"),
+        ("0.9.7", "3.13"),
+        ("0.9.8", "cpython-3.14+gil"),
+        ("0.11.26 (abc123 2026-12-01)", "cpython-3.14+gil"),
+        ("1.0.0", "cpython-3.14+gil"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("tool_list", "expected"),
+    [
+        ("No tools installed", "tool install --python {} --force mistral-vibe"),
+        ("mistral-vibe v0.test", "tool upgrade --python {} mistral-vibe"),
+    ],
+    ids=["install", "update"],
+)
+def test_python_request_depends_on_uv_version(
+    tmp_path: Path, uv_version: str, python_request: str, tool_list: str, expected: str
+) -> None:
+    """uv learned `+gil` requests in 0.9.8; an older uv rejects them."""
+    home = tmp_path / "home"
+    fake_bin = tmp_path / "fake-bin"
+    home.mkdir()
+    fake_bin.mkdir()
+    log = tmp_path / "uv-invocations.log"
+    _write_recording_uv(fake_bin / "uv", fail_install_until_seeded=False)
+
+    result = _run_install_script(
+        home,
+        [fake_bin],
+        {
+            "UV_TOOL_BIN_DIR": str(fake_bin),
+            "UV_FAKE_INVOCATIONS_LOG": str(log),
+            "UV_FAKE_VERSION": uv_version,
+            "UV_FAKE_TOOL_LIST": tool_list,
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    tool_calls = [
+        line for line in log.read_text().splitlines() if line.startswith("tool ")
+    ]
+    assert [line for line in tool_calls if "--python" in line] == [
+        expected.format(python_request)
+    ]
 
 
 def test_install_seeds_a_managed_gil_python_when_the_pinned_request_fails(

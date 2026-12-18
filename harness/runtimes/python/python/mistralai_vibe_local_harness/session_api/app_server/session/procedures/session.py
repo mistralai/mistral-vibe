@@ -19,6 +19,7 @@ from ..models.callbacks import CallbackResult, EncryptedCallbackResult, TreeCall
 from ..models.common import (
     DEFAULT_INTERRUPT_REASON,
     AbsolutePath,
+    AppToolCallId,
     EventId,
     HistoryEntryId,
     OutputType,
@@ -552,10 +553,15 @@ class BranchingRewindParams(SessionModel):
     selected stays selected, usage already spent stays counted, and files are not restored.
     The removed events stay in the event log, but a rewind cannot be undone.
 
-    A Session with work in progress (a running Turn, an open callback, queued messages, a
-    running background process) refuses the rewind with `SessionBusyError` and changes nothing:
-    that error only ever means the rewind did not happen. A rewind to before the latest
-    compaction, or one whose history the model context does not line up with, is rejected with
+    A Session with work in progress (a running Turn, an open callback, queued messages, or,
+    under `running_processes="refuse"`, a running background process) refuses the rewind with
+    `SessionBusyError` and changes nothing: that error only ever means the rewind did not
+    happen. Under `running_processes="stop"`, the Session validates the rewind first and then
+    stops running background processes before cutting history; if stopping a process fails,
+    the procedure raises `SessionBackgroundProcessError` rather than `SessionBusyError`,
+    leaving history unchanged while any process already stopped remains stopped. A rewind to
+    before the latest compaction, or one whose history the model context does not line up with,
+    is rejected with
     `SessionRewindRejectedError` and changes nothing. The model context keeps what came before
     the message: messages and system messages a Session started with, and the instructions set
     before it. A rewind to a message a `pre_agent_turn` Hook skipped or rewrote works. A rewind
@@ -566,6 +572,15 @@ class BranchingRewindParams(SessionModel):
     idempotency_key: Annotated[str, Field(min_length=1)] | None = None
     session_id: SessionId
     before_message_entry_id: HistoryEntryId
+    running_processes: Literal["refuse", "stop"] = Field(
+        default="refuse",
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental. What to do when background processes are still running: `refuse` "
+            "(the default) raises `SessionBusyError`; `stop` validates the rewind first, stops "
+            "running processes without starting a Turn, and reconciles their notices with the cut."
+        ),
+    )
 
 
 class BranchingRewindResponse(SessionModel):
@@ -685,6 +700,8 @@ class SessionReadResponse(SessionModel):
     last_event_id: EventId
 
 
+# The cursors of a history page name entry indexes, which a rewind leaves gaps between: a cursor
+# names the entries before it, or from it, and one in a gap names the next entry.
 class SessionHistoryListParams(SessionModel):
     session_id: SessionId
     turn_id: TurnId | None = None
@@ -929,7 +946,7 @@ class ToolCallParams(SessionModel):
     tool_name: Annotated[str, Field(min_length=1)]
     arguments: dict[str, JsonValue] = Field(default_factory=dict)
     # Names the call in the tool's logs and its server's request.
-    call_id: Annotated[str, Field(min_length=1)]
+    call_id: AppToolCallId
 
 
 class ToolCallResponse(SessionModel):

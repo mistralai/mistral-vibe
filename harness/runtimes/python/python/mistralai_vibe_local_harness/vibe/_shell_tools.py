@@ -23,7 +23,11 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSuccessResult,
 )
 from mistralai_vibe_local_harness.vibe import _sandbox_helper
-from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
+from mistralai_vibe_local_harness.vibe._runtime_config import (
+    LocalRuntimeAdapterConfig,
+    ToolOutputDelta,
+    ToolOutputSink,
+)
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SandboxAdapter,
     SandboxToolError,
@@ -47,6 +51,9 @@ BASH_TIMEOUT = RustBashTimeoutSettings(
 """The bash timeouts a Vibe Session runs unless the user sets their own; the
 Harness Core states them to the model and fills the default into a call
 without a timeout."""
+OUTPUT_PUBLISH_INTERVAL_SECONDS = 0.25
+"""The shortest time between two publications of a running command's output:
+what it prints meanwhile goes out together, however fast it prints."""
 
 
 def bash_timeout(
@@ -185,26 +192,46 @@ async def execute_shell_tool(
     *,
     session: ShellSession | None = None,
     timeout_advice: str | None = None,
+    output_sink: ToolOutputSink | None = None,
 ) -> RustToolSucceededEvent | RustToolFailedEvent:
     """Run a bash tool call, in ``session`` when given; see ``ShellSession``.
 
     ``timeout_advice`` ends a timeout note; it is the Harness Core's
     ``process_tools_timeout_advice`` for the session, if any.
+
+    ``output_sink`` gets the command's output while it runs, for display only;
+    see ``ToolOutputEmitter``. A command in a sandbox does not stream: its
+    helper returns the output once the command ended.
     """
     try:
         if action.call.name != "file_system.bash":
             raise ValueError(f"Unsupported shell tool: {action.call.name}")
+        args = BashArgs.model_validate(action.call.arguments)
+    except (ValidationError, ValueError) as exc:
+        return _failed(action, str(exc))
+    emitter = (
+        ToolOutputEmitter(action.action_id, action.turn_id, output_sink)
+        if output_sink is not None and config.sandbox is None
+        else None
+    )
+    # Only a command that ended shows what it printed last; one that was
+    # interrupted or failed to run stops showing at once.
+    ended = False
+    try:
         result = await run_bash(
-            BashArgs.model_validate(action.call.arguments),
+            args,
             config,
             session=session,
             timeout_advice=timeout_advice,
+            on_output=None if emitter is None else emitter.feed,
         )
+        ended = True
         return _succeeded(action, result.model_dump(mode="json"))
-    except asyncio.CancelledError:
-        raise
     except (OSError, TimeoutError, ValidationError, ValueError) as exc:
         return _failed(action, str(exc))
+    finally:
+        if emitter is not None:
+            await emitter.aclose(send_unsent=ended)
 
 
 async def run_bash(
@@ -213,6 +240,7 @@ async def run_bash(
     *,
     session: ShellSession | None = None,
     timeout_advice: str | None = None,
+    on_output: Callable[[str], None] | None = None,
 ) -> BashResult:
     """Run a bash command where the workspace lives.
 
@@ -220,7 +248,8 @@ async def run_bash(
     and the fixed non-interactive settings; neither the host's environment nor
     ``config.env`` is passed in. A command that runs past its timeout is
     stopped, and the result has what it printed until then; see
-    ``_sandbox_helper.collect_bash``, also for ``timeout_advice``.
+    ``_sandbox_helper.collect_bash``, also for ``timeout_advice`` and
+    ``on_output``, which a command in a sandbox never calls.
     """
     if config.sandbox is not None:
         return await _run_bash_in_sandbox(
@@ -234,8 +263,114 @@ async def run_bash(
             timeout_seconds=args.timeout_seconds,
             output_encoding=spawned.output_encoding,
             timeout_advice=timeout_advice or "",
+            on_output=on_output,
         )
     )
+
+
+class ToolOutputEmitter:
+    """Publishes a running command's output to a ``ToolOutputSink``.
+
+    ``feed`` takes the output as it is read; a task publishes what was fed at
+    most once per ``OUTPUT_PUBLISH_INTERVAL_SECONDS``, so the cost of showing
+    it does not grow with how often the command prints. What is shown stops at
+    ``_sandbox_helper.MAX_OUTPUT_BYTES``, which only bounds its memory: clients
+    get a shorter text, which the app server cuts with its own marker, and the
+    result keeps its own limits.
+
+    Publication is best effort: a sink that fails is logged, and the command
+    runs on. ``aclose`` stops the task. Once the command ended, it publishes
+    what is left first, so the shown output is all the command printed, in the
+    order it came: a client that only appends to it, as ACP editors do, then
+    holds the whole output. A command that was interrupted or failed to run
+    drops it.
+    """
+
+    def __init__(self, action_id: str, turn_id: str, sink: ToolOutputSink) -> None:
+        self._action_id = action_id
+        self._turn_id = turn_id
+        self._sink = sink
+        self._pending: list[str] = []
+        self._shown_bytes = 0
+        self._capped = False
+        self._failed = False
+        self._fed = asyncio.Event()
+        # Held while a publication runs, so ``aclose`` never cuts one short.
+        self._publishing = asyncio.Lock()
+        self._task = asyncio.create_task(self._publish())
+
+    def feed(self, text: str) -> None:
+        if self._capped or not text:
+            return
+        encoded = text.encode("utf-8")
+        room = _sandbox_helper.MAX_OUTPUT_BYTES - self._shown_bytes
+        if len(encoded) > room:
+            text = encoded[:room].decode("utf-8", errors="ignore")
+            self._capped = True
+        self._shown_bytes += len(encoded)
+        self._pending.append(text)
+        self._fed.set()
+
+    async def aclose(self, *, send_unsent: bool) -> None:
+        try:
+            if send_unsent:
+                # A publication that runs ends first: cut short, its text
+                # would be lost.
+                async with self._publishing:
+                    self._task.cancel()
+        finally:
+            # An interrupted command stops showing at once. The task ends
+            # before the call does, even when this close is cancelled.
+            await _cancel_and_join(self._task)
+        if send_unsent:
+            await self._send_pending()
+
+    async def _publish(self) -> None:
+        while True:
+            await self._fed.wait()
+            self._fed.clear()
+            async with self._publishing:
+                await self._send_pending()
+            await asyncio.sleep(OUTPUT_PUBLISH_INTERVAL_SECONDS)
+
+    async def _send_pending(self) -> None:
+        text = "".join(self._pending)
+        self._pending.clear()
+        if not text:
+            return
+        try:
+            await self._sink(
+                ToolOutputDelta(
+                    action_id=self._action_id, turn_id=self._turn_id, text=text
+                )
+            )
+        except Exception:
+            # The sink is asked again every interval, so only its first
+            # failure warns.
+            logger.log(
+                logging.DEBUG if self._failed else logging.WARNING,
+                "Could not show the output of a running command",
+                exc_info=True,
+            )
+            self._failed = True
+
+
+async def _cancel_and_join(task: asyncio.Task[None]) -> None:
+    """Cancel ``task`` and wait until it ended.
+
+    A cancellation of the caller meanwhile does not cut the wait short: it is
+    raised once the task ended. Not ``await task`` either: the CancelledError
+    the task raises would look like a cancellation of the caller.
+    """
+    task.cancel()
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 async def _run_bash_in_sandbox(

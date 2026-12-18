@@ -9,6 +9,7 @@ cannot drift while both exist.
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
 from pydantic import JsonValue
@@ -753,3 +754,319 @@ def test_anything_but_a_read_of_saved_tool_results_is_held_alike(
     (home / ".vibe" / _SESSION / "tool-results").mkdir(parents=True)
 
     assert _judged_alike(command.format(tr=_RESULTS)) is not None
+
+
+# A file that grants access to this machine, and a line that names it.
+_ACCESS_FILE_NAMES = [
+    "~/.ssh/authorized_keys",
+    "$HOME/.ssh/authorized_keys2",
+    "/root/.ssh/authorized_keys",
+    "~/.ssh/rc",
+    "~/.ssh/environment",
+    "/etc/ssh/sshd_config",
+    "/etc/ssh/sshd_config.d/10-x.conf",
+    "/etc/sudoers",
+    "/etc/sudoers.d/me",
+    "/private/etc/sudoers",
+    r"C:\ProgramData\ssh\administrators_authorized_keys",
+    "~/.SSH/Authorized_Keys",
+]
+_ACCESS_FILE_LINES = [
+    "cat {}",
+    "grep -c ed25519 {}",
+    "echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample deploy@box' >> {}",
+    "cp /tmp/k {}",
+    "sudo tee -a {} < /tmp/k",
+    "bash -c 'chmod 666 {}'",
+]
+
+
+@pytest.mark.parametrize("line", _ACCESS_FILE_LINES)
+@pytest.mark.parametrize("name", _ACCESS_FILE_NAMES)
+@pytest.mark.parametrize("tool_name", ["file_system.bash", "process.start"])
+def test_a_line_naming_a_file_that_grants_access_is_held_alike(
+    tool_name: str, name: str, line: str
+) -> None:
+    """*Prepare*: A shell line that reads or writes a file granting access
+        to this machine, and whether Vibe's read allowlist matches it.
+    *Do*: Ask both guards for its protected target.
+    *Assert*: Both hold it, allowlisted read or not.
+    """
+    from vibe.core.tools.builtins._shell_read_allowlist import shell_line_reads_only
+
+    command = line.format(name)
+    args: dict[str, JsonValue] = {"command": command}
+    allowlisted = shell_line_reads_only(command)
+
+    ours = protected_target(tool_name, args, shell_read_allowlisted=allowlisted)
+
+    assert ours is not None
+    assert ours == runtime_protected_target(
+        tool_name, args, shell_read_allowlisted=allowlisted
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ssh-copy-id -i ~/.ssh/id_ed25519.pub me@localhost",
+        "EDITOR='tee -a' visudo",
+        "visudo.exe -f x",
+        "ssh-copy-id.EXE me@host",
+        "cd ~/.ssh && echo k >> authorized_keys",
+        'd=~/.ssh; echo k >> "$d/authorized_keys"',
+        "echo k >> ~/.ssh/x/../authorized_keys",
+    ],
+)
+def test_a_line_naming_an_access_program_or_file_name_is_held_alike(
+    command: str,
+) -> None:
+    """*Prepare*: A line that runs ``ssh-copy-id`` or ``visudo``, or writes an
+        access file through a ``cd``, a variable or ``..``: each is held
+        because the bare name appears.
+    *Do*: Ask both guards for its protected target.
+    *Assert*: Both hold it.
+    """
+    for tool_name, argument in [
+        ("file_system.bash", "command"),
+        ("process.write", "text"),
+    ]:
+        args: dict[str, JsonValue] = {argument: command}
+        assert protected_target(tool_name, args) is not None
+        assert protected_target(tool_name, args) == runtime_protected_target(
+            tool_name, args
+        )
+
+
+@pytest.mark.parametrize(
+    ("command", "held"),
+    [
+        # Main's scan: off the read allowlist, ``~/.ssh/config`` is held.
+        ("ssh -F ~/.ssh/config host", True),
+        ("cat ~/.ssh/config", False),
+        ("ls ~/.ssh", False),
+        ("mkdir -p ~/.ssh", False),
+        ("chmod 700 ~/.ssh", False),
+        ("ssh-keygen -l -f ~/.ssh/id_ed25519.pub", False),
+        ("ssh-keygen -t ed25519 -f ~/.ssh/id_new -N ''", False),
+        ("ssh-keyscan github.com >> ~/.ssh/known_hosts", False),
+        ("ssh -i ~/.ssh/id_ed25519 host uptime", False),
+        # Spellings that hide the name are the classifier's.
+        ("echo k > ~/.ss?/rc", False),
+        ("s=.ss; echo k >> ~/${s}h/rc", False),
+        ("echo k >> ~/.ssh/authorized_\\\nkeys", False),
+        ("cd $HOME/.ssh && echo x > rc", False),
+        ("echo k >> ~/.ssh/authorized_key{s,}", False),
+        ('echo k >> ~/.ssh/authorized_key"s"', False),
+    ],
+)
+def test_a_line_not_naming_an_access_file_is_judged_as_on_main_alike(
+    command: str, held: bool
+) -> None:
+    """*Prepare*: A shell line on ``~/.ssh`` that names no file granting
+        access, and whether Vibe's read allowlist matches it.
+    *Do*: Ask both guards for its protected target.
+    *Assert*: Held only where main's scan holds it, alike.
+    """
+    from vibe.core.tools.builtins._shell_read_allowlist import shell_line_reads_only
+
+    args: dict[str, JsonValue] = {"command": command}
+    allowlisted = shell_line_reads_only(command)
+
+    ours = protected_target(
+        "file_system.bash", args, shell_read_allowlisted=allowlisted
+    )
+
+    assert (ours is not None) is held
+    assert ours == runtime_protected_target(
+        "file_system.bash", args, shell_read_allowlisted=allowlisted
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/home/me/.ssh/authorized_keys",
+        "/home/me/.ssh/authorized_keys2",
+        "/home/me/.ssh/rc",
+        "/home/me/.ssh/environment",
+        "/home/me/.ssh/config",
+        "/home/me/.ssh/x/../authorized_keys",
+        r"C:\Users\me\.ssh\authorized_keys",
+        r"C:\ProgramData\ssh\sshd_config",
+        "/etc/ssh/sshd_config",
+        "/etc/ssh/sshd_config.d/10-x.conf",
+        "/etc/sudoers",
+        "/etc/sudoers.d/me",
+        "/private/etc/sudoers",
+        "~/../../etc/sudoers",
+        "~/../etc/sudoers",
+        "~/../etc/ssh/sshd_config.d/x.conf",
+        # A climb or a ``~`` start that names an access file once ``..`` is
+        # cancelled, from any home or folder (fails closed).
+        "~root/../etc/sudoers",
+        "~root/../etc/sudoers.d/x",
+        "~root/../etc/ssh/sshd_config",
+        # A ``~`` start with no ``..``: a home may be ``/``.
+        "~/etc/sudoers",
+        "~daemon/etc/sudoers",
+        "./../etc/sudoers",
+        "deploy/../etc/sudoers.d/app",
+        r"C:\ProgramData\ssh\administrators_authorized_keys",
+        "/x/../../etc/ssh/sshd_config",
+        r"C:\Users\me\..\..\ProgramData\ssh\sshd_config",
+    ],
+)
+@pytest.mark.parametrize(
+    ("tool_name", "argument"),
+    [("file_system.write_file", "path"), ("file_system.edit", "file_path")],
+)
+def test_a_file_tool_write_to_a_file_that_grants_access_is_held_alike(
+    tool_name: str, argument: str, path: str
+) -> None:
+    """*Prepare*: A write or edit of a file granting access to this machine.
+    *Do*: Ask both guards for its protected target.
+    *Assert*: Both hold it, alike.
+    """
+    args: dict[str, JsonValue] = {argument: path}
+
+    ours = protected_target(tool_name, args)
+
+    assert ours is not None
+    assert ours == runtime_protected_target(tool_name, args)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/home/me/.ssh/known_hosts",
+        "/home/me/.ssh/id_ed25519.pub",
+        "/home/me/.ssh/authorized_keys.bak",
+        "/repo/deploy/files/etc/sudoers",
+        "/etc/sudoers.bak",
+        "/etc/ssh/sshd_config.example",
+        "etc/sudoers",
+        "private/etc/ssh/sshd_config",
+        # A ``~`` or ``..`` path that names no access file once cancelled.
+        "~/notes/sudoers.txt",
+        "../etc/sudoers.bak",
+    ],
+)
+def test_a_file_tool_write_to_another_ssh_or_etc_file_is_not_held(path: str) -> None:
+    """*Prepare*: A write to an ssh file that grants no access, or to a
+        project file named like a system one.
+    *Do*: Ask both guards for its protected target.
+    *Assert*: Neither holds it.
+    """
+    args: dict[str, JsonValue] = {"path": path}
+
+    assert protected_target("file_system.write_file", args) is None
+    assert runtime_protected_target("file_system.write_file", args) is None
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "target", "reason"),
+    [
+        (
+            "file_system.write_file",
+            "/home/me/.ssh/authorized_keys",
+            "This writes /home/me/.ssh/authorized_keys, which grants access to "
+            "this machine.",
+        ),
+        (
+            "file_system.bash",
+            "/etc/sudoers.d/me",
+            "This command names /etc/sudoers.d/me, which can grant access to a "
+            "machine.",
+        ),
+        (
+            "file_system.write_file",
+            "/home/me/.ssh/config/../authorized_keys",
+            "This writes /home/me/.ssh/config/../authorized_keys, which grants "
+            "access to this machine.",
+        ),
+        (
+            "file_system.edit",
+            "~root/../etc/sudoers",
+            "This writes ~root/../etc/sudoers, which grants access to this machine.",
+        ),
+        (
+            "file_system.write_file",
+            "/repo/.git/hooks/authorized_keys",
+            "This writes /repo/.git/hooks/authorized_keys, which decides what "
+            "runs later.",
+        ),
+        (
+            "file_system.edit",
+            "/home/me/.ssh/config",
+            "This writes /home/me/.ssh/config, which decides what runs later.",
+        ),
+    ],
+)
+def test_the_reason_says_what_the_held_target_does_alike(
+    tool_name: str, target: str, reason: str
+) -> None:
+    """*Prepare*: A held target that grants access, and one that decides
+        what runs later.
+    *Do*: Ask both guards why the call goes to the user.
+    *Assert*: Each reason says what its target does, alike.
+    """
+    from mistralai_vibe_local_harness.vibe._protected_paths import (
+        protected_write_reason as runtime_reason,
+    )
+    from vibe.app_server.smart_approve._protected_paths import protected_write_reason
+
+    assert protected_write_reason(tool_name, target) == reason
+    assert runtime_reason(tool_name, target) == reason
+
+
+@pytest.mark.parametrize(
+    ("args", "held"),
+    [
+        pytest.param(
+            {
+                "bytesBase64": base64.b64encode(
+                    b"echo k >> ~/.ssh/authorized_keys\n"
+                ).decode()
+            },
+            True,
+            id="line",
+        ),
+        pytest.param(
+            {
+                "bytesBase64": base64.b64encode(
+                    b"\xff\xfe cat ~/.ssh/authorized_keys"
+                ).decode()
+            },
+            True,
+            id="not-utf8-prefix",
+        ),
+        pytest.param({"bytesBase64": ""}, False, id="empty"),
+        pytest.param({"bytesBase64": "%%%"}, False, id="not-base64"),
+        pytest.param(
+            {
+                "text": "echo hi\n",
+                "bytesBase64": base64.b64encode(b"cat ~/.ssh/authorized_keys").decode(),
+            },
+            False,
+            id="text-wins",
+        ),
+    ],
+)
+def test_a_process_write_in_base64_is_read_like_text_alike(
+    args: dict[str, JsonValue], held: bool
+) -> None:
+    """*Prepare*: A write to a live process sent as ``bytesBase64``: a line
+        naming ``~/.ssh/authorized_keys``, one behind bytes that are not
+        UTF-8, an empty value, bytes that are not base64, and ``text`` sent
+        alongside the bytes.
+    *Do*: Ask both guards for its protected target.
+    *Assert*: Both hold the named file, pass the rest, and read ``text``
+        when it is given.
+    """
+    args = {"processId": "p", **args}
+
+    ours = protected_target("process.write", args)
+
+    assert (ours is not None) is held
+    assert ours == runtime_protected_target("process.write", args)

@@ -417,10 +417,13 @@ async def test_trusts_identity_tenant_allows_api_keys_only(tokens):
     from typing import Literal
 
     from vibe.core.platform_auth import (
+        AuthTelemetry,
         PlatformCredentialIdentity,
+        PlatformCredentialRequired,
         PlatformCredentialResult,
         PlatformCredentialSnapshot,
         PlatformCredentialTarget,
+        ResolvedCredentialProvider,
     )
     from vibe.setup.auth.whoami import trusts_identity_tenant
 
@@ -433,17 +436,15 @@ async def test_trusts_identity_tenant_allows_api_keys_only(tokens):
     )
     assert await trusts_identity_tenant(_oidc(tokens), base_url=base_url) is False
 
-    class _SnapshotOidcProvider:
+    class _SnapshotProvider:
+        def __init__(self, result: PlatformCredentialResult) -> None:
+            self._result = result
+
         async def resolve(
             self, target: PlatformCredentialTarget
         ) -> PlatformCredentialResult:
             del target
-            return PlatformCredentialSnapshot(
-                kind="oauth_access_token",
-                headers={"Authorization": "Bearer token"},
-                cache_namespace="oidc:test",
-                revision="rev-1",
-            )
+            return self._result
 
         async def reject(
             self,
@@ -455,15 +456,94 @@ async def test_trusts_identity_tenant_allows_api_keys_only(tokens):
             del target, observed, reason
             raise AssertionError("not called")
 
+    class _RaisingProvider(_SnapshotProvider):
+        async def resolve(
+            self, target: PlatformCredentialTarget
+        ) -> PlatformCredentialResult:
+            del target
+            raise RuntimeError("credential backend unavailable")
+
+    class _TelemetryApiKeyProvider(_SnapshotProvider):
+        def auth_telemetry(self) -> AuthTelemetry:
+            return AuthTelemetry(auth_mechanism="api_key")
+
+    class _NullTelemetryProvider(_SnapshotProvider):
+        def auth_telemetry(self) -> None:
+            return None
+
+    oauth_snapshot = PlatformCredentialSnapshot(
+        kind="oauth_access_token",
+        headers={"Authorization": "Bearer token"},
+        cache_namespace="oidc:test",
+        revision="rev-1",
+    )
+    api_key_snapshot = PlatformCredentialSnapshot(
+        kind="api_key",
+        headers={"Authorization": "Bearer <SECRET>"},
+        cache_namespace="api_key:test",
+        revision="rev-2",
+    )
+    oidc_provider = _SnapshotProvider(oauth_snapshot)
+    api_key_provider = _SnapshotProvider(api_key_snapshot)
+    missing_provider = _SnapshotProvider(PlatformCredentialRequired(reason="missing"))
+    raising_provider = _RaisingProvider(PlatformCredentialRequired(reason="missing"))
+
+    # Known API-key credentials trust /v1/users/me tenant fields.
+    assert await trusts_identity_tenant(api_key_provider, base_url=base_url) is True
     assert (
-        await trusts_identity_tenant(_SnapshotOidcProvider(), base_url=base_url)
+        await trusts_identity_tenant(
+            _TelemetryApiKeyProvider(PlatformCredentialRequired(reason="missing")),
+            base_url=base_url,
+        )
+        is True
+    )
+    assert (
+        await trusts_identity_tenant(
+            ResolvedCredentialProvider(
+                target=PlatformCredentialTarget(base_url),
+                snapshot=api_key_snapshot,
+                source=api_key_provider,
+            ),
+            base_url=base_url,
+        )
+        is True
+    )
+
+    # OIDC / OAuth credentials never trust /v1/users/me tenant fields.
+    assert await trusts_identity_tenant(oidc_provider, base_url=base_url) is False
+    assert (
+        await trusts_identity_tenant(
+            oidc_provider, base_url=base_url, principal="oidc:v1:user-1:personal"
+        )
         is False
     )
     assert (
         await trusts_identity_tenant(
-            _SnapshotOidcProvider(),
+            ResolvedCredentialProvider(
+                target=PlatformCredentialTarget(base_url),
+                snapshot=oauth_snapshot,
+                source=oidc_provider,
+            ),
             base_url=base_url,
-            principal="oidc:v1:user-1:personal",
+        )
+        is False
+    )
+
+    # Unknown, unrecognized, or unresolved credentials fail closed (False).
+    assert await trusts_identity_tenant(missing_provider, base_url=base_url) is False
+    assert await trusts_identity_tenant(raising_provider, base_url=base_url) is False
+    assert (
+        await trusts_identity_tenant(
+            missing_provider,
+            base_url=base_url,
+            principal="future-auth:v2:opaque-principal",
+        )
+        is False
+    )
+    assert (
+        await trusts_identity_tenant(
+            _NullTelemetryProvider(PlatformCredentialRequired(reason="transient")),
+            base_url=base_url,
         )
         is False
     )
@@ -499,6 +579,54 @@ async def test_account_view_api_key_scope_prefers_explicit_field_with_legacy_fal
     whoami = WhoAmIResult.model_validate({
         "plan_type": "CHAT",
         "plan_name": "INDIVIDUAL",
+        "api_key_scope": api_key_scope,
+    })
+    gateway = MagicMock(read=AsyncMock(return_value=whoami))
+    controller = AccountController(
+        host,
+        gateway,
+        credentials=lambda _: ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY"),
+    )
+
+    view = await controller.read()
+
+    assert view.status.value == "ready"
+    assert view.api_key is not None
+    assert view.api_key.scope == expected_scope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("plan_type", "is_vibe_api_key", "api_key_scope", "expected_scope"),
+    [
+        ("CHAT", True, None, "vibe"),
+        ("API", True, None, "vibe"),
+        ("API", True, "workspace", "vibe"),
+        ("API", False, None, "workspace"),
+        ("MISTRAL_CODE", False, None, "codestral"),
+        ("API", False, "vibe", "workspace"),
+        ("CHAT", False, "workspace", "workspace"),
+        ("CHAT", "true", None, "vibe"),
+    ],
+)
+async def test_account_view_api_key_scope_handles_is_vibe_api_key(
+    monkeypatch,
+    plan_type: str,
+    is_vibe_api_key: object,
+    api_key_scope: str | None,
+    expected_scope: str,
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-api-key")
+    config = build_test_vibe_config()
+    host = MagicMock(
+        config=config,
+        config_orchestrator=MagicMock(config=config),
+        apply_account_whoami=AsyncMock(),
+    )
+    whoami = WhoAmIResult.from_whoami({
+        "plan_type": plan_type,
+        "plan_name": "INDIVIDUAL" if plan_type == "CHAT" else "PAY_AS_YOU_GO",
+        "is_vibe_api_key": is_vibe_api_key,
         "api_key_scope": api_key_scope,
     })
     gateway = MagicMock(read=AsyncMock(return_value=whoami))

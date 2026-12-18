@@ -68,10 +68,6 @@ pub(crate) fn direct_names() -> impl Iterator<Item = &'static str> {
     ToolName::ALL.into_iter().map(ToolName::direct_name)
 }
 
-pub(crate) fn is_direct_name(name: &str) -> bool {
-    tool_name(name).is_some()
-}
-
 pub(crate) fn dispatch(
     context: ProgramContext<'_>,
     call: &ToolCall,

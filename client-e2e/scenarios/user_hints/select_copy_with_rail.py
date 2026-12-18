@@ -1,4 +1,4 @@
-"""Copying a working tip while a rail chip shows keeps the tip under the reply and the notice on the loading row."""
+"""Copying a working tip keeps the tip under the reply, the rail chip and the notice on the blank row above the loading row."""
 
 from __future__ import annotations
 

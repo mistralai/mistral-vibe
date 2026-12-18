@@ -78,6 +78,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
 from mistralai_vibe_local_harness.session_protocol import (
     TURN_QUEUE_MAX_ITEMS,
     JsonObject,
+    PublicBackgroundProcess,
     PublicSessionState as HarnessPublicSessionState,
 )
 from mistralai_vibe_local_harness.vibe._session_api_entries import TOOL_CALL_SUFFIX
@@ -377,6 +378,16 @@ class ApiSessionState:
             return None
         return final_answer(turn)
 
+    def is_idle(self) -> bool:
+        """Whether the Session has no active Turn, callback, retry, or running process."""
+        return (
+            self._session is not None
+            and self._active_turn_id() is None
+            and not self._callbacks
+            and self._retrying is None
+            and not any(p.status == "running" for p in self._processes)
+        )
+
     def followed_state(self) -> FollowedSessionState:
         """The Session's status and the callbacks open in it."""
         session = self._session
@@ -403,6 +414,12 @@ class ApiSessionState:
                 if not isinstance(process.status, UnknownValue)
             ),
         )
+
+    def background_processes(self) -> list[PublicBackgroundProcess]:
+        return [
+            PublicBackgroundProcess.model_validate(process)
+            for process in _harness_processes(self._processes)
+        ]
 
     def runtime_state(self) -> HarnessPublicSessionState:
         """The Runtime's public state, without its history entries."""

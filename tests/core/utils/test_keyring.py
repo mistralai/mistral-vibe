@@ -23,6 +23,8 @@ from vibe.utils.keyring import (
     KeyringSecretTooLargeError,
     delete_api_key_from_keyring,
     get_api_key_from_keyring,
+    keyring_has_api_key,
+    keyring_holds_api_key,
     keyring_read_failure,
     probe_api_key_from_keyring,
     set_api_key_in_keyring,
@@ -413,6 +415,103 @@ def test_probe_absent_value_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
 
     assert probe_api_key_from_keyring("CUSTOM_API_KEY") is None
+
+
+def test_has_api_key_finds_a_legacy_macos_item_without_reading_its_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(keyring_utils, "_should_use_macos_security", lambda: True)
+    calls: list[list[str]] = []
+
+    def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        service = args[args.index("-s") + 1]
+        if "-w" in args or service != _RELEASED_LEGACY_SERVICE:
+            raise subprocess.CalledProcessError(44, args)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(keyring_utils.subprocess, "run", _run)
+
+    assert keyring_has_api_key("CUSTOM_API_KEY") is True
+    assert [args[args.index("-s") + 1] for args in calls] == list(_ALL_SERVICES)
+    assert all("-w" not in args for args in calls)
+
+
+def test_has_api_key_is_false_when_no_macos_item_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(keyring_utils, "_should_use_macos_security", lambda: True)
+
+    def _run(args: list[str], **kwargs: object) -> NoReturn:
+        raise subprocess.CalledProcessError(44, args)
+
+    monkeypatch.setattr(keyring_utils.subprocess, "run", _run)
+
+    assert keyring_has_api_key("CUSTOM_API_KEY") is False
+
+
+def test_has_api_key_raises_when_the_keychain_cannot_be_searched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(keyring_utils, "_should_use_macos_security", lambda: True)
+
+    def _run(args: list[str], **kwargs: object) -> NoReturn:
+        raise subprocess.CalledProcessError(51, args, stderr="interaction not allowed")
+
+    monkeypatch.setattr(keyring_utils.subprocess, "run", _run)
+
+    with pytest.raises(KeyringError, match="interaction not allowed"):
+        keyring_has_api_key("CUSTOM_API_KEY")
+    assert keyring_holds_api_key("CUSTOM_API_KEY") is False
+
+
+def test_has_api_key_serves_the_cached_value_without_touching_the_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_api_key_in_keyring("CUSTOM_API_KEY", "cached-key")
+    monkeypatch.setattr(keyring_utils, "_should_use_macos_security", lambda: True)
+
+    def _run(args: list[str], **kwargs: object) -> NoReturn:
+        raise AssertionError("a cached answer must not touch the backend")
+
+    monkeypatch.setattr(keyring_utils.subprocess, "run", _run)
+
+    assert keyring_has_api_key("CUSTOM_API_KEY") is True
+
+
+def test_has_api_key_keychain_timeout_fails_the_next_read_without_waiting_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(keyring_utils, "_should_use_macos_security", lambda: True)
+    calls: list[list[str]] = []
+
+    def _run(args: list[str], **kwargs: object) -> NoReturn:
+        calls.append(args)
+        raise subprocess.TimeoutExpired(args, keyring_utils.SECURITY_TIMEOUT_SECONDS)
+
+    monkeypatch.setattr(keyring_utils.subprocess, "run", _run)
+
+    with pytest.raises(KeyringError, match="did not answer"):
+        keyring_has_api_key("MISTRAL_API_KEY")
+    assert get_api_key_from_keyring("MISTRAL_API_KEY") is None
+    assert len(calls) == 1
+
+
+def test_has_api_key_off_macos_reads_through_keyring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend: dict[str, str | None] = {"value": ""}
+    monkeypatch.setattr(
+        keyring,
+        "get_password",
+        lambda service, username: (
+            backend["value"] if service == _RELEASED_LEGACY_SERVICE else None
+        ),
+    )
+
+    assert keyring_has_api_key("CUSTOM_API_KEY") is False
+    backend["value"] = "legacy-key"
+    assert keyring_has_api_key("CUSTOM_API_KEY") is True
 
 
 def test_get_skips_legacy_services_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:

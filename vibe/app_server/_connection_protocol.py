@@ -1,21 +1,28 @@
 from __future__ import annotations
 
 from enum import StrEnum
+import math
 import ntpath
 import posixpath
-from typing import TYPE_CHECKING, Annotated, Final, Literal
+import re
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast
 
 from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
     SerializerFunctionWrapHandler,
+    StrictBool,
+    StrictFloat,
     StrictInt,
+    StrictStr,
     field_validator,
     model_serializer,
+    model_validator,
 )
 
 from vibe.app_server._model import ProtocolModel
+from vibe.core.hooks.models import _DEFAULT_HOOK_TIMEOUT, STRICT_HOOK_TYPES, HookType
 from vibe.setup.auth._auth_mechanism import AuthMechanism
 from vibe.utils import AgentEntrypoint
 from vibe.utils.terminal import TerminalEmulator
@@ -40,6 +47,17 @@ type ClientToolCapability = Literal[
     "tools/call",
     "tools/resolvePermission",
 ]
+type ClientHookCapability = Literal["hooks/invoke"]
+type ClientHookType = Literal[
+    "pre_tool", "post_tool", "pre_agent", "post_agent", "pre_llm", "post_llm"
+]
+type ClientHookErrorPolicy = Literal["allow", "block"]
+type ClientHookDecision = Literal["allow", "deny"]
+
+DEFAULT_CLIENT_HOOK_TIMEOUT_SECONDS: Final[float] = _DEFAULT_HOOK_TIMEOUT
+MAX_CLIENT_HOOK_TIMEOUT_SECONDS: Final[float] = 300.0
+_CLIENT_HOOK_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_REGEX_MATCH_PREFIX: Final[str] = "re:"
 type TransportKind = Literal["in_process", "stdio", "local_socket"]
 
 
@@ -150,6 +168,155 @@ class ClientToolResolvePermissionResponse(ProtocolModel):
     target: str | None = None
 
 
+class ClientHookDefinitionParams(ProtocolModel):
+    id: Annotated[StrictStr, Field(min_length=1, max_length=128)]
+    type: ClientHookType
+    name: Annotated[StrictStr, Field(min_length=1, max_length=128)] | None = None
+    match: StrictStr | None = None
+    timeout_seconds: StrictFloat | StrictInt | None = None
+    on_error: ClientHookErrorPolicy = "allow"
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        if not _CLIENT_HOOK_ID_RE.fullmatch(value):
+            raise ValueError(
+                "Client hook id must contain 1-128 characters from [A-Za-z0-9._/-]"
+            )
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Client hook name must not be blank")
+        return value
+
+    @field_validator("match")
+    @classmethod
+    def _validate_match(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("Client hook match must not be blank")
+        if value.startswith(_REGEX_MATCH_PREFIX):
+            try:
+                re.compile(value[len(_REGEX_MATCH_PREFIX) :])
+            except re.error as exc:
+                raise ValueError(f"Invalid client hook match regex: {exc}") from exc
+        return value
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _validate_timeout(cls, value: float | int | None) -> float | None:
+        if value is None:
+            return None
+        timeout = float(value)
+        if (
+            not math.isfinite(timeout)
+            or timeout <= 0
+            or timeout > MAX_CLIENT_HOOK_TIMEOUT_SECONDS
+        ):
+            raise ValueError(
+                f"Client hook timeoutSeconds must be > 0 and <= {MAX_CLIENT_HOOK_TIMEOUT_SECONDS:g}"
+            )
+        return timeout
+
+    @model_validator(mode="after")
+    def _validate_error_policy(self) -> Self:
+        if self.on_error == "block" and HookType(self.type) not in STRICT_HOOK_TYPES:
+            allowed = " / ".join(sorted(STRICT_HOOK_TYPES))
+            raise ValueError(f'onError="block" is only valid for {allowed} hooks')
+        return self
+
+
+class PreToolHookInputParams(ProtocolModel):
+    tool_name: str
+    tool_call_id: str
+    tool_input: dict[str, JsonValue]
+
+
+class PostToolHookInputParams(ProtocolModel):
+    tool_name: str
+    tool_call_id: str
+    tool_input: dict[str, JsonValue]
+    tool_status: Literal["success", "failure"]
+    tool_output: JsonValue = None
+    tool_output_text: str = ""
+    tool_error: str | None = None
+    duration_ms: int | None = None
+
+
+class PreAgentHookInputParams(ProtocolModel):
+    input_kind: str
+    prompt: str = ""
+    context: str | None = None
+
+
+class PostAgentHookInputParams(ProtocolModel):
+    response_text: str
+
+
+class PreLlmHookInputParams(ProtocolModel):
+    model: str | None = None
+
+
+class HookToolCallParams(ProtocolModel):
+    tool_name: str
+    tool_call_id: str
+    tool_input: dict[str, JsonValue] | None = None
+    tool_input_raw: str | None = None
+
+
+class PostLlmHookInputParams(ProtocolModel):
+    response_text: str
+    tool_calls: list[HookToolCallParams] = Field(default_factory=list)
+    finish_reason: str | None = None
+    usage: dict[str, JsonValue] | None = None
+
+
+type ClientHookInputParams = (
+    PreToolHookInputParams
+    | PostToolHookInputParams
+    | PreAgentHookInputParams
+    | PostAgentHookInputParams
+    | PreLlmHookInputParams
+    | PostLlmHookInputParams
+)
+
+
+class ClientHookInvokeParams(ProtocolModel):
+    hook_id: str
+    hook_type: ClientHookType
+    session_id: str
+    turn_id: str | None = None
+    parent_session_id: str | None = None
+    cwd: str
+    agent_name: str | None = None
+    input: ClientHookInputParams
+
+
+class ClientHookInvokeResponse(ProtocolModel):
+    decision: ClientHookDecision = "allow"
+    reason: StrictStr | None = None
+    system_message: StrictStr | None = None
+    tool_input: dict[str, JsonValue] | None = None
+    additional_context: StrictStr | None = None
+    prompt: StrictStr | None = None
+    hide_message: StrictBool = False
+
+    @model_serializer(mode="wrap")
+    def _serialize_explicit_fields(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        dumped = cast(dict[str, Any], handler(self))
+        explicit_keys = {
+            self.__class__.model_fields[name].alias or name
+            for name in self.model_fields_set
+        } | self.model_fields_set
+        return {key: value for key, value in dumped.items() if key in explicit_keys}
+
+
 class ClientCapabilities(ProtocolModel):
     # Unknown capabilities are ignored, so a client can declare one ahead of
     # the servers that use it.
@@ -157,6 +324,7 @@ class ClientCapabilities(ProtocolModel):
 
     callback_kinds: list[CallbackKind] = Field(default_factory=list)
     client_tools: list[ClientToolCapability] = Field(default_factory=list)
+    client_hooks: list[ClientHookCapability] = Field(default_factory=list)
     session_spawn: bool = False
     # Answer `session/spawn` for any session of the client's owner, named by
     # its `parentSessionId`, so a session no client holds can start one.
@@ -178,6 +346,9 @@ class ClientCapabilities(ProtocolModel):
     platform_credentials: PlatformCredentialsCapability | None = None
     agent_plugins: list[AgentPlugin] = Field(default_factory=list)
     client_tool_definitions: list[ClientToolDefinitionParams] = Field(
+        default_factory=list
+    )
+    client_hook_definitions: list[ClientHookDefinitionParams] = Field(
         default_factory=list
     )
     # The client renders the MCP Apps of local MCP servers (DSK-2287), so a
@@ -340,6 +511,14 @@ class InitializeResponse(ProtocolModel):
     # How the shell running `session/shellCommand` reads quotes: `posix` (any
     # `$SHELL` off Windows, Git Bash) or `cmd` (cmd.exe). Older servers omit it.
     shell_command_syntax: Literal["posix", "cmd"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Client hook IDs registered on this connection from
+    # `capabilities.clientHookDefinitions`. Omitted when none were registered
+    # and by older servers that do not support `hooks/invoke`, so clients
+    # requiring hook enforcement can verify registration before starting or
+    # resuming a session.
+    registered_client_hooks: list[str] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

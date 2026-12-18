@@ -22,6 +22,12 @@ if sys.argv[1:2] == ["--internal-output-discard"]:
 
     raise SystemExit(_output_discard_main(sys.argv[2:]))
 
+if __name__ == "__main__" and sys.argv[1:]:
+    from mistralai.vibe.harness._frozen_helpers import dispatch_frozen_helper
+
+    if (exit_code := dispatch_frozen_helper()) is not None:
+        raise SystemExit(exit_code)
+
 from vibe.app_server.stdio import main
 
 if __name__ == "__main__":

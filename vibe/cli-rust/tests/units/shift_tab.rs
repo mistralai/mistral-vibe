@@ -131,6 +131,9 @@ fn shift_tab_moves_the_config_save_target_back() {
         &mut app,
         ConfigField {
             name: "integer".into(),
+            label: String::new(),
+            group: String::new(),
+            shadowed_by: Default::default(),
             path: "/integer".into(),
             kind: "int".into(),
             raw_value: json!(1),

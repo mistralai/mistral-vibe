@@ -168,7 +168,7 @@ class PreparedWorktree:
         commit missing, an untrusted repository's snapshot refuses, since a
         removed submodule can no longer be told apart.
         """
-        git = _git_python()
+        git = _git_python(self.root)
         try:
             repo = git.repo(self.root)
             options = untrusted_status_options(
@@ -239,7 +239,7 @@ class PreparedWorktree:
         ``GIT_WORK_TREE`` pinned so a live ``.git`` file or ``commondir`` is
         never re-read.
         """
-        git = _git_python()
+        git = _git_python(self.root)
         try:
             with git.repo(self.root if admin_dir is None else admin_dir) as repo:
                 env: dict[str, str] = {}
@@ -317,7 +317,7 @@ class PreparedWorktree:
         return ref
 
     def remove(self, *, delete_branch: bool = True) -> None:
-        git = _git_python()
+        git = _git_python(self.repo_root)
         try:
             repo = git.repo(self.repo_root)
             repo.git.worktree("remove", "--force", str(self.root))
@@ -533,7 +533,8 @@ class WorktreeRepository:
             and not (self.worktree_root / name).exists()
             and self._checked_out(branch)
         ):
-            start_point, branch = branch, self._unused_branch(name)
+            # Qualified: a tag of the same name makes the short one ambiguous.
+            start_point, branch = f"refs/heads/{branch}", self._unused_branch(name)
         branch = name if branch is None else branch
         self._git.validate_branch(branch)
 
@@ -766,7 +767,7 @@ class WorktreeRepository:
         ref = self._git.remote_default_branch_ref()
         if ref is None:
             return None
-        remote, _, branch = ref.partition("/")
+        remote, _, branch = ref.removeprefix("refs/remotes/").partition("/")
         if on_progress is not None:
             on_progress(WorktreeCreationProgress(WorktreeCreationPhase.FETCHING))
         try:
@@ -894,10 +895,73 @@ class WorktreeRepository:
                 branch_created=True,
                 start_point=recovery.snapshot_ref,
             )
+            return self._uncommit_snapshot(
+                claim, record, restored, recovery.snapshot_ref
+            )
         except BaseException:
             claim.finish_starting()
             raise
-        return restored
+
+    def _uncommit_snapshot(
+        self,
+        claim: WorktreeClaim,
+        record: WorktreeRecord,
+        restored: PreparedWorktree,
+        snapshot_ref: str,
+    ) -> PreparedWorktree:
+        """Put the restored branch back on the snapshot's parent, the commit the
+        worktree had checked out, and keep the snapshot's files as uncommitted
+        changes.
+
+        The snapshot commit is Vibe's, unsigned, and never meant to be pushed:
+        left as the branch tip it blocks pushes to repositories that require
+        signed commits. A mixed reset moves only the branch and the index; the
+        files stay as the snapshot wrote them, so changes that were staged come
+        back unstaged. If HEAD is not the snapshot, the snapshot changes a
+        submodule (the reset would drop the gitlink from the index) or the
+        reset fails, the worktree is still restored, on the snapshot commit as
+        before.
+        """
+        git = _git_python()
+        try:
+            with git.repo(restored.root) as repo:
+                unhooked = partial(
+                    _unhooked,
+                    repo,
+                    trust_store=self._git.trust_store,
+                    trust_root=self._paths.repo_root,
+                )
+                # Through git, not GitPython's commit objects, which cannot read
+                # reftable refs or SHA-256 ids.
+                head, *parents = (
+                    unhooked().rev_list("--parents", "-n", "1", "HEAD").split()
+                )
+                snapshot = unhooked().rev_parse(
+                    "--verify", f"{snapshot_ref}^{{commit}}"
+                )
+                if head != snapshot.strip() or len(parents) != 1:
+                    raise GitError("HEAD is not the snapshot commit")
+                base_commit = parents[0]
+                changes = unhooked().diff_tree("-r", "--raw", base_commit, head)
+                # Raw lines start ":<old mode> <new mode> ...".
+                if any(
+                    "160000" in line.lstrip(":").split()[:2]
+                    for line in changes.splitlines()
+                ):
+                    raise GitError("snapshot changes a submodule")
+                unhooked().reset("--quiet", "--mixed", base_commit)
+        except (
+            git.invalid_git_repository_error,
+            git.git_command_error,
+            GitError,
+            ValueError,
+        ) as e:
+            logger.warning(
+                "Restored worktree %s keeps its snapshot commit: %s", restored.root, e
+            )
+            return restored
+        claim.write(record.model_copy(update={"base_commit": base_commit}))
+        return replace(restored, base_commit=base_commit)
 
     def _unused_branch(self, preferred: str) -> str:
         for suffix in range(1, _MAX_AUTO_WORKTREE_ATTEMPTS + 1):
@@ -1616,7 +1680,7 @@ class ManagedWorktree:
         trust_store: TrustedFoldersManager | None = None,
     ) -> None:
         self.claim.delete_recovery()
-        git = _git_python()
+        git = _git_python(recovery.repo_root)
         try:
             with git.repo(recovery.repo_root) as repository:
                 _unhooked(
@@ -1936,11 +2000,18 @@ class ManagedWorktree:
             # the ref is what keeps them reachable.
             logger.info(
                 "Removed worktree %s after saving %s. Recover it with: "
-                "git -C %s switch -c %s %s",
+                "git -C %s switch -c %s %s; then, to uncommit the snapshot: "
+                # Unlike `reset HEAD~1`, moves only that branch, and only if it
+                # is still at the snapshot, so it is safe after a failed switch.
+                "git -C %s update-ref refs/heads/%s %s~1 %s",
                 root,
                 ", ".join(state.reasons) or "its current state",
                 record.repo_root,
                 self.claim.name,
+                snapshot,
+                record.repo_root,
+                self.claim.name,
+                snapshot,
                 snapshot,
             )
         return WorktreeRelease(
@@ -2196,21 +2267,28 @@ def _checkout_signature(
     )
 
 
-_MAX_GITDIR_POINTER_BYTES = 4096
+_MAX_GIT_METADATA_BYTES = 4096
+
+
+def _read_git_metadata(path: Path) -> bytes | None:
+    """A small regular file at ``path``, its parent already resolved, or None."""
+    if _is_link_entry(path):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_GIT_METADATA_BYTES:
+            return None
+        raw_bytes = os.read(fd, _MAX_GIT_METADATA_BYTES + 1)
+    finally:
+        os.close(fd)
+    return None if len(raw_bytes) > _MAX_GIT_METADATA_BYTES else raw_bytes
 
 
 def parse_gitdir_pointer(dot_git: Path) -> Path | None:
     try:
-        info = os.lstat(dot_git)
-        if (
-            _is_link_entry(dot_git)
-            or not stat.S_ISREG(info.st_mode)
-            or info.st_size > _MAX_GITDIR_POINTER_BYTES
-        ):
-            return None
-        with dot_git.open("rb") as handle:
-            raw_bytes = handle.read(_MAX_GITDIR_POINTER_BYTES + 1)
-        if len(raw_bytes) > _MAX_GITDIR_POINTER_BYTES:
+        if (raw_bytes := _read_git_metadata(dot_git)) is None:
             return None
         first_line = raw_bytes.decode("utf-8", errors="replace").splitlines()[0]
         raw = (
@@ -2285,7 +2363,7 @@ def _all_finished(
 
 
 def _checkout_admin_dir(root: Path) -> Path:
-    git = _git_python()
+    git = _git_python(root)
     try:
         with git.repo(root) as repo:
             admin = Path(repo.git.rev_parse("--absolute-git-dir").strip())
@@ -2356,17 +2434,18 @@ def _is_empty_or_git_file_only(root: Path) -> bool:
 
 
 def _resolve_commondir(git_dir: Path) -> Path:
-    commondir = git_dir / "commondir"
     try:
-        if _is_link_entry(commondir) or not stat.S_ISREG(os.lstat(commondir).st_mode):
+        if (raw_bytes := _read_git_metadata(git_dir / "commondir")) is None:
             return git_dir
-        lines = commondir.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return git_dir
-    rel = lines[0].strip() if lines else ""
-    if rel and "\x00" not in rel:
-        rel_path = Path(rel)
-        return (rel_path if rel_path.is_absolute() else git_dir / rel_path).resolve()
+        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+        rel = lines[0].strip() if lines else ""
+        if rel and "\x00" not in rel:
+            rel_path = Path(rel)
+            return (
+                rel_path if rel_path.is_absolute() else git_dir / rel_path
+            ).resolve()
+    except (OSError, RuntimeError, ValueError):
+        pass
     return git_dir
 
 
@@ -2504,7 +2583,7 @@ def _forget_checkout(
     shutil.rmtree(admin, onexc=_ignore_vanished)
     if branch is None:
         return
-    git = _git_python()
+    git = _git_python(repo_root)
     try:
         with git.repo(repo_root) as repo:
             if GitRepo(repo).branch_exists(branch):
@@ -2634,6 +2713,47 @@ def _delete_record_for(target: Path) -> None:
         claim.delete()
 
 
+def own_worktrees_root(cwd: Path) -> Path | None:
+    """Vibe's worktree folder for the repository holding ``cwd``, read without git."""
+    try:
+        return _own_worktrees_root(cwd)
+    except (WorktreeError, OSError, RuntimeError, ValueError):
+        return None
+
+
+def _own_worktrees_root(cwd: Path) -> Path | None:
+    for folder in (cwd, *cwd.parents):
+        dot_git = folder / ".git"
+        if not (dot_git.exists() or _is_link_entry(dot_git)):
+            continue
+        if dot_git.is_dir() and not _is_link_entry(dot_git):
+            repo_root, common_git_dir = folder, dot_git.resolve()
+        elif (common_git_dir := _linked_common_git_dir(dot_git)) is not None:
+            repo_root = common_git_dir.parent
+        else:
+            return None
+        return _worktree_root(repo_root, common_git_dir)
+    return None
+
+
+def _linked_common_git_dir(dot_git: Path) -> Path | None:
+    # Git links back only to its own worktrees: a copied ``.git`` file has no link.
+    if (git_dir := parse_gitdir_pointer(dot_git)) is None:
+        return None
+    try:
+        if (raw_bytes := _read_git_metadata(git_dir / "gitdir")) is None:
+            return None
+        backlink = Path(raw_bytes.decode("utf-8").strip())
+        if (git_dir / backlink).resolve() != dot_git.resolve():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    common_git_dir = _resolve_commondir(git_dir)
+    if common_git_dir.name != ".git" or git_dir.parent != common_git_dir / "worktrees":
+        return None
+    return common_git_dir
+
+
 def _worktree_root(repo_root: Path, common_git_dir: Path) -> Path:
     repo_dir = managed_bucket_name(repo_root, common_git_dir)
     managed_root = WORKTREES_DIR.path.resolve()
@@ -2661,7 +2781,7 @@ def _ensure_saved_directory(requested: Path) -> None:
 def _validate_existing_worktree(
     target: Path, expected_branch: str, expected_common_git_dir: Path
 ) -> None:
-    git = _git_python()
+    git = _git_python(target)
     if _has_linked_path_component(target):
         raise WorktreeError(
             f"Path {target} contains a symbolic link or junction, "

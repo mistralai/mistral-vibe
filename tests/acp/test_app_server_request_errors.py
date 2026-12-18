@@ -6,6 +6,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 from acp import RequestError
+from pydantic import JsonValue
 import pytest
 
 from tests.acp.conftest import _create_acp_agent
@@ -98,3 +99,31 @@ async def test_an_invalid_user_config_is_answered_as_a_configuration_error(
     assert str(raised.value).startswith("Cannot load the Vibe config.")
     assert problem in str(raised.value)
     assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_handler", [_list_sessions, _read_config_schema])
+@pytest.mark.parametrize(
+    ("data", "reported"),
+    [
+        ({"exceptionType": "MemoryError"}, 0),
+        ({"harnessCode": "session_store_failed"}, 1),
+        (None, 1),
+    ],
+)
+async def test_only_an_app_server_crash_already_logged_there_is_not_reported_again(
+    sentry_events: list[dict[str, Any]],
+    request_handler: Callable[[VibeAcpAgent], Awaitable[Any]],
+    data: JsonValue,
+    reported: int,
+) -> None:
+    error = ProtocolError(code=ProtocolErrorCode.INTERNAL_ERROR, message="", data=data)
+    agent = _agent_whose_host_fails(error)
+    try:
+        with pytest.raises(AppServerResponseError) as raised:
+            await request_handler(agent)
+    finally:
+        await agent.close()
+
+    assert raised.value.error == error
+    assert len(sentry_events) == reported

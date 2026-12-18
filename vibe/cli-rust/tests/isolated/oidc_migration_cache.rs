@@ -48,6 +48,7 @@ fn later_and_esc_write_7_day_cooldown_preserving_other_cache_sections() {
     let event = rx.try_recv().expect("later telemetry emitted");
     assert_eq!(event.name, telemetry::event::OIDC_MIGRATION_PROMPT_ACTION);
     assert_eq!(event.properties.get("action"), Some(&json!("later")));
+    assert_eq!(event.properties.get("mode"), Some(&json!("soft")));
 
     let raw = std::fs::read_to_string(&cache_path).unwrap();
     assert!(raw.contains("[update_cache]"));
@@ -143,6 +144,7 @@ fn failed_and_cancelled_sign_in_leave_api_key_mechanism_intact_and_record_cooldo
         event.properties.get("error_reason"),
         Some(&json!("access_denied"))
     );
+    assert_eq!(event.properties.get("mode"), Some(&json!("soft")));
 }
 
 #[test]
@@ -200,6 +202,7 @@ fn late_oidc_completion_after_cancel_still_rebinds_client_mechanism() {
                 cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                 stored_api_key_removal: None,
                 shell_api_key_preserved: false,
+                storage_notice: None,
             },
         },
     );
@@ -225,6 +228,7 @@ fn account_mismatch_rollback_stays_on_api_key_records_cooldown_and_warns() {
                 cli_auth_mechanism: Some(CliAuthMechanism::ApiKey),
                 stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
                 shell_api_key_preserved: false,
+                storage_notice: None,
             },
         },
     );
@@ -297,6 +301,7 @@ fn late_account_mismatch_rollback_after_cancel_keeps_api_key() {
                 cli_auth_mechanism: Some(CliAuthMechanism::ApiKey),
                 stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
                 shell_api_key_preserved: false,
+                storage_notice: None,
             },
         },
     );

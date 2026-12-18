@@ -880,6 +880,22 @@ class SessionBackendOidcMigration(Protocol):
     async def check_oidc_migration_eligibility(self) -> OidcMigrationEligibility: ...
 
 
+@runtime_checkable
+class SessionBackendOidcTenantSwitch(Protocol):
+    """Optional in-session OIDC tenant switch reservation hook on the active session."""
+
+    def tenant_switch_reservation(
+        self, session_id: str
+    ) -> AbstractAsyncContextManager[None]: ...
+
+
+@runtime_checkable
+class SessionBackendExperimentsRefresh(Protocol):
+    """Optional mid-session GrowthBook re-evaluation on auth or tenant switches."""
+
+    def refresh_experiments_for_auth_change(self) -> None: ...
+
+
 class SessionBackendHost(Protocol):
     @property
     def harness_kind(self) -> SessionBackendKind: ...

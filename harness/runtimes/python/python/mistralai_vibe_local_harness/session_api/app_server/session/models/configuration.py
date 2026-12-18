@@ -51,18 +51,24 @@ type InstructionsContent = Annotated[
     str, Field(pattern=INSTRUCTIONS_CONTENT_PATTERN, description="Text that is not blank.")
 ]
 
-type HookType = Literal[
-    "pre_agent_turn",
-    "post_agent_turn",
-    "pre_llm_call",
-    "post_llm_call",
-    "pre_mcp_tool_call",
-    "post_mcp_tool_call",
-    "pre_client_tool_call",
-    "post_client_tool_call",
-    "pre_tool_call",
-    "post_tool_call",
+type PostCompactionHookType = Annotated[
+    Literal["post_compaction"], Field(json_schema_extra=EXPERIMENTAL)
 ]
+type HookType = (
+    Literal[
+        "pre_agent_turn",
+        "post_agent_turn",
+        "pre_llm_call",
+        "post_llm_call",
+        "pre_mcp_tool_call",
+        "post_mcp_tool_call",
+        "pre_client_tool_call",
+        "post_client_tool_call",
+        "pre_tool_call",
+        "post_tool_call",
+    ]
+    | PostCompactionHookType
+)
 DEFAULT_CONCURRENT_CHILD_TURN_LIMIT: Final = 10
 DEFAULT_MAX_SUBAGENT_DEPTH: Final = 2
 # The longest program budget an agent may ask for (4 hours); fits Core's u64 budget in ms.

@@ -305,5 +305,5 @@ async fn denial_without_session_id_falls_back_to_the_active_session() {
     );
     // The deny result is registered so a rejection is delivered, not dropped.
     let deny_id = deny["id"].as_u64().unwrap();
-    assert!(pending.take(deny_id).is_some());
+    assert!(pending.remove(deny_id));
 }

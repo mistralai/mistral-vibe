@@ -1,0 +1,91 @@
+[
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.prompt_shown",
+   "properties": {
+    "mode": "forced"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "setup/oidc-start",
+  "params": {
+   "deferApiKeyCleanup": true,
+   "removeStoredApiKey": true
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.prompt_action",
+   "properties": {
+    "action": "accept",
+    "mode": "forced"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "setup/oidc-poll",
+  "params": {
+   "attemptId": "mig-forced-1"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.outcome",
+   "properties": {
+    "api_key_removal": "skipped",
+    "error_reason": "access_denied",
+    "error_type": "oidc_error",
+    "mode": "forced",
+    "outcome": "failed"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "setup/oidc-start",
+  "params": {
+   "deferApiKeyCleanup": true,
+   "removeStoredApiKey": true
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.prompt_action",
+   "properties": {
+    "action": "accept",
+    "mode": "forced"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "setup/oidc-poll",
+  "params": {
+   "attemptId": "mig-forced-2"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.outcome",
+   "properties": {
+    "api_key_removal": "removed",
+    "mode": "forced",
+    "outcome": "completed"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

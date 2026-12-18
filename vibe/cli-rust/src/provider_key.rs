@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::chat_input::Action;
 use crate::config_write::Scope;
 use crate::proxy_setup::Field;
-use crate::server::{method, Client};
+use crate::server::{method, CliAuthMechanism, Client};
 use crate::setup::auth::rpc::{self, SetupError, StoreOutcome};
 use crate::telemetry::{self, event};
 use crate::utils::text::first_line;
@@ -64,6 +64,7 @@ pub struct Event {
     /// `save_error` (the server did not complete it) or `request_failed`.
     pub error_type: Option<&'static str>,
     pub config: Option<Value>,
+    pub cli_auth_mechanism: Option<CliAuthMechanism>,
 }
 
 /// Open the prompt when `alias` names a model whose provider key is missing; false otherwise.
@@ -75,13 +76,32 @@ pub fn ask(app: &mut App, alias: &str, then: Then) -> bool {
     let Some(missing) = &model.missing_api_key else {
         return false;
     };
+    open_prompt(
+        app,
+        format!("{} requires {}", model.display_name, missing.env_var),
+        missing.provider.clone(),
+        then,
+    )
+}
+
+/// Open the prompt for a named provider directly (e.g. Mistral 401 API-key replacement).
+pub fn ask_for_mistral(app: &mut App) -> bool {
+    open_prompt(
+        app,
+        "Mistral requires MISTRAL_API_KEY".to_owned(),
+        "mistral".to_owned(),
+        Then::Chat,
+    )
+}
+
+fn open_prompt(app: &mut App, title: String, provider: String, then: Then) -> bool {
     if app.provider_key.open {
         return true;
     }
     app.provider_key = ProviderKeyApp {
         open: true,
-        title: format!("{} requires {}", model.display_name, missing.env_var),
-        provider: missing.provider.clone(),
+        title,
+        provider,
         then,
         prompt_id: Uuid::new_v4().to_string(),
         ..ProviderKeyApp::default()
@@ -153,15 +173,24 @@ fn submit(app: &mut App, client: &Arc<Client>) {
     let client = client.clone();
     crate::ui_event::spawn(app, async move {
         let stored = rpc::store_credential(&client, &provider, &api_key, false, cwd.as_deref());
-        let (outcome, error_type) = match stored.await {
-            Ok(StoreOutcome::Completed { .. }) => (Ok(()), None),
+        let (outcome, error_type, cli_auth_mechanism) = match stored.await {
+            Ok(StoreOutcome::Completed {
+                cli_auth_mechanism, ..
+            }) => (
+                Ok(()),
+                None,
+                cli_auth_mechanism
+                    .as_deref()
+                    .and_then(CliAuthMechanism::from_wire),
+            ),
             Ok(StoreOutcome::EnvVarError { detail } | StoreOutcome::SaveError { detail }) => {
-                (Err(detail), Some("save_error"))
+                (Err(detail), Some("save_error"), None)
             }
-            Err(SetupError::Failed(error)) => (Err(error), Some("request_failed")),
+            Err(SetupError::Failed(error)) => (Err(error), Some("request_failed"), None),
             Err(SetupError::Unavailable) => (
                 Err("the app server does not support it".to_owned()),
                 Some("request_failed"),
+                None,
             ),
         };
         let config = match (&outcome, session_id) {
@@ -176,6 +205,7 @@ fn submit(app: &mut App, client: &Arc<Client>) {
             outcome,
             error_type,
             config,
+            cli_auth_mechanism,
         }
     });
 }
@@ -197,6 +227,12 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
     }
     let then = app.provider_key.then.clone();
     finish(app, true);
+    if let Some(mech) = event.cli_auth_mechanism {
+        client.set_cli_auth_mechanism(mech);
+        app.oidc_migration.pending_forced = false;
+        app.whoami.clear();
+        crate::post_ready::fetch(app, client);
+    }
     match then {
         Then::Pick { scope, alias } if app.model_picker.open => {
             crate::model_picker::pick(app, client, scope, alias);

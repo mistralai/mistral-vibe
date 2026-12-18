@@ -207,7 +207,9 @@ impl ToolContracts {
             .output_schema
             .as_ref()
             .expect("Runtime built-ins must declare an output schema");
-        validate_json_schema(schema, value).map_err(|rejection| rejection.detail(schema))
+        // A refused result can hold private content, so the error names the field, never the value.
+        validate_json_schema(schema, value)
+            .map_err(|rejection| rejection.detail_without_values(schema))
     }
 
     fn input_schema(&self, tool: &ExternalTool) -> Result<&Value, CoreError> {

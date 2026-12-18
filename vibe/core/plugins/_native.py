@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import tomllib
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
 
 from pydantic import (
     BaseModel,
@@ -23,7 +23,14 @@ from pydantic import (
 )
 
 from vibe.agents import AgentSafety, AgentType
-from vibe.core.agents.models import AgentProfile
+from vibe.core.agents.models import (
+    AGENT_THINKING_KEY,
+    AgentProfile,
+    agent_thinking_invalid,
+    agent_thinking_requires_model,
+    agent_thinking_unavailable,
+    thinking_unavailable_message,
+)
 from vibe.core.agents.registry import apply_profile_overrides
 from vibe.core.config import (
     MCPServer,
@@ -377,6 +384,7 @@ class _PluginAgentDocument(BaseModel):
     description: str = Field(min_length=1, max_length=300)
     safety: Literal["safe", "neutral", "destructive", "yolo"] = "neutral"
     active_model: str | None = Field(default=None, min_length=1)
+    thinking: Any = None
     instructions: str | None = Field(default=None, max_length=65_536)
     enabled_tools: list[str] = Field(default_factory=list, max_length=128)
     disabled_tools: list[str] = Field(default_factory=list, max_length=128)
@@ -1975,27 +1983,8 @@ class PluginResolver:
                 )
                 continue
             name = f"{plugin.component_prefix}:{child.stem}"
-            overrides: dict[str, object] = {}
-            if document.active_model is not None:
-                overrides["active_model"] = document.active_model
-            if document.enabled_tools:
-                overrides["enabled_tools"] = document.enabled_tools
-            if document.disabled_tools:
-                overrides["disabled_tools"] = document.disabled_tools
-            if document.tools:
-                overrides["tools"] = {
-                    tool_name: config.model_dump(exclude_none=True)
-                    for tool_name, config in document.tools.items()
-                }
-            profile = AgentProfile(
-                name=name,
-                display_name=document.display_name
-                or child.stem.replace("-", " ").title(),
-                description=document.description,
-                safety=AgentSafety(document.safety),
-                agent_type=AgentType.SUBAGENT,
-                overrides=overrides,
-                instructions=document.instructions,
+            profile = self._plugin_agent_profile(
+                plugin, name, child, source_file, document
             )
             if self._config_orchestrator is not None:
                 try:
@@ -2017,6 +2006,21 @@ class PluginResolver:
                         )
                     )
                     continue
+                model = candidate.config.get_active_model()
+                level = agent_thinking_unavailable(profile.overrides, model)
+                if level is not None:
+                    self._issues.append(
+                        PluginConfigIssue(
+                            file=source_file,
+                            message=thinking_unavailable_message(
+                                f"Plugin '{plugin.name}' agent '{name}'", model, level
+                            ),
+                            severity="warning",
+                            code="plugin.agent.thinking_unavailable",
+                            source_format=plugin.source_format,
+                            component="agent",
+                        )
+                    )
             definitions.append(
                 PluginAgentDefinition(
                     plugin_name=plugin.name,
@@ -2027,6 +2031,72 @@ class PluginResolver:
                 )
             )
         return tuple(definitions)
+
+    def _plugin_agent_profile(
+        self,
+        plugin: PluginDescriptor,
+        name: str,
+        child: Path,
+        source_file: Path,
+        document: _PluginAgentDocument,
+    ) -> AgentProfile:
+        overrides: dict[str, object] = {}
+        if document.active_model is not None:
+            overrides["active_model"] = document.active_model
+        if document.thinking is not None:
+            overrides[AGENT_THINKING_KEY] = document.thinking
+        if document.enabled_tools:
+            overrides["enabled_tools"] = document.enabled_tools
+        if document.disabled_tools:
+            overrides["disabled_tools"] = document.disabled_tools
+        if document.tools:
+            overrides["tools"] = {
+                tool_name: config.model_dump(exclude_none=True)
+                for tool_name, config in document.tools.items()
+            }
+        written = agent_thinking_invalid(overrides)
+        if written is not None:
+            del overrides[AGENT_THINKING_KEY]
+            self._issues.append(
+                PluginConfigIssue(
+                    file=source_file,
+                    message=(
+                        f"Plugin '{plugin.name}' agent '{name}' sets "
+                        f"'{AGENT_THINKING_KEY}' to {written!r}, which is not a "
+                        "thinking level; its model's default applies."
+                    ),
+                    severity="warning",
+                    code="plugin.agent.thinking_invalid",
+                    source_format=plugin.source_format,
+                    component="agent",
+                )
+            )
+        elif agent_thinking_requires_model(overrides):
+            del overrides[AGENT_THINKING_KEY]
+            self._issues.append(
+                PluginConfigIssue(
+                    file=source_file,
+                    message=(
+                        f"Plugin '{plugin.name}' agent '{name}' sets "
+                        f"'{AGENT_THINKING_KEY}' without 'active_model'; the level "
+                        "needs a model to pin, so it is ignored. Set 'active_model' "
+                        "alongside 'thinking'."
+                    ),
+                    severity="warning",
+                    code="plugin.agent.thinking_requires_model",
+                    source_format=plugin.source_format,
+                    component="agent",
+                )
+            )
+        return AgentProfile(
+            name=name,
+            display_name=document.display_name or child.stem.replace("-", " ").title(),
+            description=document.description,
+            safety=AgentSafety(document.safety),
+            agent_type=AgentType.SUBAGENT,
+            overrides=overrides,
+            instructions=document.instructions,
+        )
 
     def _load_libraries(
         self, plugin: PluginDescriptor, extension: _VibePluginExtension | None

@@ -14,6 +14,7 @@ use crate::commands::compact;
 use crate::commands::retry;
 use crate::commands::submission;
 use crate::commands::submission::new_message_id;
+use crate::operation;
 use crate::session_state::Adopt;
 use crate::startup::StartupEvent;
 use crate::transcript::local;
@@ -25,41 +26,34 @@ use crate::{
     startup, subagents, todo_tracker, turn_summary, ui,
 };
 
-/// Returns true if a deferred `/exit` was replayed during the Ready event.
+/// Reduce one handshake step.
 pub fn apply_startup_event(
     app: &mut App,
     client: &Arc<Client>,
     config_tx: &mpsc::Sender<config::Loaded>,
     event: StartupEvent,
-) -> bool {
+) {
     match event {
         StartupEvent::Trust(details) => {
             app.session.trust_prompted = true;
             crate::trust_folders::open(app, *details);
-            false
         }
         StartupEvent::Attached(session_id) => {
             app.set_session_id(session_id.clone());
             if app.config_screen.open {
                 config::load(session_id, client, config_tx, true);
             }
-            false
         }
         StartupEvent::Config(config) => {
             show_startup_config(app, *config);
             show_dangerous_directory_warning(app);
-            false
         }
-        StartupEvent::Ready(ready) => {
-            apply_ready(app, client, config_tx, *ready);
-            false
-        }
+        StartupEvent::Ready(ready) => apply_ready(app, client, config_tx, *ready),
         StartupEvent::MissingApiKey { .. } => {
             // The wizard is a pre-session surface:
             // the loop exits on this verdict and the entrypoint reruns the
             // wizard, so the reducer only logs.
             tracing::warn!(vibe_boundary = "startup", "missing API key; setup required");
-            false
         }
         StartupEvent::ConfigError(message) => {
             let message = format!("Invalid configuration: {message}");
@@ -68,14 +62,12 @@ pub fn apply_startup_event(
             app.session.startup_error = Some(message);
             app.view.transcript.remove(RESUME_STATUS_ID);
             app.set_status(Status::Failed);
-            false
         }
         StartupEvent::Failed(error) => {
             // The handshake already logged it, fatal only for a client bug.
             app.session.startup_error = Some(error);
             app.view.transcript.remove(RESUME_STATUS_ID);
             app.set_status(Status::Failed);
-            false
         }
     }
 }
@@ -189,9 +181,8 @@ fn apply_ready(
         absorbed,
     } = ready;
     observability::level::set_config_log_level(config.log_level.as_deref());
-    observability::sentry::init_sentry(
+    observability::sentry::apply_ready_gate(
         config.crash_reports_enabled,
-        false,
         [("entrypoint".to_owned(), "vibe-rs".to_owned())].into(),
     );
     let state = match serde_json::from_value::<crate::server::PublicSessionState>(state) {
@@ -230,27 +221,14 @@ fn apply_ready(
     app.view
         .transcript
         .set_show_reasoning(startup::read_show_thinking_nodes(&runtime));
-    message_queue::reconcile_snapshot(app, client, &state);
-    app.set_session_id(state.session.id.clone());
     sync_session_log(app, &runtime);
-    if matches!(attach, startup::Attach::Resumed(_))
-        || state
-            .history
-            .as_ref()
-            .is_some_and(|history| !history.is_empty())
-    {
+    // Prompts typed while starting belong to no session yet: they wait for this one or the page's.
+    let held = message_queue::take_held(app);
+    crate::session_state::adopt(app, client, &state, Adopt::Replace);
+    message_queue::append_held(app, held);
+    if matches!(attach, startup::Attach::Resumed(_)) {
         app.session.session_persisted |= app.session.session_log_enabled;
     }
-    crate::background_work::adopt_state(app, &state);
-    crate::loops::adopt_state(app, &state);
-    app.subagents.seed_snapshot(state.child_sessions.clone());
-    subagents::refresh(app);
-    app.todo_tracker.seed_from_history(state.history.as_ref());
-    crate::goal::adopt(app, state.session.goal.clone(), true);
-    crate::goal::sync_running_turn(app, &state.session.id, state.turns.as_deref());
-    sessions_page::load_history(app, &state);
-    // The ready read below reads the live branch.
-    crate::worktree::track_state(app, &state);
     app.session.tokens = startup::read_tokens(&runtime);
     app.subagents.main_tokens = app.session.tokens;
     app.session.context_reading = app.session.tokens.0;
@@ -259,13 +237,6 @@ fn apply_ready(
     // session's own tracking: a resumed session's restored effect carries the
     // original run's `created`, and reuse must stay non-cleaning.
     app.session.prepared_worktree = prepared;
-    // The notifications the settle wait absorbed, applied once the state they
-    // follow exists, so the footer lands on the worktree before first paint.
-    for notification in absorbed {
-        if !apply_notification(app, client, &notification) {
-            tracing::debug!("absorbed notification deferred; no approval is pending pre-TUI");
-        }
-    }
     // Snapshot the usage baseline once the session attaches.
     app.session.usage_baseline = Some(session_exit::current_usage(app));
     app.completion.skills = startup::read_skills(&runtime);
@@ -298,8 +269,7 @@ fn apply_ready(
             .as_deref()
             .is_none_or(|prompt| prompt.is_empty())
         && app.queue.is_empty()
-        && app.pending_command.is_none()
-        && app.session.pending_shell.is_none();
+        && app.waiting.is_empty();
     startup::banners::mount(app, &runtime, client);
     // Read the what's-new gate inside mount before scheduling the update
     // check; keeping the spawn after mount preserves that ordering.
@@ -314,6 +284,9 @@ fn apply_ready(
     crate::storage_panel::startup::read(app, client);
     completion_manager::refresh(app);
     adopt_active_turn(app, &state);
+    // What the settle wait absorbed and the session events kept since land past the state, before
+    // first paint: the footer lands on the worktree.
+    crate::resync::started(app, client, &state, absorbed);
     approval::show_pending(app);
     question_app::show_pending(app);
     if page {
@@ -322,9 +295,7 @@ fn apply_ready(
     }
     record_startup(app, &attach, is_cold_start);
     crate::shared_server::telemetry::record(app);
-    crate::resync::run_deferred(app, client);
     attach_notice(app, attach);
-    crate::commands::shell::flush_pending(app, client);
     // The startup page owns the startup: held prompts wait for the session the
     // user opens or keeps, and the positional one is dropped when they leave.
     app.session.held_for_picker = page;
@@ -332,10 +303,8 @@ fn apply_ready(
         message_queue::flush_pending(app, client);
         process_initial_prompt(app, client);
     }
-    // Prompts flush before the deferred slash command; a prompt-then-command typed
-    // during Starting thus dispatches in that order regardless of submission
-    // order.
-    submission::flush_pending(app, client, config_tx);
+    // Prompts typed while starting are queued turns: they go first, then the waiting actions in order.
+    crate::commands::waiting::flush(app, client, config_tx);
 }
 
 /// Startup telemetry, sent once. `teleport_on_start` stays in the event schema
@@ -604,7 +573,8 @@ pub fn adopt_active_turn(app: &mut App, state: &crate::server::PublicSessionStat
     app.set_active_turn(active_turn_id.clone());
     if active_turn_id.is_none() {
         crate::thinking_picker::turn_ended(app);
-        return app.set_status(Status::Ready);
+        app.set_status(Status::Ready);
+        return message_queue::follow(app);
     }
     // `set_status` keeps a running loader, but the resumed turn is not the one
     // it timed (the picker can open over a generating session): start afresh,
@@ -711,6 +681,10 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         crate::storage_panel::on_updated(app, &event.params);
         return true;
     }
+    if event.method == notification::STORAGE_LEFTOVERS_CLEAN_PROGRESS {
+        crate::storage_panel::on_clean_progress(app, &event.params);
+        return true;
+    }
     if event.method == notification::SESSION_LEASE_ENDED {
         sessions_page::leases::on_ended(app);
         return true;
@@ -740,9 +714,6 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         if is_foreign_session_id(app, &event.params) {
             return true;
         }
-        // Applied before the Starting gate: the worktree move can land between
-        // session/start and the handshake's last read, and the state-only
-        // updates are safe pre-ready.
         if let Some(patch) = event.params.get("patch") {
             crate::worktree::track_patch(app, patch);
             // A subagent's own loops are not this session's.
@@ -754,15 +725,6 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             app.terminal_notifier.set_default_title(title);
         }
         crate::goal::track_patch(app, &event.params);
-        return true;
-    }
-    // Warnings/errors are never re-sent in the snapshot: surface them pre-Ready too.
-    if matches!(app.session.status, Status::Starting | Status::Failed)
-        && !matches!(
-            event.method.as_str(),
-            notification::WARNING | notification::ERROR
-        )
-    {
         return true;
     }
     // The replaced session's dialogs close when the clear lands (`clear::confirmed`),
@@ -845,8 +807,12 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             }
             let turn = PublicTurn::read(&event.params);
             crate::goal::turn_started(app, turn.id.clone(), turn.queue_item_id.is_some());
-            app.set_active_turn(turn.id);
-            let interrupt = message_queue::take_interrupt_on_start(app);
+            let queue_item_id = turn.queue_item_id.as_deref();
+            let unqueued = !queue_item_id.is_some_and(|id| message_queue::holds(app, id));
+            let retrying = operation::take_retry(app, turn.id.as_deref(), unqueued);
+            app.set_active_turn(turn.id.clone());
+            let interrupt = message_queue::take_cancel(app, queue_item_id, retrying);
+            message_queue::settle_promotion(app, queue_item_id);
             // A take-back belongs to the turn it interrupts, never to a later one:
             // any other start gives it up and mounts the marker it skipped.
             if !interrupt {
@@ -873,8 +839,8 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
                     .on_turn_started(app.session.active_turn_id.as_deref(), since);
             }
         }
-        // The server promotes the next queued prompt itself; the loading area goes
-        // idle until its `turn/started` arrives.
+        // The server promotes the next queued prompt itself: the loader keeps
+        // running until it starts, or goes idle when the queue holds it.
         notification::TURN_COMPLETED => {
             let turn = PublicTurn::read(&event.params);
             let status = turn.status();
@@ -896,6 +862,10 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             app.view.transcript.settle_reasoning();
             app.view.transcript.settle_compactions(None);
             app.set_active_turn(None);
+            // A `/retry` turn that ends without a start we saw ends its operation and its interrupt too.
+            if operation::take_retry(app, turn.id.as_deref(), false) {
+                message_queue::drop_unqueued_cancel(app);
+            }
             app.session.interrupted_turn = None;
             // The server applies held picks at every turn boundary, an auto-continued one included.
             crate::thinking_picker::turn_ended(app);
@@ -904,8 +874,13 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             if retry::auto_continue_incomplete_stream(app, client, &turn) {
                 return true;
             }
+            message_queue::turn_completed(app, client, turn.queue_item_id.as_deref());
             settle_turn_end(app, client, &turn);
-            app.set_status(Status::Ready);
+            // Another queued turn follows: no completion yet, and no idle flicker.
+            let more = status != Some("interrupted") && message_queue::runs_next(app);
+            if !more {
+                app.set_status(Status::Ready);
+            }
             // A failure feeds the summary its error, unless it auto-retries
             // (`incomplete_stream` with no queued work); an interrupt drops the
             // data entirely; then the summary is requested.
@@ -939,23 +914,16 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             } else if !hook_skipped {
                 app.terminal_notifier.record_run(context);
             }
-            if !interrupted && !app.queue.is_empty() && !app.queue.paused {
-                app.session.deferred_completion = turn
-                    .queue_item_id
-                    .filter(|id| app.queue.promotion_pending(id));
-            }
             if !interrupted {
                 crate::terminal_notifier::report_run(app);
             }
-            crate::commands::compact_queue::run_queued(app, client);
         }
         notification::TURN_QUEUE_UPDATED => {
             if let Some(queue) = event.params.get("queue") {
-                message_queue::sync(app, queue);
+                message_queue::sync(app, client, queue);
             }
             // A queue the server paused leaves the session idle.
             crate::terminal_notifier::report_run(app);
-            crate::commands::compact_queue::run_queued(app, client);
         }
         notification::SESSION_STATS_UPDATED => {
             let stats: crate::server::SessionStats =
@@ -984,7 +952,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             }
         }
         notification::SESSION_COMPACTED => {
-            compact::apply_compacted_notification(app, &event.params);
+            compact::apply_compacted_notification(app, client, &event.params);
         }
         // A child session update upserts the child, announces its ready or
         // failed transition, and coalesce the viewed child's transcript refresh.
@@ -1011,7 +979,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         // live session from here on, or every later notification reads as foreign.
         notification::SESSION_CONTEXT_CLEARED => {
             if let Some(state) = compact::handoff_state(&event.params) {
-                crate::background_work::adopt_session(app, &state);
+                crate::session_state::adopt(app, client, &state, Adopt::Handoff);
                 subagents::reset_views(app);
                 subagents::refresh(app);
             }
@@ -1042,6 +1010,11 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         // ignore it and derive the retry label from `PublicSessionState.retrying`
         // via `sync_retrying_label` on `session/snapshot`.
         notification::TURN_RETRYING => {}
+        notification::SESSION_SIDE_QUESTION_DELTA => {
+            crate::side_question::stream(app, &event.params)
+        }
+        // The handshake reads the runtime itself once the session is attached.
+        notification::RUNTIME_UPDATED if !app.session.status.is_started() => {}
         // Narration cancels only on a narrator config change; a plain runtime
         // refresh (after resume, turn/completed, ...) does not.
         notification::RUNTIME_UPDATED => {
@@ -1087,17 +1060,36 @@ fn entry_finishes_reasoning(entry: &EntryHead) -> bool {
 /// A turn ended, live or as read after a resync: its failure row and `/retry` offer, the provider
 /// key prompt for a turn refused for its key, and the queued `/compact` it drops.
 pub fn settle_turn_end(app: &mut App, client: &Arc<Client>, turn: &PublicTurn) {
-    settle_retry(app, turn);
-    if turn.error_code() == Some("invalid_api_key") {
-        crate::provider_key::ask_for_active_model(app);
-    }
-    drop_queued_compact(app, client, turn.status());
+    use std::io::IsTerminal;
+    let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    settle_turn_end_with_tty(app, client, turn, is_terminal);
 }
 
-/// A turn that failed or was interrupted drops the queued `/compact`, with a notice. Esc already
-/// dropped it silently; another client or an approval timeout did not.
-fn drop_queued_compact(app: &mut App, client: &Arc<Client>, status: Option<&str>) {
-    let dropped = match status {
+/// Testable entry point for `settle_turn_end` with an explicit TTY flag.
+pub fn settle_turn_end_with_tty(
+    app: &mut App,
+    client: &Arc<Client>,
+    turn: &PublicTurn,
+    is_terminal: bool,
+) {
+    settle_retry(app, turn);
+    if !crate::oidc_recovery::maybe_open_from_turn_with_tty(app, turn, is_terminal)
+        && !app.oidc_recovery.open
+        && turn.error_code() == Some("invalid_api_key")
+    {
+        crate::provider_key::ask_for_active_model(app);
+    }
+    settle_queued_compact(app, client, turn);
+}
+
+/// A turn that failed or was interrupted drops the queued `/compact`, with a notice, unless Enter
+/// or Tab kept it through that interrupt. Esc already dropped it silently; another client or an
+/// approval timeout did not.
+fn settle_queued_compact(app: &mut App, client: &Arc<Client>, turn: &PublicTurn) {
+    if crate::commands::compact_queue::requeue(app) {
+        return;
+    }
+    let dropped = match turn.status() {
         Some("failed") => "the turn failed",
         Some("interrupted") => "the turn was interrupted",
         _ => return,

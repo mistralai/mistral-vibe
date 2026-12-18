@@ -29,6 +29,7 @@ pub enum Event {
 
 /// `/context` and the footer's token counter: open the app and read the breakdown.
 pub fn open(app: &mut App, client: &Arc<Client>) {
+    crate::usage_app::close(app);
     app.context_app.open = true;
     app.context_app.breakdown = None;
     app.context_app.error = None;

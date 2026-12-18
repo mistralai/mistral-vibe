@@ -34,14 +34,31 @@ class WaitArgs(BaseModel):
 # set when the Runtime next commits Core input.
 type ModelInputSignal = Callable[[], Awaitable[asyncio.Event | None]]
 
+# Whether anything can still end a wait before its deadline: pending input,
+# declared external input, a running subagent, a background process or another
+# Session that owes this one a reply.
+type ModelWaitWakeSource = Callable[[], Awaitable[bool]]
+
+# Its own code, so logs and clients tell this expected outcome from a broken tool.
+NOTHING_TO_WAIT_ON_CODE = "nothing_to_wait_on"
+NOTHING_TO_WAIT_ON = (
+    "Nothing can end this wait: no subagent, background process or other "
+    "session can still send you input. "
+    "End your turn instead."
+)
+
 
 async def execute_model_wait(
     action: RustRuntimeBuiltinToolCallAction,
     input_signal: ModelInputSignal,
     *,
     max_wait_ms: int,
+    has_wake_source: ModelWaitWakeSource,
 ) -> RustToolSucceededEvent | RustToolFailedEvent:
     """Wait for committed Session input or the action's absolute deadline.
+
+    A wait that nothing can end early fails at once rather than block the Turn
+    until its deadline.
 
     The wait is read-only: it neither consumes nor copies input. Core commits
     the pending input into model context once this result is applied.
@@ -63,6 +80,9 @@ async def execute_model_wait(
         committed = await input_signal()
         if committed is None:
             return _waited(action, "input_available")
+        # Checked on each wake-up: the last source can end without leaving input.
+        if not await has_wake_source():
+            return _failed(action, NOTHING_TO_WAIT_ON, code=NOTHING_TO_WAIT_ON_CODE)
         remaining_ms = deadline_unix_ms - _now_unix_ms()
         if remaining_ms <= 0:
             return _waited(action, "timeout")
@@ -88,14 +108,14 @@ def _waited(
 
 
 def _failed(
-    action: RustRuntimeBuiltinToolCallAction, message: str
+    action: RustRuntimeBuiltinToolCallAction, message: str, *, code: str = "tool_failed"
 ) -> RustToolFailedEvent:
     return RustToolFailedEvent(
         action_id=action.action_id,
         call_id=action.call_id,
         result=RustToolFailureResult(
             error=RustProtocolError(
-                code="tool_failed", message=message, retryable=False, details=None
+                code=code, message=message, retryable=False, details=None
             )
         ),
     )

@@ -1095,14 +1095,14 @@ async def _attempt_oauth_login(
 
 
 def _initialize_message(client_info: MCPClientInfo | None) -> dict[str, object]:
-    from mcp.types import LATEST_PROTOCOL_VERSION
+    from mcp.types.version import LATEST_HANDSHAKE_VERSION
 
     return {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": LATEST_PROTOCOL_VERSION,
+            "protocolVersion": LATEST_HANDSHAKE_VERSION,
             "capabilities": {},
             "clientInfo": {
                 "name": client_info.name if client_info else MCP_CLIENT_NAME,

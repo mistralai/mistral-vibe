@@ -167,6 +167,8 @@ class UserAnswer:
     choice: UserChoice
     path_scope: str | None = None
     """``exact`` or ``directory_recursive``, among the scopes the prompt offered."""
+    feedback: str | None = None
+    """Optional note the user gave when denying the call."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -931,8 +933,9 @@ class ApprovalGate:
                     interrupt_turn=True,
                 )
             case "deny":
+                feedback = answer.feedback.strip() if answer.feedback else ""
                 return _Decided(
-                    _deny(USER_DENIAL_REASON),
+                    _deny(feedback or USER_DENIAL_REASON),
                     line.make("skip", "ask", "user"),
                     Settlement("denied", "user", None),
                 )

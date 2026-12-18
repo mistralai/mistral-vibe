@@ -134,7 +134,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
         app.older_history.loading = false;
         app.older_history.refused = Some(event.cursor);
         // The rewind that waited on this page waits on one the read will bring, if at all.
-        app.rewind.older = false;
+        crate::rewind::cancel_older(app);
         // A read in flight brings the transcript a new cursor; restarting it would drop the
         // session events it holds.
         if !crate::resync::reading(app) {
@@ -159,6 +159,7 @@ fn prepend(app: &mut App, event: Event) {
         return;
     };
     if failed {
+        crate::rewind::cancel_older(app);
         crate::ui::notice::show(app, Severity::Warning, "Failed to load older messages.", 6);
     }
     if added == 0 {

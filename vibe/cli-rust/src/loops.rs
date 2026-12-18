@@ -43,26 +43,7 @@ pub struct LoopsApp {
 }
 
 /// The instructions pane's scroll over what it last showed.
-#[derive(Debug, Default)]
-pub struct Details {
-    /// The loop it shows; another loop starts at the top.
-    pub shown: Option<String>,
-    pub scroll: usize,
-    /// The instructions' lines and how many fit, as last rendered.
-    pub lines: usize,
-    pub visible: usize,
-}
-
-impl Details {
-    /// Scroll by `amount` lines, stopping at either end.
-    pub fn scroll_by(&mut self, down: bool, amount: usize) {
-        let target = match down {
-            true => self.scroll.saturating_add(amount),
-            false => self.scroll.saturating_sub(amount),
-        };
-        self.scroll = target.min(self.lines.saturating_sub(self.visible));
-    }
-}
+pub type Details = crate::pane_scroll::PaneScroll;
 
 /// An answer to a `loops/*` request, with the session it was sent for.
 #[derive(Debug)]

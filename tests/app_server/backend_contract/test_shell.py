@@ -15,11 +15,12 @@ import respx
 from tests.app_server.backend_contract.conftest import (
     BackendContractConnection,
     connect_backend_contract_host,
+    refused,
 )
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess, create_harness_server
 from vibe.app_server.client import AppServerClient
-from vibe.app_server.events import HistoryEntryAdded, HistoryEntryUpdated
+from vibe.app_server.events import HistoryEntryAdded, HistoryEntryUpdated, TurnCompleted
 from vibe.app_server.host import AppServerHost
 from vibe.app_server.models import (
     CancelledEffectState,
@@ -32,6 +33,7 @@ from vibe.app_server.protocol import (
     AppServerResponseError,
     ClientCapabilities,
     ClientInfo,
+    ProtocolErrorCode,
     SessionOptions,
     SessionShellCommandParams,
 )
@@ -119,6 +121,174 @@ async def test_manual_shell_command_reports_the_exit_code_of_a_failure(
     sent = backend_contract_mistral_api.calls.last.request.content.decode()
     assert "Exit code: 3" in sent
     assert "nope" in sent
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_a_prompt_queued_during_a_manual_shell_command_waits_for_its_output(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_session: AppServerSession,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A manual `!` command that runs until the test releases it.
+    *Do*: Queue a prompt while it runs, then release the command.
+    *Assert*: The prompt stays queued while the command runs, and its Turn
+    reaches the model with the command's output in context.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        side_effect=[backend_contract_mistral_response("answer")]
+    )
+    session = backend_contract_session
+    release = tmp_path / "release"
+    stream = session.resources.shell.run(
+        f"while [ ! -e '{release}' ]; do sleep 0.05; done; printf 'hello from the shell'"
+    )
+    assert isinstance(await anext(stream), HistoryEntryAdded)
+
+    # Do
+    queued = await session.enqueue("what did that print?")
+    await asyncio.sleep(0.3)
+    held = await session.read_turn_queue()
+    calls_during = backend_contract_mistral_api.call_count
+    release.touch()
+    _ = [event async for event in stream]
+    async with asyncio.timeout(10):
+        async for event in session.events():
+            if isinstance(event, TurnCompleted):
+                break
+
+    # Assert
+    assert [item.id for item in held.items] == [queued.id]
+    assert calls_during == 0, "the queued prompt started before the command ended"
+    sent = backend_contract_mistral_api.calls.last.request.content.decode()
+    assert "hello from the shell" in sent
+    assert "what did that print?" in sent
+
+
+@pytest.mark.both_paths
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_a_prompt_sent_during_a_manual_shell_command_on_the_direct_path_is_refused(
+    session_api_path: bool,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_session: AppServerSession,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: The local runtime owns the queue; a manual `!` command runs.
+    *Do*: Send a prompt while it runs.
+    *Assert*: It is refused, so no Turn starts without the command's output.
+    """
+    if session_api_path:
+        pytest.skip("the app server's queue holds the prompt instead")
+    # Prepare
+    session = backend_contract_session
+    release = tmp_path / "release"
+    stream = session.resources.shell.run(
+        f"while [ ! -e '{release}' ]; do sleep 0.05; done"
+    )
+    assert isinstance(await anext(stream), HistoryEntryAdded)
+
+    # Do
+    error = await refused(session.enqueue("what did that print?"))
+    release.touch()
+    _ = [event async for event in stream]
+
+    # Assert
+    assert error.code is ProtocolErrorCode.CONFLICT
+    assert backend_contract_mistral_api.call_count == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_an_interrupted_manual_shell_command_pauses_the_prompt_behind_it(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: A prompt queued behind a running manual `!` command.
+    *Do*: Interrupt the command.
+    *Assert*: The queue pauses with the prompt in it, and no Turn starts.
+    """
+    # Prepare
+    session = backend_contract_session
+    stream = session.resources.shell.run("sleep 30")
+    added = await anext(stream)
+    assert isinstance(added, HistoryEntryAdded)
+    queued = await session.enqueue("what did that print?")
+
+    # Do
+    await backend_contract_connection.client.request(
+        "session/shellCommand",
+        SessionShellCommandParams(
+            session_id=session.session_id,
+            operation_id=added.entry.id,
+            action="interrupt",
+        ),
+    )
+    _ = [event async for event in stream]
+    await asyncio.sleep(0.3)
+    held = await session.read_turn_queue()
+
+    # Assert
+    assert held.paused
+    assert [item.id for item in held.items] == [queued.id]
+    assert backend_contract_mistral_api.call_count == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_a_manual_shell_request_refused_before_running_leaves_the_queue_going(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_session: AppServerSession,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A prompt queued behind a running manual `!` command.
+    *Do*: Send a second command with the running one's operation ID, then
+    release the first.
+    *Assert*: The second is refused without pausing the queue, and the prompt
+    starts once the first command ends.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        side_effect=[backend_contract_mistral_response("answer")]
+    )
+    session = backend_contract_session
+    release = tmp_path / "release"
+    stream = session.resources.shell.run(
+        f"while [ ! -e '{release}' ]; do sleep 0.05; done"
+    )
+    added = await anext(stream)
+    assert isinstance(added, HistoryEntryAdded)
+    await session.enqueue("what did that print?")
+
+    # Do
+    error = await refused(
+        backend_contract_connection.client.request(
+            "session/shellCommand",
+            SessionShellCommandParams(
+                session_id=session.session_id,
+                command="true",
+                operation_id=added.entry.id,
+                action="run",
+            ),
+        )
+    )
+    held = await session.read_turn_queue()
+    release.touch()
+    _ = [event async for event in stream]
+    async with asyncio.timeout(10):
+        async for event in session.events():
+            if isinstance(event, TurnCompleted):
+                break
+
+    # Assert
+    assert error.code is ProtocolErrorCode.CONFLICT
+    assert held.paused is False
+    assert backend_contract_mistral_api.call_count == 1
 
 
 async def _run_manual_shell(

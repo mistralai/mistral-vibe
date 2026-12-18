@@ -1,18 +1,50 @@
-//! Composer actions planned for one Normal- or Insert-mode key.
+//! Composer actions planned for one Normal-, Visual- or Insert-mode key.
 
 use crossterm::event::KeyEvent;
 
 use crate::chat_input::Action;
 
-/// What the composer does with one key: move, delete or replace, undo or redo, handle `keys` as if pressed, then move.
+/// Where the caret lands once an edit's text is in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Land {
+    /// At the edit's start.
+    #[default]
+    Start,
+    /// Just past the inserted text.
+    End,
+    /// On the inserted text's last character.
+    Last,
+    /// On the first non-blank of the line starting at this offset.
+    Line(usize),
+}
+
+/// The byte range `from..to` replaced by `text` as one undoable edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub from: usize,
+    pub to: usize,
+    pub text: String,
+    pub land: Land,
+}
+
+/// What the composer does with one key: fill the register, move, edit, undo or redo, handle `keys` as if pressed, then move.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
+    /// The byte range the unnamed register takes before the edit, and whether it holds whole lines.
+    pub register: Option<(usize, usize, bool)>,
+    /// Copy the register to the clipboard too (Visual `y`).
+    pub copy: bool,
     pub caret: Option<usize>,
-    /// The byte range replaced (or deleted when `None`) as one undoable edit.
-    pub replace: Option<(usize, usize, Option<char>)>,
-    /// `Action::Undo` or `Action::Redo`.
-    pub restore: Option<Action>,
+    /// `$`: `j` and `k` then keep the caret at line ends.
+    pub eol: bool,
+    pub edit: Option<Edit>,
+    /// Where undo and redo put the caret back, when not at the edit's start.
+    pub undo_at: Option<usize>,
+    /// `Action::Undo` or `Action::Redo`, and how many times.
+    pub restore: Option<(Action, usize)>,
     pub keys: Vec<KeyEvent>,
+    /// `keys` came with a count (`3j`, even `1j`), so they stop at the draft's edge instead of recalling history.
+    pub counted: bool,
     /// The caret after `keys`.
     pub after: Option<usize>,
 }
@@ -32,24 +64,35 @@ impl Plan {
         }
     }
 
+    /// Delete `from..to` into the register.
     pub(super) fn delete(from: usize, to: usize) -> Self {
-        Self::edit(from, to, None)
-    }
-
-    pub(super) fn replace(from: usize, to: usize, with: char) -> Self {
-        Self::edit(from, to, Some(with))
-    }
-
-    fn edit(from: usize, to: usize, with: Option<char>) -> Self {
+        let (from, to) = (from.min(to), from.max(to));
         Self {
-            replace: (from != to).then(|| (from.min(to), from.max(to), with)),
+            register: (from != to).then_some((from, to, false)),
+            ..Self::edit(from, to, String::new(), Land::Start)
+        }
+    }
+
+    pub(super) fn insert(at: usize, text: String, land: Land) -> Self {
+        Self::edit(at, at, text, land)
+    }
+
+    pub(super) fn edit(from: usize, to: usize, text: String, land: Land) -> Self {
+        let (from, to) = (from.min(to), from.max(to));
+        Self {
+            edit: (from != to || !text.is_empty()).then_some(Edit {
+                from,
+                to,
+                text,
+                land,
+            }),
             ..Self::default()
         }
     }
 
-    pub(super) fn restore(action: Action) -> Self {
+    pub(super) fn restore(action: Action, times: usize) -> Self {
         Self {
-            restore: Some(action),
+            restore: Some((action, times)),
             ..Self::default()
         }
     }

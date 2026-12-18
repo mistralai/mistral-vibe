@@ -12,6 +12,7 @@ from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
+from vibe.core.platform_auth._api_key import api_key_principal
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.types import Backend
@@ -22,6 +23,7 @@ from vibe.setup.auth._auth_mechanism import (
     write_persisted_auth_mechanism,
 )
 from vibe.setup.auth.onboarding_context import without_console_sign_in_urls
+from vibe.setup.auth.whoami import clear_api_key_scope_if_different
 from vibe.utils.api_keys import (
     forget_keyring_api_key_for_children,
     hold_process_api_key,
@@ -358,6 +360,8 @@ def persist_api_key(
             not provider.api_key_env_var
             or provider.api_key_env_var == "MISTRAL_API_KEY"
         )
+        if is_first_party_mistral_key:
+            clear_api_key_scope_if_different(api_key_principal(api_key))
         if is_first_party_mistral_key and persist_cli_auth_mechanism:
             # Persist the user's explicit choice of API-key authentication for
             # first-party Mistral so restarts and rollout-flag flips keep it.

@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Callable
+import inspect
 import json
+import os
 from typing import Any
 
 import httpx
+from mistralai.vibe.harness.app_server.session import local_record
 import pytest
 import respx
 
@@ -880,5 +883,136 @@ async def test_a_cursor_from_before_a_rewind_is_stale_and_the_anchor_pages_on(
         fresh = rewound.history_before_cursor
         if fresh is not None:
             assert (await _page(client, session_id, fresh)).items
+    finally:
+        await client.close()
+
+
+# Whether the installed target harness reads a history cursor as an entry position. The probe goes
+# away once the locked harness release has the fix.
+_TARGET_PAGES_BY_POSITION = (
+    "position" in inspect.signature(local_record._build_page).parameters
+)
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(
+            True,
+            id="target",
+            marks=[
+                pytest.mark.target_tail_reads,
+                pytest.mark.skipif(
+                    not _TARGET_PAGES_BY_POSITION
+                    and not os.environ.get("VIBE_REQUIRE_TARGET_TAIL_READS"),
+                    reason="the installed harness reads a history cursor as a row offset",
+                ),
+            ],
+        ),
+        pytest.param(
+            False,
+            id="local",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="the local runtime reads a position cursor as a row offset until #104014 lands",
+            ),
+        ),
+    ]
+)
+def target_across_a_gap(request: pytest.FixtureRequest) -> bool:
+    return bool(request.param)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3])
+async def test_older_history_pages_across_the_gap_a_rewind_left(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: Any,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    target_across_a_gap: bool,
+    limit: int,
+) -> None:
+    """*Prepare*: Two turns, a rewind of the second, and a third turn, so that the
+    positions of the entries have a gap.
+    *Do*: Read the newest `limit` entries, then older ones from the cursors the
+    app server gives, until the history ends.
+    *Assert*: The pages walk the whole history once, in order, and no cursor
+    comes twice.
+    """
+    if target_across_a_gap:
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true")
+    client = await _client(process_services)
+    target_model.mock(
+        side_effect=lambda _request: backend_contract_mistral_response("answer")
+    )
+    try:
+        started = SessionStartResponse.model_validate(
+            await client.request("session/start", SessionStartParams())
+        )
+        session_id = started.state.session.id
+        for turn in range(2):
+            await client.request(
+                "turn/start",
+                TurnStartParams(
+                    session_id=session_id,
+                    message=[TextContentBlock(text=f"question {turn}")],
+                    client_user_message_id=f"user-{turn}",
+                ),
+            )
+            await until_idle(client, session_id)
+        window = SessionReadResponse.model_validate(
+            await client.request(
+                "session/read", SessionReadParams(session_id=session_id)
+            )
+        ).state
+        second = next(
+            entry
+            for entry in (window.history or [])
+            if isinstance(entry, PublicMessageEntry)
+            and entry.role == "user"
+            and _texts([entry])[0] == "question 1"
+        )
+        await client.request(
+            "session/rewind",
+            SessionRewindParams(
+                session_id=session_id, entry_id=second.id, inplace=True
+            ),
+        )
+        await client.request(
+            "turn/start",
+            TurnStartParams(
+                session_id=session_id,
+                message=[TextContentBlock(text="question 2")],
+                client_user_message_id="user-2",
+            ),
+        )
+        await until_idle(client, session_id)
+
+        whole = SessionReadResponse.model_validate(
+            await client.request(
+                "session/read",
+                SessionReadParams(
+                    session_id=session_id, history=PageRequest(limit=500)
+                ),
+            )
+        ).state
+        newest = SessionReadResponse.model_validate(
+            await client.request(
+                "session/read",
+                SessionReadParams(
+                    session_id=session_id, history=PageRequest(limit=limit)
+                ),
+            )
+        ).state
+        walked = [entry.id for entry in (newest.history or [])]
+        cursor = newest.history_before_cursor
+        seen: list[str] = []
+        while cursor is not None:
+            assert cursor not in seen, f"cursor repeated: {cursor}"
+            seen.append(cursor)
+            older = await _page(client, session_id, cursor, limit)
+            walked = [entry.id for entry in older.items] + walked
+            cursor = older.next_cursor
+
+        assert walked == [entry.id for entry in (whole.history or [])]
     finally:
         await client.close()

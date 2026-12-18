@@ -64,6 +64,7 @@ pub mod action {
     pub const COPY_UPGRADE_LINK: &str = "copy upgrade link";
     pub const CANCEL: &str = "cancel";
     pub const CLOSE: &str = "close";
+    pub const DISMISS: &str = "dismiss";
     pub const LATER: &str = "later";
     pub const SKIP: &str = "skip";
     pub const WORKSPACES: &str = "workspaces";
@@ -87,18 +88,18 @@ pub mod action {
     pub const ENABLE: &str = "enable";
     pub const SHOW_TOOLS: &str = "show tools";
     pub const SCROLL_PREVIEW: &str = "scroll preview";
+    pub const SCROLL_DETAILS: &str = "scroll details";
     pub const CONNECT: &str = "connect";
     pub const WHY_BLOCKED: &str = "why blocked";
     pub const PREVIEW: &str = "preview";
     pub const SWITCH_BADGE: &str = "switch badge";
     pub const SAVE_EXIT: &str = "save & exit";
-    pub const CHANGE_LAYER: &str = "change layer";
-    pub const LAYER: &str = "layer";
     pub const NEWLINE: &str = "newline";
     pub const REJECT: &str = "reject";
     pub const PICK_OPTION: &str = "pick option";
     pub const ADD_CONTEXT: &str = "add context";
     pub const CONFIRM: &str = "confirm";
+    pub const SIGN_IN: &str = "sign in";
     pub const PREVIOUS: &str = "previous";
     pub const NEXT: &str = "next";
     pub const NEW: &str = "new";
@@ -119,6 +120,7 @@ pub mod action {
     /// Follows the queue header's note naming the slash command deferred while starting.
     pub const CANCEL_WAITING_COMMAND: &str = "cancel it";
     pub const RUN_WAITING_COMMAND: &str = "run it now";
+    pub const COMPACT_NOW: &str = "compact now";
     pub const REMOVE: &str = "remove";
     pub const DISCARD: &str = "discard";
     pub const SUBMIT_AS_NEW: &str = "submit as new";
@@ -149,6 +151,8 @@ pub mod action {
     pub const RESTORE_STASH: &str = "restore stash";
     pub const SWITCH_FIELD: &str = "switch field";
     pub const SWITCH_TAB: &str = "switch tab";
+    pub const SWITCH_PANE: &str = "switch pane";
+    pub const CHOOSE: &str = "choose";
     pub const OPEN_CHECK: &str = "open check";
     pub const FIX: &str = "ask agent to fix";
     pub const DETAILS: &str = "details";

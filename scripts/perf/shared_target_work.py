@@ -268,8 +268,7 @@ async def measure(
     manifest = json.loads((store / "home" / store_gen.MANIFEST).read_text())
     session_id = str(manifest["big"])
     project = Path(manifest["project"])
-    vibe_home = scratch / "vibe_home"
-    home_mod.clone_tree(store / "home", vibe_home)
+    vibe_home = home_mod.generated_home(store)
     control = scratch / "control"
     control.mkdir(parents=True)
     acks = TextStreamAcks()

@@ -123,5 +123,5 @@ async def _apply_cached_experiment_variants(
     except KeyError:
         return
     if isinstance(layer, GrowthbookLayer):
-        layer.set_variants(variants)
+        layer.set_variants(variants, from_cache=True)
         await config_orchestrator.reload()

@@ -54,6 +54,15 @@ class LocalTestRuntime:
     async def write_title(self, session_id: str, title: str) -> Never:
         raise NotImplementedError
 
+    async def stamp_owner(
+        self, session_id: str, owner: object, *, only_unstamped: bool = False
+    ) -> bool:
+        if self._host is None:
+            return False
+        return await self._host.stamp_owner(
+            session_id, owner, only_unstamped=only_unstamped
+        )
+
     async def read_closed(
         self,
         params: object,

@@ -1,7 +1,8 @@
 //! The connection's first-party credential headers, for client-owned requests.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -26,21 +27,24 @@ pub fn uses_oidc_for_client(client: Option<&Client>) -> bool {
 /// Legacy rollout-flag fallback, used only when talking to an older app-server
 /// that omits `cliAuthMechanism`.
 pub fn env_flag_enabled() -> bool {
-    let raw = std::env::var("VIBE_CLI_OIDC_ENABLED").ok();
-    env_flag_enabled_or(raw.as_deref(), !cfg!(windows))
+    env_flag_enabled_from(std::env::var("VIBE_CLI_OIDC_ENABLED").ok().as_deref())
 }
 
-/// Opt-out everywhere; `default` applies when the flag is unset or blank
-/// (off on Windows until the encrypted Windows token store is verified there).
-pub fn env_flag_enabled_or(raw: Option<&str>, default: bool) -> bool {
-    match raw.map(str::trim).filter(|value| !value.is_empty()) {
-        None => default,
-        Some(value) => !matches!(
-            value.to_ascii_lowercase().as_str(),
+/// Cross-platform opt-out rule for `VIBE_CLI_OIDC_ENABLED`: enabled unless
+/// explicitly set to `0`, `false`, `no`, or `off` (case-insensitive).
+pub fn env_flag_enabled_from(raw: Option<&str>) -> bool {
+    raw.is_none_or(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "no" | "off"
-        ),
-    }
+        )
+    })
 }
+
+// Present on Windows while a legacy Credential Manager or 3.2.3 overflow
+// bundle may remain after sign-out started; blocks migration.
+const SIGN_OUT_PENDING_FILE_NAME: &str = "oidc_tokens.sign_out_pending";
+const WINDOWS_USER_DIR_NAME: &str = "MistralVibe";
 
 /// Cheap pre-spawn check for whether a local CLI OIDC session may exist.
 pub fn has_stored_oidc_session() -> bool {
@@ -50,31 +54,113 @@ pub fn has_stored_oidc_session() -> bool {
     }
     let home = crate::utils::paths::vibe_home();
     let plain = || home.as_deref().is_some_and(has_oidc_tokens_file);
-    let sealed = || {
-        home.as_deref().is_some_and(|home| {
-            has_sealed_oidc_tokens_file(home) || has_overflow_oidc_tokens_file(home)
-        })
+    let fallback = || {
+        allows_macos_ssh_fallback(cfg!(target_os = "macos"), is_ssh_session())
+            && home.as_deref().is_some_and(has_fallback_oidc_tokens_file)
     };
+    let sign_out_pending = || has_sign_out_pending_marker(home.as_deref());
+    let sealed = || {
+        home.as_deref()
+            .is_some_and(has_sealed_or_migratable_oidc_tokens)
+    };
+    let keyring = || !sign_out_pending() && super::keyring::has_oidc_tokens_in_keyring();
     let store = std::env::var("VIBE_TOKEN_STORE")
         .ok()
         .map(|value| value.trim().to_ascii_lowercase());
     match store.as_deref() {
         Some("memory") => false,
         Some("file") => plain(),
-        Some("keyring") => sealed() || super::keyring::has_oidc_tokens_in_keyring(),
+        Some("keyring") => sealed() || keyring(),
         None | Some("") => {
             // Optimistic overlap hint; session/start enforces the authoritative token store.
-            if plain() || sealed() || mechanism.as_deref() == Some("oidc") {
+            if plain() || fallback() || sealed() || mechanism.as_deref() == Some("oidc") {
                 return true;
             }
-            super::keyring::has_oidc_tokens_in_keyring()
+            keyring()
         }
         _ => false,
     }
 }
 
+fn has_sealed_or_migratable_oidc_tokens(home: &Path) -> bool {
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    has_sealed_or_migratable_oidc_tokens_on(home, local_app_data.as_deref(), cfg!(windows))
+}
+
+fn has_sealed_or_migratable_oidc_tokens_on(
+    home: &Path,
+    local_app_data: Option<&OsStr>,
+    is_windows: bool,
+) -> bool {
+    has_sealed_oidc_tokens_file(home)
+        || (!has_sign_out_pending_marker_on(Some(home), local_app_data, is_windows)
+            && has_overflow_oidc_tokens_file(home))
+}
+
+fn sign_out_pending_path_from(
+    home: Option<&Path>,
+    local_app_data: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = local_app_data.and_then(|value| match value.to_str() {
+        Some(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        }
+        None => (!value.is_empty()).then(|| PathBuf::from(value)),
+    }) {
+        return Some(
+            dir.join(WINDOWS_USER_DIR_NAME)
+                .join(SIGN_OUT_PENDING_FILE_NAME),
+        );
+    }
+    home.map(|dir| dir.join(SIGN_OUT_PENDING_FILE_NAME))
+}
+
+fn has_sign_out_pending_marker_on(
+    home: Option<&Path>,
+    local_app_data: Option<&OsStr>,
+    is_windows: bool,
+) -> bool {
+    if !is_windows {
+        return false;
+    }
+    let Some(path) = sign_out_pending_path_from(home, local_app_data) else {
+        return false;
+    };
+    !matches!(
+        path.symlink_metadata(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn has_sign_out_pending_marker(home: Option<&Path>) -> bool {
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    has_sign_out_pending_marker_on(home, local_app_data.as_deref(), cfg!(windows))
+}
+
 fn has_oidc_tokens_file(home: &Path) -> bool {
     has_plain_bundle(home, "cli-oidc:v1:tokens")
+}
+
+/// Mirrors Python's `is_ssh_session()` for macOS SSH fallback detection.
+fn is_ssh_session() -> bool {
+    ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+        .iter()
+        .any(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+}
+
+/// Only macOS SSH auto-mode sessions use the dedicated fallback entry.
+fn allows_macos_ssh_fallback(is_macos: bool, over_ssh: bool) -> bool {
+    is_macos && over_ssh
+}
+
+/// Auto mode falls back here when the OS keyring fails at runtime.
+fn has_fallback_oidc_tokens_file(home: &Path) -> bool {
+    has_plain_bundle(home, "cli-oidc:v1:tokens:fallback")
 }
 
 /// Vibe 3.2.3 kept a bundle too large for Credential Manager here, moved into

@@ -150,6 +150,7 @@ pub(crate) enum Action {
     Hook {
         #[serde(rename = "action_id")]
         effect_id: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
         turn_id: String,
         hook_binding_ids: Vec<String>,
         #[serde(flatten)]

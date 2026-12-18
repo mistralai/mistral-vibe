@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -38,10 +39,10 @@ fn benchmark(options: &Options) -> Value {
         ..SearchRequest::default()
     };
     let best_match_timings = measure(options.best_match_iterations, || {
-        black_box(discovery.search_with_summary(best_match_request.clone()));
+        black_box(discovery.search_with_summary(best_match_request.clone(), &BTreeSet::new()));
     });
     let details_timings = measure(options.details_iterations, || {
-        black_box(discovery.search_with_summary(details_request.clone()));
+        black_box(discovery.search_with_summary(details_request.clone(), &BTreeSet::new()));
     });
     let best_match_p95_ms = milliseconds(best_match_timings.p95);
 

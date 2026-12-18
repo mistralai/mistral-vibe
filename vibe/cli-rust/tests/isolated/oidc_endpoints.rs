@@ -363,7 +363,7 @@ async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
         &mut oidc_wizard,
         &mut None,
         &client,
-        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc), None),
     )
     .await;
     assert!(matches!(close, Some(actions::Close::Completed(..))));
@@ -389,7 +389,7 @@ async fn complete_oidc_does_not_rebind_without_server_confirmation_or_on_submit_
         &mut wizard,
         &mut None,
         &client,
-        Action::CompleteOidc(None),
+        Action::CompleteOidc(None, None),
     )
     .await;
     assert!(matches!(close, Some(actions::Close::Completed(..))));
@@ -404,7 +404,7 @@ async fn complete_oidc_does_not_rebind_without_server_confirmation_or_on_submit_
         &mut failing_wizard,
         &mut None,
         &failing,
-        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc), None),
     )
     .await;
     assert!(matches!(close, Some(actions::Close::SetupFailed(_))));
@@ -515,7 +515,7 @@ async fn abort_sign_in_clears_running_and_armed_completion() {
     wizard.browser_sign_in.running = true;
     wizard.browser_sign_in.finished = Some((
         vibe_rs::clock::now(),
-        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc), None),
     ));
     let close =
         actions::handle_onboarding_action(&mut wizard, &mut None, &client, Action::AbortSignIn)

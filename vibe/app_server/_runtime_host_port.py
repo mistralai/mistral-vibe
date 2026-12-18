@@ -106,6 +106,7 @@ class OpenRequest:
     interrupt_unrecoverable_left_turn: bool = False
     plugin_lock: PluginLockV1 | None = None
     owner: object | None = None
+    client_owner: JsonValue = None
     title: str | None = None
     """A new Session's title from ``session/start``: the start renames it
     after the open, but the target runtime reads its state at the open."""
@@ -165,6 +166,10 @@ class RuntimeHost(Protocol):
     async def write_title(self, session_id: str, title: str) -> None:
         """Give the Session a generated title."""
         ...
+
+    async def stamp_owner(
+        self, session_id: str, owner: JsonValue, *, only_unstamped: bool = False
+    ) -> bool: ...
 
     async def read_closed(
         self,
@@ -265,7 +270,7 @@ def stored_session_id(storage_root: str, short_id: str) -> str:
     if len(matches) > 1:
         raise SessionBackendError(
             ProtocolErrorCode.INVALID_PARAMS,
-            f"Unified session ID is ambiguous: {short_id}",
+            f"Session ID is ambiguous: {short_id}. Use the full session ID.",
         )
     return matches[0] if matches else short_id
 

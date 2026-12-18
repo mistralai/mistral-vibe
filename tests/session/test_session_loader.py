@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import time
+import tracemalloc
 
 import pytest
 
@@ -1224,6 +1225,28 @@ class TestSessionLoaderGetFirstUserMessage:
 
         # Should return "User question", not "Assistant response"
         assert result == "User question"
+
+    def test_stops_reading_at_the_first_user_message(
+        self, session_config: SessionLoggingConfig
+    ) -> None:
+        session_folder = Path(session_config.save_dir) / "test_20230101_120000_bigtail0"
+        session_folder.mkdir()
+        tail_size = 16 * 1024 * 1024
+        with (session_folder / "messages.jsonl").open("wb") as file:
+            file.write(b'{"role": "system", "content": "System prompt"}\n')
+            file.write(b'{"role": "user", "content": "Preview me"}\n')
+            file.write(b"\xff{not json" * (tail_size // 10))
+        (session_folder / "meta.json").write_text('{"session_id": "bigtail0"}')
+
+        tracemalloc.start()
+        try:
+            result = SessionLoader.get_first_user_message("bigtail0", session_config)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert result == "Preview me"
+        assert peak < tail_size // 16
 
 
 class TestSessionListingStaysCheap:

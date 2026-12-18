@@ -16,6 +16,7 @@ pub(crate) fn locked_and_keyring_disabled() -> std::sync::MutexGuard<'static, ()
     std::env::set_var("VIBE_TEST_DISABLE_KEYRING", "1");
     let dir = ISOLATED_HOME.get_or_init(|| tempfile::tempdir().expect("isolated VIBE_HOME"));
     std::env::set_var("VIBE_HOME", dir.path());
+    std::env::set_var("LOCALAPPDATA", dir.path().join("localappdata"));
     std::env::remove_var("VIBE_TOKEN_STORE");
     std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     guard

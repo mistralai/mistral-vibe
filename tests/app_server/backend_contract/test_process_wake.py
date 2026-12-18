@@ -156,6 +156,14 @@ async def test_a_process_that_fails_after_the_turn_wakes_the_session_once(
             "type": "vibe.subscription_event",
             "externalKey": f"process:{process.process_id}",
             "eventKind": "ended",
+            "processes": [
+                {
+                    "processId": process.process_id,
+                    "command": _COMMAND,
+                    "status": "failed",
+                    "exitCode": 1,
+                }
+            ],
         }
     ]
     assert (

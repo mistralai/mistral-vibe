@@ -4,12 +4,14 @@ Drains foreground shell stdout and stderr on the event loop in single 64 KiB
 chunks into fixed head/tail memory buffers (zero temp files), trips
 ``limit_hit`` if a live stream passes ``limit_bytes``, and after the shell
 exits or is stopped hands any still-open pipe read ends to
-``launch_discard_helper``.
+``launch_discard_helper``. An ``on_output`` callback, when given, also gets
+each chunk kept, with the name of its stream, as it is read.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 import os
@@ -92,10 +94,12 @@ class PosixOutputCapture:
         stderr_stream: _StreamState,
         *,
         limit_bytes: int,
+        on_output: Callable[[str, bytes], None] | None = None,
     ) -> None:
         self._loop = loop
         self._streams = (stdout_stream, stderr_stream)
         self._limit_bytes = limit_bytes
+        self._on_output = on_output
         self._draining_for_stop = False
         self._post_exit = False
         self.limit_hit = asyncio.Event()
@@ -108,6 +112,7 @@ class PosixOutputCapture:
         *,
         limit_bytes: int,
         max_output_bytes: int = _DEFAULT_MAX_OUTPUT_BYTES,
+        on_output: Callable[[str, bytes], None] | None = None,
     ) -> PosixOutputCapture:
         if os.name == "nt":
             raise OSError("PosixOutputCapture is only supported on POSIX")
@@ -133,6 +138,7 @@ class PosixOutputCapture:
             _StreamState(out_r, out_w, _BoundedStreamBuffer(max_output_bytes)),
             _StreamState(err_r, err_w, _BoundedStreamBuffer(max_output_bytes)),
             limit_bytes=limit_bytes,
+            on_output=on_output,
         )
 
     @property
@@ -186,6 +192,8 @@ class PosixOutputCapture:
     def _record_chunk(self, stream: _StreamState, data: bytes) -> None:
         if stream.over_limit:
             return
+        if self._on_output is not None:
+            self._on_output("stdout" if stream is self._streams[0] else "stderr", data)
         stream.buffer.append(data)
         if stream.buffer.total_bytes > self._limit_bytes:
             stream.over_limit = True

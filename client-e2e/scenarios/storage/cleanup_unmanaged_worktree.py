@@ -1,4 +1,4 @@
-"""An unmanaged worktree shows its tag in the cleanup review, and an unverified one stays unticked."""
+"""An unmanaged worktree shows its tag in the cleanup review, and a broken one stays unticked."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from scenarios.storage._fixtures import REQUEST_METHODS, flagged, usage
 
 _BEFORE = copy.deepcopy(usage(suggested=[]))
 _MANUAL_WT = "dashboard-aaaaaaaaaaaa/manual"
-_HUGE_WT = "dashboard-aaaaaaaaaaaa/huge"
+_BROKEN_WT = "dashboard-aaaaaaaaaaaa/broken"
 _BEFORE["snapshot"]["worktrees"].extend([
     {
         "id": _MANUAL_WT,
@@ -24,9 +24,9 @@ _BEFORE["snapshot"]["worktrees"].extend([
         "isCopyOnWrite": False,
     },
     {
-        "id": _HUGE_WT,
-        "path": f"/home/user/.vibe/worktrees/{_HUGE_WT}",
-        "branch": "user/huge",
+        "id": _BROKEN_WT,
+        "path": f"/home/user/.vibe/worktrees/{_BROKEN_WT}",
+        "branch": "user/broken",
         "repoName": "dashboard",
         "bytes": 40_000_000_000,
         "measuredAt": 1_762_257_540_000,
@@ -37,8 +37,8 @@ _BEFORE["snapshot"]["worktrees"].extend([
     },
 ])
 _BEFORE["snapshot"]["leftoverCleanup"] = {
-    "worktreeIds": [_MANUAL_WT, _HUGE_WT],
-    "unverifiedWorktreeIds": [_HUGE_WT],
+    "worktreeIds": [_MANUAL_WT],
+    "brokenWorktreeIds": [_BROKEN_WT],
     "unknownFolders": [],
     "reclaimableBytes": 2_000_000_000,
 }
@@ -53,8 +53,8 @@ timeline: Timeline = ["/storage", "\r", "\r"]
 
 screen_contains = (
     "[x]    2 GB  dashboard · user/manual",
-    "[ ]   40 GB  dashboard · user/huge",
+    "[ ]   40 GB  dashboard · user/broken",
     "not created by Vibe",
-    "too large to check",
+    "broken · not saved to git",
     "Clean up 1 item →   frees about 2 GB",
 )

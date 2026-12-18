@@ -40,5 +40,5 @@ handshake["config/fields/read"]["fields"].append({
     "layerValues": [{"layer": "default", "value": "WARNING"}],
 })
 
-screen_contains = ("True", "False", "defaults", "user config", "project config")
+screen_contains = ("On", "Off", "Defaults", "User config", "Project config")
 timeline: Timeline = ["/config\r", "\r", "\x1b[B", "\t"]

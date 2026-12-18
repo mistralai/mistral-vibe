@@ -101,6 +101,9 @@ pub(crate) struct SearchRequest {
 pub(crate) struct ToolDiscoveryResult {
     pub(crate) content: String,
     pub(crate) summary: ToolDiscoverySummary,
+    /// The callable connectors whose guidance this result printed, so later results of the Turn
+    /// leave it out. Connector notices are not listed: they print in every result.
+    pub(crate) connector_guidance_shown: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -170,11 +173,16 @@ impl ToolDiscovery {
 
     #[cfg(test)]
     pub(crate) fn search(&self, request: SearchRequest) -> String {
-        search_documents(&self.documents, request).content
+        search_documents(&self.documents, request, &BTreeSet::new()).content
     }
 
-    pub(crate) fn search_with_summary(&self, request: SearchRequest) -> ToolDiscoveryResult {
-        search_documents(&self.documents, request)
+    /// `guidance_shown`: the connectors whose guidance an earlier result of the Turn printed.
+    pub(crate) fn search_with_summary(
+        &self,
+        request: SearchRequest,
+        guidance_shown: &BTreeSet<String>,
+    ) -> ToolDiscoveryResult {
+        search_documents(&self.documents, request, guidance_shown)
     }
 }
 
@@ -311,10 +319,11 @@ fn mode_names(schema: &Value) -> String {
 pub(crate) fn search_documents(
     documents: &[SearchDocument],
     request: SearchRequest,
+    guidance_shown: &BTreeSet<String>,
 ) -> ToolDiscoveryResult {
     match normalize_search_request(request) {
         NormalizedSearchRequest::BestMatch { connectors, query } => {
-            search_best_match(documents, &connectors, query.as_deref())
+            search_best_match(documents, &connectors, query.as_deref(), guidance_shown)
         }
         NormalizedSearchRequest::AllConnectorCapabilities { connectors } => {
             list_connector_capabilities(documents, &connectors)
@@ -329,6 +338,7 @@ fn empty_discovery_result(kind: ToolDiscoveryKind, content: String) -> ToolDisco
     ToolDiscoveryResult {
         content,
         summary: discovery_summary(kind, &[]),
+        connector_guidance_shown: Vec::new(),
     }
 }
 
@@ -481,6 +491,7 @@ pub(crate) fn search_best_match(
     documents: &[SearchDocument],
     connectors: &[String],
     query: Option<&str>,
+    guidance_shown: &BTreeSet<String>,
 ) -> ToolDiscoveryResult {
     if documents.is_empty() {
         return empty_discovery_result(
@@ -545,13 +556,20 @@ pub(crate) fn search_best_match(
         .iter()
         .map(|result| result.document.clone())
         .collect::<Vec<_>>();
+    let guidance = connector_guidance_documents(&discovered, guidance_shown);
     ToolDiscoveryResult {
         content: format_best_match_results(
             related_function_count > MAX_SUMMARY_RESULT_COUNT,
             related_function_count,
             &results,
+            &guidance,
         ),
         summary: discovery_summary(ToolDiscoveryKind::BestMatch, &discovered),
+        connector_guidance_shown: guidance
+            .iter()
+            .filter(|document| matches!(document, SearchDocument::ToolFunction { .. }))
+            .map(|document| document.integration_name().to_string())
+            .collect(),
     }
 }
 
@@ -596,6 +614,7 @@ pub(crate) fn list_connector_capabilities(
             ToolDiscoveryKind::AllConnectorCapabilities,
             &matching_documents,
         ),
+        connector_guidance_shown: Vec::new(),
     }
 }
 
@@ -638,6 +657,7 @@ pub(crate) fn load_tool_function_details(
     ToolDiscoveryResult {
         content: format_detail_results(functions.len(), &loaded, &missing),
         summary: discovery_summary(ToolDiscoveryKind::Details, &loaded),
+        connector_guidance_shown: Vec::new(),
     }
 }
 
@@ -992,6 +1012,62 @@ mod tests {
         let github = result.find("github.code_search");
         assert!(github.is_none_or(|github| slack < github));
         assert!(!result.contains("declare namespace"));
+    }
+
+    ///
+    /// *Prepare*: A catalog holds a connected connector with guidance and a connector that needs
+    /// sign-in.
+    /// *Do*: Search for both, first before any guidance was shown, then after the Turn showed
+    /// every connector's guidance.
+    /// *Assert*: The first result prints both and records only the connected one; the second
+    /// leaves out the connected connector's guidance but keeps the sign-in notice.
+    ///
+    #[test]
+    fn best_match_prints_connector_guidance_once_and_sign_in_notices_every_time() {
+        // Prepare
+        let input_schema = serde_json::json!({"type": "object"});
+        let mut discovery = ToolDiscovery::with_capacity(2);
+        discovery.add_tool(DiscoveryTool {
+            namespace: "github",
+            name: "search_issues",
+            description: "Search GitHub issues",
+            input_schema: &input_schema,
+            output_schema: None,
+            integration_description: "Repositories you can reach: alpha.",
+            connector_icon_url: None,
+        });
+        discovery.add_integration_notice(
+            "gmail".to_string(),
+            "Gmail mailbox".to_string(),
+            Some("gmail-id".to_string()),
+        );
+        let request = || SearchRequest {
+            query: Some("search issues gmail".to_string()),
+            ..SearchRequest::default()
+        };
+
+        // Do
+        let first = discovery.search_with_summary(request(), &BTreeSet::new());
+        let later =
+            discovery.search_with_summary(request(), &BTreeSet::from(["github".to_string()]));
+
+        // Assert
+        assert!(first.content.contains("Repositories you can reach: alpha."));
+        assert!(
+            first
+                .content
+                .contains("<connector-id>gmail-id</connector-id>")
+        );
+        assert_eq!(first.connector_guidance_shown, vec!["github".to_string()]);
+        assert!(later.content.contains("github.search_issues"));
+        assert!(!later.content.contains("Repositories you can reach: alpha."));
+        assert!(
+            later
+                .content
+                .contains("<connector-id>gmail-id</connector-id>")
+        );
+        assert!(later.content.contains("tools.ui.ask_enable_connector"));
+        assert!(later.connector_guidance_shown.is_empty());
     }
 
     #[test]

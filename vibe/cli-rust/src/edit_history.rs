@@ -176,7 +176,7 @@ impl EditHistory {
         }
     }
 
-    pub fn restore(&mut self, current: &Snapshot, redo: bool) -> Option<Snapshot> {
+    pub fn restore(&mut self, current: &Snapshot, redo: bool, at_start: bool) -> Option<Snapshot> {
         self.checkpoint();
         // The next Insert key reopens a group at the restored length.
         self.group = None;
@@ -192,7 +192,10 @@ impl EditHistory {
         }
         if redo {
             let batch = self.redo.pop()?;
-            let snapshot = batch.after.clone();
+            let mut snapshot = batch.after.clone();
+            if at_start {
+                (snapshot.cursor, snapshot.anchor) = (batch.before.cursor, None);
+            }
             self.undo.push_back(batch);
             Some(snapshot)
         } else {
@@ -233,8 +236,13 @@ impl ChatInput {
     }
 
     pub fn restore_edit(&mut self, redo: bool) -> bool {
+        self.restore_edit_at(redo, false)
+    }
+
+    /// Undo or redo; with `at_start`, redo too leaves the caret where the change began.
+    pub fn restore_edit_at(&mut self, redo: bool, at_start: bool) -> bool {
         let current = Snapshot::capture(self);
-        let Some(snapshot) = self.edit_history.restore(&current, redo) else {
+        let Some(snapshot) = self.edit_history.restore(&current, redo, at_start) else {
             return false;
         };
         snapshot.restore(self);

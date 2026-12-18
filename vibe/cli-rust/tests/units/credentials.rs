@@ -58,38 +58,20 @@ fn a_non_utf8_env_value_resolves_lossily() {
 }
 
 #[test]
-fn env_flag_enabled_or_uses_default_when_blank_and_opt_out_otherwise() {
-    assert!(oidc::env_flag_enabled_or(None, true));
+fn env_flag_enabled_from_defaults_enabled_and_honors_rollback_values() {
+    assert!(oidc::env_flag_enabled_from(None));
     for enabled in ["", "  ", "1", "true", "TRUE", "yes", "on", "maybe"] {
         assert!(
-            oidc::env_flag_enabled_or(Some(enabled), true),
-            "expected enabled with default=true for {enabled:?}"
+            oidc::env_flag_enabled_from(Some(enabled)),
+            "expected enabled for {enabled:?}"
         );
     }
     for disabled in [
         "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF",
     ] {
         assert!(
-            !oidc::env_flag_enabled_or(Some(disabled), true),
-            "expected disabled with default=true for {disabled:?}"
-        );
-    }
-
-    assert!(!oidc::env_flag_enabled_or(None, false));
-    for disabled in [
-        "", "  ", "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF",
-    ] {
-        assert!(
-            !oidc::env_flag_enabled_or(Some(disabled), false),
-            "expected disabled with default=false for {disabled:?}"
-        );
-    }
-    for enabled in [
-        "1", "true", "TRUE", " true ", "yes", "YES", "on", "ON", "maybe",
-    ] {
-        assert!(
-            oidc::env_flag_enabled_or(Some(enabled), false),
-            "expected enabled with default=false for {enabled:?}"
+            !oidc::env_flag_enabled_from(Some(disabled)),
+            "expected disabled for {disabled:?}"
         );
     }
 }
@@ -98,18 +80,10 @@ fn env_flag_enabled_or_uses_default_when_blank_and_opt_out_otherwise() {
 fn env_flag_defaults_enabled_and_honors_rollback_values() {
     let _guard = locked_and_keyring_disabled();
     std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
-    assert_eq!(oidc::env_flag_enabled(), !cfg!(windows));
-    for enabled in ["1", "true", "TRUE", "yes", "on"] {
+    assert!(oidc::env_flag_enabled());
+    for enabled in ["", "  ", "1", "true", "TRUE", "yes", "on", "maybe"] {
         std::env::set_var("VIBE_CLI_OIDC_ENABLED", enabled);
         assert!(oidc::env_flag_enabled(), "expected enabled for {enabled:?}");
-    }
-    for empty in ["", "  "] {
-        std::env::set_var("VIBE_CLI_OIDC_ENABLED", empty);
-        assert_eq!(
-            oidc::env_flag_enabled(),
-            !cfg!(windows),
-            "unexpected flag for {empty:?}"
-        );
     }
     for disabled in [
         "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF",
@@ -148,7 +122,7 @@ fn bound_oidc_mechanism_overrides_disabled_rollout_flag() {
 #[test]
 fn bound_api_key_mechanism_overrides_enabled_rollout_flag() {
     let _guard = locked_and_keyring_disabled();
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "1");
+    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     std::env::set_var("MISTRAL_API_KEY", "persisted-api-key");
     let client = Client::stub();
     client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
@@ -156,12 +130,54 @@ fn bound_api_key_mechanism_overrides_enabled_rollout_flag() {
         resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
         Some(RequestCredential::ApiKey("persisted-api-key".into()))
     );
-    // Legacy server (no cliAuthMechanism set) falls back to env flag.
+    // Legacy server (no cliAuthMechanism set) falls back to env flag (default on).
     let legacy = Client::stub();
     assert_eq!(
         resolve_request_credential("MISTRAL_API_KEY", Some(&legacy)),
         Some(RequestCredential::Oidc)
     );
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     std::env::remove_var("MISTRAL_API_KEY");
+}
+
+#[test]
+fn has_stored_oidc_session_detects_auto_fallback_bundle_only_in_auto_mode() {
+    let _guard = locked_and_keyring_disabled();
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("VIBE_HOME", home.path());
+    std::env::remove_var("VIBE_TOKEN_STORE");
+    for var in ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"] {
+        std::env::remove_var(var);
+    }
+    std::fs::write(
+        home.path().join("oidc_tokens.json"),
+        r#"{"version":1,"entries":{"cli-oidc:v1:tokens:fallback":"{}"}}"#,
+    )
+    .unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!oidc::has_stored_oidc_session());
+        std::env::set_var("SSH_CONNECTION", "   ");
+        assert!(!oidc::has_stored_oidc_session());
+        std::env::set_var("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22");
+        assert!(oidc::has_stored_oidc_session());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(!oidc::has_stored_oidc_session());
+        std::env::set_var("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22");
+        assert!(!oidc::has_stored_oidc_session());
+    }
+
+    for store in ["file", "keyring", "memory"] {
+        std::env::set_var("VIBE_TOKEN_STORE", store);
+        assert!(
+            !oidc::has_stored_oidc_session(),
+            "fallback entry should not match explicit VIBE_TOKEN_STORE={store}"
+        );
+    }
+    std::env::remove_var("VIBE_TOKEN_STORE");
+    std::env::remove_var("SSH_CONNECTION");
+    std::env::remove_var("VIBE_HOME");
 }

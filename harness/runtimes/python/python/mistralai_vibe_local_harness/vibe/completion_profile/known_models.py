@@ -7,7 +7,7 @@ with a `/` matches the whole lowercased id, for a fact true only on one route pr
 Rows never carry a threshold; the threshold comes from the user or the rule.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from fnmatch import fnmatchcase
 
@@ -20,13 +20,32 @@ from .types import (
     ReasoningControl,
     ReasoningLevel,
     ReasoningSupport,
+    WireFormat,
 )
 
 type KnownModelRow = tuple[tuple[str, ...], KnownModel]
+# Model id patterns, and the most images the Mistral API takes in one request for them.
+type MistralApiImageRow = tuple[tuple[str, ...], int]
 
 _ALL_LEVELS: tuple[ReasoningLevel, ...] = ("low", "medium", "high", "xhigh", "max")
 _CLAUDE_WINDOW = 1_000_000
 _CLAUDE_MAX_OUTPUT = 128_000
+# Anthropic: "100 for each request on the API, for models with a 200k-token context
+# window" and "600 for each request on the API, for all other models"
+# (docs.anthropic.com/en/docs/build-with-claude/vision). Claude refuses the same
+# count on every host, a gateway included.
+_CLAUDE_SMALL_WINDOW = 200_000
+_CLAUDE_MAX_IMAGES = 100
+_CLAUDE_LARGE_WINDOW_MAX_IMAGES = 600
+# OpenAI: "Up to 1,500 images per request"
+# (developers.openai.com/api/docs/guides/images-vision). Azure documents 50 for
+# GPT-4o and GPT-4.1; a refusal there shows in the logs, and the value can go down.
+_OPENAI_MAX_IMAGES = 1_500
+# Google: the Gemini API takes "a maximum of 3,600 image files per request"
+# (ai.google.dev/gemini-api/docs/image-understanding), and Vertex AI "Maximum images
+# per prompt: 3,000 (images and documents combined)" for each Gemini 4 model. 3,000
+# is the count that every host accepts.
+_GEMINI_MAX_IMAGES = 3_000
 
 
 _SNAPSHOT_DATE = "20" + "[0-9]" * 6
@@ -55,13 +74,26 @@ def _claude(*names: str) -> tuple[str, ...]:
 
 
 def _claude_model(
-    levels: tuple[ReasoningLevel, ...] = _ALL_LEVELS, *, can_turn_off: bool
+    levels: tuple[ReasoningLevel, ...] = _ALL_LEVELS,
+    *,
+    can_turn_off: bool,
+    context_window: int = _CLAUDE_WINDOW,
+    max_output_tokens: int = _CLAUDE_MAX_OUTPUT,
+    control: ReasoningControl = ReasoningControl.EFFORT,
 ) -> KnownModel:
+    """A Claude row, with Anthropic's image count for the row's own window: 100 up
+    to 200,000 tokens, 600 above. A window set in a route's config does not change it.
+    """
     return KnownModel(
-        context_window=_CLAUDE_WINDOW,
-        max_output_tokens=_CLAUDE_MAX_OUTPUT,
+        context_window=context_window,
+        max_output_tokens=max_output_tokens,
         input_modalities=TEXT_AND_IMAGE,
-        reasoning=ReasoningSupport(levels, can_turn_off=can_turn_off),
+        reasoning=ReasoningSupport(levels, can_turn_off=can_turn_off, control=control),
+        max_images=(
+            _CLAUDE_MAX_IMAGES
+            if context_window <= _CLAUDE_SMALL_WINDOW
+            else _CLAUDE_LARGE_WINDOW_MAX_IMAGES
+        ),
     )
 
 
@@ -87,6 +119,7 @@ def _openai_model(
         max_output_tokens=max_output_tokens,
         input_modalities=TEXT_AND_IMAGE,
         reasoning=reasoning,
+        max_images=_OPENAI_MAX_IMAGES,
     )
 
 
@@ -106,6 +139,7 @@ def _gemini_model(levels: tuple[ReasoningLevel, ...]) -> KnownModel:
         max_output_tokens=_GEMINI_MAX_OUTPUT,
         input_modalities=TEXT_AND_IMAGE,
         reasoning=ReasoningSupport(levels, can_turn_off=False),
+        max_images=_GEMINI_MAX_IMAGES,
     )
 
 
@@ -130,11 +164,8 @@ _MISTRAL_LARGE_4 = KnownModel(
     input_modalities=TEXT_AND_IMAGE,
     reasoning=ReasoningSupport(("low", "medium", "high"), can_turn_off=False),
     image_cost=_MISTRAL_IMAGE_COST,
-    # The Mistral API takes up to 100 images in one request for Mistral Large 4.
-    max_images=100,
+    picks_own_sampling=True,
 )
-# The Mistral API takes up to 85 images in one request for Ministral 8B 2512.
-_MINISTRAL_8B_2512 = KnownModel(max_images=85)
 
 # The Mistral API lists this window and no image input for GLM 5.3 and GLM 5.4, and
 # lists only the efforts low, high and max.
@@ -151,12 +182,11 @@ _GLM_5_3_FLASH = replace(_GLM_5, input_modalities=TEXT_AND_IMAGE)
 # vLLM max-model-len). It takes images and the same efforts.
 _GLM_5_3_FLASH_VIBE_FREE = replace(_GLM_5_3_FLASH, context_window=262_144)
 # The Mistral API lists this window and image input for DeepSeek V4.1 Flash, and
-# takes the efforts none, low, high, xhigh and max, and up to 20 images in one request.
+# takes the efforts none, low, high, xhigh and max.
 _DEEPSEEK_V4_1_FLASH = KnownModel(
     context_window=1_048_576,
     input_modalities=TEXT_AND_IMAGE,
     reasoning=ReasoningSupport(("low", "high", "xhigh", "max"), can_turn_off=True),
-    max_images=20,
 )
 
 KNOWN_MODELS: Sequence[KnownModelRow] = (
@@ -174,7 +204,6 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
     ),
     (("mistral-large-4", "mistral-large-4-0"), _MISTRAL_LARGE_4),
     (("mistral-large-2512",), _MISTRAL_LARGE_2512),
-    (("ministral-8b-2512",), _MINISTRAL_8B_2512),
     (
         (
             "zai-glm-5-3",
@@ -208,22 +237,19 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
     # 200k for claude-sonnet-4-5 is deliberate: its 1M beta is tier-gated/pricier.
     (
         _claude("claude-sonnet-4-5", "claude-haiku-4-5"),
-        KnownModel(
+        _claude_model(
+            ("low", "medium", "high"),
+            can_turn_off=True,
             context_window=200_000,
             max_output_tokens=64_000,
-            input_modalities=TEXT_AND_IMAGE,
-            reasoning=ReasoningSupport(
-                ("low", "medium", "high"),
-                can_turn_off=True,
-                control=ReasoningControl.BUDGET_TOKENS,
-            ),
+            control=ReasoningControl.BUDGET_TOKENS,
         ),
     ),
     # OpenAI's model pages list these windows, max outputs and reasoning efforts.
     # A model whose page lists no efforts has unknown reasoning. OpenAI's minimal
     # effort has no standard level; low is the lowest one sent.
     (
-        _openai("gpt-6-astra", "gpt-6.1-sol"),
+        _openai("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"),
         _openai_model(1_050_000, ReasoningSupport(_ALL_LEVELS, can_turn_off=False)),
     ),
     (
@@ -270,6 +296,32 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
 )
 
 
+# The Mistral provider's own table: the most images the Mistral API takes in one
+# request for a model, where its route sets a `max_number_images` above the default
+# 8. Another Mistral server, such as a self-hosted install, can keep 8 for the same
+# model, so only a route on the `mistral` format to Mistral's public API reads it.
+MISTRAL_API_MAX_IMAGES: Sequence[MistralApiImageRow] = (
+    (("mistral-large-4", "mistral-large-4-0"), 100),
+    (("deepseek-v4-1-flash-1017",), 20),
+    (("ministral-8b-2512",), 85),
+)
+
+# The most images one request may hold when nothing about the model or its route
+# states a limit, by the wire format of the route's adapter. Anthropic takes 100
+# images on a model with a 200k-token window and 600 on any other, so 100 is never
+# refused; Bedrock and Vertex Anthropic configs speak this format too. A server on any
+# other format can serve any model, so it takes 8, the smallest count every provider
+# takes. Private on purpose: a custom provider takes its wire format's count, or the
+# route's `max_images`.
+_DEFAULT_MAX_IMAGES: Mapping[WireFormat, int] = {
+    WireFormat.ANTHROPIC: 100,
+    WireFormat.MISTRAL: 8,
+    WireFormat.OPENAI_CHAT: 8,
+    WireFormat.OPENAI_RESPONSES: 8,
+    WireFormat.OLLAMA: 8,
+}
+
+
 # Anthropic checks on these models that a replayed signed thinking block still
 # follows the same history, and accepts `thinking.block_binding` to drop a stale
 # block instead of failing. Other models reject the field.
@@ -309,12 +361,28 @@ def find_known_model(
     model: str, rows: Sequence[KnownModelRow] = KNOWN_MODELS
 ) -> KnownModel | None:
     """Return the first row matching the model id, or `None`."""
+    return _find_row(model, rows)
+
+
+def mistral_api_max_images(
+    model: str, rows: Sequence[MistralApiImageRow] = MISTRAL_API_MAX_IMAGES
+) -> int | None:
+    """The most images the Mistral API takes in one request for the model, or `None`."""
+    return _find_row(model, rows)
+
+
+def default_max_images(wire: WireFormat) -> int:
+    """The most images one request on `wire` may hold when no other source states it."""
+    return _DEFAULT_MAX_IMAGES[wire]
+
+
+def _find_row[T](model: str, rows: Sequence[tuple[tuple[str, ...], T]]) -> T | None:
     model_id = model.lower()
     name = model_id.rsplit("/", 1)[-1]
-    for patterns, known in rows:
+    for patterns, value in rows:
         if any(
             fnmatchcase(model_id if "/" in pattern else name, pattern)
             for pattern in patterns
         ):
-            return known
+            return value
     return None

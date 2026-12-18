@@ -27,6 +27,7 @@ import httpx2
 from mistralai_vibe_local_harness.vibe import (
     LocalRuntimeAdapterConfig,
     adapter_capabilities,
+    is_public_mistral_api,
 )
 from mistralai_vibe_local_harness.vibe._ssl import (
     build_ssl_context as harness_ssl_context,
@@ -548,6 +549,9 @@ class SessionModelFacts:
     # Each route's reasoning levels; None when nobody knows them.
     agent_reasoning: ReasoningSupport | None = None
     compaction_reasoning: ReasoningSupport | None = None
+    # Whether each route's model picks its own temperature and top_p.
+    agent_picks_own_sampling: bool = False
+    compaction_picks_own_sampling: bool = False
     # Each route's thinking level: the config's, else the narrowed set's
     # default, else the model's lowest.
     agent_thinking: ThinkingLevel = "off"
@@ -607,6 +611,10 @@ def compile_session_model_facts(
         ),
         agent_reasoning=agent_reasoning,
         compaction_reasoning=compaction_reasoning,
+        agent_picks_own_sampling=agent_profile.profile.format.picks_own_sampling,
+        compaction_picks_own_sampling=(
+            compaction_profile.profile.format.picks_own_sampling
+        ),
         agent_thinking=profile_thinking(agent_profile),
         compaction_thinking=profile_thinking(compaction_profile),
         catalogue=None
@@ -975,6 +983,7 @@ def _compile_profile(
         ExplicitFacts(
             context_window=model.max_context_length,
             max_output_tokens=model.max_output_tokens,
+            max_images=model.max_images,
             # Unset (None) leaves the input modalities to the catalogue and the
             # known-model table. Vibe still only offers images (attachments,
             # the describer) to a model whose config says so.
@@ -987,6 +996,11 @@ def _compile_profile(
             max_tokens=max_tokens,
         ),
         catalogue.entry if catalogue is not None else None,
+        # The Mistral API's per-model image counts hold on its public servers only.
+        mistral_public_api=(
+            provider.backend == Backend.MISTRAL
+            and is_public_mistral_api(provider.api_base)
+        ),
     )
 
 

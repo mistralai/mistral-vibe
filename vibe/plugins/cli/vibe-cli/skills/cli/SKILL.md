@@ -86,10 +86,10 @@ Other keys in the main view:
 | `Ctrl+C` / `Ctrl+D` / `Ctrl+Z` | Interrupt or quit / quit on an empty prompt / suspend (see Exit) |
 | `Shift+Tab` | Cycle the approval policy; clicking the mode on the input box, or `Enter` on it in navigation mode, opens the mode picker: `Enter` switches the session and saves it as `default_approval_policy`, `s` switches this session only. While the agent asks several questions at once, `Tab`/`Shift+Tab` (or `←→`, or a click on a tab) switch between them instead |
 | `Shift+Up/Down` | Scroll the transcript |
-| `Shift+PgUp/PgDn` | Page the transcript, less the rows the pinned prompt covers |
+| `Shift+PgUp/PgDn` | Page the transcript: a whole screen from the bottom, then less the rows the pinned prompt covers |
 | `Home` / `End` on an empty prompt, `Ctrl+Home` / `Ctrl+End` | Jump to the top / bottom of the transcript (in a resumed session, the view stays on the top while older history loads, up to the transcript's 60,000-row limit; `End` or scrolling down stops it) |
 | `Ctrl+O` | Expand or collapse every tool group and result |
-| `Ctrl+X` | Navigation mode. It starts on the newest item on screen without scrolling (when none shows, the nearest one scrolls in), its whole block tinted (inside an open group, from the item's own column): `↑↓` (or `jk`) walk messages, tool calls, groups and `Worked for` groups, `→`/`l` unfolds an item then steps into an open group, `←`/`h` folds it then steps back to its group, `Space`/`Enter` folds or unfolds (on a subagent call, `Enter` opens its view and `Space` folds it; on an interrupt marker offering `/retry`, `Enter` retries; on a prompt holding long pastes, they collapse them all when one shows in full, else show them all), `c` copies the item as shown, `m` copies an answer's Markdown, `r` rewinds to a prompt; in a resumed session, `↑` on the oldest loaded item pages older history in, as scrolling to the top does. `↓` past the newest item reaches the status rail chips (their jump letters work throughout), then the input box's model, thinking level and mode, then the footer's working directory and context gauge, where `Enter` opens the chip, `/model`, `/thinking`, the mode picker or `/context`, or copies the working directory. Throughout the mode a letter leads each of these targets, shifting them by two cells: `e` model, `i` thinking level, `a` mode, `w` copies the working directory, `x` context; like the chips' letters they work from anywhere in the mode, the conversation included, and closing what a letter opened (or a copy) puts the cursor back where it was, on the message, chip or target. `Esc` leaves. Without mouse capture, the empty input box shows `Ctrl+X navigate` |
+| `Ctrl+X` | Navigation mode. It starts on the newest item on screen without scrolling (when none shows, the nearest one scrolls in), its whole block tinted (inside an open group, from the item's own column): `↑↓` (or `jk`) walk messages, tool calls, groups and `Worked for` groups, `→`/`l` unfolds an item then steps into an open group, `←`/`h` folds it then steps back to its group, `Space`/`Enter` folds or unfolds (a running `bash` command unfolds to show its output as it prints, and stays unfolded when it ends; on a subagent call, `Enter` opens its view and `Space` folds it; on an interrupt marker offering `/retry`, `Enter` retries; on a prompt holding long pastes, they collapse them all when one shows in full, else show them all), `c` copies the item as shown, `m` copies an answer's Markdown, `r` rewinds to a prompt; in a resumed session, `↑` on the oldest loaded item pages older history in, as scrolling to the top does. `↓` past the newest item reaches the status rail chips (their jump letters work throughout), then the input box's model, thinking level and mode, then the footer's working directory, usage gauge and context gauge, where `Enter` opens the chip, `/model`, `/thinking`, the mode picker, `/usage` or `/context`, or copies the working directory. Throughout the mode a letter leads each of these targets, shifting them by two cells: `e` model, `i` thinking level, `a` mode, `w` copies the working directory, `u` usage, `x` context; like the chips' letters they work from anywhere in the mode, the conversation included, and closing what a letter opened (or a copy) puts the cursor back where it was, on the message, chip or target. `Esc` leaves. Without mouse capture, the empty input box shows `Ctrl+X navigate` |
 | `Ctrl+T` | Start or stop voice recording (with voice mode on) |
 | `Cmd+\`, `Alt+\` | Dock the todo list on the right |
 | `Ctrl+\` | Toggle the debug console |
@@ -157,22 +157,62 @@ Python versions the dependencies ship no wheels for yet, such as 3.15).
 
 ### Mistral Account Sign-In Migration Prompt
 
-Behind the `vibe_cli_oidc_migration` GrowthBook rollout flag (locally
-overridable with `VIBE_CLI_OIDC_MIGRATION_ENABLED=1` or `0`, unless CLI OIDC is
-disabled via `VIBE_CLI_OIDC_ENABLED=0`), interactive CLI users running a fresh
-session with a configured public Mistral SaaS provider holding a Vibe chat-plan
-API key (stored in the OS keyring or `~/.vibe/.env`, or exported in the shell
-as `MISTRAL_API_KEY` — not CI, not `vibe -p`, not `VIBE_AUTH_MECHANISM=api_key`,
-and not a private-org or custom-console key) see a one-time-per-session prompt
-offering to switch to Mistral account sign-in (OIDC). Pay-as-you-go API-plan
-keys (`AccountPlanKind.API`) are excluded by default unless the separate
-`vibe_cli_oidc_migration_include_payg` flag (overridable with
-`VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG=1` or `0`) is also enabled, in which case
-the prompt uses non-deprecation copy. This also applies when `active_model` is
-currently set to another provider (such as a gateway or third-party provider);
-pure third-party users without a Mistral key and setups where another
-non-Mistral provider (such as a generic proxy) reuses `MISTRAL_API_KEY` are not
-prompted, and migration never touches third-party provider keys.
+Behind the `vibe_cli_oidc_migration_mode` (`"off" | "soft" | "forced"`, locally
+overridable with `VIBE_CLI_OIDC_MIGRATION_MODE`) and legacy
+`vibe_cli_oidc_migration` GrowthBook rollout flags (locally overridable with
+`VIBE_CLI_OIDC_MIGRATION_ENABLED=1` or `0`, unless CLI OIDC is disabled via
+`VIBE_CLI_OIDC_ENABLED=0`), interactive CLI users running a session with a
+configured public Mistral SaaS provider holding a Vibe chat-plan API key
+(stored in the OS keyring or `~/.vibe/.env`, or exported in the shell as
+`MISTRAL_API_KEY` — not CI, not `vibe -p`, not `VIBE_AUTH_MECHANISM=api_key`,
+and not a private-org or custom-console key) are prompted to switch to Mistral
+account sign-in (OIDC). Pay-as-you-go API-plan keys (`AccountPlanKind.API`) are
+excluded by default unless the separate `vibe_cli_oidc_migration_include_payg`
+flag (overridable with `VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG=1` or `0`) is also
+enabled, in which case the prompt uses non-deprecation copy and never forces
+migration. Forced mode (`"forced"`) activates strictly for keys with explicit
+`is_vibe_api_key == true` (or legacy `api_key_scope == "vibe"` when
+`is_vibe_api_key` is absent; never `is_vibe_api_key == false`, never
+`workspace` PAYG keys, never older/MAIS backends omitting both
+`is_vibe_api_key` and `api_key_scope`, and never `codestral`, `admin`, or
+unknown scopes), and only when GrowthBook `vibe_cli_oidc_migration_mode == "forced"`
+comes from a live eval (disk-cached `"forced"` downgrades to `"soft"` so a
+kill-switch rollback never lags behind the 7-day eval cache; explicit
+`VIBE_CLI_OIDC_MIGRATION_MODE=forced` still forces locally for QA). To roll
+back forced mode in GrowthBook, set `vibe_cli_oidc_migration_mode` to `"soft"`
+(not `"off"`, which falls through to the legacy `vibe_cli_oidc_migration`
+boolean). New sessions pick up the rollback immediately, while an already-open
+forced prompt persists until the CLI is restarted. In forced mode the prompt cannot be snoozed with `Esc` or dismissed by
+typing or pasting, ignores prior 7-day cooldowns, uses a 1200 ms input guard
+when opened mid-session after a deferred turn, returns to the prompt with a
+retry message if sign-in fails or is cancelled, and lets `Ctrl+C` quit cleanly.
+If sign-in fails twice in a row with non-user-fault unavailability errors
+(network, provider, timeout, callback bind, storage, or RPC failures — not
+`cancelled` or `access_denied`), or if sign-in rolls back twice in a row
+because the signed-in Mistral account resolves a different organization than
+the Vibe API key, the forced prompt lets the current session continue on the
+existing API key with a warning and no 7-day cooldown so an OIDC outage or
+account mismatch does not permanently trap users. If organization selection
+fails twice in a row after OIDC sign-in has already succeeded, the forced
+prompt closes with no 7-day cooldown, reconciles the completed sign-in on the
+server via `setup/oidc-cancel`, and reports the reconciled outcome once settled
+(finished on the default organization and migrated to OIDC when ownership
+matches or cannot be verified, rolled back to the API key on account mismatch,
+or neutral unconfirmed status if reconciliation failed or timed out). Exiting
+with `Ctrl+C` while the tenant picker is open also sends a bounded
+`setup/oidc-cancel` for that attempt before shutdown so the server runs the
+deferred ownership check and either cleans up the legacy key or rolls back to
+the API key on mismatch. Per-client
+emergency opt-out env vars:
+`VIBE_CLI_OIDC_MIGRATION_MODE=off`, `VIBE_CLI_OIDC_MIGRATION_ENABLED=0`, or
+`VIBE_AUTH_MECHANISM=api_key`.
+This also applies when `active_model` is currently set to another provider
+(such as a gateway or third-party provider); pure third-party users without a
+Mistral key and setups where another non-Mistral provider or a corporate/custom
+Mistral proxy reuses `MISTRAL_API_KEY` are not prompted (equivalent public
+Mistral SaaS bases such as `https://api.mistral.ai` and
+`https://api.mistral.ai/v1` remain eligible), and migration never touches
+third-party provider keys.
 
 The compact single-option prompt (`Switch now`) only opens on an empty composer
 and guards `Enter` and `Esc` for 400 ms after opening. Typing any printable
@@ -201,6 +241,54 @@ To bring the prompt back before the 7-day cooldown expires, remove the
 `[oidc_migration]` section (or its `cooldown_until` key) from
 `$VIBE_HOME/cache.toml`, or run `vibe --setup` at any time to switch manually.
 
+### Mistral Account Sign-In 401 Recovery Prompt
+
+Behind the `vibe_cli_oidc_recovery` GrowthBook rollout flag (default off,
+failing closed when unread; locally overridable with
+`VIBE_CLI_OIDC_RECOVERY_ENABLED=1` or `0`, while still requiring CLI OIDC
+enabled via `VIBE_CLI_OIDC_ENABLED != 0`), interactive CLI sessions on public
+Mistral SaaS offer an inline recovery prompt when authentication fails with
+HTTP 401:
+
+- **Expired or revoked Mistral sign-in (`expired_sign_in`)**: when an active
+  `cli_oidc` session hits HTTP 401 on a turn or startup `account/read`.
+  Regardless of whether the recovery prompt rollout flag is enabled, `cli_oidc`
+  401 turn failures report error code `sign_in_expired` (instead of
+  `invalid_api_key`) with wording explaining the sign-in expired or was revoked
+  while preserving the original upstream error detail.
+- **Rejected or revoked legacy Vibe API key (`stored_api_key`)**: when a key
+  stored in the OS keyring or `~/.vibe/.env` hits HTTP 401 and cached `/whoami`
+  metadata — or the remembered principal-keyed key-scope classification for
+  keys previously seen on this machine (`$VIBE_HOME/api_key_scope.json`, which
+  outlives the 6-hour `/whoami` cache TTL and survives startup 401 clears of
+  `whoami_cache.json`, and is cleared on sign-out or when switching keys) —
+  confirms it is a legacy public SaaS Vibe-scoped key (`is_vibe_api_key == true`,
+  or legacy `api_key_scope == "vibe"` / `CHAT` plan fallback when
+  `is_vibe_api_key` is absent). Returning users past
+  the 6-hour `/whoami` cache TTL or across relaunches after a 401 still get
+  recovery, while brand-new unseen keys fail closed to the standard API-key
+  prompt. PAYG/`workspace`, `codestral`, `admin`, private-org
+  (`organization_kind == "P"`), custom-tenant, unknown, and unseen keys,
+  exported shell `MISTRAL_API_KEY` (`process_env`), CI, non-CLI clients
+  (Desktop, `vibe-acp`, `vibe -p`), `VIBE_AUTH_MECHANISM=api_key`,
+  custom/self-hosted consoles, and non-Mistral providers are excluded and keep
+  the standard API-key error flow.
+
+The recovery prompt only opens on an empty composer and guards `Enter`, `Esc`,
+arrow keys, and clicks for 400 ms after opening. Typing any printable character
+or pasting text (even during the 400 ms guard) immediately dismisses the prompt
+and forwards the input straight to the composer:
+
+- **`Sign in with Mistral`** (`Enter` on Option 0) — starts inline browser or
+  device-code OIDC sign-in without deleting local API keys; on completion, the
+  live session immediately rebinds to OIDC (`Enter` reopens the browser link,
+  `c` copies the URL, `Esc` cancels without touching local credentials).
+- **`Enter a new API key`** (`↑`/`↓` then `Enter` on Option 1, shown for
+  `stored_api_key` recovery) — closes the recovery prompt and opens the inline
+  masked API-key prompt so users who rotated or must stay on an API key can
+  save a replacement key without leaving the session.
+- **`Esc`** — dismisses the prompt without touching local credentials.
+
 ## Terminal UI Settings
 
 These `config.toml` keys (listed under Key Settings in `vibe:vibe`) only change the terminal UI.
@@ -209,7 +297,8 @@ These `config.toml` keys (listed under Key Settings in `vibe:vibe`) only change 
 edit `config.toml` and run `/reload`; no restart is needed.
 
 `enable_sticky_prompt` pins the prompt of the conversation section at the top of
-the transcript once it scrolls off; the next section's prompt pushes it out. It
+the transcript once it scrolls off, only while you are scrolled up from the
+bottom; the next section's prompt pushes it out. It
 shows one row, cut with `…`, and turns off below 15
 transcript rows. A prompt a scheduled loop sent pins as its folded title
 (`⏵ title`), without its instructions or `loop` line. Clicking it
@@ -250,11 +339,30 @@ mode, labelled `INSERT` on its bottom border with a bar caret; `Esc` enters Norm
 mode, unlabelled with a block caret.
 In Normal mode `Esc` interrupts a running turn and `Esc Esc` on an empty prompt
 opens rewind; it never clears the draft. Normal mode supports
-`h l w b e 0 ^ $ gg G j k`, `i a I A o O`, `x X r s S D C dd cc`, `d`/`c` with
-`w e b 0 ^ $` (any unbound key cancels a pending `d`/`c`/`g`/`r`), `u` and `Ctrl+R` (redo, not history search); `/` or `!` on an empty prompt opens that mode, and `←` opens the Sessions page (unless a `d`/`c`/`g`/`r` operator is pending).
+`h l w b e 0 ^ $ gg G j k`, `i a I A o O`, `x X r s S D C dd cc yy Y`, `d`/`c`/`y`
+with `w e b 0 ^ $` or a word object `iw aw iW aW` (any unbound key cancels a
+pending `d`/`c`/`y`/`g`/`r`), `y` copying to the kill buffer and clipboard, `p`/`P`
+to put the kill buffer after/before the caret (as whole lines after `dd`, `cc`,
+`yy`, `S` or a Visual Line command), `v`/`V` (Visual / Visual Line mode), `u` and
+`Ctrl+R` (redo, not history search), and `.` to repeat the last Normal-mode
+change, inserted and pasted text and Insert-mode deletions included; as in Vim,
+after an arrow key or a click in Insert mode `.` types only the text typed after
+it, and any other key that is not typing (a selection, undo, `Ctrl+Y`, accepting
+a completion) ends what it types and drops an Insert count. A count before a command or
+its motion repeats it (`3w`, `2dd`, `d3w`, `3x`, `5rx`, `3p`, `2u`, `3ia`); a
+count on `.` replaces the change's own, and a count too large to apply (over
+1 MiB of text, or over 1,000 replayed keys) does nothing. `/` or `!` on an empty prompt opens that mode, and `←` opens the
+Sessions page (unless a count or a `d`/`c`/`y`/`g`/`r` operator is pending). Visual mode (`VISUAL` / `VISUAL LINE` on
+the bottom border) supports the same motions and counts (`l` and `$` reach the line break)
+plus `o`/`O` to swap ends, `iw aw iW aW` to select a word or grow the selection by
+one, `d`/`x`/`Delete` to delete, `c`/`s` to change, `r<char>` to replace every
+selected character, `y` to yank to the kill buffer and clipboard, `p`/`P` to
+replace the selection with the kill buffer (`p` keeps the replaced text, `P`
+keeps the kill buffer), and `Esc` / `v` / `V` to return to Normal mode.
 In Insert mode `Esc` enters Normal mode, so `Ctrl+C` interrupts a running turn.
-Other shortcuts (`Ctrl+A`, `Ctrl+G`, ...) work in both modes. There is no visual
-mode, yank/paste, count or `:` command.
+Other shortcuts (`Ctrl+A`, `Ctrl+G`, ...) work in both Normal and Insert modes.
+There are no register names, marks, macros or `:` command, and `.` does not
+repeat Visual-mode changes.
 
 ### Math in Answers
 
@@ -266,7 +374,7 @@ on; `/raw` shows the TeX source.
 
 ### Copy and Text Selection
 
-- **Copy shortcuts**: `Ctrl+Y` and `Ctrl+Shift+C` both copy the current selection to the clipboard. On macOS and Linux, with nothing selected, `Ctrl+Y` yanks (pastes back) the text the last `Ctrl+K`, `Ctrl+Shift+K`, `Ctrl+U`, `Ctrl+W`, `Alt+D` or word delete removed from the input box. Each kill replaces the previous one. When autocopy is enabled (default), releasing the mouse over a selection also copies automatically, as does a drag that ends without a release (the terminal losing focus, or a key other than `Esc`, which aborts the drag without copying). Each successful copy flashes a brief inline "Copied to clipboard" notice, on the row above the status rail while the rail shows.
+- **Copy shortcuts**: `Ctrl+Y` and `Ctrl+Shift+C` both copy the current selection to the clipboard. On macOS and Linux, with nothing selected, `Ctrl+Y` yanks (pastes back) the text the last `Ctrl+K`, `Ctrl+Shift+K`, `Ctrl+U`, `Ctrl+W`, `Alt+D` or word delete removed from the input box. Each kill replaces the previous one. When autocopy is enabled (default), releasing the mouse over a selection also copies automatically, as does a drag that ends without a release (the terminal losing focus, or a key other than `Esc`, which aborts the drag without copying). Each successful copy flashes a brief inline "Copied to clipboard" notice, on the blank row above the status row.
 - **Multi-click selection**: Double-click selects a word, triple-click selects the current paragraph; dragging extends the selection at the same granularity. Clicking a collapsible transcript entry (tool group, tool call, reasoning) toggles it on every click; drag to select its text. Any text on screen can be selected with a drag, links and buttons included (the input box's model and mode, the footer's working directory, rail chips), without clicking them: a button acts on release, only when nothing was selected. While a selection covers a link, a fold or a button, the pointer is the default arrow and the next click on it only clears the selection. The left outline of an expanded tool group or `Worked for` group folds that group, not the entry beside it, and the pointer turns into a hand over it.
 - **Code link preview**: Resting the pointer on a transcript link to a local file (a path, `file://` or editor link such as `vscode://file/...:12`) for 300 ms opens a popup with the file's code around the linked lines, as it is on disk. The wheel and scrollbar scroll it, its code can be selected and copied without line numbers, and moving off the link, `Esc`, any other key or a click outside it closes it.
 - **Terminal-native selection**: `enable_mouse_capture = false` (or `VIBE_ENABLE_MOUSE_CAPTURE=false`) turns mouse capture off, so the terminal's own selection and copy work instead of in-app selection; depending on the terminal, some other mouse interactions such as clicks are disabled too. It applies live from `/config` or `/reload`. Inside a tmux session whose `mouse` option is off (the default before tmux 3.8), Vibe behaves as if this setting were `false`, re-reading the option at startup and when resuming from suspend or an external editor. At startup it also shows a warning explaining that the wheel then scrolls the terminal instead of the conversation (fix with `set -g mouse on` in `~/.tmux.conf`, or scroll with `Shift+Up/Down`); `Ctrl+X` then `h` removes it, with the Shift+Enter warning when both show, and stores the dismissal in `cache.toml` (`[tmux_mouse_hint]`), so it never shows again. The warning also goes away when tmux's `mouse` is found on after a suspend or the external editor, or when `enable_mouse_capture` is turned off. Native selection only covers the visible screen; `Shift+Up/Down` always scrolls the transcript. In some terminals the mouse wheel then sends Up/Down keys, which recall prompt history in the input box.
@@ -342,9 +450,9 @@ A text run whose agent finishes without an answer says so on stderr.
 ## Built-in Slash Commands
 
 - `/help` - Show help message
-- `/config` - Full-screen settings browser. Fields show their value and origin layer (default / TOML / env / override). Type to filter, arrows to move, Enter to edit; booleans toggle, closed-set fields (theme, models) pick from a list, scalars edit inline, complex fields open a JSON editor. The edit modal shows an inspector of the layers setting the field; a field the organization's admin config or the MDM managed config (`managed_config.toml`) sets opens read-only (`↑↓` scrolls a long value) and says the administrator sets it. Edits persist to the user config (`~/.vibe/config.toml`) by default, `Tab` cycles the save target through the project config (`.vibe/config.toml`, when the project layer is active) and the ephemeral session override (until restart), and `Ctrl+R` clears the field one writable layer at a time toward the default. The `tools` field opens a grouped tool list with a per-tool config editor (permission, allow/deny lists, `Ctrl+E` for raw JSON). Enabling/disabling whole MCP servers or connectors stays in `/mcp`.
+- `/config` - Full-screen settings page. A sidebar groups the settings by theme: Common (the most used ones, also listed in their own group), then Models, Permissions, Interface, Agents, Tools & MCP, Voice, Git & PRs, Network, Privacy & logs, Advanced and Experimental. `Tab`/`←→` switch between the sidebar and the settings, `Enter` on a group opens it, and a click on a group opens it too; a narrow terminal shows one pane at a time and `Esc` goes back from the settings to the groups. Each setting shows its readable name and value (`● On`/`○ Off` for booleans), with a badge (user / project / session / env / admin / managed) when a layer above the defaults sets it; a details pane beside or under the list shows where its value comes from, its default and its description (`Shift+↑↓` or the wheel scrolls a long one). `/` searches every setting by name, key or description, arrows move, Enter edits. Editing happens in the details pane (the whole settings pane on narrower terminals, the list stays in view beside it when wide): On/Off and closed-set fields (theme, models) pick from a list with `↑↓` and save with Enter, scalars edit in a box that works like the composer (same editing keys, selection with Shift or the mouse, double/triple click for a word/line, the copy keys, `Ctrl+X`, and `Cmd+Z`/`Cmd+Y` undo/redo; a long value scrolls with the wheel or the scrollbar on the box's border) with Enter to save, lists and complex fields edit as one item per line or JSON with `Ctrl+S` to save, and Esc cancels; the sidebar and the settings list stay clickable, and a click on another group or setting leaves the editor when nothing changed; with unsaved changes the editor stays open and says how to save or discard them. The pane shows the setting's description in sections whose titles carry their keys (`↑↓/jk choose` beside Value, `Tab change` beside Save to); Save to lists the writable layers as rows (user config, project config, this session) that `Tab` or a click chooses, a warning when a higher layer such as the project config still sets the value so saving to the chosen target would not change it, and every layer that sets it, the one in effect first; a field the organization's admin config or the MDM managed config (`managed_config.toml`) sets opens read-only (`↑↓` scrolls a long value) and says the administrator sets it. Edits persist to the layer the value comes from (the user config `~/.vibe/config.toml` for default-sourced values), `Tab` cycles the save target through the project config (`.vibe/config.toml`, when the project layer is active) and the ephemeral session override (until restart), and `Ctrl+R` clears the field one writable layer at a time toward the default. The `tools` field opens a grouped tool list with a per-tool config editor (permission, allow/deny lists, `Ctrl+E` for raw JSON). Enabling/disabling whole MCP servers or connectors stays in `/mcp`.
 - `/model` - Select active model. The picker's `/` focuses a fuzzy search that filters the list live; arrows move, Enter saves to config, `s` keeps the pick for this session only, Esc leaves search, clears the filter, then closes. When your plan locks a model, opening the picker checks for models a plan upgrade unlocked ("· Checking for new models…" next to the title) and adds them to the open list. While your account offers Vibe Pro, locked models are listed dimmed after the others under "Upgrade to use": Enter on one opens the plans page in the browser and `c` copies its link, without changing the model; when you have Vibe Pro on another API key, the line says to run `vibe --setup` instead. A locked model you pinned is listed there even without the offer. Models whose provider key is missing are listed last under "Add an API key to use"; picking one asks for the key in a masked field and stores it (system keyring, or `~/.vibe/.env` when there is none) before switching. The footer shows the active model and its thinking level (`Name[level]`) before the context gauge; clicking it opens `/model` and keeps the prompt being typed (also while a turn runs, like the typed command).
-- `/thinking`, `/effort` - Select thinking level; `/thinking <level>` (e.g. `/thinking high`) saves a level the model offers without opening the picker
+- `/thinking`, `/effort` - Select thinking level; `/thinking <level>` (e.g. `/thinking high`) saves a level the model offers without opening the picker. A custom agent that sets `thinking` in its file owns its model's level while it is active: a pick there is accepted and has no effect
 - `/theme` - Select UI theme; `auto` follows terminal/OS appearance, `mistral-dark` and `mistral-light` use the Mistral brand palette (persisted in config)
 - `/reload` - Reload configuration, agent instructions, agent and subagent profiles, and skills from disk (skills added or edited on disk are also picked up on their own while `file_watcher_for_autocomplete` is on, except in sandboxed sessions)
 - `/clear`, `/new` - Start a new conversation. Optionally pass a prompt to seed it
@@ -376,6 +484,26 @@ A text run whose agent finishes without an answer says so on stderr.
   Enter opens the highlighted one, `c` its first failing CI check, `f` drafts a
   prompt asking the agent to fix what blocks it (shown only when it needs action).
 - `/status` - Display agent statistics
+- `/btw [question]` - Ask a side question about the conversation in a thread of its own. It
+  runs while the agent works, without interrupting it: the session's model
+  answers with no tools, from the transcript so far (the turn in progress
+  included, tool output shortened, older messages left out in long sessions).
+  The thread unfolds inline in the live conversation, below a `⏷ btw` divider,
+  its questions and answers marked by a bar; the agent's work keeps streaming
+  below it. The thread has its own input box under its last answer, which takes
+  the keyboard when the thread opens; what is typed there is a follow-up that
+  sees the thread's earlier questions and answers (no slash commands or images
+  there); each thread keeps its own unsent draft. A click on the main input box
+  gives it the keyboard back, for prompts to the agent, and folds the thread
+  into its row; a click on the thread's box, or Enter on it in navigation mode
+  (Ctrl+X), takes it again. A bare `/btw` opens an empty thread to type in. The
+  thread never joins the conversation, so the agent never sees it. `Esc`, or a
+  click on the divider, goes back to the conversation (it never interrupts the turn) and
+  leaves the thread's row there (`⏵ btw · <first question> · N questions`); a
+  click on a row reopens that thread in the row's place. Each `/btw` starts
+  another thread with its own row, up to 32 per session and 50 questions per
+  thread. An answer that lands while its thread is folded comes with a notice.
+  Compaction keeps the threads; switching sessions or a rewind forgets them.
 - `/context` - Show what fills the context window: a full-width gauge of the
   window split by category (system prompt, tool definitions including MCP and
   connector tools, skills, conversation), then free space and the
@@ -390,6 +518,18 @@ A text run whose agent finishes without an answer says so on stderr.
   appears after the next response); a resumed session shows its total alone
   until its next model call.
 - `/whoami` - Display the Mistral signed-in user, workspace, and plan
+- `/org`, `/workspace` - Switch the active Mistral organization and workspace in-session (when signed in with a Mistral account via OIDC). Opens a searchable split-pane picker; type to filter, arrows move, Right/Tab switches to workspaces, Enter switches and reloads session configuration, Esc goes back or cancels.
+- `/usage` - Open the usage view in place of the input box. Its Vibe plan part
+  shows the plan, a gauge of the monthly allowance used, the reset date and
+  whether pay-as-you-go is on, re-read from the account when the view opens
+  (the footer's usage gauge refreshes with it, and the view follows the
+  gauge's re-reads after turns; a failed re-read keeps the last reading). For API and Codestral keys, non-Mistral
+  models, signed-out users, or members who cannot see the organization's
+  usage, it says why there is nothing to show instead. Below, the same agent
+  statistics as `/status` (steps, session and last-turn tokens with their
+  cached share, cost), live. Clicking the footer's usage gauge opens or closes
+  it, and so does `u` in navigation mode; `Esc` or `q` closes it. Works while
+  a turn runs.
 - `/logout` - Sign out of Mistral Vibe and clear stored credentials (OIDC tokens, stored Mistral API key, auth mechanism, and cached account info)
 - `/copy` - Copy the last agent message to the clipboard
 - `/find [query]` - Search messages, tool calls and outputs in the current
@@ -563,6 +703,8 @@ A text run whose agent finishes without an answer says so on stderr.
     already has a cost budget to clear); empty means no budget. `/goal pause`, `/goal resume` and `/goal clear` do
     what they say. Replacing or clearing an unfinished goal asks for
     confirmation. All of them work while a turn runs.
+  - The loading line (`Generating…`, the timer and the interrupt hint) stays
+    on its row above the prompt box, also while the transcript is scrolled up.
   - The status rail on the loading line shows one chip per item, each a count
     then a muted noun, separated by `·`: `◷ loop in 5m · ◐ 1 agent · ▪ 2 tasks
     · ● 2 PRs · ▶ goal 4m · ≡ 2/5`. The goal chip shows the time spent while it runs,
@@ -884,10 +1026,10 @@ Image attachments:
 The bottom row of the CLI reads, left to right:
 
 - The working directory, elided from the start (`…/vibe/cli-rust`) so the project name stays visible. Clicking it copies the whole path, even shortened; dragging over it selects the dragged part.
-- On the right, with a Vibe key (chat plan) and a Mistral model, the monthly Vibe Code usage gauge `usage ██▍    40%`: the organization's spend against its allowance, re-read after each turn (at most once a minute), right after a rate limit and when the model changes. Without pay-as-you-go its fill turns yellow from 75% and red from 90% (Vibe Code stops at 100%); with pay-as-you-go it keeps its color and reads `· PAYG`, since usage past the allowance is billed. It is absent for API and Codestral keys, non-Mistral models, members without permission to see the organization's usage, and platforms without the billing API.
+- On the right, with a Vibe key (chat plan) and a Mistral model, the monthly Vibe Code usage gauge `usage ██▍    40%`, which opens `/usage` when clicked: the organization's spend against its allowance, re-read after each turn (at most once a minute), right after a rate limit and when the model changes. Without pay-as-you-go its fill turns yellow from 75% and red from 90% (Vibe Code stops at 100%); with pay-as-you-go it keeps its color and reads `· PAYG`, since usage past the allowance is billed. It is absent for API and Codestral keys, non-Mistral models, members without permission to see the organization's usage, and platforms without the billing API.
 - Then the context gauge `ctx ▍      23k/600k`.
 
-The session's PRs/MRs live on the status rail above the input box, with `enable_pr_monitoring` (on by default): `● PR #123`. The dot's color gives its state like GitHub (green open, red closed, purple merged, yellow in the merge queue, grey draft), and a red `✗` marks a PR that needs action. The `/pr` list uses the same colors and shows an open PR's status after its state (`open · ✗ CI failing`). Several PRs/MRs show their count, `● 2 PRs`, whatever their state, like the list it opens. A bold label means a new PR/MR or a status change not seen yet. Clicking it, or `Ctrl+X` then `p`, opens the `/pr` list and refreshes the statuses, which name the cause when known (`CI failing`, `changes requested`, `conflicts`). A session lists the PRs/MRs it or its subagents create (`gh pr create`/`glab mr create`) or check out (`gh pr checkout`/`glab mr checkout`) and, when it starts in, or moves with `/cd` to, a linked git worktree on a branch, that branch's PR/MR. Asked to follow or stop following a GitHub PR, the agent adds or removes it itself (`attach_pull_request`, `detach_pull_request`), and a removed one leaves the rail at once. Statuses refresh about every minute.
+The session's PRs/MRs live on the status rail above the input box, with `enable_pr_monitoring` (on by default): `● PR #123`. The dot's color gives its state like GitHub (green open, red closed, purple merged, yellow in the merge queue, grey draft), and a red `✗` marks a PR that needs action. The `/pr` list uses the same colors and shows an open PR's status after its state (`open · ✗ CI failing`). Several PRs/MRs show their count, `● 2 PRs`, whatever their state, like the list it opens. A bold label means a new PR/MR or a status change not seen yet. Clicking it, or `Ctrl+X` then `p`, opens the `/pr` list and refreshes the statuses, which name the cause when known (`CI failing`, `changes requested`, `conflicts`). A session lists the PRs/MRs it or its subagents create (`gh pr create`/`glab mr create`) or check out (`gh pr checkout`/`glab mr checkout`), background commands included (there, a checkout only by URL), and, when it starts in, or moves with `/cd` to, a linked git worktree on a branch, that branch's open or draft PR/MR. Asked to follow or stop following a GitHub PR, the agent adds or removes it itself (`attach_pull_request`, `detach_pull_request`; not in `-p` mode), and a removed one leaves the rail at once; removing one changes nothing on GitHub, so its auto-merge stays as it is. Statuses refresh about every minute.
 
 On narrow terminals the footer first turns the context then usage gauges into one-cell levels (`ctx ▁ 4%`), then shortens the working directory to its last folder (`…/cli-rust`), then drops the gauges' numbers. The working directory and the gauges stay.
 
@@ -908,6 +1050,13 @@ interrupts the active turn and pauses the remaining queue; pressing Enter
 `Ctrl+C cancel last queued message`) show on its `» Queued` header, which
 leaves the loading line to the interrupt hint and the status rail.
 
+A prompt submitted while a `!` command runs is queued the same way: its turn
+starts once the command ends, so the agent sees the command's output, also when
+the command exits non-zero or times out. **Esc** on the command interrupts it
+and pauses the queue, as for a turn. A
+non-side-channel slash command waits for the command too. A second `!` command
+is rejected until the first one ends.
+
 Allowlisted slash commands (`side_channel=True`) run immediately via a
 side channel while the agent or bash is busy, or while prompts are queued.
 Only one side-channel command runs at a time. Besides read-only commands
@@ -926,12 +1075,18 @@ current turn ends.` stays on the loading row until the turn ends.
 
 `/compact` typed while a turn runs is queued instead: it shows under
 `» Queued`, runs once the turn and the prompts queued before it end, and
-prompts typed after it wait for the compaction. **Ctrl+C** cancels it like a
-queued prompt; **Esc**, a failed or interrupted turn or a goal that started
-meanwhile drops it and queues those prompts as usual, with a warning unless
-Esc did it. It is refused while the queue is paused or a goal is running. The
-queued `/compact` and the prompts held behind it live only in this terminal:
-quitting loses them, and other clients of the session never see them.
+prompts typed after it wait for the compaction. Once it heads the queue (the
+prompts queued before it were steered or sent), **Enter** on an empty composer
+(`Enter to compact now` on the `» Queued` header) interrupts the turn and
+compacts as soon as it stops. **Tab** running a slash command that waits
+behind it (`Tab to run it now`) interrupts the turn too but keeps the
+`/compact` queued behind the held prompts. After either, only **Ctrl+C**
+cancels it. Otherwise **Ctrl+C** cancels it like a queued prompt; **Esc**, a
+failed or interrupted turn or a goal that started meanwhile drops it and
+queues those prompts as usual, with a warning unless Esc did it. It is
+refused while the queue is paused or a goal is running. The queued `/compact`
+and the prompts held behind it live only in this terminal: quitting loses
+them, and other clients of the session never see them.
 
 Commands that change what a turn reads (e.g. `/config`, `/clear`, `/rewind`, `/resume`,
 `/reload`, `/retry`, `/mcp`,

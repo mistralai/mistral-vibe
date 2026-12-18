@@ -260,15 +260,21 @@ async fn a_clean_completion_prints_setup_complete() {
         warnings: vec![],
         saved: Some(SavedCredential::OidcSignIn),
         shell_key_override: None,
+        storage_notice: Some(
+            "macOS Keychain is not available over SSH: tokens are stored in ~/.vibe/oidc_tokens.json (0600)."
+                .into(),
+        ),
     });
     assert!(oidc_msg.contains("Setup complete"));
     assert!(oidc_msg.contains("Mistral sign-in saved."));
+    assert!(oidc_msg.contains("macOS Keychain is not available over SSH"));
     assert!(!oidc_msg.contains("overrides"));
 
     let oidc_override_msg = setup_exit_message(&SetupCompletion {
         warnings: vec![],
         saved: Some(SavedCredential::OidcSignIn),
         shell_key_override: Some("MISTRAL_API_KEY".into()),
+        storage_notice: None,
     });
     assert!(oidc_override_msg.contains("Mistral sign-in saved."));
     assert!(oidc_override_msg.contains(
@@ -284,6 +290,7 @@ async fn a_clean_completion_prints_setup_complete() {
             env_var: "MISTRAL_API_KEY".into(),
         }),
         shell_key_override: Some("MISTRAL_API_KEY".into()),
+        storage_notice: None,
     });
     assert!(api_key_override_msg.contains("Saved Mistral API key (MISTRAL_API_KEY)."));
     assert!(api_key_override_msg.contains(

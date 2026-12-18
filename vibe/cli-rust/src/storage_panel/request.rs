@@ -10,8 +10,9 @@ use super::{Action, Event, UNSUPPORTED};
 use crate::app::App;
 use crate::server::request_error::describe;
 use crate::server::{
-    method, Client, RequestFailure, SessionArchiveParams, StorageLeftoversCleanParams,
-    StorageRefreshParams, StorageRefreshResponse, StorageSessionsDeleteParams, StorageUsage,
+    method, Client, RequestFailure, SessionArchiveParams, StorageLeftoversCleanCancelParams,
+    StorageLeftoversCleanCancelResponse, StorageLeftoversCleanParams, StorageRefreshParams,
+    StorageRefreshResponse, StorageSessionsDeleteParams, StorageUsage,
 };
 
 /// `storage/usage/read`; an older server answers "method not found".
@@ -99,16 +100,56 @@ pub(super) fn delete_sessions(app: &App, client: &Arc<Client>, session_ids: Vec<
 
 /// `storage/leftovers/clean`: the server removes what it still finds safe and refreshes itself.
 pub(super) fn clean(app: &App, client: &Arc<Client>, params: StorageLeftoversCleanParams) {
+    let Some(tx) = app.events.clone() else {
+        return;
+    };
+    let params = serde_json::to_value(params).unwrap_or_default();
+    let rx = match client.send_now_tracked(method::STORAGE_LEFTOVERS_CLEAN, params) {
+        Ok(rx) => rx,
+        Err(e) => {
+            let message = describe(&e);
+            crate::work::spawn(async move {
+                crate::input::deliver(Some(tx), Event::Cleaned(Err(message))).await;
+            });
+            return;
+        }
+    };
+    crate::work::spawn_daemon(async move {
+        let (result, _work) = match rx.await {
+            Ok((Ok(v), work)) => (Ok(crate::utils::json::read(&v)), work),
+            Ok((Err(e), work)) => (
+                Err(describe(
+                    &anyhow::Error::new(e).context("storage/leftovers/clean failed"),
+                )),
+                work,
+            ),
+            Err(_) => (
+                Err("storage/leftovers/clean: response channel dropped".into()),
+                crate::work::Work::start(),
+            ),
+        };
+        crate::input::deliver(Some(tx), Event::Cleaned(result)).await;
+    });
+}
+
+/// `storage/leftovers/clean/cancel`: signal the server to stop the active leftover cleanup.
+pub(super) fn cancel_clean(app: &App, client: &Arc<Client>, operation_id: String) {
     spawn(app, client, move |client| async move {
-        let params = serde_json::to_value(params).unwrap_or_default();
+        let params = serde_json::to_value(StorageLeftoversCleanCancelParams {
+            operation_id: operation_id.clone(),
+        })
+        .unwrap_or_default();
         let result = client
-            .request(method::STORAGE_LEFTOVERS_CLEAN, params)
+            .request(method::STORAGE_LEFTOVERS_CLEAN_CANCEL, params)
             .await;
-        Event::Cleaned(
-            result
-                .map(|v| crate::utils::json::read(&v))
+        Event::CleanCancelResult {
+            operation_id,
+            result: result
+                .map(|v| {
+                    crate::utils::json::read::<StorageLeftoversCleanCancelResponse>(&v).cancelled
+                })
                 .map_err(|e| describe(&e)),
-        )
+        }
     });
 }
 

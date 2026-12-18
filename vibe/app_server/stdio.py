@@ -4,7 +4,7 @@ import argparse
 import asyncio
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import logging
 from pathlib import Path
 import sys
@@ -96,7 +96,7 @@ async def _serve(
     from vibe._experimental_harness import require_experimental_harness
     from vibe.app_server._process_services import ProcessServices, StartupTiming
     from vibe.app_server._serving import serve_with
-    from vibe.utils.api_keys import process_keyring_reads
+    from vibe.utils.api_keys import connection_api_key_policy, process_keyring_reads
 
     require_experimental_harness()
 
@@ -121,11 +121,19 @@ async def _serve(
     )
     services = ProcessServices.create(startup_timing=startup_timing)
     try:
-        services.worktrees.schedule_startup_sweep()
-        if tune_gc:
-            # The tuned collector leaves closed sessions' cycles for a long while.
-            services.released_session_gc.start(services.open_sessions)
         with process_keyring_reads().off_loop(on_read=services.config_changes.publish):
+            with (
+                connection_api_key_policy(
+                    allow_cli_oidc=False, allow_ambient_mistral_api_key=False
+                )
+                if multiplex
+                else nullcontext()
+            ):
+                services.otel.start_configure()
+            services.worktrees.schedule_startup_sweep()
+            if tune_gc:
+                # The tuned collector leaves closed sessions' cycles for a long while.
+                services.released_session_gc.start(services.open_sessions)
             await serve_with(
                 transport,
                 services,

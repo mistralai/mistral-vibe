@@ -304,7 +304,7 @@ async fn rewind_skips_the_paused_queued_prompt_and_highlights_the_last_sent_one(
     let Ok(Some(UiEvent::Rewind(selected))) = selected else {
         panic!("selected");
     };
-    vibe_rs::rewind::apply_event(&mut wired.app, selected);
+    vibe_rs::rewind::apply_event(&mut wired.app, &wired.client, selected);
     assert_eq!(wired.app.rewind.entry_id.as_deref(), Some(SENT_ID));
 }
 

@@ -35,16 +35,18 @@ check that decides a removal runs again here, at removal time:
   session's working directory or listed worktree (``claimed``; an open
   session's is ``in_use``), and have nothing in it, folder or file, at any depth,
   changed in the last ``RESERVATION_GRACE_S``: a build adding, removing or
-  rewriting files shows. Still unseen: writes through a memory mapping that
-  have not updated the file's time yet, and any write after the check. That
-  walk stops after ``FRESH_CHECK_BUDGET_S`` or ``FRESH_CHECK_MAX_ENTRIES``
-  entries; a folder whose walk did not finish is kept as
-  ``too_large_to_check``, with its top folder's time in
-  ``CleanProgress.unverified``, so the service lists it as unverified, out
-  of the reclaimable total, until that time changes. Otherwise it moves to
-  the
-  trash under the prune lock and is deleted once the lock is released,
-  without following symlinks.
+  rewriting files shows. The walk runs to completion with no time or entry cap
+  (in chunks on the background worker process when driven by the service, so it
+  does not hold the app server's GIL), reporting progress and stopping promptly
+  if cancelled. When a walk takes longer than ``FRESHNESS_RECHECK_AFTER_S``, a
+  second warm-cache walk runs before the move with the first walk's cutoff so
+  writes that landed in already-visited subtrees during a slow walk are caught;
+  the remaining blind window is the duration of the final walk (for a short
+  walk, the single walk; for a long walk, the warm-cache re-walk). Still unseen:
+  writes through a memory mapping that have not updated the file's time yet, and
+  any write after the final walk passes that subtree. Otherwise it moves to the
+  trash under the prune lock and is deleted once the lock is released, without
+  following symlinks.
 
 Creating a worktree does not take the prune lock: a new worktree's empty
 folder, and its claim before any session joins it, are protected by the
@@ -53,6 +55,8 @@ grace period alone.
 
 from __future__ import annotations
 
+import bisect
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -60,7 +64,9 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import threading
 import time
+from typing import Any
 from uuid import uuid4
 
 from vibe.app_server._storage_usage import live
@@ -84,6 +90,7 @@ from vibe.app_server._storage_usage.rules import (
 )
 from vibe.app_server._worktree_finished import session_finished
 from vibe.app_server.protocol import (
+    StorageCleanupPhase,
     StorageLeftoverKept,
     StorageLeftoverKeptReason,
     StorageLeftoversCleanResponse,
@@ -110,13 +117,15 @@ from vibe.observability.logging import logger
 _RESERVED = frozenset({CLAIMS_DIR_NAME, TEMPLATES_DIR_NAME, TRASH_DIR_NAME})
 # In an id, a Windows separator or a NUL could name another path or none.
 _FORBIDDEN = frozenset({"\\", "\x00"})
-# Bounds on the walk that looks for a recent change in an unknown folder,
-# measured at about 95,000 entries (folders and files) a second: a folder of
-# about 450,000 finishes inside them. Neither Desktop nor the CLI times the
-# request out.
-FRESH_CHECK_BUDGET_S = 5.0
-FRESH_CHECK_MAX_ENTRIES = 1_000_000
+# Chunk size for background-worker freshness walks (~0.5s at ~100k entries/s).
+FRESHNESS_CHUNK_JOB = "storage.freshness_chunk"
+FRESHNESS_CHUNK_ENTRIES = 10_000
+FRESHNESS_CHUNK_MAX_S = 0.25
+# A walk longer than this triggers a warm-cache verification pass before move.
+FRESHNESS_RECHECK_AFTER_S = 2.0
 _ID_PARTS = 2
+
+type FreshnessChunkRunner = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +138,17 @@ class CleanRequest:
     trust_store: TrustedFoldersManager | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CleanProgressEvent:
+    phase: StorageCleanupPhase
+    item_index: int
+    item_count: int
+    item_id: str | None
+    entries_checked: int
+    removed_count: int
+    kept_count: int
+
+
 @dataclass(slots=True)
 class CleanProgress:
     """What ``clean`` decided so far, read by a caller whose ``clean``
@@ -137,13 +157,24 @@ class CleanProgress:
 
     removed: list[str] = field(default_factory=list)
     kept: list[StorageLeftoverKept] = field(default_factory=list)
-    # Folder ids kept as ``too_large_to_check``, with their top folder's
-    # ``st_mtime_ns`` when the walk gave up.
-    unverified: dict[str, int] = field(default_factory=dict)
+    cancelled: bool = False
+
+
+class FreshnessCancelledError(Exception):
+    """Raised by a ``FreshnessChunkRunner`` when cancelled mid-chunk."""
+
+
+class _CancelledError(Exception):
+    """Internal sentinel raised inside ``clean`` when cancelled mid-item."""
 
 
 def clean(
-    request: CleanRequest, progress: CleanProgress | None = None
+    request: CleanRequest,
+    progress: CleanProgress | None = None,
+    *,
+    cancel: threading.Event | None = None,
+    on_progress: Callable[[CleanProgressEvent], None] | None = None,
+    chunk_runner: FreshnessChunkRunner | None = None,
 ) -> StorageLeftoversCleanResponse:
     """Each id removed or kept with its reason; never raises for one item."""
     root = request.worktrees_root.resolve()
@@ -160,25 +191,71 @@ def clean(
             )
         return initial_opened
 
-    seen_worktrees: set[str] = set()
-    for item in dict.fromkeys(request.worktree_ids):
-        seen_worktrees.add(item)
-        reason = _clean_worktree_safely(request, root, item, opening_places, progress)
-        if reason is None:
-            removed.append(item)
-        else:
-            kept.append(StorageLeftoverKept(id=item, reason=reason))
-    for item in dict.fromkeys(request.broken_worktree_ids):
-        if item in seen_worktrees:
-            continue
-        reason = remove_broken_worktree_safely(root, item, request.trust_store)
-        if reason is None:
-            removed.append(item)
-        else:
-            kept.append(StorageLeftoverKept(id=item, reason=reason))
-    if request.folder_ids:
-        _clean_folders(request, root, initial_opened or [], progress)
+    worktree_items = list(dict.fromkeys(request.worktree_ids))
+    seen_worktrees = set(worktree_items)
+    broken_items = [
+        item
+        for item in dict.fromkeys(request.broken_worktree_ids)
+        if item not in seen_worktrees
+    ]
+    folder_items = list(dict.fromkeys(request.folder_ids))
+    item_count = len(worktree_items) + len(broken_items) + len(folder_items)
+
+    def emit(
+        phase: StorageCleanupPhase,
+        item_index: int,
+        item_id: str | None,
+        entries_checked: int = 0,
+    ) -> None:
+        if on_progress is None:
+            return
+        on_progress(
+            CleanProgressEvent(
+                phase=phase,
+                item_index=item_index,
+                item_count=item_count,
+                item_id=item_id,
+                entries_checked=entries_checked,
+                removed_count=len(removed),
+                kept_count=len(kept),
+            )
+        )
+
+    item_index = _clean_worktrees(
+        request,
+        root,
+        worktree_items,
+        opening_places,
+        progress,
+        cancel=cancel,
+        emit=emit,
+        chunk_runner=chunk_runner,
+    )
+    if not progress.cancelled:
+        item_index = _clean_broken_worktrees(
+            request,
+            root,
+            broken_items,
+            progress,
+            start_index=item_index,
+            cancel=cancel,
+            emit=emit,
+        )
+    if not progress.cancelled and folder_items:
+        _clean_folders(
+            request,
+            root,
+            folder_items,
+            initial_opened or [],
+            progress,
+            start_index=item_index,
+            cancel=cancel,
+            emit=emit,
+            chunk_runner=chunk_runner,
+        )
+
     if removed:
+        emit("finishing", 0, None, 0)
         touch_stale_marker()
         # Outside the prune lock: deleting a large folder takes long, and
         # ``rmtree`` never follows a symlink inside it. What stays in the
@@ -187,11 +264,91 @@ def clean(
             ManagedWorktree.empty_trash()
         except OSError:
             logger.warning("Failed to empty the worktree trash", exc_info=True)
-    return StorageLeftoversCleanResponse(removed=list(removed), kept=list(kept))
+    return StorageLeftoversCleanResponse(
+        removed=list(removed), kept=list(kept), cancelled=progress.cancelled
+    )
+
+
+def _clean_worktrees(
+    request: CleanRequest,
+    root: Path,
+    worktree_items: list[str],
+    opening_places: Callable[[], list[Path]],
+    progress: CleanProgress,
+    *,
+    cancel: threading.Event | None,
+    emit: Callable[[StorageCleanupPhase, int, str | None, int], None],
+    chunk_runner: FreshnessChunkRunner | None = None,
+) -> int:
+    item_index = 0
+    for item in worktree_items:
+        if cancel is not None and cancel.is_set():
+            progress.cancelled = True
+            return item_index
+        item_index += 1
+        emit("checking", item_index, item, 0)
+        try:
+            reason = _clean_worktree_safely(
+                request,
+                root,
+                item,
+                opening_places,
+                progress,
+                cancel=cancel,
+                on_entries=lambda entries, idx=item_index, current=item: emit(
+                    "checking", idx, current, entries
+                ),
+                on_removing=lambda entries=0, idx=item_index, current=item: emit(
+                    "removing", idx, current, entries
+                ),
+                chunk_runner=chunk_runner,
+            )
+        except _CancelledError:
+            progress.cancelled = True
+            return item_index
+        if reason is None:
+            progress.removed.append(item)
+        else:
+            progress.kept.append(StorageLeftoverKept(id=item, reason=reason))
+    return item_index
+
+
+def _clean_broken_worktrees(
+    request: CleanRequest,
+    root: Path,
+    broken_items: list[str],
+    progress: CleanProgress,
+    *,
+    start_index: int,
+    cancel: threading.Event | None,
+    emit: Callable[[StorageCleanupPhase, int, str | None, int], None],
+) -> int:
+    item_index = start_index
+    for item in broken_items:
+        if cancel is not None and cancel.is_set():
+            progress.cancelled = True
+            return item_index
+        item_index += 1
+        emit("removing", item_index, item, 0)
+        reason = remove_broken_worktree_safely(root, item, request.trust_store)
+        if reason is None:
+            progress.removed.append(item)
+        else:
+            progress.kept.append(StorageLeftoverKept(id=item, reason=reason))
+    return item_index
 
 
 def _clean_folders(
-    request: CleanRequest, root: Path, prior_opened: list[Path], progress: CleanProgress
+    request: CleanRequest,
+    root: Path,
+    folder_items: list[str],
+    prior_opened: list[Path],
+    progress: CleanProgress,
+    *,
+    start_index: int = 0,
+    cancel: threading.Event | None = None,
+    emit: Callable[[StorageCleanupPhase, int, str | None, int], None] | None = None,
+    chunk_runner: FreshnessChunkRunner | None = None,
 ) -> None:
     def keep(item: str, reason: StorageLeftoverKeptReason) -> None:
         progress.kept.append(StorageLeftoverKept(id=item, reason=reason))
@@ -207,7 +364,14 @@ def _clean_folders(
     # and the move, so a walk is never a whole request old when its folder
     # moves. The walk runs before the prune lock, which attaching a session to
     # a worktree waits on; the lock covers the quick checks and the move.
-    for item in dict.fromkeys(request.folder_ids):
+    item_index = start_index
+    for item in folder_items:
+        if cancel is not None and cancel.is_set():
+            progress.cancelled = True
+            return
+        item_index += 1
+        if emit is not None:
+            emit("checking", item_index, item, 0)
         path = _inside(root, item)
         if not isinstance(path, Path):
             keep(item, path)
@@ -218,17 +382,36 @@ def _clean_folders(
         if points_into(path, closed):
             keep(item, "claimed")
             continue
-        match _freshness_safely(path, time.time()):
+        last_entries = 0
+
+        def _report_entries(
+            entries: int, idx: int = item_index, current: str = item
+        ) -> None:
+            nonlocal last_entries
+            last_entries = entries
+            if emit is not None:
+                emit("checking", idx, current, entries)
+
+        match _freshness_safely(
+            path,
+            time.time(),
+            cancel=cancel,
+            on_progress=_report_entries,
+            chunk_runner=chunk_runner,
+        ):
             case Freshness.CHANGED:
                 keep(item, "in_use")
                 continue
-            case Freshness.UNVERIFIED:
-                keep(item, "too_large_to_check")
-                if (mtime := _mtime_ns(path)) is not None:
-                    progress.unverified[item] = mtime
-                continue
+            case Freshness.CANCELLED:
+                progress.cancelled = True
+                return
             case Freshness.UNCHANGED:
                 pass
+        if cancel is not None and cancel.is_set():
+            progress.cancelled = True
+            return
+        if emit is not None:
+            emit("removing", item_index, item, last_entries)
         reason = _move_folder(request, root, item)
         if reason is None:
             progress.removed.append(item)
@@ -293,6 +476,11 @@ def _clean_worktree_safely(
     item: str,
     opening_places: Callable[[], list[Path]],
     progress: CleanProgress,
+    *,
+    cancel: threading.Event | None = None,
+    on_entries: Callable[[int], None] | None = None,
+    on_removing: Callable[[int], None] | None = None,
+    chunk_runner: FreshnessChunkRunner | None = None,
 ) -> StorageLeftoverKeptReason | None:
     try:
         path = _inside(root, item)
@@ -300,14 +488,27 @@ def _clean_worktree_safely(
             return path
         claim = WorktreeClaim(bucket=path.parent.name, name=path.name)
         if claim.read() is not None:
+            if on_removing is not None:
+                on_removing(0)
             return remove_worktree(root, item, request.trust_store)
         prior_opened = opening_places()
         now_opened, closed = _saved_session_places(
             request.session_roots, live.open_sessions(request.session_roots)
         )
         return _remove_unmanaged_worktree(
-            request, root, item, path, [*prior_opened, *now_opened], closed, progress
+            request,
+            root,
+            item,
+            path,
+            [*prior_opened, *now_opened],
+            closed,
+            cancel=cancel,
+            on_entries=on_entries,
+            on_removing=on_removing,
+            chunk_runner=chunk_runner,
         )
+    except _CancelledError:
+        raise
     # Broad: one worktree failing must not keep the others.
     except Exception:
         logger.warning("Failed to clean up worktree %s", item, exc_info=True)
@@ -344,7 +545,11 @@ def _remove_unmanaged_worktree(  # noqa: PLR0911 - one return per kept reason
     path: Path,
     opened: list[Path],
     closed: list[Path],
-    progress: CleanProgress,
+    *,
+    cancel: threading.Event | None = None,
+    on_entries: Callable[[int], None] | None = None,
+    on_removing: Callable[[int], None] | None = None,
+    chunk_runner: FreshnessChunkRunner | None = None,
 ) -> StorageLeftoverKeptReason | None:
     claim = WorktreeClaim(bucket=path.parent.name, name=path.name)
     if (blocked := _claim_dir_block_reason(claim)) is not None:
@@ -371,15 +576,31 @@ def _remove_unmanaged_worktree(  # noqa: PLR0911 - one return per kept reason
     now_s = time.time()
     if _admin_recently_changed(linked.admin_dir, now_s):
         return "in_use"
-    match _freshness_safely(path, now_s):
+    last_entries = 0
+
+    def _report_entries(entries: int) -> None:
+        nonlocal last_entries
+        last_entries = entries
+        if on_entries is not None:
+            on_entries(entries)
+
+    match _freshness_safely(
+        path,
+        now_s,
+        cancel=cancel,
+        on_progress=_report_entries,
+        chunk_runner=chunk_runner,
+    ):
         case Freshness.CHANGED:
             return "in_use"
-        case Freshness.UNVERIFIED:
-            if (mtime := _mtime_ns(path)) is not None:
-                progress.unverified[item] = mtime
-            return "too_large_to_check"
+        case Freshness.CANCELLED:
+            raise _CancelledError
         case Freshness.UNCHANGED:
             pass
+    if cancel is not None and cancel.is_set():
+        raise _CancelledError
+    if on_removing is not None:
+        on_removing(last_entries)
     linked_now = inspect_linked_worktree(path)
     if (
         linked_now is None
@@ -415,10 +636,15 @@ def _remove_unmanaged_worktree(  # noqa: PLR0911 - one return per kept reason
         return reason
     logger.info(
         "Removed unmanaged worktree %s after saving its state. "
-        "Recover it with: git -C %s switch -c %s %s",
+        "Recover it with: git -C %s switch -c %s %s; then, to uncommit the "
+        "snapshot: git -C %s update-ref refs/heads/%s %s~1 %s",
         path,
         linked.repo_root,
         snapshot_name,
+        snapshot,
+        linked.repo_root,
+        snapshot_name,
+        snapshot,
         snapshot,
     )
     return None
@@ -490,20 +716,28 @@ def remove_broken_worktree_safely(
         return "error"
 
 
-def _freshness_safely(path: Path, now_s: float) -> Freshness:
+def _freshness_safely(
+    path: Path,
+    now_s: float,
+    *,
+    cancel: threading.Event | None = None,
+    on_progress: Callable[[int], None] | None = None,
+    chunk_runner: FreshnessChunkRunner | None = None,
+) -> Freshness:
     try:
-        return freshness(path, now_s)
+        return freshness(
+            path,
+            now_s,
+            cancel=cancel,
+            on_progress=on_progress,
+            chunk_runner=chunk_runner,
+        )
+    except FreshnessCancelledError:
+        return Freshness.CANCELLED
     # Broad: a check that failed counts as a recent change, which keeps it.
     except Exception:
         logger.warning("Failed to check folder %s", path, exc_info=True)
         return Freshness.CHANGED
-
-
-def _mtime_ns(path: Path) -> int | None:
-    try:
-        return os.lstat(path).st_mtime_ns
-    except OSError:
-        return None
 
 
 def _claimed_worktree(
@@ -634,68 +868,351 @@ def _remove_folder(  # noqa: PLR0911 - one return per kept reason
 class Freshness(Enum):
     UNCHANGED = auto()
     CHANGED = auto()
-    # The walk ran out of time or entries before it could tell.
-    UNVERIFIED = auto()
+    # The walk was cancelled before it could finish.
+    CANCELLED = auto()
 
 
 def freshness(
     path: Path,
     now_s: float,
     *,
-    budget_s: float | None = None,
-    max_entries: int | None = None,
+    cancel: threading.Event | None = None,
+    on_progress: Callable[[int], None] | None = None,
+    chunk_runner: FreshnessChunkRunner | None = None,
+    recheck_after_s: float | None = None,
 ) -> Freshness:
     """Whether ``path``, or a folder or file in it at any depth, changed less
     than ``RESERVATION_GRACE_S`` before ``now_s``. A folder that cannot be
     read counts as changed. Never follows a symlink or leaves ``path``'s
-    device; stops at the first recent change.
+    device; stops at the first recent change or if ``cancel`` is set.
+
+    Every walk goes through ``freshness_chunk``: in-process when
+    ``chunk_runner`` is ``None``, or via ``chunk_runner`` when the service
+    offloads chunks to the background worker process without holding the
+    app-server GIL. When the first walk takes at least
+    ``FRESHNESS_RECHECK_AFTER_S``, a warm-cache verification walk runs before
+    returning ``UNCHANGED`` using the first walk's cutoff so writes into
+    already-visited subtrees during a slow walk are caught.
     """
+    if cancel is not None and cancel.is_set():
+        return Freshness.CANCELLED
     cutoff = now_s - RESERVATION_GRACE_S
-    try:
-        top = os.lstat(path)
-    except OSError:
-        # Gone: the removal reports it.
+    runner = freshness_chunk if chunk_runner is None else chunk_runner
+    recheck_threshold = (
+        FRESHNESS_RECHECK_AFTER_S if recheck_after_s is None else recheck_after_s
+    )
+    started = time.monotonic()
+    first, total = _walk_chunks(
+        path, cutoff, chunk_runner=runner, cancel=cancel, on_progress=on_progress
+    )
+    if first is not Freshness.UNCHANGED:
+        return first
+    if time.monotonic() - started < recheck_threshold:
         return Freshness.UNCHANGED
-    if top.st_mtime >= cutoff:
-        return Freshness.CHANGED
-    budget = FRESH_CHECK_BUDGET_S if budget_s is None else budget_s
-    return _changed_below(
-        os.fspath(path),
+    if cancel is not None and cancel.is_set():
+        return Freshness.CANCELLED
+    second, _ = _walk_chunks(
+        path,
         cutoff,
-        top.st_dev,
-        time.monotonic() + budget,
-        FRESH_CHECK_MAX_ENTRIES if max_entries is None else max_entries,
+        chunk_runner=runner,
+        cancel=cancel,
+        on_progress=on_progress,
+        entries_offset=total,
+    )
+    return second
+
+
+def _chunk_result(
+    status: str,
+    entries: int,
+    device: int | None,
+    stack: list[str] | None = None,
+    pending: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "entries": entries,
+        "device": device,
+        "stack": [] if stack is None else stack,
+        "pending": pending,
+    }
+
+
+def _parse_pending(raw_pending: Any) -> tuple[dict[str, Any] | None, bool]:
+    if raw_pending is None:
+        return None, True
+    if not isinstance(raw_pending, dict):
+        return None, False
+    directory = raw_pending.get("dir")
+    after = raw_pending.get("after")
+    if not isinstance(directory, str) or not directory:
+        return None, False
+    if after is not None and not isinstance(after, str):
+        return None, False
+    return {"dir": directory, "after": after}, True
+
+
+def _init_chunk_walk(
+    path: str, cutoff: float, raw_stack: Any, raw_pending: Any, device: int | None
+) -> tuple[list[str] | None, dict[str, Any] | None, int | None, dict[str, Any] | None]:
+    if raw_stack is None and raw_pending is None:
+        try:
+            top = os.lstat(path)
+        except OSError:
+            return None, None, None, _chunk_result("unchanged", 0, None)
+        if top.st_mtime >= cutoff:
+            return None, None, top.st_dev, _chunk_result("changed", 0, top.st_dev)
+        return [path], None, top.st_dev, None
+    pending, pending_ok = _parse_pending(raw_pending)
+    if not pending_ok or (raw_stack is not None and not isinstance(raw_stack, list)):
+        return None, None, device, _chunk_result("changed", 0, device)
+    stack = [] if raw_stack is None else [str(item) for item in raw_stack]
+    if device is None:
+        try:
+            device = os.lstat(path).st_dev
+        except OSError:
+            return None, None, None, _chunk_result("unchanged", 0, None)
+    return stack, pending, device, None
+
+
+_PENDING_DIR_CACHE_MAX = 4
+_PENDING_DIR_CACHE_LOCK = threading.Lock()
+_PENDING_DIR_CACHE: OrderedDict[tuple[str, int, int, int], list[str]] = OrderedDict()
+
+
+def _sorted_dir_names(current: str, dir_info: os.stat_result) -> list[str]:
+    key = (current, dir_info.st_dev, dir_info.st_ino, dir_info.st_mtime_ns)
+    with _PENDING_DIR_CACHE_LOCK:
+        cached = _PENDING_DIR_CACHE.get(key)
+        if cached is not None:
+            _PENDING_DIR_CACHE.move_to_end(key)
+            return cached
+    names = sorted(os.listdir(current))
+    with _PENDING_DIR_CACHE_LOCK:
+        _PENDING_DIR_CACHE[key] = names
+        _PENDING_DIR_CACHE.move_to_end(key)
+        while len(_PENDING_DIR_CACHE) > _PENDING_DIR_CACHE_MAX:
+            _PENDING_DIR_CACHE.popitem(last=False)
+    return names
+
+
+def _evict_pending_dir_cache(current: str) -> None:
+    with _PENDING_DIR_CACHE_LOCK:
+        for key in [k for k in _PENDING_DIR_CACHE if k[0] == current]:
+            del _PENDING_DIR_CACHE[key]
+
+
+def _entry_is_same_device_dir(
+    entry: os.DirEntry[str], info: os.stat_result, device: int | None
+) -> bool:
+    if not entry.is_dir(follow_symlinks=False) or entry.is_junction():
+        return False
+    # Python's DirEntry.stat() leaves st_dev == 0 on Windows; fall back to lstat.
+    entry_dev = info.st_dev or os.lstat(entry.path).st_dev
+    return entry_dev == device
+
+
+def _is_unchanged_dir_on_device(
+    current: str, cutoff: float, device: int | None
+) -> os.stat_result | None:
+    dir_info = os.lstat(current)
+    if (
+        dir_info.st_mtime >= cutoff
+        or not stat.S_ISDIR(dir_info.st_mode)
+        or os.path.isjunction(current)
+        or dir_info.st_dev != device
+    ):
+        return None
+    return dir_info
+
+
+def _scan_pending_dir(
+    pending: dict[str, Any],
+    cutoff: float,
+    device: int | None,
+    stack: list[str],
+    entries: int,
+    max_entries: int,
+    deadline: float,
+) -> tuple[str, int, dict[str, Any] | None]:
+    current = str(pending["dir"])
+    after = pending.get("after")
+    try:
+        # Re-verify type, junction, device, and mtime between chunks.
+        dir_info = _is_unchanged_dir_on_device(current, cutoff, device)
+        if dir_info is None:
+            _evict_pending_dir_cache(current)
+            return "changed", entries, None
+        names = _sorted_dir_names(current, dir_info)
+        start = 0 if after is None else bisect.bisect_right(names, str(after))
+        for idx in range(start, len(names)):
+            name = names[idx]
+            entry_path = os.path.join(current, name)
+            # lstat: a symlink's own time, never its target's.
+            info = os.lstat(entry_path)
+            entries += 1
+            if info.st_mtime >= cutoff:
+                _evict_pending_dir_cache(current)
+                return "changed", entries, None
+            if (
+                stat.S_ISDIR(info.st_mode)
+                and not os.path.isjunction(entry_path)
+                and info.st_dev == device
+            ):
+                stack.append(entry_path)
+            if entries >= max_entries or time.monotonic() >= deadline:
+                if idx + 1 < len(names):
+                    return "more", entries, {"dir": current, "after": name}
+                _evict_pending_dir_cache(current)
+                return "done", entries, None
+    except OSError:
+        _evict_pending_dir_cache(current)
+        return "changed", entries, None
+    _evict_pending_dir_cache(current)
+    return "done", entries, None
+
+
+def _scan_dir_bounded(
+    current: str,
+    cutoff: float,
+    device: int | None,
+    stack: list[str],
+    entries: int,
+    max_entries: int,
+    deadline: float,
+) -> tuple[str, int, dict[str, Any] | None]:
+    entries_before = entries
+    subdirs: list[str] = []
+    try:
+        if _is_unchanged_dir_on_device(current, cutoff, device) is None:
+            return "changed", entries, None
+        with os.scandir(current) as listing:
+            iterator = iter(listing)
+            for entry in iterator:
+                entries += 1
+                # lstat: a symlink's own time, never its target's.
+                info = entry.stat(follow_symlinks=False)
+                if info.st_mtime >= cutoff:
+                    return "changed", entries, None
+                if _entry_is_same_device_dir(entry, info, device):
+                    subdirs.append(entry.path)
+                if entries >= max_entries or time.monotonic() >= deadline:
+                    if next(iterator, None) is None:
+                        break
+                    if entries_before > 0:
+                        # Revisit ``current`` on the next chunk with a full budget.
+                        stack.append(current)
+                        return "more", entries_before, None
+                    # A single directory exceeded the chunk budget: resume it
+                    # in bounded sorted slices without double-counting progress.
+                    return "more", 0, {"dir": current, "after": None}
+    except OSError:
+        return "changed", entries, None
+    stack.extend(subdirs)
+    return "done", entries, None
+
+
+def freshness_chunk(args: dict[str, Any]) -> dict[str, Any]:
+    """One bounded DFS chunk of a freshness walk, safe to run in the
+    background worker process.
+
+    ``args`` carries ``path``, ``cutoff``, optional ``device`` / ``stack`` /
+    ``pending`` (``None`` on the first chunk), and optional ``maxEntries`` /
+    ``maxSeconds``. Returns ``status`` (``"changed"`` | ``"unchanged"`` |
+    ``"more"``), ``entries`` checked in this chunk, ``device``, the remaining
+    ``stack``, and an optional mid-directory ``pending`` cursor.
+    """
+    path = str(args["path"])
+    cutoff = float(args["cutoff"])
+    raw_device = args.get("device")
+    device = int(raw_device) if raw_device is not None else None
+    max_entries = max(1, int(args.get("maxEntries", FRESHNESS_CHUNK_ENTRIES)))
+
+    stack, pending, device, early = _init_chunk_walk(
+        path, cutoff, args.get("stack"), args.get("pending"), device
+    )
+    if early is not None or stack is None:
+        return early or _chunk_result("unchanged", 0, device)
+
+    entries = 0
+    deadline = time.monotonic() + float(args.get("maxSeconds", FRESHNESS_CHUNK_MAX_S))
+    if pending is not None:
+        step, entries, pending = _scan_pending_dir(
+            pending, cutoff, device, stack, entries, max_entries, deadline
+        )
+        if step == "changed":
+            return _chunk_result("changed", entries, device)
+        if step == "more":
+            return _chunk_result("more", entries, device, stack, pending)
+
+    dirs_visited = 0
+    while stack and entries < max_entries and dirs_visited < max_entries:
+        if (entries > 0 or dirs_visited > 0) and time.monotonic() >= deadline:
+            break
+        current = stack.pop()
+        dirs_visited += 1
+        step, entries, pending = _scan_dir_bounded(
+            current, cutoff, device, stack, entries, max_entries, deadline
+        )
+        if step == "changed":
+            return _chunk_result("changed", entries, device)
+        if step == "more":
+            return _chunk_result("more", entries, device, stack, pending)
+    has_more = bool(stack) or pending is not None
+    return _chunk_result(
+        "more" if has_more else "unchanged", entries, device, stack, pending
     )
 
 
-def recently_changed(path: Path, now_s: float) -> bool:
-    """``freshness`` as a keep-or-not answer: an unverified folder is kept."""
-    return freshness(path, now_s) is not Freshness.UNCHANGED
-
-
-def _changed_below(
-    top: str, cutoff: float, device: int, deadline: float, max_entries: int
-) -> Freshness:
-    entries = 0
-    stack = [top]
-    while stack:
-        if time.monotonic() >= deadline:
-            return Freshness.UNVERIFIED
-        try:
-            with os.scandir(stack.pop()) as listing:
-                for entry in listing:
-                    entries += 1
-                    if entries > max_entries:
-                        return Freshness.UNVERIFIED
-                    # lstat: a symlink's own time, never its target's.
-                    info = entry.stat(follow_symlinks=False)
-                    if info.st_mtime >= cutoff:
-                        return Freshness.CHANGED
-                    if entry.is_dir(follow_symlinks=False) and info.st_dev == device:
-                        stack.append(entry.path)
-        except OSError:
-            return Freshness.CHANGED
-    return Freshness.UNCHANGED
+def _walk_chunks(
+    path: Path,
+    cutoff: float,
+    *,
+    chunk_runner: FreshnessChunkRunner,
+    cancel: threading.Event | None,
+    on_progress: Callable[[int], None] | None,
+    entries_offset: int = 0,
+) -> tuple[Freshness, int]:
+    total = entries_offset
+    device: int | None = None
+    stack: list[str] | None = None
+    pending: dict[str, Any] | None = None
+    while True:
+        if cancel is not None and cancel.is_set():
+            return Freshness.CANCELLED, total
+        result = chunk_runner({
+            "path": os.fspath(path),
+            "cutoff": cutoff,
+            "device": device,
+            "stack": stack,
+            "pending": pending,
+            "maxEntries": FRESHNESS_CHUNK_ENTRIES,
+        })
+        if cancel is not None and cancel.is_set():
+            return Freshness.CANCELLED, total
+        chunk_entries = int(result.get("entries", 0))
+        total += chunk_entries
+        if on_progress is not None and chunk_entries > 0:
+            on_progress(total)
+        status = result.get("status")
+        if status == "changed":
+            return Freshness.CHANGED, total
+        if status == "unchanged":
+            return Freshness.UNCHANGED, total
+        if status != "more":
+            return Freshness.CHANGED, total
+        raw_device = result.get("device")
+        device = int(raw_device) if raw_device is not None else None
+        raw_stack = result.get("stack")
+        next_pending, pending_ok = _parse_pending(result.get("pending"))
+        if (
+            not isinstance(raw_stack, list)
+            or not pending_ok
+            or (not raw_stack and next_pending is None)
+        ):
+            return Freshness.CHANGED, total
+        stack = [str(item) for item in raw_stack]
+        pending = next_pending
 
 
 def _saved_session_places(
@@ -732,14 +1249,18 @@ def _open_session_cwds(session_roots: Iterable[Path]) -> list[Path]:
 
 
 __all__ = [
-    "FRESH_CHECK_BUDGET_S",
-    "FRESH_CHECK_MAX_ENTRIES",
+    "FRESHNESS_CHUNK_ENTRIES",
+    "FRESHNESS_CHUNK_JOB",
+    "FRESHNESS_RECHECK_AFTER_S",
     "RESERVATION_GRACE_S",
     "CleanProgress",
+    "CleanProgressEvent",
     "CleanRequest",
     "Freshness",
+    "FreshnessCancelledError",
+    "FreshnessChunkRunner",
     "clean",
     "freshness",
-    "recently_changed",
+    "freshness_chunk",
     "remove_worktree",
 ]

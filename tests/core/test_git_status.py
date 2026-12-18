@@ -122,7 +122,7 @@ def test_refuses_a_bare_repository_without_stranding_the_open(
             super().close()
 
     monkeypatch.setattr(
-        repo_module, "_git_python", lambda: replace(real, repo=_Watched)
+        repo_module, "_git_python", lambda _cwd=None: replace(real, repo=_Watched)
     )
 
     assert _status(bare) is None

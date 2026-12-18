@@ -3,6 +3,7 @@
 use serde_json::json;
 use vibe_rs::app::{App, Status};
 use vibe_rs::commands::retry::MAX_INCOMPLETE_STREAM_RETRIES;
+use vibe_rs::commands::CommandEvent;
 use vibe_rs::event_handler::apply_notification;
 use vibe_rs::message_queue::QueueItem;
 use vibe_rs::server::{notification, Notification};
@@ -51,13 +52,22 @@ async fn two_silent_continuations_then_the_third_truncation_offers_retry_once() 
     for attempt in 1..=MAX_INCOMPLETE_STREAM_RETRIES {
         truncate_stream(&mut harness);
         assert_eq!(harness.next_method().await, "turn/start");
+        let Some(CommandEvent::Operation { operation, reply }) = harness.commands.recv().await
+        else {
+            panic!("the turn/start answer lands");
+        };
+        vibe_rs::commands::reply::apply(&mut harness.app, &harness.client, operation, reply);
         assert_eq!(harness.app.session.incomplete_stream_retries, attempt);
         assert!(error_rows(&harness.app).is_empty());
         assert!(matches!(
             harness.app.session.status,
             Status::Generating { .. }
         ));
-        start_turn(&mut harness.app);
+        // The continuation's own turn starts, ending its operation.
+        harness.notify(
+            notification::TURN_STARTED,
+            json!({"sessionId": "session", "turn": {"id": "turn"}}),
+        );
     }
 
     truncate_stream(&mut harness);

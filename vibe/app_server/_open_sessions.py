@@ -76,6 +76,13 @@ _STOPPING_GRACE_S = 30.0
 
 
 @runtime_checkable
+class ExperimentsRefreshHost(Protocol):
+    """Optional host fan-out for GrowthBook experiment refresh on auth changes."""
+
+    def refresh_experiments_for_auth_change(self) -> None: ...
+
+
+@runtime_checkable
 class HoldingChannel(Protocol):
     async def answer_held(
         self,
@@ -246,6 +253,9 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
         if host in self._hosts:
             self._hosts.remove(host)
 
+    def has_host(self, host: object) -> bool:
+        return host in self._hosts
+
     def note_opened(self) -> None:
         """A channel opened a session."""
         self.sessions_opened += 1
@@ -397,6 +407,14 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
         """
         for host in tuple(self._hosts):
             await host.config_rules_revoked(rules)
+
+    def refresh_experiments_for_auth_change(self) -> None:
+        """Every open session across every channel re-checks its principal
+        and refreshes experiments if its active credential changed.
+        """
+        for host in tuple(self._hosts):
+            if isinstance(host, ExperimentsRefreshHost):
+                host.refresh_experiments_for_auth_change()
 
     @asynccontextmanager
     async def title_lock(self, session_id: str) -> AsyncIterator[None]:
@@ -656,6 +674,7 @@ async def _stop(session_id: str, parked: ParkedSession) -> bool:
 
 
 __all__ = [
+    "ExperimentsRefreshHost",
     "HoldingChannel",
     "OpenSessionHost",
     "OpenSessions",

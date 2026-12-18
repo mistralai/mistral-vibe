@@ -35,6 +35,7 @@ from .callbacks import (
 )
 from .common import (
     AbsolutePath,
+    AppToolCallId,
     CallbackId,
     EncryptedValue,
     EventId,
@@ -138,6 +139,7 @@ from .events import (
     JsonPatchReplaceOperation,
     JsonPatchTestOperation,
     JsonPointer,
+    ModelAttemptFinishedEvent,
     NoticeEvent,
     PromptSuggestedEvent,
     PromptSuggestion,
@@ -247,6 +249,7 @@ __all__ = [
     "AudioContentBlock",
     "ApprovalCallback",
     "ApprovalScope",
+    "AppToolCallId",
     "AuthCallback",
     "AuthMode",
     "AuthRequest",
@@ -392,6 +395,7 @@ __all__ = [
     "SessionTurnUsage",
     "SessionUpdatedEvent",
     "SessionUsageUpdatedEvent",
+    "ModelAttemptFinishedEvent",
     "SkillDefinition",
     "SkillInlineContentMigrationError",
     "SortDirection",

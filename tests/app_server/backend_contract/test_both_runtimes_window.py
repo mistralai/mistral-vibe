@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 import json
 from pathlib import Path
+import sys
+import tomllib
 from typing import Any
 
 import httpx
 import pytest
 import respx
+import tomli_w
 
 from tests.app_server.backend_contract import conftest as contract
 from tests.app_server.backend_contract.conftest import (
@@ -17,6 +20,7 @@ from tests.app_server.backend_contract.conftest import (
     stop_session,
     until_idle,
 )
+from vibe.app_server import _session_api_path
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_api_path import WINDOW_MAX_BYTES, SessionApiPath
 from vibe.app_server.client import AppServerClient
@@ -78,6 +82,7 @@ async def _saved(
     asks: list[str],
     *,
     target: bool,
+    after_turns: Callable[[AppServerClient, str], Awaitable[None]] | None = None,
 ) -> str:
     """A Session that answered ``asks``, saved by another app server."""
     if target:
@@ -97,6 +102,8 @@ async def _saved(
         session_id = started.state.session.id
         for ask in asks:
             await _run_turn(client, session_id, ask)
+        if after_turns is not None:
+            await after_turns(client, session_id)
         await stop_session(client, session_id)
     finally:
         await client.close()
@@ -113,11 +120,13 @@ def _answering(
     target_model.mock(side_effect=lambda _request: respond(next(remaining)))
 
 
-async def _resume(client: AppServerClient, session_id: str) -> SessionResumeResponse:
+async def _resume(
+    client: AppServerClient, session_id: str, *, history_limit: int = 500
+) -> SessionResumeResponse:
     return SessionResumeResponse.model_validate(
         await client.request(
             "session/resume",
-            SessionResumeParams(session_id=session_id, history_limit=500),
+            SessionResumeParams(session_id=session_id, history_limit=history_limit),
         )
     )
 
@@ -616,3 +625,100 @@ async def test_an_attach_while_a_goal_turn_runs_reads_no_unbounded_window(
     # Assert
     assert resumed.state.history_before_cursor is not None
     assert unbounded == []
+
+
+async def _append_hidden_tail_notice(
+    client: AppServerClient, config_dir: Path, session_id: str, *, target: bool
+) -> None:
+    if target:
+        config_file = config_dir / "config.toml"
+        config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+        config["mcp_servers"] = [
+            {
+                "name": "broken",
+                "transport": "stdio",
+                "command": [sys.executable, "-c", "raise SystemExit(1)"],
+            }
+        ]
+        config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+        await client.request("mcp/refresh", {"sessionId": session_id})
+        return
+    adapter = [
+        backend
+        for backend in contract._opened_backends
+        if backend.session_id == session_id
+    ][-1]
+    runtime = adapter._session._runtime
+    assert runtime is not None
+    await runtime.append_public_history_entries([
+        {
+            "type": "notice",
+            "id": "hidden-runtime-notice",
+            "sessionId": session_id,
+            "turnId": None,
+            "createdAt": 1,
+            "updatedAt": 1,
+            "generationStatus": "completed",
+            "relatedEntryId": None,
+            "level": "warning",
+            "message": "hidden runtime notice",
+            "details": {"source": "runtime"},
+        }
+    ])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("host_platform")
+@_RUNTIMES
+async def test_an_all_hidden_tail_window_keeps_a_cursor_that_pages_to_older_history(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    tmp_path: Path,
+    target: bool,
+) -> None:
+    # Prepare
+    _answering(
+        target_model, backend_contract_mistral_response, ["answer 0", "answer 1"]
+    )
+    session_id = await _saved(
+        monkeypatch,
+        process_services,
+        tmp_path,
+        ["ask 0", "ask 1"],
+        target=target,
+        after_turns=lambda client, sid: _append_hidden_tail_notice(
+            client, config_dir, sid, target=target
+        ),
+    )
+
+    # Do
+    monkeypatch.setattr(_session_api_path, "HISTORY_PAGE_WINDOW", 1)
+    observer = await _client(process_services)
+    try:
+        resumed = await _resume(observer, session_id, history_limit=1)
+        read = SessionReadResponse.model_validate(
+            await observer.request(
+                "session/read",
+                SessionReadParams(
+                    session_id=session_id, history=PageRequest(limit=1), turns=None
+                ),
+            )
+        )
+        before_resumed = await _older(
+            observer, session_id, resumed.state.history_before_cursor
+        )
+        before_read = await _older(
+            observer, session_id, read.state.history_before_cursor
+        )
+    finally:
+        await observer.close()
+
+    # Assert
+    expected = _expected(["ask 0", "answer 0", "ask 1", "answer 1"])
+    for response, before in ((resumed, before_resumed), (read, before_read)):
+        assert response.state.history == []
+        assert response.state.history_before_cursor is not None
+        assert _texts(before) == expected

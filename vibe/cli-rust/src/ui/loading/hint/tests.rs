@@ -41,7 +41,8 @@ fn a_command_waiting_for_the_turn_takes_esc_and_offers_tab() {
     let mut app = busy_app(Status::Generating {
         since: crate::clock::now(),
     });
-    app.pending_command = Some("/config".into());
+    app.waiting
+        .push_back(crate::commands::waiting::Waiting::Command("/config".into()));
     assert!(
         running(&app).is_empty(),
         "Esc cancels the command and Ctrl+C the queued prompt"

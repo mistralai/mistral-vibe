@@ -378,6 +378,8 @@ class TestRunUtilityCompletion:
         sent = request.route.reasoning_setting(WireFormat.MISTRAL)
         assert sent == "low"
         assert event["reasoning_effort"] == sent
+        # The Mistral adapter sends no temperature or top_p on such a route.
+        assert request.route.picks_own_sampling is True
 
     @pytest.mark.asyncio
     async def test_without_a_telemetry_client_no_event_is_emitted(
@@ -1043,3 +1045,50 @@ class TestCallerSettings:
         [request] = completion.requests
         assert request.route.reasoning_setting(WireFormat.MISTRAL) == "high"
         assert request.route.temperature == 0.0
+
+
+class TestStreaming:
+    @staticmethod
+    async def _stream(
+        monkeypatch, *, retry_midway: bool
+    ) -> tuple[str | None, list[str]]:
+        FakeUtilityCompletion(
+            "It is fixing the parser.", retry_midway=retry_midway
+        ).install(monkeypatch)
+        told: list[str] = []
+
+        async def on_text(text: str) -> None:
+            told.append(text)
+
+        answer = await run_utility_completion(
+            config=build_test_vibe_config(),
+            system_prompt="system",
+            user_content="user",
+            max_tokens=24,
+            request_timeout_seconds=1.0,
+            retry_budget_seconds=0.0,
+            on_text=on_text,
+        )
+        return answer, told
+
+    @pytest.mark.asyncio
+    async def test_on_text_gets_the_whole_reply_written_so_far(
+        self, monkeypatch
+    ) -> None:
+        answer, told = await self._stream(monkeypatch, retry_midway=False)
+
+        assert told == [
+            "It ",
+            "It is ",
+            "It is fixing ",
+            "It is fixing the ",
+            "It is fixing the parser.",
+        ]
+        assert answer == "It is fixing the parser."
+
+    @pytest.mark.asyncio
+    async def test_a_provider_retry_starts_the_text_over(self, monkeypatch) -> None:
+        answer, told = await self._stream(monkeypatch, retry_midway=True)
+
+        assert told[:3] == ["It ", "It ", "It is "]
+        assert told[-1] == answer == "It is fixing the parser."

@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import threading
 import time
 from typing import Any, cast
 
@@ -26,6 +27,7 @@ from vibe.app_server._storage_usage import files
 from vibe.app_server._worktree_cleanup import WorktreeCleanup
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.protocol import (
+    STORAGE_LEFTOVERS_CLEAN_PROGRESS,
     STORAGE_USAGE_UPDATED,
     ClientInfo,
     EmptyResponse,
@@ -34,6 +36,8 @@ from vibe.app_server.protocol import (
     SessionArchiveParams,
     SessionArchiveResponse,
     SessionDeleteParams,
+    StorageLeftoversCleanCancelResponse,
+    StorageLeftoversCleanProgressParams,
     StorageLeftoversCleanResponse,
     StorageSessionsDeleteResponse,
     StorageUsageReadResponse,
@@ -129,7 +133,10 @@ async def test_a_client_cleans_a_leftover_folder_and_the_numbers_follow(
             StorageLeftoversCleanResponse,
             await client.request(
                 "storage/leftovers/clean",
-                {"folderIds": ["repo-0123456789ab/.cargo-target"]},
+                {
+                    "operationId": "op-clean",
+                    "folderIds": ["repo-0123456789ab/.cargo-target"],
+                },
             ),
         )
         after = await _next_result(incoming)
@@ -145,11 +152,238 @@ async def test_a_client_cleans_a_leftover_folder_and_the_numbers_follow(
         await process.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+async def test_a_sessionless_client_receives_cleanup_progress_and_can_cancel(
+    tree: Tree, process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An unknown folder and a freshness check paused until cancel.
+    *Do*: Start ``storage/leftovers/clean`` on a sessionless client, wait for
+    ``storage/leftovers/clean/progress``, then call ``storage/leftovers/clean/cancel``.
+    *Assert*: Progress reaches the sessionless connection, cancel answers True,
+    clean answers ``cancelled=True``, and the folder stays intact.
+    """
+    # Prepare
+
+    from vibe.app_server._storage_usage import cleanup
+
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    folder = tree.worktrees_root / "repo-0123456789ab" / ".cargo-target"
+    write(folder / "lib", 50_000)
+
+    def paused_freshness(
+        path: Path,
+        now_s: float,
+        *,
+        cancel: threading.Event | None = None,
+        on_progress: Any = None,
+        **_kwargs: object,
+    ) -> cleanup.Freshness:
+        del path, now_s
+        if on_progress is not None:
+            on_progress(500)
+        assert cancel is not None
+        assert cancel.wait(timeout=10.0)
+        return cleanup.Freshness.CANCELLED
+
+    monkeypatch.setattr(cleanup, "freshness", paused_freshness)
+    process = HarnessProcess(services=process_services)
+    client = await _client(process)
+    incoming = client.incoming()
+    try:
+        # Register this connection for storage notifications first.
+        await client.request("storage/usage/read", {})
+
+        # Do
+        clean_task = asyncio.create_task(
+            client.request(
+                "storage/leftovers/clean",
+                {
+                    "operationId": "op-sessionless",
+                    "folderIds": ["repo-0123456789ab/.cargo-target"],
+                },
+            )
+        )
+        progress_seen: list[StorageLeftoversCleanProgressParams] = []
+        async with asyncio.timeout(10):
+            while True:
+                message = await anext(incoming)
+                if (
+                    isinstance(message, Notification)
+                    and message.method == STORAGE_LEFTOVERS_CLEAN_PROGRESS
+                ):
+                    update = validate_wire(
+                        StorageLeftoversCleanProgressParams, message.params
+                    )
+                    progress_seen.append(update)
+                    if update.entries_checked == 500:
+                        break
+        assert progress_seen[-1].operation_id == "op-sessionless"
+        cancel_response = validate_wire(
+            StorageLeftoversCleanCancelResponse,
+            await client.request(
+                "storage/leftovers/clean/cancel", {"operationId": "op-sessionless"}
+            ),
+        )
+        clean_response = validate_wire(StorageLeftoversCleanResponse, await clean_task)
+
+        # Assert
+        assert cancel_response.cancelled is True
+        assert clean_response.cancelled is True
+        assert clean_response.removed == []
+        assert clean_response.kept == []
+        assert folder.is_dir()
+    finally:
+        await incoming.aclose()
+        await client.close()
+        await process.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+async def test_connection_detach_cancels_cleanup_and_queued_cancel_is_scoped(
+    tree: Tree, process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Three connections to one app server; Client A starts a cleanup
+    paused in freshness while Clients B and C queue behind it.
+    *Do*: B tries to cancel A's operationId, then cancels its own queued
+    operationId; then A disconnects mid-walk.
+    *Assert*: B cannot cancel A, B's queued cleanup returns cancelled without
+    starting, A's disconnect cancels A's walk and leaves A's folder intact, and
+    C proceeds and removes its folder.
+    """
+    import os
+    import threading
+    import time
+
+    from vibe.app_server._storage_usage import cleanup
+
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    folder_a = tree.worktrees_root / "repo-0123456789ab" / ".conn-a"
+    folder_b = tree.worktrees_root / "repo-0123456789ab" / ".conn-b"
+    folder_c = tree.worktrees_root / "repo-0123456789ab" / ".conn-c"
+    for folder in (folder_a, folder_b, folder_c):
+        write(folder / "lib", 50_000)
+        old = time.time() - 3600
+        os.utime(folder / "lib", (old, old))
+        os.utime(folder, (old, old))
+
+    a_cancelled = threading.Event()
+
+    def gated_freshness(
+        path: Path,
+        now_s: float,
+        *,
+        cancel: threading.Event | None = None,
+        on_progress: Any = None,
+        **_kwargs: object,
+    ) -> cleanup.Freshness:
+        del now_s
+        if path.name == ".conn-a":
+            if on_progress is not None:
+                on_progress(250)
+            assert cancel is not None
+            if cancel.wait(timeout=10.0):
+                a_cancelled.set()
+                return cleanup.Freshness.CANCELLED
+        return cleanup.Freshness.UNCHANGED
+
+    monkeypatch.setattr(cleanup, "freshness", gated_freshness)
+    process = HarnessProcess(services=process_services)
+    client_a = await _client(process)
+    client_b = await _client(process)
+    client_c = await _client(process)
+    incoming_a = client_a.incoming()
+    try:
+        await client_a.request("storage/usage/read", {})
+        await client_b.request("storage/usage/read", {})
+        await client_c.request("storage/usage/read", {})
+
+        clean_a = asyncio.create_task(
+            client_a.request(
+                "storage/leftovers/clean",
+                {"operationId": "op-a", "folderIds": ["repo-0123456789ab/.conn-a"]},
+            )
+        )
+        async with asyncio.timeout(10):
+            while True:
+                msg = await anext(incoming_a)
+                if (
+                    isinstance(msg, Notification)
+                    and msg.method == STORAGE_LEFTOVERS_CLEAN_PROGRESS
+                ):
+                    update = validate_wire(
+                        StorageLeftoversCleanProgressParams, msg.params
+                    )
+                    if update.operation_id == "op-a" and update.entries_checked == 250:
+                        break
+
+        clean_b = asyncio.create_task(
+            client_b.request(
+                "storage/leftovers/clean",
+                {"operationId": "op-b", "folderIds": ["repo-0123456789ab/.conn-b"]},
+            )
+        )
+        clean_c = asyncio.create_task(
+            client_c.request(
+                "storage/leftovers/clean",
+                {"operationId": "op-c", "folderIds": ["repo-0123456789ab/.conn-c"]},
+            )
+        )
+        await asyncio.sleep(0.05)
+
+        # B cannot cancel A's operation.
+        wrong = validate_wire(
+            StorageLeftoversCleanCancelResponse,
+            await client_b.request(
+                "storage/leftovers/clean/cancel", {"operationId": "op-a"}
+            ),
+        )
+        assert wrong.cancelled is False
+
+        # B cancels its own queued operation and receives cancelled=True right away.
+        cancel_b = validate_wire(
+            StorageLeftoversCleanCancelResponse,
+            await client_b.request(
+                "storage/leftovers/clean/cancel", {"operationId": "op-b"}
+            ),
+        )
+        response_b = validate_wire(
+            StorageLeftoversCleanResponse, await asyncio.wait_for(clean_b, timeout=10)
+        )
+        assert cancel_b.cancelled is True
+        assert response_b.cancelled is True
+        assert response_b.removed == []
+        assert folder_b.is_dir()
+
+        # Detach A mid-walk: A's freshness walk is cancelled and C proceeds.
+        await incoming_a.aclose()
+        await client_a.close()
+        clean_a.cancel()
+        assert await asyncio.to_thread(a_cancelled.wait, 10.0)
+
+        response_c = validate_wire(
+            StorageLeftoversCleanResponse, await asyncio.wait_for(clean_c, timeout=10)
+        )
+        assert response_c.cancelled is False
+        assert response_c.removed == ["repo-0123456789ab/.conn-c"]
+        assert folder_a.is_dir()
+        assert not folder_c.exists()
+    finally:
+        await incoming_a.aclose()
+        await client_c.close()
+        await client_b.close()
+        await client_a.close()
+        await process.close()
+
+
 async def _next_result(incoming: Any) -> StorageUsageUpdatedParams:
     async with asyncio.timeout(90):
         while True:
             message = await anext(incoming)
             if not isinstance(message, Notification):
+                continue
+            if message.method == STORAGE_LEFTOVERS_CLEAN_PROGRESS:
                 continue
             assert message.method == STORAGE_USAGE_UPDATED
             update = validate_wire(StorageUsageUpdatedParams, message.params)
@@ -748,3 +982,84 @@ async def test_a_bulk_delete_probes_only_the_leases_of_the_sessions_it_deletes(
     response = validate_wire(StorageSessionsDeleteResponse, result.response)
     assert response.removed == names[:3]
     assert sorted(probes) == [f"{name}.lock" for name in names[:3]]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_operation_id_returns_conflict_per_connection_and_lock_waits_for_thread(
+    tree: Tree, process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Two connections sharing one storage service; an active
+    cleanup held inside ``cleanup.clean`` by a thread gate.
+    *Do*:
+      1. Send a duplicate ``operationId`` on the same connection.
+      2. Queue the same ``operationId`` on the second connection.
+      3. Cancel the first connection's task while its worker thread is still
+         blocked; release the gate only after checking the second run is still
+         waiting on ``_clean_lock``.
+    *Assert*:
+      1. Same-connection duplicate raises ``ProtocolErrorCode.CONFLICT``.
+      2. Second connection's identical ``operationId`` is accepted and stays
+         serialized behind the first worker thread until the thread exits.
+    """
+    from vibe.app_server._storage_usage import cleanup as cleanup_module
+    from vibe.app_server.protocol import ProtocolErrorCode
+    from vibe.app_server.server import RequestFailure
+
+    host = _DeletingHost(tree.sessions_root, set())
+    server_a = _storage_server(tree, process_services, host)
+    server_b = _storage_server(tree, process_services, host)
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    entered_b = threading.Event()
+    calls = 0
+
+    def fake_clean(request: Any, progress: Any, **_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        call_num = calls
+        if call_num == 1:
+            entered_a.set()
+            release_a.wait(timeout=5.0)
+            return StorageLeftoversCleanResponse(cancelled=True)
+        entered_b.set()
+        return StorageLeftoversCleanResponse(removed=[], kept=[])
+
+    monkeypatch.setattr(cleanup_module, "clean", fake_clean)
+
+    task_a = asyncio.create_task(
+        server_a._dispatch_request(
+            "storage/leftovers/clean",
+            {"operationId": "dup-op", "worktreeIds": [], "folderIds": []},
+        )
+    )
+    await asyncio.to_thread(entered_a.wait, 5.0)
+    assert entered_a.is_set()
+
+    with pytest.raises(RequestFailure) as exc_info:
+        await server_a._dispatch_request(
+            "storage/leftovers/clean",
+            {"operationId": "dup-op", "worktreeIds": [], "folderIds": []},
+        )
+    assert exc_info.value.code is ProtocolErrorCode.CONFLICT
+
+    # Different connection using the same operationId is allowed and queues behind task_a.
+    task_b = asyncio.create_task(
+        server_b._dispatch_request(
+            "storage/leftovers/clean",
+            {"operationId": "dup-op", "worktreeIds": [], "folderIds": []},
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert not entered_b.is_set()
+
+    # Cancelling task_a must NOT release _clean_lock until its worker thread exits.
+    task_a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_a
+    await asyncio.sleep(0.05)
+    assert not entered_b.is_set()
+
+    release_a.set()
+    result_b = await asyncio.wait_for(task_b, timeout=5.0)
+    assert entered_b.is_set()
+    assert validate_wire(StorageLeftoversCleanResponse, result_b.response).removed == []

@@ -76,6 +76,8 @@ pub(super) struct Geometry<'a> {
     pub top: u16,
     pub height: u16,
     pub width: u16,
+    /// The viewport top at the bottom of the document, where no prompt pins.
+    pub max_scroll: u16,
     /// The `enable_sticky_prompt` config value.
     pub enabled: bool,
 }
@@ -91,9 +93,10 @@ pub(super) fn measure(geometry: &Geometry<'_>, position: u16) -> Option<Measured
         top,
         height,
         width,
+        max_scroll,
         enabled,
     } = *geometry;
-    if !enabled || height < MIN_HEIGHT || width == 0 {
+    if !enabled || height < MIN_HEIGHT || width == 0 || position >= max_scroll {
         return None;
     }
     let pin = pin(layout, transcript, top, position, height)?;

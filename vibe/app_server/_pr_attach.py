@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
+    from vibe.utils import AgentEntrypoint
 
 ATTACH_PULL_REQUEST_TOOL_NAME = "attach_pull_request"
 DETACH_PULL_REQUEST_TOOL_NAME = "detach_pull_request"
@@ -21,12 +22,12 @@ It turns on no automation. Pass the pull request's number in this \
 repository, or its github.com URL. GitLab merge requests are not supported."""
 
 DETACH_PULL_REQUEST_TOOL_DESCRIPTION = """\
-Remove a pull request from this session's pull requests, as the user's Dismiss \
-does: this session's auto-fix and archive after merge for it are turned off, \
-and so is auto-merge on GitHub when the user opened it, and Vibe no longer adds \
-it on its own. Use it when the user asks you to stop \
-following a pull request. Only a top-level session can remove one. Pass the \
-pull request's number or its github.com URL."""
+Remove a pull request from this session's pull requests: this session's \
+auto-fix and archive after merge for it are turned off, and Vibe no longer \
+adds it on its own. It changes nothing on GitHub: auto-merge stays as it is. \
+Use it when the user asks you to stop following a pull request. Only a \
+top-level session can remove one. Pass the pull request's number or its \
+github.com URL."""
 
 _PULL_REQUEST_DESCRIPTION = (
     "The pull request: its number in this session's repository (`86105` or "
@@ -60,9 +61,18 @@ class DetachPullRequestResult(BaseModel):
 
 
 def pull_request_list_tools_offered(
-    config: VibeConfigSchema, *, sandboxed: bool
+    config: VibeConfigSchema,
+    *,
+    entrypoint: AgentEntrypoint,
+    sandboxed: bool,
+    headless: bool,
 ) -> bool:
-    return config.enable_pr_monitoring and not sandboxed
+    return (
+        entrypoint in {"cli", "desktop"}
+        and not sandboxed
+        and not headless
+        and config.enable_pr_monitoring
+    )
 
 
 type PullRequestAttacher = Callable[

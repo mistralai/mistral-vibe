@@ -7,21 +7,26 @@ import sys
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
+from vibe.utils.session_environment import session_variables
+
 _OIDC_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
+_SSH_SESSION_ENV_VARS = ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT")
 
 
-def oidc_enabled() -> bool:
-    raw = os.environ.get("VIBE_CLI_OIDC_ENABLED", "").strip().lower()
-    # Off by default on Windows until the encrypted Windows token store is
-    # verified on Windows (INC-2058 / mistral-vibe#1838): unset or blank means
-    # off on Windows only.
-    if not raw and sys.platform == "win32":
-        return False
-    return raw not in _OIDC_DISABLED_VALUES
+def oidc_enabled(*, environ: Mapping[str, str] | None = None) -> bool:
+    env = session_variables() if environ is None else environ
+    return (
+        env.get("VIBE_CLI_OIDC_ENABLED", "").strip().lower()
+        not in _OIDC_DISABLED_VALUES
+    )
 
 
 type OidcFlow = Literal["browser", "device"]
 type OidcFlowPreference = Literal["auto", "browser", "device"]
+type OidcFlowFallback = Literal[
+    "browser_to_device", "device_to_browser", "skipped_unsupported"
+]
+type OidcFlowFallbackReason = Literal["callback_bind_error"]
 _ASCII_PRINTABLE_MIN = 0x20
 _ASCII_DEL = 0x7F
 
@@ -265,6 +270,12 @@ def validate_oidc_url(
     return value
 
 
+def is_ssh_session(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether ``environ`` (default: active session variables) indicates an SSH session."""
+    env = session_variables() if environ is None else environ
+    return any(bool(env.get(var, "").strip()) for var in _SSH_SESSION_ENV_VARS)
+
+
 def is_explicit_oidc_flow(
     requested: OidcFlowPreference | None = None,
     *,
@@ -273,7 +284,7 @@ def is_explicit_oidc_flow(
     """Whether ``requested`` or ``VIBE_CLI_OIDC_FLOW`` explicitly pinned a concrete flow."""
     if requested in {"browser", "device"}:
         return True
-    env = os.environ if environ is None else environ
+    env = session_variables() if environ is None else environ
     return env.get("VIBE_CLI_OIDC_FLOW", "").strip().lower() in {"browser", "device"}
 
 
@@ -300,7 +311,7 @@ def resolve_oidc_flow(
     """
     if requested in {"browser", "device"}:
         return cast(OidcFlow, requested)
-    env = os.environ if environ is None else environ
+    env = session_variables() if environ is None else environ
     configured = env.get("VIBE_CLI_OIDC_FLOW", "").strip().lower()
     if configured in {"browser", "device"}:
         return cast(OidcFlow, configured)
@@ -308,9 +319,7 @@ def resolve_oidc_flow(
         raise OidcError("VIBE_CLI_OIDC_FLOW must be 'auto', 'browser', or 'device'")
     plat = sys.platform if platform is None else platform
     has_display = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
-    over_ssh = bool(
-        env.get("SSH_CONNECTION") or env.get("SSH_TTY") or env.get("SSH_CLIENT")
-    )
+    over_ssh = is_ssh_session(env)
     if delegated:
         remote_container = any(
             env.get(var, "").strip().lower() not in {"", "0", "false"}

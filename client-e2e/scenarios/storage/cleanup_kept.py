@@ -1,4 +1,4 @@
-"""Leftovers the server keeps (one in use, one too large to check) are reported with why, grouped by reason."""
+"""Leftovers the server keeps (one in use, one unsafe) are reported with why, grouped by reason."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ handshake = flagged({
         "removed": [SPIKE_WT, RETRY_WT],
         "kept": [
             {"id": TARGET_DIR, "reason": "in_use"},
-            {"id": SCRATCH_DIR, "reason": "too_large_to_check"},
+            {"id": SCRATCH_DIR, "reason": "unsafe"},
         ],
     },
 })
@@ -30,6 +30,6 @@ timeline: Timeline = ["/storage", "\r", "\r", "\r", "y"]
 
 screen_contains = (
     "Cleaned up 2 items. Freed about 760 MB.",
-    "Kept 2 items: in use (target), too large to check that nothing uses it (scratch).",
+    "Kept 2 items: in use (target), not safe to remove (scratch).",
     "Clean up 2 leftover folders  ·  frees about 2.1 GB →",
 )

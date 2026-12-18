@@ -62,6 +62,12 @@ class QueueRuntime(Protocol):
         """
         ...
 
+    def running_shell(self) -> bool:
+        """A user's manual ``!`` command runs: queued prompts wait until its
+        output reached the model.
+        """
+        ...
+
     async def start_queued_turn(self, item: QueuedItem, key: str) -> StartedTurn:
         """Start ``item``'s user entry as a Turn, through the same path as a
         client ``turn/start``, with ``key`` as its idempotency key. The queue

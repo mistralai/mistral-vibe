@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from mistralai.vibe.harness.runtime.capabilities import MistralConnectorConfiguration
 from mistralai.vibe.harness.runtime.capabilities.models import (
@@ -35,11 +36,17 @@ from mistralai_vibe_local_harness.vibe._mcp_before_call import (
     BeforeCallStep,
     before_call_note,
 )
+from mistralai_vibe_local_harness.vibe._mcp_models import MCPNormalizedResult
+import mistralai_vibe_local_harness.vibe._mcp_transport as mcp_transport
+from tests.conftest import build_test_vibe_config
+from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
+from tests.stubs.fake_platform_credentials import FakePlatformCredentials
 from vibe.app_server._target_connectors import (
     CONNECTOR_SOURCE_REF_PREFIX,
     TargetSessionConnectors,
 )
 from vibe.app_server._target_session_store import _SessionConnectorHost
+from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionContext
 from vibe.app_server._unified_permissions import ProvidedToolNames
 
 pytestmark = pytest.mark.asyncio
@@ -158,23 +165,8 @@ async def test_register_names_uses_connector_key_and_published_name() -> None:
     )
 
 
-async def test_connector_authorization_required_publishes_signal() -> None:
-    gateway = SimpleNamespace(
-        call=AsyncMock(
-            side_effect=ConnectorRuntimeFailure(
-                "connector_authorization_required", "token expired"
-            )
-        ),
-        aclose=AsyncMock(),
-    )
-    connectors = object.__new__(TargetSessionConnectors)
-    connectors.on_auth_required = None
-    connectors._runtime = ConnectorRuntime(
-        cast(Any, gateway),
-        event_sink=connectors._on_runtime_event,
-        session_id="session-1",
-    )
-    connectors._catalog = ResolvedConnectorCatalog(
+def _linear_catalog() -> ResolvedConnectorCatalog:
+    return ResolvedConnectorCatalog(
         revision="rev-1",
         connectors=(
             ResolvedConnector(
@@ -193,7 +185,10 @@ async def test_connector_authorization_required_publishes_signal() -> None:
             ),
         ),
     )
-    connectors._selection = ResolvedConnectorSelection(
+
+
+def _linear_selection() -> ResolvedConnectorSelection:
+    return ResolvedConnectorSelection(
         selection_revision="sel-1",
         enable_connectors=True,
         implicit_source_enabled=True,
@@ -201,6 +196,26 @@ async def test_connector_authorization_required_publishes_signal() -> None:
         enabled_tools=(),
         disabled_tools=(),
     )
+
+
+async def test_connector_authorization_required_publishes_signal() -> None:
+    gateway = SimpleNamespace(
+        call=AsyncMock(
+            side_effect=ConnectorRuntimeFailure(
+                "connector_authorization_required", "token expired"
+            )
+        ),
+        aclose=AsyncMock(),
+    )
+    connectors = object.__new__(TargetSessionConnectors)
+    connectors.on_auth_required = None
+    connectors._runtime = ConnectorRuntime(
+        cast(Any, gateway),
+        event_sink=connectors._on_runtime_event,
+        session_id="session-1",
+    )
+    connectors._catalog = _linear_catalog()
+    connectors._selection = _linear_selection()
     connectors._provided_names = ProvidedToolNames()
     connectors._lock = asyncio.Lock()
     connectors._configured = False
@@ -215,6 +230,66 @@ async def test_connector_authorization_required_publishes_signal() -> None:
         ("linear", "raw-linear", "gateway_rejected")
     ]
     await connectors.aclose()
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        pytest.param(
+            {"call_source": "vibe_code", "message_id": "message-1"},
+            {"call_source": "vibe_code"},
+            id="attributed",
+        ),
+        pytest.param({}, None, id="unattributed"),
+    ],
+)
+async def test_connector_call_sends_the_session_model_call_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, str],
+    expected: dict[str, str] | None,
+) -> None:
+    """*Prepare*: Session connectors built with the metadata of the Session's
+      model calls, and a gateway transport that records its request headers.
+    *Do*: Call a connector tool.
+    *Assert*: The gateway request sends that metadata in the metadata header,
+      without the ``message_id`` of one model call, and no metadata header when
+      the Session has none.
+    """
+    # Prepare
+    sent: list[dict[str, str]] = []
+
+    async def call_http(_server: object, authorization: Any, **_: object) -> Any:
+        sent.append(dict(authorization.headers))
+        return MCPNormalizedResult(content=())
+
+    monkeypatch.setattr(mcp_transport, "call_http", call_http)
+    context = Mock(
+        spec=UnifiedSessionContext,
+        connector_base_url="https://api.mistral.ai",
+        mcp_enable_system_trust_store=False,
+        mcp_client_certificate=None,
+        mcp_user_agent=None,
+        http_transport_pool=None,
+        connector_catalog=None,
+        connector_selection=None,
+        provided_names=ProvidedToolNames(),
+        platform_credentials=FakePlatformCredentials(),
+        config_orchestrator=FakeConfigOrchestrator(build_test_vibe_config()),
+    )
+    connectors = TargetSessionConnectors(context, "session-1", lambda: metadata)
+    connectors._catalog = _linear_catalog()
+    connectors._selection = _linear_selection()
+
+    # Do
+    await connectors.call_tool(_call_request("linear"))
+    await connectors.aclose()
+
+    # Assert
+    assert len(sent) == 1
+    if expected is None:
+        assert "x-metadata" not in sent[0]
+    else:
+        assert json.loads(sent[0]["x-metadata"]) == expected
 
 
 def _source(

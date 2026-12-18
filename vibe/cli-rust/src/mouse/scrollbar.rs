@@ -259,6 +259,13 @@ fn apply_position(app: &mut App, target: MouseTarget, position: usize, max: usiz
             details.scroll = position.min(details.lines.saturating_sub(details.visible));
         }
         MouseTarget::Trust => app.trust.scroll = position,
+        MouseTarget::ConfigDetails => {
+            let details = &mut app.config_screen.details;
+            details.scroll = position.min(details.lines.saturating_sub(details.visible));
+        }
+        MouseTarget::ConfigEditor | MouseTarget::ConfigInput => {
+            crate::config_edit::scroll_to(app, position)
+        }
         MouseTarget::RailWindow => crate::rail::scroll_to(app, position),
         MouseTarget::ReleaseNotes => app.release_notes.scroll = position,
         MouseTarget::CodePreview => crate::code_preview::scroll_to(app, position),

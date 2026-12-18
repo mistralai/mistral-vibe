@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from vibe.core.paths import dedup_paths
+from vibe.permissions import unicode_normalized_path
 
 
 @dataclass(frozen=True)
@@ -36,4 +37,12 @@ class Workspace:
 
     def allows(self, resolved_path: Path) -> bool:
         """Whether an already-resolved path lies inside the write boundary."""
-        return any(resolved_path.is_relative_to(root) for root in self.authorized_roots)
+        path = _unicode_normalized(resolved_path)
+        return any(
+            path.is_relative_to(_unicode_normalized(root))
+            for root in self.authorized_roots
+        )
+
+
+def _unicode_normalized(path: Path) -> Path:
+    return Path(unicode_normalized_path(str(path)))

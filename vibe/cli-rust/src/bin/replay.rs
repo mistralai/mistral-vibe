@@ -23,6 +23,7 @@ const APPROVAL_POLICY_UPDATE: &str = "session/approvalPolicy/update";
 const SHELL_COMMAND: &str = "session/shellCommand";
 const SESSION_RESUME: &str = "session/resume";
 const SESSION_START: &str = "session/start";
+const SESSION_CONTINUE: &str = "session/continue";
 const SETUP_STORE_CREDENTIAL: &str = "setup/store-credential";
 const SESSION_STOP: &str = "session/stop";
 const WORKTREE_REMOVE: &str = "workspace/git/worktrees/remove";
@@ -240,14 +241,16 @@ fn stamp_snapshot_ids(batch: &mut [Value], renamed: &HashMap<String, String>) {
     }
 }
 
-/// Bind `$operationId` shell entry id placeholders to the request's id.
+/// Bind `$operationId` placeholders in shell entries and storage progress events to the request's id.
 fn stamp_operation_id(events: &mut [Value], operation_id: &str) {
     for event in events {
-        if let Some(slot) = event
-            .pointer_mut("/params/entry/id")
-            .filter(|slot| slot.as_str() == Some("$operationId"))
-        {
-            *slot = json!(operation_id);
+        for ptr in ["/params/entry/id", "/params/operationId"] {
+            if let Some(slot) = event
+                .pointer_mut(ptr)
+                .filter(|slot| slot.as_str() == Some("$operationId"))
+            {
+                *slot = json!(operation_id);
+            }
         }
     }
 }
@@ -514,6 +517,7 @@ fn main() {
     let mut next_batch = 0usize;
     let mut enqueues = 0usize;
     let mut idempotency = HashMap::new();
+    let mut deferred: HashMap<String, Vec<(Value, Value, Option<String>)>> = HashMap::new();
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -559,7 +563,7 @@ fn main() {
             enqueues += 1;
             id
         });
-        // A replace keeps the item's identity, so echo the requested id back.
+        // A replace or an edit keeps the item's identity, so echo the requested id back.
         let answered_id = queued.clone().or_else(|| {
             matches!(
                 method,
@@ -641,17 +645,53 @@ fn main() {
                         result.insert("queueItemId".into(), json!(id));
                     }
                 }
-                send(
-                    &writer_tx,
-                    json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                );
-                // Only a pinned response carries its own state; a filled one
-                // already serves the current runtime and its catalog.
-                let catalog = declared
-                    .contains(method)
-                    .then(|| catalogs.get(method))
-                    .flatten();
-                adopt_runtime(&mut handshake, catalog, &result);
+                let defer_until = result
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("deferUntil"))
+                    .and_then(|value| value.as_str().map(str::to_owned));
+                if let Some(trigger) = defer_until {
+                    let op_id = msg
+                        .pointer("/params/operationId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    deferred
+                        .entry(trigger)
+                        .or_default()
+                        .push((id.clone(), result, op_id));
+                } else {
+                    send(
+                        &writer_tx,
+                        json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    );
+                    if let Some(entries) = deferred.get_mut(method) {
+                        let req_op = msg.pointer("/params/operationId").and_then(Value::as_str);
+                        if let Some(pos) = entries
+                            .iter()
+                            .position(|(_, _, held_op)| held_op.as_deref() == req_op)
+                        {
+                            let (held_id, held_result, _) = entries.remove(pos);
+                            send(
+                                &writer_tx,
+                                json!({"jsonrpc": "2.0", "id": held_id, "result": held_result}),
+                            );
+                        }
+                    }
+                    // As on the server, an attached session's state covers its events so far.
+                    if matches!(method, SESSION_START | SESSION_RESUME | SESSION_CONTINUE) {
+                        if let Some(covered) =
+                            result.pointer("/state/eventId").and_then(Value::as_u64)
+                        {
+                            event_id.fetch_max(covered + 1, Ordering::Relaxed);
+                        }
+                    }
+                    // Only a pinned response carries its own state; a filled one
+                    // already serves the current runtime and its catalog.
+                    let catalog = declared
+                        .contains(method)
+                        .then(|| catalogs.get(method))
+                        .flatten();
+                    adopt_runtime(&mut handshake, catalog, &result);
+                }
             }
             None => send(
                 &writer_tx,

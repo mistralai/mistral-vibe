@@ -93,6 +93,9 @@ class _RecordingSession:
     def configure_waiting_turn_steer(self, steered: object) -> None:
         """Unused: no queued input joins a waiting turn here."""
 
+    def configure_model_wait_wake_source(self, source: object) -> None:
+        """Unused: nothing outside the session ends a wait here."""
+
     def turn_admission_boundary(self) -> Any:
         """Free: this double admits no turns."""
         return contextlib.nullcontext()
@@ -147,7 +150,11 @@ def _enable_experiments(
 
 
 def _stub_identity_and_whoami(
-    monkeypatch: pytest.MonkeyPatch, context: UnifiedSessionContext
+    monkeypatch: pytest.MonkeyPatch,
+    context: UnifiedSessionContext,
+    *,
+    api_key_scope: str | None = None,
+    is_vibe_api_key: bool | None = None,
 ) -> None:
     monkeypatch.setattr(
         "vibe.core.identity_cache.fetch_identity",
@@ -158,6 +165,8 @@ def _stub_identity_and_whoami(
         plan_name="INDIVIDUAL",
         customer_id="cust-1",
         prompt_switching_to_pro_plan=False,
+        api_key_scope=api_key_scope,
+        is_vibe_api_key=is_vibe_api_key,
     )
     context.whoami_cache.populate(
         base_url=context.config_orchestrator.config.console_base_url,
@@ -183,6 +192,8 @@ async def _build_adapter(
     session: _RecordingSession,
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
+    api_key_scope: str | None = None,
+    is_vibe_api_key: bool | None = None,
 ) -> tuple[Any, _StubEvalClient]:
     from vibe.app_server._runtime import HarnessProcess
     from vibe.app_server._unified_harness_backend_adapter import (
@@ -202,7 +213,12 @@ async def _build_adapter(
         process_services.experiments, "_client_factory", lambda _url: client
     )
     context = replace(built, experiment_manager=ExperimentManager())
-    _stub_identity_and_whoami(monkeypatch, context)
+    _stub_identity_and_whoami(
+        monkeypatch,
+        context,
+        api_key_scope=api_key_scope,
+        is_vibe_api_key=is_vibe_api_key,
+    )
     adapter = UnifiedHarnessBackendAdapter(
         cast(Any, session),
         context,
@@ -3234,3 +3250,2804 @@ async def test_unified_session_start_takes_a_model_only_the_catalog_brings(
 
     assert fetching.is_set()
     assert runtime.config.active_model.alias == "fetched-model"
+
+
+@pytest.mark.asyncio
+async def test_cached_forced_oidc_migration_confirms_live_and_marks_layer_live(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A disk-cached forced eval must confirm live and promote GrowthbookLayer even when variants match."""
+    from vibe.app_server._unified_harness_backend_adapter import _growthbook_layer_of
+    from vibe.core.experiments.active import ExperimentName
+    from vibe.setup.auth._oidc_migration import oidc_migration_rollout_mode
+
+    _enable_experiments(config_dir)
+    for var in (
+        "CI",
+        "GITHUB_ACTIONS",
+        "BUILDKITE",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "CIRCLECI",
+        "TF_BUILD",
+        "VIBE_CLI_OIDC_MIGRATION_MODE",
+        "VIBE_CLI_OIDC_MIGRATION_ENABLED",
+        "VIBE_CLI_OIDC_ENABLED",
+        "VIBE_AUTH_MECHANISM",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    forced = EvalResponse.model_validate({
+        "features": {
+            ExperimentName.OIDC_MIGRATION_MODE.value: {
+                "defaultValue": "forced",
+                "rules": [{"force": "forced"}],
+            }
+        }
+    })
+    rolled_back = EvalResponse.model_validate({
+        "features": {
+            ExperimentName.OIDC_MIGRATION_MODE.value: {
+                "defaultValue": "soft",
+                "rules": [{"force": "soft"}],
+            }
+        }
+    })
+    launch = LaunchContext(
+        agent_entrypoint="cli",
+        agent_version="0",
+        client_name="vibe-cli",
+        client_version="0",
+    )
+
+    # First process populates both disk caches with "forced".
+    first_services = fake_process_services()
+    try:
+        adapter1, _ = await _build_adapter(
+            tmp_path,
+            response=forced,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=first_services,
+            api_key_scope="vibe",
+        )
+        await adapter1.initialize_experiments(launch)
+        layer1 = _growthbook_layer_of(adapter1._context.config_orchestrator)
+        assert layer1 is not None
+        assert layer1.from_cache is False
+        assert (
+            oidc_migration_rollout_mode(adapter1._context.config_orchestrator)
+            == "forced"
+        )
+    finally:
+        await first_services.close()
+
+    # Second process starts with disk-cached "forced" (from_cache=True, RemoteFollower.due=False):
+    # live confirmation confirms the same variants and promotes the layer to live.
+    second_services = fake_process_services()
+    try:
+        adapter2, client2 = await _build_adapter(
+            tmp_path,
+            response=forced,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=second_services,
+            api_key_scope="vibe",
+        )
+        layer2 = _growthbook_layer_of(adapter2._context.config_orchestrator)
+        assert layer2 is not None
+        assert layer2.from_cache is True
+        assert (
+            oidc_migration_rollout_mode(adapter2._context.config_orchestrator) == "soft"
+        )
+
+        await adapter2.initialize_experiments(launch)
+        assert client2.attributes is not None
+        assert layer2.from_cache is False
+        assert (
+            oidc_migration_rollout_mode(adapter2._context.config_orchestrator)
+            == "forced"
+        )
+    finally:
+        await second_services.close()
+
+    # Third process starts with disk-cached "forced", but GrowthBook is unreachable:
+    # layer stays from_cache=True and downgrades safely to "soft".
+    offline_services = fake_process_services()
+    try:
+        adapter3, _ = await _build_adapter(
+            tmp_path,
+            response=None,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=offline_services,
+            api_key_scope="vibe",
+        )
+        await adapter3.initialize_experiments(launch)
+        layer3 = _growthbook_layer_of(adapter3._context.config_orchestrator)
+        assert layer3 is not None
+        assert layer3.from_cache is True
+        assert (
+            oidc_migration_rollout_mode(adapter3._context.config_orchestrator) == "soft"
+        )
+    finally:
+        await offline_services.close()
+
+    # Fourth process starts with disk-cached "forced", but GrowthBook flipped kill-switch to "soft":
+    # live confirmation immediately applies "soft" on the very first run.
+    rollback_services = fake_process_services()
+    try:
+        adapter4, _ = await _build_adapter(
+            tmp_path,
+            response=rolled_back,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=rollback_services,
+            api_key_scope="vibe",
+        )
+        await adapter4.initialize_experiments(launch)
+        layer4 = _growthbook_layer_of(adapter4._context.config_orchestrator)
+        assert layer4 is not None
+        assert layer4.from_cache is False
+        assert (
+            oidc_migration_rollout_mode(adapter4._context.config_orchestrator) == "soft"
+        )
+    finally:
+        await rollback_services.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key_scope", ["workspace", "codestral", None])
+async def test_cached_forced_oidc_migration_skips_confirm_live_for_non_vibe_keys(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    api_key_scope: str | None,
+) -> None:
+    """Non-vibe API keys never await confirm_live on a disk-cached forced eval."""
+    from vibe.app_server._unified_harness_backend_adapter import _growthbook_layer_of
+    from vibe.core.experiments.active import ExperimentName
+    from vibe.setup.auth._oidc_migration import oidc_migration_rollout_mode
+
+    _enable_experiments(config_dir)
+    for var in (
+        "CI",
+        "GITHUB_ACTIONS",
+        "BUILDKITE",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "CIRCLECI",
+        "TF_BUILD",
+        "VIBE_CLI_OIDC_MIGRATION_MODE",
+        "VIBE_CLI_OIDC_MIGRATION_ENABLED",
+        "VIBE_CLI_OIDC_ENABLED",
+        "VIBE_AUTH_MECHANISM",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    forced = EvalResponse.model_validate({
+        "features": {
+            ExperimentName.OIDC_MIGRATION_MODE.value: {
+                "defaultValue": "forced",
+                "rules": [{"force": "forced"}],
+            }
+        }
+    })
+    launch = LaunchContext(
+        agent_entrypoint="cli",
+        agent_version="0",
+        client_name="vibe-cli",
+        client_version="0",
+    )
+
+    seed_services = fake_process_services()
+    try:
+        seed_adapter, _ = await _build_adapter(
+            tmp_path,
+            response=forced,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=seed_services,
+            api_key_scope=api_key_scope,
+        )
+        await seed_adapter.initialize_experiments(launch)
+    finally:
+        await seed_services.close()
+
+    next_services = fake_process_services()
+    try:
+        confirm_spy = AsyncMock(return_value=None)
+        monkeypatch.setattr(next_services.experiments, "confirm_live", confirm_spy)
+        adapter, client = await _build_adapter(
+            tmp_path,
+            response=forced,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=next_services,
+            api_key_scope=api_key_scope,
+        )
+        await adapter.initialize_experiments(launch)
+        confirm_spy.assert_not_awaited()
+        assert client.attributes is None
+        layer = _growthbook_layer_of(adapter._context.config_orchestrator)
+        assert layer is not None
+        assert layer.from_cache is True
+        assert (
+            oidc_migration_rollout_mode(adapter._context.config_orchestrator) == "soft"
+        )
+    finally:
+        await next_services.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_vibe_api_key", "api_key_scope", "expected_confirm_awaited"),
+    [(True, None, True), (False, None, False), (False, "vibe", False)],
+)
+async def test_cached_forced_oidc_migration_honors_is_vibe_api_key_for_confirm_live(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    is_vibe_api_key: bool,
+    api_key_scope: str | None,
+    expected_confirm_awaited: bool,
+) -> None:
+    """PR #100731 ``is_vibe_api_key=True`` confirms live forced eval without
+    needing ``api_key_scope``, while ``is_vibe_api_key=False`` skips it even if
+    a stale ``api_key_scope="vibe"`` is present.
+    """
+    from vibe.core.experiments.active import ExperimentName
+
+    _enable_experiments(config_dir)
+    for var in (
+        "CI",
+        "GITHUB_ACTIONS",
+        "BUILDKITE",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "CIRCLECI",
+        "TF_BUILD",
+        "VIBE_CLI_OIDC_MIGRATION_MODE",
+        "VIBE_CLI_OIDC_MIGRATION_ENABLED",
+        "VIBE_CLI_OIDC_ENABLED",
+        "VIBE_AUTH_MECHANISM",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    forced = EvalResponse.model_validate({
+        "features": {
+            ExperimentName.OIDC_MIGRATION_MODE.value: {
+                "defaultValue": "forced",
+                "rules": [{"force": "forced"}],
+            }
+        }
+    })
+    launch = LaunchContext(
+        agent_entrypoint="cli",
+        agent_version="0",
+        client_name="vibe-cli",
+        client_version="0",
+    )
+
+    seed_services = fake_process_services()
+    try:
+        seed_adapter, _ = await _build_adapter(
+            tmp_path,
+            response=forced,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=seed_services,
+            api_key_scope=api_key_scope,
+            is_vibe_api_key=is_vibe_api_key,
+        )
+        await seed_adapter.initialize_experiments(launch)
+    finally:
+        await seed_services.close()
+
+    next_services = fake_process_services()
+    try:
+        confirm_spy = AsyncMock(return_value=None)
+        monkeypatch.setattr(next_services.experiments, "confirm_live", confirm_spy)
+        adapter, _ = await _build_adapter(
+            tmp_path,
+            response=forced,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=next_services,
+            api_key_scope=api_key_scope,
+            is_vibe_api_key=is_vibe_api_key,
+        )
+        await adapter.initialize_experiments(launch)
+        if expected_confirm_awaited:
+            confirm_spy.assert_awaited_once()
+        else:
+            confirm_spy.assert_not_awaited()
+    finally:
+        await next_services.close()
+
+
+@pytest.mark.asyncio
+async def test_session_initialized_from_cache_transitions_layer_to_live_on_later_refresh(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session booted from disk cache transitions GrowthbookLayer to from_cache=False
+    when a subsequent live eval lands on its context (both when variants change and match).
+    """
+    from vibe.app_server._unified_harness_backend_adapter import _growthbook_layer_of
+    from vibe.core.experiments.active import ExperimentName
+    from vibe.setup.auth._oidc_migration import oidc_migration_rollout_mode
+
+    _enable_experiments(config_dir)
+    for var in (
+        "CI",
+        "GITHUB_ACTIONS",
+        "BUILDKITE",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "CIRCLECI",
+        "TF_BUILD",
+        "VIBE_CLI_OIDC_MIGRATION_MODE",
+        "VIBE_CLI_OIDC_MIGRATION_ENABLED",
+        "VIBE_CLI_OIDC_ENABLED",
+        "VIBE_AUTH_MECHANISM",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cached_soft = EvalResponse.model_validate({
+        "features": {
+            ExperimentName.OIDC_MIGRATION_MODE.value: {
+                "defaultValue": "soft",
+                "rules": [{"force": "soft"}],
+            }
+        }
+    })
+    live_forced = EvalResponse.model_validate({
+        "features": {
+            ExperimentName.OIDC_MIGRATION_MODE.value: {
+                "defaultValue": "forced",
+                "rules": [{"force": "forced"}],
+            }
+        }
+    })
+    launch = LaunchContext(
+        agent_entrypoint="cli",
+        agent_version="0",
+        client_name="vibe-cli",
+        client_version="0",
+    )
+
+    # Seed disk cache with "soft".
+    seed_services = fake_process_services()
+    try:
+        seed_adapter, _ = await _build_adapter(
+            tmp_path,
+            response=cached_soft,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=seed_services,
+            api_key_scope="vibe",
+        )
+        await seed_adapter.initialize_experiments(launch)
+    finally:
+        await seed_services.close()
+
+    # Boot fresh session from disk cache (from_cache=True), then hydrate a live
+    # refresh with changed variants ("forced"): layer must become from_cache=False.
+    services = fake_process_services()
+    try:
+        adapter, _ = await _build_adapter(
+            tmp_path,
+            response=None,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=services,
+            api_key_scope="vibe",
+        )
+        await adapter.initialize_experiments(launch)
+        layer = _growthbook_layer_of(adapter._context.config_orchestrator)
+        assert layer is not None
+        assert layer.from_cache is True
+
+        adapter._context.experiment_manager.hydrate(
+            live_forced, source="process", from_cache=False
+        )
+        await adapter._load_experiment_variants()
+        assert layer.from_cache is False
+        assert (
+            oidc_migration_rollout_mode(adapter._context.config_orchestrator)
+            == "forced"
+        )
+    finally:
+        await services.close()
+
+    # Also verify matching variants: boot from disk cache ("soft"), then hydrate
+    # a live eval with identical "soft" variants: layer must promote to live.
+    services2 = fake_process_services()
+    try:
+        adapter2, _ = await _build_adapter(
+            tmp_path,
+            response=None,
+            session=_RecordingSession(),
+            monkeypatch=monkeypatch,
+            process_services=services2,
+            api_key_scope="vibe",
+        )
+        await adapter2.initialize_experiments(launch)
+        layer2 = _growthbook_layer_of(adapter2._context.config_orchestrator)
+        assert layer2 is not None
+        assert layer2.from_cache is True
+
+        adapter2._context.experiment_manager.hydrate(
+            cached_soft, source="process", from_cache=False
+        )
+        await adapter2._load_experiment_variants()
+        assert layer2.from_cache is False
+    finally:
+        await services2.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_growthbook_layer_liveness_does_not_promote_mismatched_cached_variants(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """mark_live() must NOT promote a cached GrowthbookLayer whose variants differ
+    from the live eval held by ExperimentManager (e.g. while a commit is parked mid-turn).
+    """
+    from vibe.app_server._unified_harness_backend_adapter import _growthbook_layer_of
+    from vibe.core.experiments.active import ExperimentName
+    from vibe.setup.auth._oidc_migration import oidc_migration_rollout_mode
+
+    _enable_experiments(config_dir)
+    for var in ("VIBE_CLI_OIDC_MIGRATION_MODE", "VIBE_CLI_OIDC_MIGRATION_ENABLED"):
+        monkeypatch.delenv(var, raising=False)
+
+    session = _RecordingSession(active_turn_id="turn-1")
+    adapter, _ = await _build_adapter(
+        tmp_path,
+        response=None,
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+        api_key_scope="vibe",
+    )
+    orchestrator = adapter._context.config_orchestrator
+    layer = _growthbook_layer_of(orchestrator)
+    assert layer is not None
+    layer.set_variants(
+        {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"}, from_cache=True
+    )
+    await orchestrator.reload()
+    assert layer.from_cache is True
+    assert oidc_migration_rollout_mode(orchestrator) == "soft"
+
+    # A live eval rolls back to "soft" while a turn is active so the commit is parked.
+    live_soft = EvalResponse.model_validate({
+        "features": {
+            ExperimentName.OIDC_MIGRATION_MODE.value: {
+                "defaultValue": "soft",
+                "rules": [{"force": "soft"}],
+            }
+        }
+    })
+    adapter._context.experiment_manager.hydrate(
+        live_soft, source="process", from_cache=False
+    )
+
+    # Neither _sync_growthbook_layer_liveness nor a parked _load_experiment_variants
+    # may promote the stale cached "forced" layer to live.
+    adapter._sync_growthbook_layer_liveness()
+    assert layer.from_cache is True
+    assert oidc_migration_rollout_mode(orchestrator) == "soft"
+
+    assert await adapter._load_experiment_variants() is False
+    assert layer.from_cache is True
+    assert oidc_migration_rollout_mode(orchestrator) == "soft"
+
+
+class _SwitchableCredentialProvider:
+    """In-memory credential provider that switches between OIDC, API key, and signed-out."""
+
+    def __init__(self, snapshot: Any | None) -> None:
+        self.snapshot = snapshot
+
+    def has_credential(self) -> bool:
+        return self.snapshot is not None
+
+    def cached_principal(self) -> str | None:
+        return None if self.snapshot is None else self.snapshot.principal
+
+    async def resolve(self, _target: Any) -> Any:
+        from vibe.core.platform_auth import PlatformCredentialRequired
+
+        if self.snapshot is None:
+            return PlatformCredentialRequired(reason="missing")
+        return self.snapshot
+
+    async def reject(self, _target: Any, **_kwargs: Any) -> Any:
+        from vibe.core.platform_auth import PlatformCredentialRequired
+
+        return PlatformCredentialRequired(reason="rejected")
+
+
+class _RecordingEvalClient(RemoteEvalClient):
+    """Eval client that records every evaluate call and picks responses per attributes."""
+
+    def __init__(self, responder: Any) -> None:
+        self._responder = responder
+        self.calls: list[ExperimentAttributes] = []
+
+    async def evaluate(self, attributes: ExperimentAttributes) -> EvalResponse | None:
+        self.calls.append(attributes)
+        return self._responder(attributes)
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _make_credential_snapshot(
+    *, kind: Any, token: str, principal: str, revision: str
+) -> Any:
+    from vibe.core.platform_auth import PlatformCredentialSnapshot
+
+    return PlatformCredentialSnapshot(
+        kind=kind,
+        headers={"Authorization": f"Bearer {token}"},
+        cache_namespace="test-switch",
+        revision=revision,
+        principal=principal,
+    )
+
+
+async def _wait_for_refresh(adapter: Any) -> None:
+    task = adapter._experiments_refresh_task
+    if task is not None:
+        await asyncio.wait_for(task, timeout=5)
+
+
+async def _build_switchable_adapter(
+    tmp_path: Path,
+    *,
+    credentials: _SwitchableCredentialProvider,
+    identities: dict[str, IdentityResult],
+    whoamis: dict[str, WhoAmIResult],
+    eval_responder: Any,
+    session: _RecordingSession,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> tuple[Any, _RecordingEvalClient]:
+    from vibe.app_server._runtime import HarnessProcess
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+        UnifiedSessionSettings,
+        _built_from,
+        _remote_values_of,
+    )
+    from vibe.setup.auth.whoami import SharedAccountGateway
+
+    async def _principal_of(provider: Any) -> str | None:
+        if getattr(provider, "snapshot", None) is not None:
+            return provider.snapshot.principal
+        cached = provider.cached_principal()
+        if cached is not None:
+            return cached
+        from vibe.core.platform_auth import (
+            PlatformCredentialSnapshot,
+            PlatformCredentialTarget,
+        )
+
+        resolved = await provider.resolve(
+            PlatformCredentialTarget("https://console.mistral.ai")
+        )
+        return (
+            resolved.principal
+            if isinstance(resolved, PlatformCredentialSnapshot)
+            else None
+        )
+
+    class _MapAccountGateway:
+        async def read(
+            self, *, base_url: str, credentials: Any, timeout: float | None = None
+        ) -> WhoAmIResult:
+            del base_url, timeout
+            principal = await _principal_of(credentials)
+            assert principal is not None
+            return whoamis[principal]
+
+    shared_gateway = SharedAccountGateway(_MapAccountGateway())
+    monkeypatch.setattr(process_services.experiments, "_account_reads", shared_gateway)
+
+    async def _fetch_identity(
+        *,
+        base_url: str,
+        credentials: Any,
+        gateway: Any = None,
+        timeout: float | None = None,
+    ) -> IdentityResult | None:
+        del base_url, gateway, timeout
+        principal = await _principal_of(credentials)
+        if principal is None:
+            return None
+        return identities.get(principal)
+
+    monkeypatch.setattr("vibe.core.identity_cache.fetch_identity", _fetch_identity)
+
+    client = _RecordingEvalClient(eval_responder)
+    monkeypatch.setattr(
+        process_services.experiments, "_client_factory", lambda _url: client
+    )
+
+    def _cred_factory(_env_var: Any) -> Any:
+        return credentials
+
+    process = HarnessProcess(services=process_services)
+    built = await process.build_unified_session_context(
+        SessionOptions(cwd=str(tmp_path))
+    )
+    context = replace(
+        built,
+        experiment_manager=ExperimentManager(),
+        platform_credentials=cast(Any, _cred_factory),
+        account_gateway=shared_gateway,
+    )
+    adapter = UnifiedHarnessBackendAdapter(
+        cast(Any, session),
+        context,
+        _built_from(
+            context.derive(UnifiedSessionSettings()), _remote_values_of(context)
+        ),
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
+    )
+    return adapter, client
+
+
+@pytest.mark.asyncio
+async def test_unified_mid_session_oidc_rollback_to_api_key_clears_stale_org_and_reevaluates_experiments(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    oidc_principal = "oidc:v1:user-oidc:org-oidc"
+    api_principal = api_key_principal("sk-rollback")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="user_token",
+            token="oidc-tok",
+            principal=oidc_principal,
+            revision="rev-oidc",
+        )
+    )
+    identities = {
+        oidc_principal: IdentityResult.model_validate({
+            "id": "user-oidc",
+            "organization": {"id": "org-browser", "name": "Browser"},
+            "workspace": {"id": "ws-browser", "name": "Browser WS"},
+        }),
+        api_principal: IdentityResult.model_validate({
+            "id": "user-api",
+            "organization": {"id": "org-api", "name": "API Org"},
+            "workspace": {"id": "ws-api", "name": "API WS"},
+        }),
+    }
+    whoamis = {
+        oidc_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="PRO",
+            organization_id="org-oidc",
+            workspace_id="ws-oidc",
+            customer_id="cust-oidc",
+            organization_kind="C",
+        ),
+        api_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAY_AS_YOU_GO",
+            organization_id=None,
+            workspace_id=None,
+            customer_id="cust-api",
+            organization_kind="S",
+        ),
+    }
+
+    def _respond(attrs: ExperimentAttributes) -> EvalResponse:
+        if attrs.organizationId == "org-oidc":
+            return behavior_eval_response("OIDC variant.")
+        return behavior_eval_response("API rollback variant.")
+
+    session = _RecordingSession()
+    adapter, client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_respond,
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+
+    assert _behavior(adapter) == "OIDC variant."
+    attrs = adapter._context.experiment_manager.attributes()
+    assert attrs is not None
+    assert attrs.organizationId == "org-oidc"
+    assert attrs.workspaceId == "ws-oidc"
+    assert attrs.userId == "user-oidc"
+    assert len(client.calls) == 1
+
+    # Roll back from OIDC to API key mid-session (e.g. account_mismatch).
+    creds.snapshot = _make_credential_snapshot(
+        kind="api_key", token="sk-rollback", principal=api_principal, revision="rev-api"
+    )
+    await adapter._account_controller.read()
+
+    # Immediately after account/read, stale OIDC org/workspace/user must be cleared,
+    # never inherited into API-key telemetry.
+    immediate_attrs = adapter._context.experiment_manager.attributes()
+    assert immediate_attrs is not None
+    assert immediate_attrs.organizationId != "org-oidc"
+    assert immediate_attrs.workspaceId != "ws-oidc"
+    assert immediate_attrs.userId != "user-oidc"
+
+    # Once the bounded background GrowthBook refresh lands, API key attributes &
+    # variants are active in both ExperimentManager and GrowthbookLayer.
+    await _wait_for_refresh(adapter)
+    assert len(client.calls) == 2
+    assert client.calls[1].userId == "user-api"
+    assert client.calls[1].organizationId == "org-api"
+    assert client.calls[1].workspaceId == "ws-api"
+    assert client.calls[1].planType == AccountPlanKind.API.value
+    refreshed_attrs = adapter._context.experiment_manager.attributes()
+    assert refreshed_attrs is not None
+    assert refreshed_attrs.organizationId == "org-api"
+    assert refreshed_attrs.workspaceId == "ws-api"
+    assert refreshed_attrs.userId == "user-api"
+    assert _behavior(adapter) == "API rollback variant."
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_mid_session_api_key_to_oidc_and_tenant_switch_reevaluates_experiments(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    api_principal = api_key_principal("sk-initial")
+    oidc_org_a = "oidc:v1:user-1:org-a"
+    oidc_org_b = "oidc:v1:user-1:org-b"
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="api_key",
+            token="sk-initial",
+            principal=api_principal,
+            revision="rev-api",
+        )
+    )
+    identities = {
+        api_principal: IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-api", "name": "API Org"},
+            "workspace": {"id": "ws-api", "name": "API WS"},
+        }),
+        oidc_org_a: IdentityResult(id="user-1", organization=None, workspace=None),
+        oidc_org_b: IdentityResult(id="user-1", organization=None, workspace=None),
+    }
+    whoamis = {
+        api_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAY_AS_YOU_GO",
+            customer_id="cust-api",
+            organization_kind="S",
+        ),
+        oidc_org_a: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="PRO",
+            organization_id="org-a",
+            workspace_id="ws-a",
+            customer_id="cust-a",
+            organization_kind="C",
+        ),
+        oidc_org_b: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="TEAM",
+            organization_id="org-b",
+            workspace_id="ws-b",
+            customer_id="cust-b",
+            organization_kind="C",
+        ),
+    }
+
+    def _respond(attrs: ExperimentAttributes) -> EvalResponse:
+        if attrs.organizationId == "org-a":
+            return behavior_eval_response("OIDC tenant A.")
+        if attrs.organizationId == "org-b":
+            return EvalResponse(features={})
+        return behavior_eval_response("API initial.")
+
+    session = _RecordingSession()
+    adapter, client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_respond,
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+    assert _behavior(adapter) == "API initial."
+    assert len(client.calls) == 1
+
+    # Mid-session API-key -> OIDC switch (tenant A).
+    creds.snapshot = _make_credential_snapshot(
+        kind="user_token",
+        token="oidc-tok-a",
+        principal=oidc_org_a,
+        revision="rev-oidc-a",
+    )
+    await adapter._account_controller.read()
+    await _wait_for_refresh(adapter)
+
+    assert len(client.calls) == 2
+    assert client.calls[1].organizationId == "org-a"
+    assert client.calls[1].workspaceId == "ws-a"
+    assert _behavior(adapter) == "OIDC tenant A."
+
+    # Mid-session OIDC tenant switch (tenant A -> tenant B with empty/control variants).
+    creds.snapshot = _make_credential_snapshot(
+        kind="user_token",
+        token="oidc-tok-b",
+        principal=oidc_org_b,
+        revision="rev-oidc-b",
+    )
+    await adapter._account_controller.read()
+    await _wait_for_refresh(adapter)
+
+    assert len(client.calls) == 3
+    assert client.calls[2].organizationId == "org-b"
+    assert client.calls[2].workspaceId == "ws-b"
+    assert client.calls[2].planName == "TEAM"
+    # Tenant B has no override: tenant A's behavior variant must be cleared.
+    assert _behavior(adapter) == ""
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_repeated_apply_account_whoami_with_unchanged_principal_does_not_refetch(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    api_principal = api_key_principal("sk-stable")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="api_key",
+            token="sk-stable",
+            principal=api_principal,
+            revision="rev-stable",
+        )
+    )
+    identities = {
+        api_principal: IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-1", "name": "Org 1"},
+            "workspace": {"id": "ws-1", "name": "WS 1"},
+        })
+    }
+    whoamis = {
+        api_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAY_AS_YOU_GO",
+            customer_id="cust-1",
+            organization_kind="S",
+        )
+    }
+    session = _RecordingSession()
+    adapter, client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=lambda _attrs: behavior_eval_response("Stable variant."),
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+    assert len(client.calls) == 1
+
+    # Repeated account/read with unchanged principal/tenant/plan must not re-evaluate.
+    for _ in range(3):
+        await adapter._account_controller.read()
+        assert adapter._experiments_refresh_task is None
+    await asyncio.sleep(0.05)
+
+    assert len(client.calls) == 1
+    attrs = adapter._context.experiment_manager.attributes()
+    assert attrs is not None
+    assert attrs.organizationId == "org-1"
+    assert attrs.workspaceId == "ws-1"
+    assert attrs.userId == "user-1"
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_same_principal_plan_change_invalidates_and_reevaluates_experiments(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    oidc_principal = "oidc:v1:user-1:org-a"
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="user_token",
+            token="oidc-tok",
+            principal=oidc_principal,
+            revision="rev-1",
+        )
+    )
+    identities = {
+        oidc_principal: IdentityResult(id="user-1", organization=None, workspace=None)
+    }
+    whoamis = {
+        oidc_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id="org-a",
+            workspace_id="ws-a",
+            customer_id="cust-a",
+            organization_kind="S",
+        )
+    }
+
+    def _respond(attrs: ExperimentAttributes) -> EvalResponse:
+        if attrs.planName == "PRO":
+            return behavior_eval_response("Pro variant.")
+        return behavior_eval_response("Free variant.")
+
+    session = _RecordingSession()
+    adapter, client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_respond,
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+    assert _behavior(adapter) == "Free variant."
+    assert len(client.calls) == 1
+
+    # Backend plan upgrades for the same principal; live account/read picks it up.
+    whoamis[oidc_principal] = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="PRO",
+        organization_id="org-a",
+        workspace_id="ws-a",
+        customer_id="cust-a",
+        organization_kind="S",
+    )
+    # Bypass SharedAccountGateway's short read reuse window to simulate a fresh read.
+    adapter._context.account_gateway.invalidate_principal(oidc_principal)
+    await adapter._account_controller.read()
+    await _wait_for_refresh(adapter)
+
+    assert len(client.calls) == 2
+    assert client.calls[1].planName == "PRO"
+    assert _behavior(adapter) == "Pro variant."
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_auth_switch_mid_turn_defers_variant_commit_until_turn_boundary(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    api_principal = api_key_principal("sk-mid-turn")
+    oidc_principal = "oidc:v1:user-1:org-oidc"
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="api_key",
+            token="sk-mid-turn",
+            principal=api_principal,
+            revision="rev-api",
+        )
+    )
+    identities = {
+        api_principal: IdentityResult(id="user-1", organization=None, workspace=None),
+        oidc_principal: IdentityResult(id="user-1", organization=None, workspace=None),
+    }
+    whoamis = {
+        api_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAY_AS_YOU_GO",
+            customer_id="cust-api",
+            organization_kind="S",
+        ),
+        oidc_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="PRO",
+            organization_id="org-oidc",
+            workspace_id="ws-oidc",
+            customer_id="cust-oidc",
+            organization_kind="C",
+        ),
+    }
+
+    def _respond(attrs: ExperimentAttributes) -> EvalResponse:
+        if attrs.organizationId == "org-oidc":
+            return behavior_eval_response("OIDC after turn.")
+        return behavior_eval_response("API during turn.")
+
+    session = _RecordingSession()
+    adapter, _client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_respond,
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+    assert _behavior(adapter) == "API during turn."
+
+    # Start an active turn, then switch credentials mid-turn.
+    session.active_turn_id = "turn-1"
+    creds.snapshot = _make_credential_snapshot(
+        kind="user_token",
+        token="oidc-tok",
+        principal=oidc_principal,
+        revision="rev-oidc",
+    )
+    await adapter._account_controller.read()
+    await _wait_for_refresh(adapter)
+
+    # Active turn keeps the config it started with.
+    assert _behavior(adapter) == "API during turn."
+
+    # At the next turn boundary, the new OIDC variants land automatically.
+    session.active_turn_id = None
+    await adapter._settle_configuration()
+    assert _behavior(adapter) == "OIDC after turn."
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_refresh_experiments_for_auth_change_handles_switch_and_logout(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    oidc_principal = "oidc:v1:user-oidc:org-oidc"
+    api_principal = api_key_principal("sk-direct")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="user_token",
+            token="oidc-tok",
+            principal=oidc_principal,
+            revision="rev-oidc",
+        )
+    )
+    identities = {
+        oidc_principal: IdentityResult(
+            id="user-oidc", organization=None, workspace=None
+        ),
+        api_principal: IdentityResult.model_validate({
+            "id": "user-api",
+            "organization": {"id": "org-api", "name": "API Org"},
+            "workspace": {"id": "ws-api", "name": "API WS"},
+        }),
+    }
+    whoamis = {
+        oidc_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="PRO",
+            organization_id="org-oidc",
+            workspace_id="ws-oidc",
+            customer_id="cust-oidc",
+            organization_kind="C",
+        ),
+        api_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAY_AS_YOU_GO",
+            customer_id="cust-api",
+            organization_kind="S",
+        ),
+    }
+
+    def _respond(attrs: ExperimentAttributes) -> EvalResponse:
+        if attrs.organizationId == "org-oidc":
+            return behavior_eval_response("OIDC direct.")
+        return behavior_eval_response("API direct.")
+
+    session = _RecordingSession()
+    adapter, client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_respond,
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+    assert _behavior(adapter) == "OIDC direct."
+
+    # Server-side auth switch (without an intervening account/read) clears stale
+    # OIDC attributes immediately and re-evaluates GrowthBook in the background.
+    creds.snapshot = _make_credential_snapshot(
+        kind="api_key", token="sk-direct", principal=api_principal, revision="rev-api"
+    )
+    adapter.refresh_experiments_for_auth_change()
+
+    cleared_attrs = adapter._context.experiment_manager.attributes()
+    assert cleared_attrs is not None
+    assert cleared_attrs.organizationId is None
+    assert cleared_attrs.workspaceId is None
+    assert cleared_attrs.userId is None
+
+    await _wait_for_refresh(adapter)
+    assert len(client.calls) == 2
+    assert _behavior(adapter) == "API direct."
+
+    # Calling refresh again with unchanged credential is a no-op.
+    adapter.refresh_experiments_for_auth_change()
+    assert adapter._experiments_refresh_task is None
+
+    # Sign-out (no credentials left) clears stale variants from GrowthbookLayer.
+    creds.snapshot = None
+    adapter.refresh_experiments_for_auth_change()
+    await _wait_for_refresh(adapter)
+
+    assert adapter._context.experiment_manager.export_state() is None
+    assert _behavior(adapter) == ""
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_startup_eval_does_not_overwrite_mid_startup_auth_switch(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    oidc_principal = "oidc:v1:user-oidc:org-oidc"
+    api_principal = api_key_principal("sk-mid-startup")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="user_token",
+            token="oidc-tok",
+            principal=oidc_principal,
+            revision="rev-oidc",
+        )
+    )
+    identities = {
+        oidc_principal: IdentityResult(
+            id="user-oidc", organization=None, workspace=None
+        ),
+        api_principal: IdentityResult.model_validate({
+            "id": "user-api",
+            "organization": {"id": "org-api", "name": "API Org"},
+            "workspace": {"id": "ws-api", "name": "API WS"},
+        }),
+    }
+    whoamis = {
+        oidc_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="PRO",
+            organization_id="org-oidc",
+            workspace_id="ws-oidc",
+            customer_id="cust-oidc",
+            organization_kind="C",
+        ),
+        api_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAY_AS_YOU_GO",
+            customer_id="cust-api",
+            organization_kind="S",
+        ),
+    }
+
+    oidc_started = asyncio.Event()
+    release_oidc = asyncio.Event()
+
+    class _GatedEvalClient(RemoteEvalClient):
+        def __init__(self) -> None:
+            self.calls: list[ExperimentAttributes] = []
+
+        async def evaluate(
+            self, attributes: ExperimentAttributes
+        ) -> EvalResponse | None:
+            self.calls.append(attributes)
+            if attributes.organizationId == "org-oidc":
+                oidc_started.set()
+                await release_oidc.wait()
+                return behavior_eval_response("Stale OIDC variant.")
+            return behavior_eval_response("Switched API variant.")
+
+        async def aclose(self) -> None:
+            pass
+
+    session = _RecordingSession()
+    adapter, _unused_client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=lambda _attrs: EvalResponse(features={}),
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    gated_client = _GatedEvalClient()
+    monkeypatch.setattr(
+        process_services.experiments, "_client_factory", lambda _url: gated_client
+    )
+
+    startup_task = asyncio.create_task(
+        adapter.initialize_experiments(_launch_context())
+    )
+    adapter._context.experiments_init_gate.track(startup_task)
+    await asyncio.wait_for(oidc_started.wait(), timeout=5)
+
+    # Switch to API key while startup OIDC eval is still in flight.
+    creds.snapshot = _make_credential_snapshot(
+        kind="api_key",
+        token="sk-mid-startup",
+        principal=api_principal,
+        revision="rev-api",
+    )
+    adapter.refresh_experiments_for_auth_change()
+
+    # Let the older OIDC startup eval finish: it must NOT hydrate stale OIDC
+    # attributes or variants, and the queued refresh must land the API key eval.
+    release_oidc.set()
+    await asyncio.wait_for(startup_task, timeout=5)
+    assert adapter._context.experiment_manager.principal() != oidc_principal
+    assert _behavior(adapter) != "Stale OIDC variant."
+
+    await _wait_for_refresh(adapter)
+    assert adapter._context.experiment_manager.principal() == api_principal
+    refreshed = adapter._context.experiment_manager.attributes()
+    assert refreshed is not None
+    assert refreshed.organizationId == "org-api"
+    assert refreshed.userId == "user-api"
+    assert _behavior(adapter) == "Switched API variant."
+    await adapter.shutdown()
+
+
+def _tracked_behavior_eval_response(
+    behavior: str, *, experiment_key: str
+) -> EvalResponse:
+    from vibe.core.experiments.active import ExperimentName
+
+    return EvalResponse.model_validate({
+        "features": {
+            ExperimentName.SYSTEM_PROMPT_BEHAVIOR.value: {
+                "defaultValue": "",
+                "rules": [
+                    {
+                        "force": behavior,
+                        "tracks": [
+                            {
+                                "experiment": {"key": experiment_key},
+                                "result": {
+                                    "inExperiment": True,
+                                    "value": behavior,
+                                    "variationId": 1,
+                                    "featureId": ExperimentName.SYSTEM_PROMPT_BEHAVIOR.value,
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        }
+    })
+
+
+@pytest.mark.asyncio
+async def test_unified_clear_and_rewind_handoff_pending_refresh_without_blocking(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """/clear and /rewind hand off an in-flight auth-switch refresh without blocking on GrowthBook."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+        UnifiedSessionSettings,
+        _built_from,
+        _remote_values_of,
+    )
+
+    _enable_experiments(config_dir)
+    oidc_principal = "oidc:v1:user-oidc:org-oidc"
+    api_principal = api_key_principal("sk-clear-handoff")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="user_token",
+            token="oidc-tok",
+            principal=oidc_principal,
+            revision="rev-oidc",
+        )
+    )
+    identities = {
+        oidc_principal: IdentityResult(
+            id="user-oidc", organization=None, workspace=None
+        ),
+        api_principal: IdentityResult.model_validate({
+            "id": "user-api",
+            "organization": {"id": "org-api", "name": "API Org"},
+            "workspace": {"id": "ws-api", "name": "API WS"},
+        }),
+    }
+    whoamis = {
+        oidc_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="PRO",
+            organization_id="org-oidc",
+            workspace_id="ws-oidc",
+            customer_id="cust-oidc",
+            organization_kind="C",
+        ),
+        api_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAY_AS_YOU_GO",
+            customer_id="cust-api",
+            organization_kind="S",
+        ),
+    }
+
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+
+    class _GatedRefreshClient(RemoteEvalClient):
+        async def evaluate(
+            self, attributes: ExperimentAttributes
+        ) -> EvalResponse | None:
+            if attributes.organizationId == "org-api":
+                refresh_started.set()
+                await release_refresh.wait()
+                return behavior_eval_response("Refreshed after handoff.")
+            return behavior_eval_response("Initial OIDC.")
+
+        async def aclose(self) -> None:
+            pass
+
+    source_session = _RecordingSession()
+    source, _unused_client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=lambda _attrs: EvalResponse(features={}),
+        session=source_session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    monkeypatch.setattr(
+        process_services.experiments,
+        "_client_factory",
+        lambda _url: _GatedRefreshClient(),
+    )
+    await source.initialize_experiments(_launch_context())
+    assert _behavior(source) == "Initial OIDC."
+
+    # Mid-session switch leaves refresh blocked on a slow GrowthBook call.
+    creds.snapshot = _make_credential_snapshot(
+        kind="api_key",
+        token="sk-clear-handoff",
+        principal=api_principal,
+        revision="rev-api",
+    )
+    source.refresh_experiments_for_auth_change()
+    await asyncio.wait_for(refresh_started.wait(), timeout=5)
+    assert source._experiments_refresh_task is not None
+    assert not source._experiments_refresh_task.done()
+
+    # Build a replacement adapter sharing source's context (as clear_history and
+    # _rewind_fork do) and hand off while GrowthBook is STILL blocked.
+    replacement_session = _RecordingSession()
+    replacement = UnifiedHarnessBackendAdapter(
+        cast(Any, replacement_session),
+        source._context,
+        _built_from(
+            source._context.derive(UnifiedSessionSettings()),
+            _remote_values_of(source._context),
+        ),
+        launch_context=source._launch_context,
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
+    )
+    source._handoff_experiments_refresh_to(replacement)
+
+    # Handoff returned synchronously without blocking on GrowthBook, cancelled
+    # the source's task, and scheduled the same refresh on the replacement.
+    assert not release_refresh.is_set()
+    assert source._experiments_refresh_task is None
+    assert replacement._experiments_refresh_task is not None
+    assert not replacement._experiments_refresh_task.done()
+
+    # Closing the source while GrowthBook is still blocked does not cancel the
+    # replacement's handed-off refresh.
+    await source.shutdown()
+    assert not replacement._experiments_refresh_task.done()
+
+    release_refresh.set()
+    await _wait_for_refresh(replacement)
+    assert replacement._context.experiment_manager.principal() == api_principal
+    refreshed = replacement._context.experiment_manager.attributes()
+    assert refreshed is not None
+    assert refreshed.organizationId == "org-api"
+    assert _behavior(replacement) == "Refreshed after handoff."
+    await replacement.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_stale_api_key_whoami_rejected_when_active_oidc_principal_is_none(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """A stale API-key /whoami landing while a newly switched OIDC principal is still
+    None must be rejected so it cannot re-stamp old org/plan/principal or cancel the
+    pending OIDC refresh.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    old_api_principal = api_key_principal("sk-old-key")
+
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+    oidc_snapshot = _make_credential_snapshot(
+        kind="user_token",
+        token="oidc-tok",
+        principal="oidc:v1:user-new:org-new",
+        revision="rev-oidc-new",
+    )
+
+    class _UncachedOidcSwitchProvider(_SwitchableCredentialProvider):
+        def __init__(self, snapshot: Any | None) -> None:
+            super().__init__(snapshot)
+            self.uncached_oidc = False
+
+        def has_credential(self) -> bool:
+            return self.uncached_oidc or super().has_credential()
+
+        def cached_principal(self) -> str | None:
+            if self.uncached_oidc and self.snapshot is None:
+                return None
+            return super().cached_principal()
+
+        async def resolve(self, target: Any) -> Any:
+            if self.uncached_oidc and self.snapshot is None:
+                refresh_started.set()
+                await release_refresh.wait()
+                self.snapshot = oidc_snapshot
+                return oidc_snapshot
+            return await super().resolve(target)
+
+    creds = _UncachedOidcSwitchProvider(
+        _make_credential_snapshot(
+            kind="api_key",
+            token="sk-old-key",
+            principal=old_api_principal,
+            revision="rev-api-old",
+        )
+    )
+    identities = {
+        old_api_principal: IdentityResult.model_validate({
+            "id": "user-a",
+            "organization": {"id": "org-a", "name": "Org A"},
+            "workspace": {"id": "ws-a", "name": "WS A"},
+        }),
+        "oidc:v1:user-new:org-new": IdentityResult(
+            id="user-new", organization=None, workspace=None
+        ),
+    }
+    whoamis = {
+        old_api_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PRO",
+            customer_id="cust-a",
+            organization_kind="C",
+        ),
+        "oidc:v1:user-new:org-new": WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="TEAM",
+            organization_id="org-new",
+            workspace_id="ws-new",
+            customer_id="cust-new",
+            organization_kind="C",
+        ),
+    }
+
+    def _responder(attrs: ExperimentAttributes) -> EvalResponse | None:
+        if attrs.organizationId == "org-new":
+            return behavior_eval_response("New OIDC variant.")
+        return behavior_eval_response("Old API variant.")
+
+    session = _RecordingSession()
+    adapter, _unused_client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_responder,
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+    assert adapter._context.experiment_manager.principal() == old_api_principal
+
+    # Switch to an OIDC credential whose cached_principal() is still None.
+    creds.snapshot = None
+    creds.uncached_oidc = True
+    adapter.refresh_experiments_for_auth_change()
+    await asyncio.wait_for(refresh_started.wait(), timeout=5)
+    pending_refresh_task = adapter._experiments_refresh_task
+    assert pending_refresh_task is not None and not pending_refresh_task.done()
+
+    from vibe.app_server.models import OidcRecoveryKind
+
+    adapter._context.oidc_recovery_eligibility.record(
+        "oidc:v1:user-new:org-new", OidcRecoveryKind.EXPIRED_SIGN_IN
+    )
+
+    # A stale API-key /whoami arrives during the active=None window.
+    await adapter._account_controller._agent_loop.apply_account_whoami(
+        console_base_url="https://console.mistral.ai",
+        principal=old_api_principal,
+        whoami=whoamis[old_api_principal],
+    )
+
+    manager = adapter._context.experiment_manager
+    attrs = manager.attributes()
+    assert manager.principal() is None
+    assert attrs is not None
+    assert attrs.organizationId is None
+    assert attrs.planName is None
+    assert attrs.customerId is None
+    # Pending OIDC refresh was NOT cancelled and recovery eligibility stayed intact.
+    assert adapter._experiments_refresh_task is pending_refresh_task
+    assert not pending_refresh_task.cancelled()
+    assert (
+        adapter._context.oidc_recovery_eligibility.get("oidc:v1:user-new:org-new")
+        is OidcRecoveryKind.EXPIRED_SIGN_IN
+    )
+
+    release_refresh.set()
+    await _wait_for_refresh(adapter)
+    assert manager.principal() == "oidc:v1:user-new:org-new"
+    assert _behavior(adapter) == "New OIDC variant."
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eval_outcome", ["none", "raises", "empty"])
+@pytest.mark.parametrize("trigger", ["auth_refresh", "account_read"])
+async def test_unified_tenant_switch_clears_old_org_and_variant_on_failed_raised_or_empty_eval(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    eval_outcome: str,
+    trigger: str,
+) -> None:
+    """Tenant A -> B whose eval fails, raises, or returns empty must still drop A's org, assignments, and variant."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    principal_a = "oidc:v1:user-1:org-a"
+    principal_b = "oidc:v1:user-1:org-b"
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="user_token", token="tok-a", principal=principal_a, revision="rev-a"
+        )
+    )
+    identities = {
+        principal_a: IdentityResult(id="user-1", organization=None, workspace=None),
+        principal_b: IdentityResult(id="user-1", organization=None, workspace=None),
+    }
+    whoamis = {
+        principal_a: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="ENTERPRISE",
+            organization_id="org-a",
+            workspace_id="ws-a",
+            customer_id="cust-a",
+            organization_kind="C",
+        ),
+        principal_b: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="FREE",
+            organization_id="org-b",
+            workspace_id="ws-b",
+            customer_id="cust-b",
+            organization_kind="S",
+        ),
+    }
+
+    def _responder(attrs: ExperimentAttributes) -> EvalResponse | None:
+        if attrs.organizationId == "org-a":
+            return _tracked_behavior_eval_response(
+                "Tenant A behavior.", experiment_key="exp-tenant-a"
+            )
+        if eval_outcome == "none":
+            return None
+        if eval_outcome == "raises":
+            raise RuntimeError("GrowthBook exploded")
+        return EvalResponse(features={})
+
+    session = _RecordingSession()
+    adapter, _client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_responder,
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+    manager = adapter._context.experiment_manager
+    assert _behavior(adapter) == "Tenant A behavior."
+    assert len(manager.assignments()) == 1
+    assert manager.assignments()[0].experiment_name == "exp-tenant-a"
+
+    creds.snapshot = _make_credential_snapshot(
+        kind="user_token", token="tok-b", principal=principal_b, revision="rev-b"
+    )
+    if trigger == "auth_refresh":
+        adapter.refresh_experiments_for_auth_change()
+    else:
+        await adapter._account_controller._agent_loop.apply_account_whoami(
+            console_base_url="https://console.mistral.ai",
+            principal=principal_b,
+            whoami=whoamis[principal_b],
+        )
+    await _wait_for_refresh(adapter)
+
+    attrs = manager.attributes()
+    assert attrs is not None
+    assert attrs.organizationId != "org-a"
+    assert attrs.workspaceId != "ws-a"
+    assert manager.assignments() == []
+    assert _behavior(adapter) != "Tenant A behavior."
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["eval_fails", "eval_disabled"])
+async def test_unified_same_principal_refresh_clears_old_variant_when_eval_fails_or_disabled(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    path: str,
+) -> None:
+    """When a same-principal refresh fails or eval is disabled, clear_response() drops the stale variant."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    principal = "oidc:v1:user-1:org-a"
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="user_token", token="tok-a", principal=principal, revision="rev-a"
+        )
+    )
+    identities = {
+        principal: IdentityResult(id="user-1", organization=None, workspace=None)
+    }
+    whoamis = {
+        principal: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="PRO",
+            organization_id="org-a",
+            workspace_id="ws-a",
+            customer_id="cust-a",
+            organization_kind="C",
+        )
+    }
+    fail_next = False
+
+    def _responder(_attrs: ExperimentAttributes) -> EvalResponse | None:
+        if fail_next:
+            return None
+        return _tracked_behavior_eval_response(
+            "Old plan variant.", experiment_key="exp-old-plan"
+        )
+
+    session = _RecordingSession()
+    adapter, _client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_responder,
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+    manager = adapter._context.experiment_manager
+    assert _behavior(adapter) == "Old plan variant."
+    assert len(manager.assignments()) == 1
+
+    # Same principal plan upgrade triggers refresh while manager STILL holds the
+    # previous eval response (neither clear_response upfront nor principal switch).
+    if path == "eval_fails":
+        fail_next = True
+    else:
+        monkeypatch.setattr(
+            "vibe.app_server._unified_harness_backend_adapter.experiments_eval_runs",
+            lambda _cfg, _creds=None: False,
+        )
+    upgraded = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="ENTERPRISE",
+        organization_id="org-a",
+        workspace_id="ws-a",
+        customer_id="cust-a",
+        organization_kind="C",
+    )
+    whoamis[principal] = upgraded
+    await adapter._account_controller._agent_loop.apply_account_whoami(
+        console_base_url="https://console.mistral.ai",
+        principal=principal,
+        whoami=upgraded,
+    )
+    await _wait_for_refresh(adapter)
+
+    assert manager.export_state() is None
+    assert manager.assignments() == []
+    assert _behavior(adapter) != "Old plan variant."
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_experiments_seq_guard_alone_rejects_superseded_same_key_eval(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """The seq guard independently blocks stale same-key evals both mid-evaluate and after init gate."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    principal = api_key_principal("sk-seq-guard")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="api_key", token="sk-seq-guard", principal=principal, revision="rev-1"
+        )
+    )
+    identities = {
+        principal: IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-1", "name": "Org 1"},
+            "workspace": {"id": "ws-1", "name": "WS 1"},
+        })
+    }
+    whoamis = {
+        principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="FREE",
+            customer_id="cust-1",
+            organization_kind="S",
+        )
+    }
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    eval_calls = 0
+
+    class _SeqClient(RemoteEvalClient):
+        async def evaluate(
+            self, attributes: ExperimentAttributes
+        ) -> EvalResponse | None:
+            nonlocal eval_calls
+            del attributes
+            eval_calls += 1
+            first_started.set()
+            await release_first.wait()
+            return behavior_eval_response("Stale same-key variant.")
+
+        async def aclose(self) -> None:
+            pass
+
+    session = _RecordingSession()
+    adapter, _unused_client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=lambda _attrs: EvalResponse(features={}),
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    monkeypatch.setattr(
+        process_services.experiments, "_client_factory", lambda _url: _SeqClient()
+    )
+
+    # Part A: credential key NEVER changes (key guard stays True); only seq advances.
+    old_seq = adapter._experiments_refresh_seq
+    stale_eval_task = asyncio.create_task(
+        adapter._evaluate_experiments(_launch_context(), refresh_seq=old_seq)
+    )
+    await asyncio.wait_for(first_started.wait(), timeout=5)
+    adapter._experiments_refresh_seq = old_seq + 1
+    adapter._context.experiment_manager.hydrate(
+        behavior_eval_response("Newer same-key variant."),
+        principal=principal,
+        source="process",
+    )
+    await adapter._apply_experiment_variants()
+
+    release_first.set()
+    await asyncio.wait_for(stale_eval_task, timeout=5)
+    assert _behavior(adapter) == "Newer same-key variant."
+
+    # Part B: seq advances while _run_experiments_refresh waits on experiments_init_gate.
+    calls_before_gate = eval_calls
+    gate_release = asyncio.Event()
+
+    async def _blocking_init() -> None:
+        await gate_release.wait()
+
+    blocking_task = asyncio.create_task(_blocking_init())
+    adapter._context.experiments_init_gate.track(blocking_task)
+    queued_seq = adapter._experiments_refresh_seq
+    queued_refresh = asyncio.create_task(
+        adapter._run_experiments_refresh(
+            seq=queued_seq,
+            expected_principal=principal,
+            expected_whoami=None,
+            invalidate_principal=True,
+        )
+    )
+    await asyncio.sleep(0)
+    # Supersede seq without cancelling queued_refresh, then release init gate.
+    adapter._experiments_refresh_seq = queued_seq + 1
+    gate_release.set()
+    await asyncio.wait_for(blocking_task, timeout=5)
+    await asyncio.wait_for(queued_refresh, timeout=5)
+    assert eval_calls == calls_before_gate
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_experiments_key_guard_alone_rejects_stale_credential_without_seq_bump(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """The key guard independently rejects an eval whose credential switched even with unchanged seq."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    principal_a = api_key_principal("sk-key-a")
+    principal_b = api_key_principal("sk-key-b")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="api_key", token="sk-key-a", principal=principal_a, revision="rev-a"
+        )
+    )
+    identities = {
+        principal_a: IdentityResult.model_validate({
+            "id": "user-a",
+            "organization": {"id": "org-a", "name": "Org A"},
+            "workspace": {"id": "ws-a", "name": "WS A"},
+        })
+    }
+    whoamis = {
+        principal_a: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PRO",
+            customer_id="cust-a",
+            organization_kind="C",
+        )
+    }
+
+    eval_started = asyncio.Event()
+    release_eval = asyncio.Event()
+
+    class _KeyGuardClient(RemoteEvalClient):
+        async def evaluate(
+            self, attributes: ExperimentAttributes
+        ) -> EvalResponse | None:
+            del attributes
+            eval_started.set()
+            await release_eval.wait()
+            return behavior_eval_response("Stale credential A variant.")
+
+        async def aclose(self) -> None:
+            pass
+
+    session = _RecordingSession()
+    adapter, _unused_client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=lambda _attrs: EvalResponse(features={}),
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    monkeypatch.setattr(
+        process_services.experiments, "_client_factory", lambda _url: _KeyGuardClient()
+    )
+
+    seq_before = adapter._experiments_refresh_seq
+    eval_task = asyncio.create_task(adapter._evaluate_experiments(_launch_context()))
+    await asyncio.wait_for(eval_started.wait(), timeout=5)
+
+    # Switch credential WITHOUT calling refresh_experiments_for_auth_change so
+    # _experiments_refresh_seq stays unchanged and ONLY _key_matches_active_credential fires.
+    creds.snapshot = _make_credential_snapshot(
+        kind="api_key", token="sk-key-b", principal=principal_b, revision="rev-b"
+    )
+    assert adapter._experiments_refresh_seq == seq_before
+
+    release_eval.set()
+    await asyncio.wait_for(eval_task, timeout=5)
+
+    assert adapter._context.experiment_manager.principal() != principal_a
+    assert adapter._context.experiment_manager.export_state() is None
+    assert _behavior(adapter) != "Stale credential A variant."
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_carry_experiments_propagates_variants_cleared_to_moved_context(
+    tmp_path: Path, config_dir: Path, process_services: ProcessServices
+) -> None:
+    """Moving a context after variants were cleared preserves variants_cleared so GrowthbookLayer clears."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import HarnessProcess
+    from vibe.app_server._unified_harness_backend_adapter import (
+        _carry_experiments,
+        _HeldEvalVariants,
+    )
+
+    _enable_experiments(config_dir)
+    process = HarnessProcess(services=process_services)
+    previous = await process.build_unified_session_context(
+        SessionOptions(cwd=str(tmp_path))
+    )
+    incoming = await process.build_unified_session_context(
+        SessionOptions(cwd=str(tmp_path))
+    )
+    previous.experiment_manager.hydrate(
+        behavior_eval_response("Old org variant."),
+        principal="oidc:v1:user-1:org-a",
+        source="process",
+    )
+    previous.experiment_manager.clear_response()
+    assert previous.experiment_manager.variants_cleared is True
+
+    _carry_experiments(previous, incoming)
+
+    assert incoming.experiment_manager.variants_cleared is True
+    assert incoming.experiment_manager.export_state() is None
+    assert _HeldEvalVariants(lambda: incoming).held() == {}
+
+
+@pytest.mark.asyncio
+async def test_unified_account_host_stale_whoami_preserves_oidc_recovery_eligibility_pre_and_post_gate(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """A stale /whoami rejected pre-gate or post-gate must not clear the new principal's oidc_recovery_eligibility."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+
+    _enable_experiments(config_dir)
+    principal_a = api_key_principal("sk-stale-a")
+    principal_b = api_key_principal("sk-active-b")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="api_key", token="sk-stale-a", principal=principal_a, revision="rev-a"
+        )
+    )
+    whoamis = {
+        principal_a: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PRO",
+            customer_id="cust-a",
+            organization_kind="C",
+        ),
+        principal_b: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="FREE",
+            customer_id="cust-b",
+            organization_kind="S",
+        ),
+    }
+    session = _RecordingSession()
+    adapter, _client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities={},
+        whoamis=whoamis,
+        eval_responder=lambda _attrs: EvalResponse(features={}),
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    account_host = adapter._account_controller._agent_loop
+
+    # Part A: Post-gate rejection (principal A active at entry, switched to B while blocked at init gate).
+    gate_release = asyncio.Event()
+
+    async def _blocking_init() -> None:
+        await gate_release.wait()
+
+    init_task = asyncio.create_task(_blocking_init())
+    adapter._context.experiments_init_gate.track(init_task)
+    apply_task = asyncio.create_task(
+        account_host.apply_account_whoami(
+            console_base_url="https://console.mistral.ai",
+            principal=principal_a,
+            whoami=whoamis[principal_a],
+        )
+    )
+    await asyncio.sleep(0)
+
+    from vibe.app_server.models import OidcRecoveryKind
+
+    # Switch to principal B and record B's OIDC recovery eligibility while A is waiting on the gate.
+    creds.snapshot = _make_credential_snapshot(
+        kind="api_key", token="sk-active-b", principal=principal_b, revision="rev-b"
+    )
+    adapter._context.oidc_recovery_eligibility.record(
+        principal_b, OidcRecoveryKind.STORED_API_KEY
+    )
+    gate_release.set()
+    await asyncio.wait_for(init_task, timeout=5)
+    await asyncio.wait_for(apply_task, timeout=5)
+
+    assert adapter._context.experiment_manager.principal() != principal_a
+    assert (
+        adapter._context.oidc_recovery_eligibility.get(principal_b)
+        is OidcRecoveryKind.STORED_API_KEY
+    )
+    assert adapter._experiments_refresh_task is None
+
+    # Part B: Pre-gate rejection (principal A already inactive at entry) also preserves B's eligibility.
+    await account_host.apply_account_whoami(
+        console_base_url="https://console.mistral.ai",
+        principal=principal_a,
+        whoami=whoamis[principal_a],
+    )
+    assert (
+        adapter._context.oidc_recovery_eligibility.get(principal_b)
+        is OidcRecoveryKind.STORED_API_KEY
+    )
+    assert adapter._context.experiment_manager.principal() != principal_a
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_apply_account_whoami_populates_experiments_service_whoami_cache(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """apply_account_whoami updates ExperimentsService's shared whoami cache so re-eval sees the live plan."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.setup.auth.whoami import SharedAccountGateway
+
+    _enable_experiments(config_dir)
+    principal = api_key_principal("sk-pop-cache")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="api_key", token="sk-pop-cache", principal=principal, revision="rev-1"
+        )
+    )
+    stale_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.API,
+        plan_name="FREE",
+        customer_id="cust-1",
+        organization_kind="S",
+    )
+    live_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.API,
+        plan_name="ENTERPRISE",
+        customer_id="cust-1",
+        organization_kind="C",
+    )
+    gateway_reads = 0
+
+    class _CountingGateway:
+        async def read(
+            self, *, base_url: str, credentials: Any, timeout: float | None = None
+        ) -> WhoAmIResult:
+            nonlocal gateway_reads
+            del base_url, credentials, timeout
+            gateway_reads += 1
+            return stale_whoami
+
+    session = _RecordingSession()
+    adapter, _client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities={},
+        whoamis={principal: stale_whoami},
+        eval_responder=lambda _attrs: EvalResponse(features={}),
+        session=session,
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    counting_shared = SharedAccountGateway(_CountingGateway())
+    monkeypatch.setattr(process_services.experiments, "_account_reads", counting_shared)
+
+    # Seed the shared ExperimentsService cache with stale FREE.
+    first = await counting_shared.resolve_cached(
+        base_url="https://console.mistral.ai", credentials=cast(Any, creds)
+    )
+    assert first is not None and first.plan_name == "FREE"
+    assert gateway_reads == 1
+
+    # Live account read populates ExperimentsService's shared cache with ENTERPRISE.
+    await adapter._account_controller._agent_loop.apply_account_whoami(
+        console_base_url="https://console.mistral.ai",
+        principal=principal,
+        whoami=live_whoami,
+    )
+    cached = await counting_shared.resolve_cached(
+        base_url="https://console.mistral.ai", credentials=cast(Any, creds)
+    )
+    assert cached is not None and cached.plan_name == "ENTERPRISE"
+    assert gateway_reads == 1
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_two_session_host_and_shared_process_fan_out_on_auth_switch(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """Switching credentials through the server fans out to non-root sessions on the same host and other hosts."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import HarnessProcess, create_harness_server
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendHostAdapter,
+    )
+    from vibe.app_server.client import AppServerClient
+    from vibe.app_server.transport import memory_transport_pair
+
+    _enable_experiments(config_dir)
+    principal_a = api_key_principal("sk-host-org-a")
+    principal_b = api_key_principal("sk-host-org-b")
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="api_key",
+            token="sk-host-org-a",
+            principal=principal_a,
+            revision="rev-a",
+        )
+    )
+    identities = {
+        principal_a: IdentityResult.model_validate({
+            "id": "user-a",
+            "organization": {"id": "org-a", "name": "Org A"},
+            "workspace": {"id": "ws-a", "name": "WS A"},
+        }),
+        principal_b: IdentityResult.model_validate({
+            "id": "user-b",
+            "organization": {"id": "org-b", "name": "Org B"},
+            "workspace": {"id": "ws-b", "name": "WS B"},
+        }),
+    }
+    whoamis = {
+        principal_a: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PRO",
+            customer_id="cust-a",
+            organization_kind="C",
+        ),
+        principal_b: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="ENTERPRISE",
+            customer_id="cust-b",
+            organization_kind="C",
+        ),
+    }
+
+    def _responder(attrs: ExperimentAttributes) -> EvalResponse | None:
+        if attrs.organizationId == "org-a":
+            return _tracked_behavior_eval_response(
+                "Org A behavior.", experiment_key="exp-org-a"
+            )
+        return _tracked_behavior_eval_response(
+            "Org B behavior.", experiment_key="exp-org-b"
+        )
+
+    # Two live sessions on one host (root + non-root) plus a background session on a second host.
+    root_adapter, _ = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_responder,
+        session=_RecordingSession(),
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    non_root_adapter, _ = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_responder,
+        session=_RecordingSession(),
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    other_conn_adapter, _ = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_responder,
+        session=_RecordingSession(),
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+
+    for adapter in (root_adapter, non_root_adapter, other_conn_adapter):
+        await adapter.initialize_experiments(_launch_context())
+        attrs = adapter._context.experiment_manager.attributes()
+        assert attrs is not None and attrs.organizationId == "org-a"
+        assert [
+            a.experiment_name for a in adapter._context.experiment_manager.assignments()
+        ] == ["exp-org-a"]
+
+    host_1 = UnifiedHarnessBackendHostAdapter(
+        cast(Any, None),
+        cast(Any, None),
+        cast(Any, _RecordingServices()),
+        open_sessions=process_services.open_sessions,
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
+    )
+    host_1._adapters["session-root"] = root_adapter
+    host_1._adapters["session-non-root"] = non_root_adapter
+
+    host_2 = UnifiedHarnessBackendHostAdapter(
+        cast(Any, None),
+        cast(Any, None),
+        cast(Any, _RecordingServices()),
+        open_sessions=process_services.open_sessions,
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
+    )
+    host_2._adapters["session-background"] = other_conn_adapter
+
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    try:
+        await client.initialize(ClientInfo(name="test", version="0", entrypoint="cli"))
+        await client.notify("initialized")
+        # Switch credentials and trigger server-level logout (or credential switch).
+        creds.snapshot = _make_credential_snapshot(
+            kind="api_key",
+            token="sk-host-org-b",
+            principal=principal_b,
+            revision="rev-b",
+        )
+        await client.request("setup/logout", {})
+    finally:
+        await client.close()
+
+    for adapter in (root_adapter, non_root_adapter, other_conn_adapter):
+        await _wait_for_refresh(adapter)
+        attrs = adapter._context.experiment_manager.attributes()
+        assert attrs is not None
+        assert attrs.organizationId == "org-b"
+        assert attrs.organizationId != "org-a"
+        assert [
+            a.experiment_name for a in adapter._context.experiment_manager.assignments()
+        ] == ["exp-org-b"]
+        assert _behavior(adapter) == "Org B behavior."
+
+    # Also verify ProcessServices.invalidate_account fans out across all hosts directly.
+    creds.snapshot = _make_credential_snapshot(
+        kind="api_key", token="sk-host-org-a", principal=principal_a, revision="rev-a2"
+    )
+    process_services.invalidate_account(principal_b)
+    for adapter in (root_adapter, non_root_adapter, other_conn_adapter):
+        await _wait_for_refresh(adapter)
+        attrs = adapter._context.experiment_manager.attributes()
+        assert attrs is not None
+        assert attrs.organizationId == "org-a"
+        assert [
+            a.experiment_name for a in adapter._context.experiment_manager.assignments()
+        ] == ["exp-org-a"]
+
+    process_services.open_sessions.unregister(host_1)
+    process_services.open_sessions.unregister(host_2)
+    for adapter in (root_adapter, non_root_adapter, other_conn_adapter):
+        await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_server_auth_switch_hooks_reach_refresh_experiments_on_live_sessions(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Real initialized AppServer routes setup/logout, setup/oidc-select-tenant,
+    setup/store-credential (Desktop), and platformCredentials/invalidated to live sessions.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import HarnessProcess, create_harness_server
+    from vibe.app_server._setup_oidc_migration import OidcSelectTenantResponse
+    from vibe.app_server.client import AppServerClient
+    from vibe.app_server.protocol import (
+        ClientCapabilities,
+        PlatformCredentialsCapability,
+        SetupStoreCredentialResponse,
+    )
+    from vibe.app_server.transport import memory_transport_pair
+
+    refresh_calls: list[str] = []
+
+    class _SpyOpenHost:
+        async def reload_config_files(self) -> None:
+            pass
+
+        async def config_rules_revoked(self, _rules: Any) -> None:
+            pass
+
+        def open_selection(self, _session_id: str) -> tuple[str, str] | None:
+            return None
+
+        def open_session_ids(self) -> dict[str, str]:
+            return {}
+
+        def refresh_experiments_for_auth_change(self) -> None:
+            refresh_calls.append("refreshed")
+
+    spy_host = _SpyOpenHost()
+    process_services.open_sessions.register(cast(Any, spy_host))
+    try:
+        # 1. CLI connection: setup/logout and setup/oidc-select-tenant.
+        cli_client_t, cli_server_t = memory_transport_pair()
+        cli_server = await create_harness_server(
+            cli_server_t,
+            transport_kind="in_process",
+            process=HarnessProcess(services=process_services),
+        )
+        cli_client = AppServerClient(cli_client_t, run_peer=cli_server.serve)
+        try:
+            await cli_client.initialize(
+                ClientInfo(name="test", version="0", entrypoint="cli")
+            )
+            await cli_client.notify("initialized")
+
+            refresh_calls.clear()
+            await cli_client.request("setup/logout", {})
+            assert refresh_calls, "setup/logout did not reach refresh_experiments"
+
+            monkeypatch.setattr(
+                cli_server._server._setup_oidc,
+                "dispatch",
+                AsyncMock(
+                    return_value=OidcSelectTenantResponse(
+                        organization_id="org-b", workspace_id="ws-b"
+                    )
+                ),
+            )
+            refresh_calls.clear()
+            await cli_client.request(
+                "setup/oidc-select-tenant",
+                {"organizationId": "org-b", "workspaceId": "ws-b"},
+            )
+            assert refresh_calls, (
+                "setup/oidc-select-tenant did not reach refresh_experiments"
+            )
+        finally:
+            await cli_client.close()
+
+        # 2. Desktop connection: platformCredentials/invalidated and setup/store-credential.
+        desk_client_t, desk_server_t = memory_transport_pair()
+        desk_server = await create_harness_server(
+            desk_server_t,
+            transport_kind="in_process",
+            process=HarnessProcess(services=process_services),
+        )
+        desk_client = AppServerClient(desk_client_t, run_peer=desk_server.serve)
+        try:
+            await desk_client.initialize(
+                ClientInfo(name="desktop", version="0", entrypoint="desktop"),
+                capabilities=ClientCapabilities(
+                    platform_credentials=PlatformCredentialsCapability(
+                        version=1, kind="oauth_access_token"
+                    )
+                ),
+            )
+            await desk_client.notify("initialized")
+
+            refresh_calls.clear()
+            await desk_client.notify(
+                "platformCredentials/invalidated", {"reason": "account_changed"}
+            )
+            # Yield so the server task processes the client notification.
+            for _ in range(20):
+                if refresh_calls:
+                    break
+                await asyncio.sleep(0.01)
+            assert refresh_calls, (
+                "platformCredentials/invalidated did not reach refresh_experiments"
+            )
+
+            refresh_calls.clear()
+            await desk_server._server._credential_stored(
+                SetupStoreCredentialResponse(outcome="completed"),
+                api_key_selected=False,
+            )
+            assert refresh_calls, (
+                "Desktop setup/store-credential did not reach refresh_experiments"
+            )
+        finally:
+            await desk_client.close()
+    finally:
+        process_services.open_sessions.unregister(cast(Any, spy_host))
+
+
+@pytest.mark.asyncio
+async def test_unified_stale_api_key_clear_does_not_cancel_pending_uncached_oidc_refresh(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """A stale API-key 401 landing while a newly switched OIDC principal is still
+    None must not wipe oidc_recovery_eligibility or cancel the pending OIDC refresh.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server.models import OidcRecoveryKind
+
+    _enable_experiments(config_dir)
+    old_api_principal = api_key_principal("sk-stale-401-old")
+    new_oidc_principal = "oidc:v1:user-new:org-new"
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+    oidc_snapshot = _make_credential_snapshot(
+        kind="user_token",
+        token="oidc-tok-new",
+        principal=new_oidc_principal,
+        revision="rev-oidc-new",
+    )
+
+    class _UncachedOidcProvider(_SwitchableCredentialProvider):
+        def __init__(self, snapshot: Any | None) -> None:
+            super().__init__(snapshot)
+            self.uncached_oidc = False
+
+        def has_credential(self) -> bool:
+            return self.uncached_oidc or super().has_credential()
+
+        def cached_principal(self) -> str | None:
+            if self.uncached_oidc and self.snapshot is None:
+                return None
+            return super().cached_principal()
+
+        async def resolve(self, target: Any) -> Any:
+            if self.uncached_oidc and self.snapshot is None:
+                refresh_started.set()
+                await release_refresh.wait()
+                self.snapshot = oidc_snapshot
+                return oidc_snapshot
+            return await super().resolve(target)
+
+    creds = _UncachedOidcProvider(
+        _make_credential_snapshot(
+            kind="api_key",
+            token="sk-stale-401-old",
+            principal=old_api_principal,
+            revision="rev-old",
+        )
+    )
+    identities = {
+        old_api_principal: IdentityResult.model_validate({
+            "id": "user-old",
+            "organization": {"id": "org-old", "name": "Old Org"},
+            "workspace": {"id": "ws-old", "name": "Old WS"},
+        }),
+        new_oidc_principal: IdentityResult(
+            id="user-new", organization=None, workspace=None
+        ),
+    }
+    whoamis = {
+        old_api_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PRO",
+            customer_id="cust-old",
+            organization_kind="C",
+        ),
+        new_oidc_principal: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="TEAM",
+            organization_id="org-new",
+            workspace_id="ws-new",
+            customer_id="cust-new",
+            organization_kind="C",
+        ),
+    }
+
+    def _responder(attrs: ExperimentAttributes) -> EvalResponse | None:
+        if attrs.organizationId == "org-new":
+            return behavior_eval_response("New OIDC variant.")
+        return behavior_eval_response("Old API variant.")
+
+    adapter, _client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=_responder,
+        session=_RecordingSession(),
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    await adapter.initialize_experiments(_launch_context())
+    assert _behavior(adapter) == "Old API variant."
+
+    # Switch to OIDC whose cached_principal() is still None.
+    creds.snapshot = None
+    creds.uncached_oidc = True
+    adapter.refresh_experiments_for_auth_change()
+    await asyncio.wait_for(refresh_started.wait(), timeout=5)
+    pending_refresh_task = adapter._experiments_refresh_task
+    assert pending_refresh_task is not None and not pending_refresh_task.done()
+
+    adapter._context.oidc_recovery_eligibility.record(
+        new_oidc_principal, OidcRecoveryKind.EXPIRED_SIGN_IN
+    )
+
+    # Stale 401 from the previous API key arrives during the uncached OIDC window.
+    await adapter._account_controller._agent_loop.clear_account_whoami(
+        principal=old_api_principal
+    )
+
+    assert adapter._experiments_refresh_task is pending_refresh_task
+    assert not pending_refresh_task.cancelled()
+    assert (
+        adapter._context.oidc_recovery_eligibility.get(new_oidc_principal)
+        is OidcRecoveryKind.EXPIRED_SIGN_IN
+    )
+
+    release_refresh.set()
+    await _wait_for_refresh(adapter)
+    assert adapter._context.experiment_manager.principal() == new_oidc_principal
+    assert _behavior(adapter) == "New OIDC variant."
+    await adapter.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_failed_refresh_does_not_suppress_retry_and_aba_handoff_runs(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """A failed refresh must not stamp _experiments_last_refreshed_target, and
+    scheduling a new target must clear it so A -> B -> A + /clear handoff runs.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+        UnifiedSessionSettings,
+        _built_from,
+        _remote_values_of,
+    )
+
+    _enable_experiments(config_dir)
+    principal_a = "oidc:v1:user-1:org-a"
+    principal_b = "oidc:v1:user-1:org-b"
+    creds = _SwitchableCredentialProvider(
+        _make_credential_snapshot(
+            kind="user_token", token="tok-a", principal=principal_a, revision="rev-a"
+        )
+    )
+    identities = {
+        principal_a: IdentityResult(id="user-1", organization=None, workspace=None),
+        principal_b: IdentityResult(id="user-1", organization=None, workspace=None),
+    }
+    whoamis = {
+        principal_a: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="PRO",
+            organization_id="org-a",
+            workspace_id="ws-a",
+            customer_id="cust-a",
+            organization_kind="C",
+        ),
+        principal_b: WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="ENTERPRISE",
+            organization_id="org-b",
+            workspace_id="ws-b",
+            customer_id="cust-b",
+            organization_kind="C",
+        ),
+    }
+
+    fail_b = True
+    gate_a_handoff = False
+    a_started = asyncio.Event()
+    release_a = asyncio.Event()
+
+    class _FlakyThenGatedClient(RemoteEvalClient):
+        async def evaluate(
+            self, attributes: ExperimentAttributes
+        ) -> EvalResponse | None:
+            if attributes.organizationId == "org-b":
+                if fail_b:
+                    return None
+                return behavior_eval_response("Tenant B recovered.")
+            if gate_a_handoff:
+                a_started.set()
+                await release_a.wait()
+            return behavior_eval_response("Tenant A behavior.")
+
+        async def aclose(self) -> None:
+            pass
+
+    source, _unused_client = await _build_switchable_adapter(
+        tmp_path,
+        credentials=creds,
+        identities=identities,
+        whoamis=whoamis,
+        eval_responder=lambda _attrs: EvalResponse(features={}),
+        session=_RecordingSession(),
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    monkeypatch.setattr(
+        process_services.experiments,
+        "_client_factory",
+        lambda _url: _FlakyThenGatedClient(),
+    )
+    await source.initialize_experiments(_launch_context())
+    assert _behavior(source) == "Tenant A behavior."
+
+    # Part A: Switch to B while GrowthBook fails -> _experiments_last_refreshed_target
+    # must stay unset so a subsequent retry for the same (B, whoami_b) runs.
+    creds.snapshot = _make_credential_snapshot(
+        kind="user_token", token="tok-b", principal=principal_b, revision="rev-b"
+    )
+    await source._account_controller._agent_loop.apply_account_whoami(
+        console_base_url="https://console.mistral.ai",
+        principal=principal_b,
+        whoami=whoamis[principal_b],
+    )
+    await _wait_for_refresh(source)
+    assert source._context.experiment_manager.export_state() is None
+    assert source._experiments_last_refreshed_target is None
+
+    fail_b = False
+    process_services.experiments.invalidate_principal(principal_b)
+    source._schedule_experiments_refresh(
+        principal=principal_b, whoami=whoamis[principal_b], invalidate_principal=False
+    )
+    await _wait_for_refresh(source)
+    assert _behavior(source) == "Tenant B recovered."
+    assert source._experiments_last_refreshed_target is not None
+
+    # Part B: Switch B -> A (completes so _last = (A, fpA)), then A -> B -> A with
+    # /clear handoff while A's refresh is in flight.
+    creds.snapshot = _make_credential_snapshot(
+        kind="user_token", token="tok-a", principal=principal_a, revision="rev-a2"
+    )
+    await source._account_controller._agent_loop.apply_account_whoami(
+        console_base_url="https://console.mistral.ai",
+        principal=principal_a,
+        whoami=whoamis[principal_a],
+    )
+    await _wait_for_refresh(source)
+    assert source._experiments_last_refreshed_target is not None
+
+    # Switch A -> B, then immediately back to A while GrowthBook is gated.
+    creds.snapshot = _make_credential_snapshot(
+        kind="user_token", token="tok-b", principal=principal_b, revision="rev-b2"
+    )
+    await source._account_controller._agent_loop.apply_account_whoami(
+        console_base_url="https://console.mistral.ai",
+        principal=principal_b,
+        whoami=whoamis[principal_b],
+    )
+    process_services.experiments.invalidate_principal(principal_a)
+    gate_a_handoff = True
+    creds.snapshot = _make_credential_snapshot(
+        kind="user_token", token="tok-a", principal=principal_a, revision="rev-a3"
+    )
+    await source._account_controller._agent_loop.apply_account_whoami(
+        console_base_url="https://console.mistral.ai",
+        principal=principal_a,
+        whoami=whoamis[principal_a],
+    )
+    await asyncio.wait_for(a_started.wait(), timeout=5)
+    assert source._context.experiment_manager.export_state() is None
+
+    # Mirror clear_history / _rewind_fork: copy _experiments_last_refreshed_target then hand off.
+    replacement = UnifiedHarnessBackendAdapter(
+        cast(Any, _RecordingSession()),
+        source._context,
+        _built_from(
+            source._context.derive(UnifiedSessionSettings()),
+            _remote_values_of(source._context),
+        ),
+        launch_context=source._launch_context,
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
+    )
+    replacement._experiments_last_refreshed_target = (
+        source._experiments_last_refreshed_target
+    )
+    source._handoff_experiments_refresh_to(replacement)
+    assert replacement._experiments_refresh_task is not None
+    await source.shutdown()
+
+    release_a.set()
+    await _wait_for_refresh(replacement)
+    assert replacement._context.experiment_manager.principal() == principal_a
+    assert _behavior(replacement) == "Tenant A behavior."
+    await replacement.shutdown()

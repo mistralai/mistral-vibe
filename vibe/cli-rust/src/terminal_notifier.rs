@@ -267,7 +267,7 @@ impl TerminalNotifier {
 pub fn report_run(app: &mut crate::app::App) {
     if !matches!(app.session.status, crate::app::Status::Ready)
         || (!app.queue.is_empty() && !app.queue.paused)
-        || app.session.deferred_completion.is_some()
+        || crate::message_queue::runs_next(app)
     {
         return;
     }

@@ -64,12 +64,8 @@ impl EventLoop {
                 state.redraw_pending = true;
                 continue;
             }
-            // A deferred slash command runs once the turn, compaction or queue ahead of it is done.
-            if crate::commands::submission::flush_pending(
-                &mut self.app,
-                &self.client,
-                &self.config_tx,
-            ) {
+            // Waiting actions run, oldest first, once what holds each back is done.
+            if crate::commands::waiting::flush(&mut self.app, &self.client, &self.config_tx) {
                 state.redraw_pending = true;
             }
             if self.app.approval.has_capacity() && crate::question_app::has_capacity(&self.app) {
@@ -147,7 +143,7 @@ impl EventLoop {
                         .is_some_and(|child| crate::subagents::is_active(child.status));
                     let active = self.app.view.command_loading
                         || crate::sessions_page::loading_shown(&self.app)
-                        || self.app.compacting
+                        || crate::operation::compacting(&self.app)
                         || subagent_loading
                         || crate::commands::stress::running(&self.app)
                         || matches!(self.app.session.status, Status::Starting | Status::Generating { .. });
@@ -215,14 +211,12 @@ impl EventLoop {
                         state.hand_back(&mut self.held_input);
                         return Ok(LoopExit::NeedsOnboarding { provider, env_key });
                     }
-                    if crate::event_handler::apply_startup_event(
+                    crate::event_handler::apply_startup_event(
                         &mut self.app,
                         &self.client,
                         &self.config_tx,
                         event,
-                    ) {
-                        return Ok(LoopExit::Quit(QuitReason::User));
-                    }
+                    );
                     if self.app.trust.open {
                         // Keys typed at the chat frame must not answer a gate
                         // the user has not seen yet; replay fences still count.

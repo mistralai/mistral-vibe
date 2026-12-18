@@ -40,7 +40,7 @@ pub(crate) fn app(mode: Mode, text: &str, cursor: usize) -> App {
     app
 }
 
-/// Type `keys` (`⎋` is Esc, `⏎` Enter, `⌫` Backspace) through the app's key handler; returns the text and the drawn caret.
+/// Type `keys` (`⎋` is Esc, `⏎` Enter, `⌫` Backspace, `←` Left) through the app's key handler; returns the text and the drawn caret.
 pub(crate) fn type_keys(app: &mut App, keys: &str) -> (String, usize) {
     for c in keys.chars() {
         send_key(
@@ -49,6 +49,7 @@ pub(crate) fn type_keys(app: &mut App, keys: &str) -> (String, usize) {
                 '⎋' => KeyCode::Esc,
                 '⏎' => KeyCode::Enter,
                 '⌫' => KeyCode::Backspace,
+                '←' => KeyCode::Left,
                 c => KeyCode::Char(c),
             }),
         );
@@ -215,7 +216,7 @@ fn insert_commands_place_the_caret_then_switch_mode() {
 fn normal_mode_hands_app_keys_to_the_composer() {
     let mut vim = normal();
     let undo = plan(&mut vim, &chat("hi"), key(KeyCode::Char('u')));
-    assert_eq!(undo.restore, Some(Action::Undo));
+    assert_eq!(undo.restore, Some((Action::Undo, 1)));
     let down = plan(&mut vim, &chat("hi"), key(KeyCode::Char('j')));
     assert_eq!(down.keys, [key(KeyCode::Down)]);
     let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);

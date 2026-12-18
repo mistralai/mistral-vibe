@@ -1,0 +1,6 @@
+[
+ {
+  "method": "setup/oidc-list-tenants",
+  "params": {}
+ }
+]

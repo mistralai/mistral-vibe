@@ -1,4 +1,5 @@
 use std::ops::ControlFlow;
+use std::time::Instant;
 
 use crate::core::error::CoreError;
 use serde_json::Value;
@@ -11,6 +12,9 @@ use crate::core::features::programmatic_tool_calling::code_mode::{
 use crate::core::features::programmatic_tool_calling::model::PartialEvaluation;
 use crate::core::features::programmatic_tool_calling::model::ToolKind;
 use crate::core::features::programmatic_tool_calling::model::{ToolFunction, ToolState};
+use crate::core::features::programmatic_tool_calling::round_deadline::{
+    PROGRAM_ROUND_DEADLINE_EXCEEDED_CODE, PROGRAM_ROUND_NO_TIME_LEFT_CODE, RoundCut,
+};
 use crate::core::features::programmatic_tool_calling::state::{
     PendingProgramOperation, ProgramContinuation, ProgramExecution, UnfinishedOperation,
     resolve_tool_state,
@@ -245,6 +249,7 @@ fn evaluate_program_round(
                     &logs,
                     &evaluated.tool_state,
                     error,
+                    None,
                 )?;
                 return Ok(ControlFlow::Break((
                     completed_program(context, result, &call.id, &evaluated.tool_state),
@@ -265,6 +270,7 @@ fn evaluate_program_round(
                     &logs,
                     &evaluated.tool_state,
                     error,
+                    None,
                 )?;
                 let calls = calls.map(|calls| ProgramCalls {
                     stopped: true,
@@ -330,7 +336,7 @@ fn evaluate_program_round(
             result,
         } => {
             let stop_error = match &result {
-                CodeResult::Error { error } => Some(error),
+                CodeResult::Error { error } | CodeResult::RoundCut { error, .. } => Some(error),
                 CodeResult::Success { .. } => None,
             };
             accepted_results.extend(unstarted_program_results(
@@ -360,6 +366,7 @@ fn evaluate_program_round(
                 &ProgramLogs::default(),
                 &partial_evaluation.tool_state,
                 error,
+                None,
             )?;
             Ok(ControlFlow::Break((
                 completed_program(context, result, &call.id, &partial_evaluation.tool_state),
@@ -592,15 +599,24 @@ fn unstarted_tool_result(error: &Value) -> ToolResult {
 }
 
 /// The protocol code of a program error: a `ToolError` keeps the failed tool's code; other
-/// errors are named by their class.
+/// errors are named by their class. The codes of a round cut are Core's own: a program that
+/// throws one gets `ExecutionError`, so only Core's cuts carry them.
 fn program_error_code(error: &Value) -> String {
     let name = error.get("name").and_then(Value::as_str);
-    (name == Some("ToolError"))
+    let code = (name == Some("ToolError"))
         .then(|| error.get("code").and_then(Value::as_str))
         .flatten()
         .or(name)
-        .unwrap_or("ExecutionError")
-        .to_string()
+        .unwrap_or("ExecutionError");
+    if [
+        PROGRAM_ROUND_DEADLINE_EXCEEDED_CODE,
+        PROGRAM_ROUND_NO_TIME_LEFT_CODE,
+    ]
+    .contains(&code)
+    {
+        return "ExecutionError".to_string();
+    }
+    code.to_string()
 }
 
 fn completed_program_tool_result(
@@ -633,18 +649,24 @@ fn completed_program_tool_result(
             })
         }
         CodeResult::Error { error } => {
-            failed_program_tool_result(descriptors, logs, tool_state, error)
+            failed_program_tool_result(descriptors, logs, tool_state, error, None)
+        }
+        CodeResult::RoundCut { error, cut } => {
+            failed_program_tool_result(descriptors, logs, tool_state, error, Some(cut))
         }
     }
 }
 
+/// The failed `run_typescript` result of a program error. Only a `cut` gives the result a
+/// round-cut code: a program error is coded by `program_error_code`.
 fn failed_program_tool_result(
     descriptors: &[TypeScriptTool],
     logs: &ProgramLogs,
     tool_state: &[ToolState],
     error: Value,
+    cut: Option<RoundCut>,
 ) -> Result<ToolResult, CoreError> {
-    let code = program_error_code(&error);
+    let code = cut.map_or_else(|| program_error_code(&error), |cut| cut.code().to_string());
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -847,8 +869,11 @@ fn printed_output(
     }
 }
 
-/// The evaluation of one program round under the session's settings. Its
-/// deadline is shared with every other evaluation of the current `apply`.
+/// The evaluation of one program round under the session's settings. When
+/// the Host set `max_round_ms`, its thread has a deadline of its own, so the
+/// round's deadline is shared with every other evaluation of the current
+/// `apply`. Otherwise each round gets the default limit from when it starts,
+/// as before `max_round_ms` existed.
 fn evaluation_request<'a>(
     context: ProgramContext<'a>,
     partial_evaluation: &'a PartialEvaluation,
@@ -868,7 +893,11 @@ fn evaluation_request<'a>(
         max_program_effects: settings.max_effects,
         max_program_operations: settings.max_operations,
         budget_error,
-        deadline: RoundDeadline::for_current_apply(settings.round_deadline()),
+        deadline: if settings.max_round_ms.is_some() {
+            RoundDeadline::for_current_apply(settings.round_deadline())
+        } else {
+            RoundDeadline::new(Instant::now(), settings.round_deadline())
+        },
     }
 }
 
@@ -1514,6 +1543,9 @@ pub(crate) fn typescript_execution_id(message_count: usize, call_id: &str, round
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use super::super::round_deadline::ApplyClock;
     use super::*;
     use crate::core::features::programmatic_tool_calling::model::ToolFunction;
     use crate::core::testing::*;
@@ -1864,7 +1896,11 @@ Do not repeat done calls; continue with the rest."
         ]);
 
         // Do
-        let step = advance_llm(state, message);
+        // `HarnessSession::apply` starts this clock in production.
+        let step = {
+            let _clock = ApplyClock::start();
+            advance_llm(state, message)
+        };
 
         // Assert
         assert!(
@@ -1897,6 +1933,120 @@ Do not repeat done calls; continue with the rest."
         for (id, text) in &results {
             assert!(text.contains("its 0.3 s execution limit"), "{id}: {text}");
         }
+        // The spinning program ran too long; the reading one never ran.
+        assert!(results[0].1.contains("exceeded its"), "{}", results[0].1);
+        assert!(
+            results[1].1.contains("had no time left to run"),
+            "{}",
+            results[1].1
+        );
+    }
+
+    /// *Prepare*: A program waiting for a file read, which reads another file
+    /// once it returns, in a session with `max_round_ms` unset or set to 1 s.
+    /// *Do*: Apply the read result in an `apply` whose clock started 3 s ago,
+    /// longer than either limit, as when earlier rounds of the same input
+    /// (sibling programs, replays after Core-settled calls) took that long.
+    /// *Assert*: Unset, the round gets the full default limit from its own
+    /// start and asks for the next read: rounds share a deadline only when
+    /// the Host set `max_round_ms`. At 1 s, the round finds the shared
+    /// deadline passed and ends with the execution-limit error.
+    #[rstest::rstest]
+    #[case::unset(None, true)]
+    #[case::host_limit(Some(1_000), false)]
+    fn rounds_share_the_apply_deadline_only_under_a_host_round_limit(
+        #[case] max_round_ms: Option<u64>,
+        #[case] reads_on: bool,
+    ) {
+        // Prepare
+        let message = assistant_tools(vec![(
+            "reader",
+            "run_typescript",
+            json!({
+                "code": "async function main() { await tools.file_system.read_file({ path: 'first.txt' }); return tools.file_system.read_file({ path: 'second.txt' }); }"
+            }),
+        )]);
+        let mut state = started();
+        edit_config(&mut state, |config| {
+            config.settings.tools.programmatic.max_round_ms = max_round_ms;
+        });
+        let first = advance_llm(state, message);
+        let read_id = match first.effects.as_slice() {
+            [Action::RuntimeBuiltinTool { effect_id, .. }] => effect_id.clone(),
+            effects => panic!("expected one programmatic tool effect, got {effects:?}"),
+        };
+
+        // Do
+        let after_read = {
+            let _clock = ApplyClock::start_at(Instant::now() - Duration::from_secs(3));
+            advance_tool(first.state, read_id, json!({"content": "first"}), None)
+        };
+
+        // Assert
+        let second_read = after_read.effects.iter().any(|effect| {
+            matches!(effect, Action::RuntimeBuiltinTool { call, .. } if call.arguments["path"] == "second.txt")
+        });
+        assert_eq!(second_read, reads_on, "{:?}", after_read.effects);
+        let result = after_read
+            .state
+            .context
+            .messages()
+            .iter()
+            .find(|stored| {
+                matches!(&stored.message, Message::Tool { tool_call_id, .. } if tool_call_id == "reader")
+            })
+            .map(message_text);
+        if reads_on {
+            assert!(result.is_none(), "{result:?}");
+        } else {
+            let text = result.expect("the program ends in this input");
+            assert!(text.contains("its 1 s execution limit"), "{text}");
+        }
+    }
+
+    /// *Prepare*: A round Core cut, and programs that throw errors named or coded like a cut.
+    /// *Do*: Build each one's `run_typescript` result.
+    /// *Assert*: Only Core's cut carries a cut code; a program's own error with that name or
+    /// code gets `ExecutionError`, and one named `ExecutionTimeoutError` keeps its name.
+    #[rstest::rstest]
+    #[case::core_cut(
+        CodeResult::RoundCut {
+            error: json!({"name": "ExecutionTimeoutError", "message": "cut"}),
+            cut: RoundCut::RanPastDeadline,
+        },
+        "program_round_deadline_exceeded"
+    )]
+    #[case::core_cut_before_running(
+        CodeResult::RoundCut {
+            error: json!({"name": "ExecutionTimeoutError", "message": "cut"}),
+            cut: RoundCut::NoTimeLeft,
+        },
+        "program_round_no_time_left"
+    )]
+    #[case::thrown_cut_name(
+        CodeResult::Error { error: json!({"name": "program_round_deadline_exceeded", "message": "mine"}) },
+        "ExecutionError"
+    )]
+    #[case::thrown_tool_error_with_a_cut_code(
+        CodeResult::Error {
+            error: json!({"name": "ToolError", "code": "program_round_no_time_left", "message": "mine"}),
+        },
+        "ExecutionError"
+    )]
+    #[case::thrown_timeout_class(
+        CodeResult::Error { error: json!({"name": "ExecutionTimeoutError", "message": "mine"}) },
+        "ExecutionTimeoutError"
+    )]
+    fn only_a_round_core_cut_carries_a_cut_code(#[case] result: CodeResult, #[case] code: &str) {
+        // Do
+        let tool_result =
+            completed_program_tool_result(&[], &ProgramLogs::default(), &[], result).unwrap();
+
+        // Assert
+        let ToolResult::Failure { error, .. } = tool_result else {
+            panic!("expected a failure, got {tool_result:?}");
+        };
+        assert_eq!(error.code, code);
     }
 
     #[test]

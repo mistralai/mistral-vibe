@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::{App, Status};
-use crate::commands::{shell, submission};
+use crate::commands::{shell, submission, waiting};
 use crate::focus::Focus;
 use crate::server::Client;
 use crate::turn_summary::NarratorState;
@@ -23,6 +23,7 @@ pub enum Step {
     EndQueueEdit,
     ShowMainChat,
     DismissCompletion,
+    LeaveSideChat,
     AwaitSwitch,
     InterruptShell,
     CloseTodo,
@@ -43,7 +44,7 @@ impl Step {
 pub fn step(app: &App) -> Step {
     let composer = super::composer_reachable(app);
     let viewing = app.subagents.viewed_subagent_id.is_some();
-    let vim = crate::vim::inserting(app) && crate::vim::owns(app, &KeyCode::Esc.into());
+    let vim = crate::vim::takes_esc(app) && crate::vim::owns(app, &KeyCode::Esc.into());
     let routed = matches!(app.focus(), Focus::Composer | Focus::SubagentList);
     let preview = crate::code_preview::open(app);
     let searching = app.reverse_search.is_some() && !super::composer_hidden(app);
@@ -58,6 +59,7 @@ pub fn step(app: &App) -> Step {
         (composer && app.queue.editing, Step::EndQueueEdit),
         (viewing, Step::ShowMainChat),
         (completion_manager::is_open(app), Step::DismissCompletion),
+        (app.side_question.open, Step::LeaveSideChat),
         // The server is opening a session: it lands whatever is pressed, so Esc waits for it.
         (crate::sessions_page::switching(app), Step::AwaitSwitch),
         (
@@ -67,7 +69,7 @@ pub fn step(app: &App) -> Step {
         // Only a docked panel owns Esc; a dropped column must not swallow the interrupt.
         (app.todo_sidebar.docked(), Step::CloseTodo),
         // A deferred slash command goes before the turn it waits for: Esc cancels it, the next Esc interrupts.
-        (app.pending_command.is_some(), Step::CancelCommand),
+        (waiting::next_command(app).is_some(), Step::CancelCommand),
         (
             matches!(app.session.status, Status::Generating { .. }),
             Step::InterruptTurn,
@@ -109,6 +111,10 @@ pub fn run(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
             completion_manager::dismiss(app);
             app.overlays.last_escape = None;
         }
+        Step::LeaveSideChat => {
+            app.overlays.last_escape = None;
+            crate::side_question::close(app);
+        }
         Step::AwaitSwitch => app.overlays.last_escape = None,
         Step::InterruptShell => {
             shell::interrupt(app, client);
@@ -116,7 +122,7 @@ pub fn run(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         }
         Step::CloseTodo => _ = app.todo_sidebar.close(),
         Step::CancelCommand => {
-            app.pending_command = None;
+            waiting::cancel_command(app);
             app.overlays.last_escape = None;
         }
         Step::InterruptTurn => {

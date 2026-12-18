@@ -8,7 +8,11 @@ from typing import Literal, Protocol
 from vibe.app_server.client import AppServerConnectionClosed
 from vibe.app_server.host import AppServerHost
 from vibe.app_server.protocol import AppServerResponseError
-from vibe.setup.auth._oidc_config import OidcFlow, OidcFlowPreference
+from vibe.setup.auth._oidc_config import (
+    OidcFlow,
+    OidcFlowFallbackReason,
+    OidcFlowPreference,
+)
 
 type OidcPollStatus = Literal["waiting", "exchanging", "completed", "failed"]
 type HostLoader = Callable[[], Awaitable[AppServerHost]]
@@ -27,6 +31,7 @@ class OidcPoll:
     verification_uri_complete: str | None = None
     user_code: str | None = None
     expires_in: int | None = None
+    fallback_reason: OidcFlowFallbackReason | None = None
 
     @property
     def sign_in_url(self) -> str | None:
@@ -98,6 +103,7 @@ class AppServerOidcSetup:
             verification_uri_complete=response.verification_uri_complete,
             user_code=response.user_code,
             expires_in=response.expires_in,
+            fallback_reason=response.fallback_reason,
         )
 
     async def cancel(self, attempt_id: str) -> None:

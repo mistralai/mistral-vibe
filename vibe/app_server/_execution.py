@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Iterable, Sequence
+from collections.abc import Awaitable, Collection, Iterable, Sequence
 import contextlib
+from pathlib import Path
+from types import FrameType
+from typing import Any
 
 from vibe.observability.logging import logger
 
 SHUTDOWN_TIMEOUT_SECONDS = 5.0
+_MAX_AWAIT_DEPTH = 64
+_MAX_SHOWN_FRAMES = 6
 
 
 def raise_if_cancelled(errors: Sequence[BaseException]) -> None:
@@ -66,10 +71,50 @@ async def cancel_tasks[ResultT](
         except BaseException as exc:
             errors.append(exc)
     if pending:
-        errors.append(
-            TimeoutError(f"Timed out cancelling {len(pending)} {label} task(s)")
-        )
+        errors.append(TaskCancelTimeoutError(label, pending))
     return errors
+
+
+class TaskCancelTimeoutError(TimeoutError):
+    """Tasks still running after ``cancel_tasks`` waited for their cancellation."""
+
+    def __init__(self, label: str, pending: Collection[asyncio.Task[Any]]) -> None:
+        self.pending_tasks = tuple(sorted(_describe_task(task) for task in pending))
+        super().__init__(
+            f"Timed out cancelling {len(pending)} {label} task(s): "
+            + "; ".join(self.pending_tasks)
+        )
+
+
+def _describe_task(task: asyncio.Task[Any]) -> str:
+    """The task's name and its chain of awaits, innermost last."""
+    frames: list[str] = []
+    awaited: object = task.get_coro()
+    for _ in range(_MAX_AWAIT_DEPTH):
+        frame = _suspended_frame(awaited)
+        if frame is None:
+            break
+        code = frame.f_code
+        frames.append(
+            f"{code.co_qualname} ({Path(code.co_filename).name}:{frame.f_lineno})"
+        )
+        awaited = _awaited_by(awaited)
+    shown = " > ".join(frames[-_MAX_SHOWN_FRAMES:]) or "no frame"
+    return f"{task.get_name()} at {shown}"
+
+
+def _suspended_frame(awaitable: object) -> FrameType | None:
+    for attribute in ("cr_frame", "gi_frame", "ag_frame"):
+        if isinstance(frame := getattr(awaitable, attribute, None), FrameType):
+            return frame
+    return None
+
+
+def _awaited_by(awaitable: object) -> object:
+    for attribute in ("cr_await", "gi_yieldfrom", "ag_await"):
+        if (awaited := getattr(awaitable, attribute, None)) is not None:
+            return awaited
+    return None
 
 
 async def run_to_the_end(

@@ -10,8 +10,10 @@ use crate::transcript::local;
 
 /// Whether the interrupt about to be sent should give its prompt back rather than leave a marker.
 pub fn take_back_on_interrupt(app: &mut App, unstarted: bool) -> bool {
-    // An unstarted turn's own prompt still sits in the queue.
+    // An unstarted turn's own prompt still sits in the queue. A turn interrupted to compact keeps
+    // its prompt for the summary.
     let eligible = app.chat_input.full_text().is_empty()
+        && !crate::commands::compact_queue::kept_through_interrupt(app)
         && app.queue.len() <= usize::from(unstarted)
         && (unstarted || app.view.transcript.unanswered_prompt().is_some());
     app.session.taking_back = eligible;

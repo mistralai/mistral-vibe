@@ -13,7 +13,7 @@ from vibe.core.session.session_index import (
     session_index_for,
 )
 from vibe.core.types import LLMMessage, SessionMetadata
-from vibe.utils.io import read_safe
+from vibe.utils.io import decode_safe, read_safe
 from vibe.utils.session_id import shorten_session_id
 
 if TYPE_CHECKING:
@@ -355,21 +355,26 @@ class SessionLoader:
             return "(session not found)"
 
         try:
-            content = read_safe(session_path / MESSAGES_FILENAME).text
+            with (session_path / MESSAGES_FILENAME).open("rb") as file:
+                return SessionLoader._first_user_message_in(file)
         except OSError:
             return "(error reading session)"
 
-        for line in content.split("\n"):
-            if not line:
-                continue
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                return "(corrupted session)"
-            if not isinstance(message, dict) or message.get("role") != "user":
-                continue
-            text = SessionLoader._extract_text_from_content(message.get("content"))
-            if text:
-                return _preview_snippet(text)
+    @staticmethod
+    def _first_user_message_in(raw_lines: Iterable[bytes]) -> str:
+        for raw_line in raw_lines:
+            # decode_safe turns a lone \r into \n, so one raw line can hold several.
+            for line in decode_safe(raw_line).text.split("\n"):
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    return "(corrupted session)"
+                if not isinstance(message, dict) or message.get("role") != "user":
+                    continue
+                text = SessionLoader._extract_text_from_content(message.get("content"))
+                if text:
+                    return _preview_snippet(text)
 
         return "(no user messages)"

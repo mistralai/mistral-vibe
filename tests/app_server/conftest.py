@@ -3,9 +3,11 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 import os
 from pathlib import Path
+import tomllib
 
 import pytest
 import pytest_asyncio
+import tomli_w
 
 from tests.stubs import process_services as stub_process_services
 from tests.stubs.background_worker import FakeBackgroundWorker
@@ -134,6 +136,17 @@ def fake_model_config(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None
     """
     monkeypatch.setenv("TEST_FAKE_API_KEY", "test")
     (config_dir / "config.toml").write_text(_FAKE_MODEL_CONFIG)
+
+
+@pytest.fixture
+def explore_off(config_dir: Path) -> None:
+    """Turn off the built-in ``explore`` subagent, as ``disabled_agents`` lets a
+    user do, for a test about the subagents a user or a plugin declares.
+    """
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["disabled_agents"] = [*config.get("disabled_agents", []), "explore"]
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

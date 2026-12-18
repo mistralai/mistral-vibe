@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+TARGETS = ["user-toml", "project-toml", "overrides"]
+
 AUTO_COMPACT_HANDSHAKE = {
     "config/fields/read": {
         "fields": [
@@ -29,8 +31,6 @@ AUTO_COMPACT_HANDSHAKE = {
     }
 }
 
-TARGETS = ["user-toml", "project-toml", "overrides"]
-
 
 def field(
     name: str,
@@ -39,8 +39,9 @@ def field(
     *,
     layers: list[tuple[str, Any]] | None = None,
     choices: list[str] | None = None,
+    shadowed_by: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """One popular `/config` row; `layers` lists its layer values, highest first."""
+    """One popular `/config` row; `layers` lists its layer values, highest first, and `shadowed_by` the save targets a higher layer overrides."""
     return {
         "name": name,
         "kind": kind,
@@ -53,6 +54,7 @@ def field(
         "layerValues": [
             {"layer": layer, "value": v} for layer, v in layers or [("default", value)]
         ],
+        "shadowedBy": shadowed_by or {},
     }
 
 

@@ -11,10 +11,12 @@ from vibe.setup.auth._oidc_config import (
     OidcError,
     RegisteredAudienceAlias,
     is_explicit_oidc_flow,
+    is_ssh_session,
     oidc_enabled,
     registered_audience_alias,
     resolve_oidc_flow,
 )
+from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 
 @pytest.fixture(autouse=True)
@@ -253,9 +255,9 @@ def test_unknown_issuer_requires_explicit_client_id(monkeypatch):
     assert OidcConfig.from_env().audience == ""
 
 
-@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
 @pytest.mark.parametrize(
-    "raw_value", [None, "", "  ", "1", "true", "TRUE", "yes", "on"]
+    "raw_value", [None, "", "  ", "1", "true", "TRUE", "yes", "on", "maybe"]
 )
 def test_oidc_enabled_by_default_and_for_non_disable_values(
     monkeypatch: pytest.MonkeyPatch, platform: str, raw_value: str | None
@@ -266,10 +268,12 @@ def test_oidc_enabled_by_default_and_for_non_disable_values(
     else:
         monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
     assert oidc_enabled() is True
+    explicit_env = {} if raw_value is None else {"VIBE_CLI_OIDC_ENABLED": raw_value}
+    assert oidc_enabled(environ=explicit_env) is True
     assert OidcConfig.from_env().issuer == "https://auth.mistral.ai"
 
 
-@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
 @pytest.mark.parametrize(
     "raw_value", ["0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF"]
 )
@@ -279,50 +283,9 @@ def test_explicit_rollback_values_disable_oidc(
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
     assert oidc_enabled() is False
+    assert oidc_enabled(environ={"VIBE_CLI_OIDC_ENABLED": raw_value}) is False
     with pytest.raises(OidcError, match="disabled"):
         OidcConfig.from_env()
-
-
-@pytest.mark.parametrize(
-    "raw_value",
-    [
-        None,
-        "",
-        "  ",
-        "0",
-        "false",
-        "FALSE",
-        "False",
-        " false ",
-        "no",
-        "NO",
-        "off",
-        "OFF",
-    ],
-)
-def test_oidc_disabled_by_default_on_windows(
-    monkeypatch: pytest.MonkeyPatch, raw_value: str | None
-) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
-    if raw_value is None:
-        monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
-    else:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
-    assert oidc_enabled() is False
-    with pytest.raises(OidcError, match="disabled"):
-        OidcConfig.from_env()
-
-
-@pytest.mark.parametrize(
-    "raw_value", ["1", "true", "TRUE", " True ", "yes", "YES", "on", "ON", "maybe"]
-)
-def test_oidc_non_disabled_values_enable_oidc_on_windows(
-    monkeypatch: pytest.MonkeyPatch, raw_value: str
-) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
-    assert oidc_enabled() is True
-    assert OidcConfig.from_env().issuer == "https://auth.mistral.ai"
 
 
 @pytest.mark.parametrize(
@@ -448,3 +411,61 @@ def test_is_explicit_oidc_flow(
     requested: str | None, env: dict[str, str], expected: bool
 ) -> None:
     assert is_explicit_oidc_flow(requested, environ=env) is expected  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, False),
+        ({"SSH_CONNECTION": ""}, False),
+        ({"SSH_TTY": "   "}, False),
+        ({"SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"}, True),
+        ({"SSH_TTY": "/dev/ttys001"}, True),
+        ({"SSH_CLIENT": "10.0.0.1 1234 22"}, True),
+    ],
+)
+def test_is_ssh_session_matches_device_flow_env_vars(
+    env: dict[str, str], expected: bool
+) -> None:
+    assert is_ssh_session(env) is expected
+
+
+def test_is_ssh_session_reads_session_variables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 1234 10.0.0.2 22")
+    assert is_ssh_session() is True
+    with using_session_environment(SessionEnvironment.from_client({})):
+        assert is_ssh_session() is False
+        assert resolve_oidc_flow(platform="darwin") == "browser"
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    with using_session_environment(
+        SessionEnvironment.from_client({"SSH_TTY": "/dev/ttys001"})
+    ):
+        assert is_ssh_session() is True
+        assert resolve_oidc_flow(platform="darwin") == "device"
+
+
+def test_oidc_flow_helpers_read_session_variables_over_process_environ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a shared app server, each client's session environment overrides the
+    process environment for both ``is_explicit_oidc_flow`` and ``resolve_oidc_flow``.
+    """
+    monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "device")
+    with using_session_environment(
+        SessionEnvironment.from_client({"VIBE_CLI_OIDC_FLOW": "browser"})
+    ):
+        assert is_explicit_oidc_flow() is True
+        assert resolve_oidc_flow(platform="linux") == "browser"
+
+    with using_session_environment(SessionEnvironment.from_client({"DISPLAY": ":0"})):
+        assert is_explicit_oidc_flow() is False
+        assert resolve_oidc_flow(platform="linux") == "browser"
+
+    monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
+    with using_session_environment(
+        SessionEnvironment.from_client({"VIBE_CLI_OIDC_FLOW": "browser"})
+    ):
+        assert is_explicit_oidc_flow() is True
+        assert resolve_oidc_flow(platform="darwin") == "browser"

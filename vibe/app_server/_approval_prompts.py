@@ -145,6 +145,7 @@ class ApprovalPrompts:
                 UserAnswer(
                     cast(UserChoice, decision.type.value),
                     decision.path_scope.value if decision.path_scope else None,
+                    output.feedback,
                 )
             )
         return True

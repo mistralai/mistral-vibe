@@ -20,13 +20,16 @@ pub enum Focus {
     Hooks,
     Skills,
     ContextApp,
+    UsageApp,
     McpOAuth,
     ConnectorAuth,
+    OidcRecovery,
     OidcMigration,
     Rewind,
     ProviderKey,
     ThemePicker,
     ModelPicker,
+    OrgPicker,
     LogLevelPicker,
     ThinkingPicker,
     ModePicker,
@@ -52,6 +55,7 @@ impl App {
         let answer_first = !self.rail.above_answer;
         [
             (self.trust.open, Focus::Trust),
+            (self.oidc_migration.is_forced_open(), Focus::OidcMigration),
             (self.config_screen.open, Focus::Config),
             (self.release_notes.open, Focus::ReleaseNotes),
             (answer_first && self.approval.open, Focus::Approval),
@@ -67,13 +71,16 @@ impl App {
             (self.hooks.open, Focus::Hooks),
             (self.skills_browser.open, Focus::Skills),
             (self.context_app.open, Focus::ContextApp),
+            (self.usage_app.open, Focus::UsageApp),
             (self.mcp_oauth.open, Focus::McpOAuth),
             (self.connector_auth.open, Focus::ConnectorAuth),
+            (self.oidc_recovery.open, Focus::OidcRecovery),
             (self.oidc_migration.open, Focus::OidcMigration),
             (self.rewind.open, Focus::Rewind),
             (self.provider_key.open, Focus::ProviderKey),
             (self.theme_picker.open, Focus::ThemePicker),
             (self.model_picker.open, Focus::ModelPicker),
+            (self.org_picker.open, Focus::OrgPicker),
             (self.log_level_picker.open, Focus::LogLevelPicker),
             (self.thinking_picker.open, Focus::ThinkingPicker),
             (self.mode_picker.open, Focus::ModePicker),
@@ -106,7 +113,9 @@ pub fn tab_navigates(app: &App) -> bool {
         // The form's fields, else the rail windows the loop list is one of.
         Focus::Loops => app.loops.form.is_some() || crate::rail::loop_list(app),
         Focus::Goal | Focus::ProxySetup => true,
+        Focus::OidcMigration if app.oidc_migration.mode.is_forced() => true,
         Focus::Question => crate::question_app::has_tabs(app),
+        Focus::OrgPicker => app.org_picker.tab_navigates(),
         Focus::Hooks => app.hooks.form.is_some() || app.hooks.confirm.is_some(),
         // A child view is no rail surface: Shift+Tab cycles agents there.
         Focus::SubagentList if app.subagents.viewed_subagent_id.is_some() => false,
@@ -116,14 +125,11 @@ pub fn tab_navigates(app: &App) -> bool {
             let browser = &app.skills_browser;
             browser.confirm.is_some() || (browser.registry && browser.page.is_none())
         }
-        // A locked field's read-only view has no save target to move through.
-        Focus::Config => {
-            app.config_screen
-                .edit
-                .as_ref()
-                .is_some_and(|edit| edit.field.writable)
-                && !app.config_screen.targets.is_empty()
-        }
+        // The page's panes, else the editor's save targets; a locked field's read-only view has none.
+        Focus::Config => match &app.config_screen.edit {
+            Some(edit) => edit.field.writable && !app.config_screen.targets.is_empty(),
+            None => app.config_screen.search.query.trim().is_empty(),
+        },
         _ => false,
     }
 }

@@ -69,10 +69,11 @@ type ApprovalDecision = Literal["allow", "ask", "deny"]
 
 
 class McpAppServerSession(Protocol):
-    """The Harness session calls the app's requests go through.
+    """Host-owned MCP App operations exposed by a Session.
 
-    ADR 0020 gaps (HAR-1419): direct Runtime calls, until the Session API has
-    a procedure for an app's requests to its server.
+    Configured-server MCP App reads and calls terminate at the app server's
+    configured-MCP host boundary (ADR 0020; HAR-1419), rather than crossing
+    the Session API.
     """
 
     async def mcp_server_tools(

@@ -5,7 +5,11 @@ from contextlib import suppress
 
 import pytest
 
-from vibe.app_server._execution import cancel_tasks, raise_if_cancelled
+from vibe.app_server._execution import (
+    TaskCancelTimeoutError,
+    cancel_tasks,
+    raise_if_cancelled,
+)
 
 
 def test_a_cancellation_nested_among_shutdown_errors_is_raised_and_the_rest_logged(
@@ -52,6 +56,35 @@ async def test_cancel_tasks_returns_after_bounded_timeout() -> None:
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.asyncio
+async def test_cancel_tasks_names_each_task_left_and_where_it_waits() -> None:
+    release = asyncio.Event()
+
+    async def swallow_cancellations() -> None:
+        while not release.is_set():
+            with suppress(asyncio.CancelledError):
+                await release.wait()
+
+    async def outer() -> None:
+        await swallow_cancellations()
+
+    task = asyncio.create_task(outer(), name="stubborn")
+    await asyncio.sleep(0)
+    try:
+        errors = await cancel_tasks([task], label="test", timeout=0.01)
+    finally:
+        release.set()
+        await task
+
+    [error] = errors
+    assert isinstance(error, TaskCancelTimeoutError)
+    [pending] = error.pending_tasks
+    assert pending.startswith("stubborn at ")
+    assert "outer" in pending
+    assert "swallow_cancellations" in pending
+    assert pending in str(error)
 
 
 async def _shutdown_collecting(*extra: BaseException) -> None:

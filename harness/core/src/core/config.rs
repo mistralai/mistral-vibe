@@ -96,6 +96,9 @@ impl ToolGroupDefinition {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TurnSettings {
+    /// Operator override of the default carry share, in percent of remaining input room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_compaction_context_percent: Option<u8>,
     pub max_iterations: Option<u32>,
     /// How many tool calls in a row, counting identical parallel calls one by one, may fail the
     /// same tool call the same way before Core completes the Turn with `repeated_tool_failure`.
@@ -437,6 +440,16 @@ pub(crate) fn validate_settings(settings: &HarnessSettings) -> Result<(), CoreEr
         return Err(CoreError::invalid_configuration(
             "settings.turn.max_identical_tool_failures",
             "settings.turn.max_identical_tool_failures must be greater than zero",
+        ));
+    }
+    if settings
+        .turn
+        .post_compaction_context_percent
+        .is_some_and(|percent| percent > 100)
+    {
+        return Err(CoreError::invalid_configuration(
+            "settings.turn.post_compaction_context_percent",
+            "post-compaction context percent must be between 0 and 100",
         ));
     }
     settings.turn.output_limit_recovery.validate()?;

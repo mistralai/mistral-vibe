@@ -1597,23 +1597,24 @@ async def test_reconnect_replays_turn_output_emitted_while_detached(
 
 
 @pytest.mark.asyncio
-async def test_a_message_queued_while_the_agent_waits_joins_the_waiting_turn(
+async def test_a_wait_nothing_can_end_fails_and_a_queued_message_starts_the_next_turn(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
     backend_contract_session: AppServerSession,
 ) -> None:
-    """*Prepare*: A model that calls a one-hour `wait`, then answers.
-    *Do*: Queue a message while the model waits.
-    *Assert*: The message joins the waiting turn and the model answers it in
-    that turn, long before the wait's deadline.
+    """*Prepare*: A model that calls a one-hour `wait` with nothing running, then
+    answers; that answer is held.
+    *Do*: Queue a message once the model is asked for the answer, then release it.
+    *Assert*: The wait fails at once instead of holding the turn, and the queued
+    message starts the next turn instead of joining the one that waited.
     """
     # Prepare
-    requests: list[str] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        requests.append(json.dumps(json.loads(request.content).get("messages", [])))
-        if len(requests) == 1:
-            return backend_contract_mistral_response(
+    started = asyncio.Event()
+    release = asyncio.Event()
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_mistral_response(
                 "",
                 tool_calls=[
                     {
@@ -1625,47 +1626,59 @@ async def test_a_message_queued_while_the_agent_waits_joins_the_waiting_turn(
                         },
                     }
                 ],
-            )
-        return backend_contract_mistral_response("The docs hold the user guides.")
+            ),
+            backend_contract_gated_mistral_response(
+                "Nothing to wait for.", started=started, release=release
+            ),
+            backend_contract_mistral_response("The docs hold the user guides."),
+        ]
+    )
+    queued_done = asyncio.Event()
+    queued_id: list[str] = []
 
-    backend_contract_mistral_api.mock(side_effect=respond)
-    waiting = asyncio.Event()
-
-    async def consume_turn() -> list[object]:
-        events: list[object] = []
-        async for event in backend_contract_session.act("start the subagents"):
-            events.append(event)
+    async def follow() -> None:
+        async for event in backend_contract_session.events():
             if (
-                isinstance(event, HistoryEntryAdded)
-                and isinstance(event.entry, PublicEffectEntry)
-                and event.entry.detail.tool_name == "self.wait"
+                isinstance(event, TurnCompleted)
+                and event.turn.queue_item_id is not None
+                and event.turn.queue_item_id in queued_id
             ):
-                waiting.set()
-        return events
+                queued_done.set()
+                return
 
-    turn = asyncio.create_task(consume_turn())
+    following = asyncio.create_task(follow())
+    acting = asyncio.create_task(
+        _drain_events(backend_contract_session.act("start the subagents"))
+    )
     try:
-        await asyncio.wait_for(waiting.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=10)
 
         # Do
-        await backend_contract_session.enqueue("what about the docs?")
-        await asyncio.wait_for(turn, timeout=10)
+        queued = await backend_contract_session.enqueue("what about the docs?")
+        queued_id.append(queued.id)
+        release.set()
+        await asyncio.wait_for(acting, timeout=10)
+        await asyncio.wait_for(queued_done.wait(), timeout=10)
     finally:
-        if not turn.done():
-            turn.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await turn
+        release.set()
+        following.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await following
 
     # Assert
-    assert len(requests) == 2
-    assert "what about the docs?" in requests[1]
-    assert backend_contract_session.turn_queue.items == []
-    steered = [
+    requests = [
+        json.dumps(json.loads(call.request.content).get("messages", []))
+        for call in backend_contract_mistral_api.calls
+    ]
+    assert len(requests) == 3
+    assert "Nothing can end this wait" in requests[1]
+    assert "what about the docs?" not in requests[1]
+    assert "what about the docs?" in requests[2]
+    assert not [
         entry
         for entry in backend_contract_session.history
         if isinstance(entry, PublicMessageEntry) and entry.source == "turn_steer"
     ]
-    assert [entry.text for entry in steered] == ["what about the docs?"]
 
 
 @pytest.mark.asyncio

@@ -38,7 +38,9 @@ pub(super) fn push_edges(
     let railed = expansion.details.is_some_and(|step| step.expanded);
     let visible = expansion.content_visible(value);
     let own = visible.then(|| entry::chrome(value, expansion.entry));
-    push_chrome(chrome, rows, railed, own.unwrap_or_default());
+    // A /btw thread's `│` rail is chrome like a `Worked for` one: a selection leaves it out.
+    let side = crate::side_question::in_thread(value.id);
+    push_chrome(chrome, rows, railed || side, own.unwrap_or_default());
     let rail = (expansion.details)
         .filter(|_| railed)
         .map(|step| &step.details.key);
@@ -46,6 +48,9 @@ pub(super) fn push_edges(
         .filter(|_| visible)
         .map(|group| &group.key);
     push_outlines(outlines, rows, left, (rail, group));
+    if let Some(key) = crate::side_question::rail_key(value.id) {
+        push_outlines(outlines, rows, left, (Some(&key), None));
+    }
 }
 
 /// Register the chrome of rows `(rail, content, bottom)`: a `Worked for` rail, then the entry's own columns.

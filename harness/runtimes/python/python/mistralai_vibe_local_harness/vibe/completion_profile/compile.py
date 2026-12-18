@@ -15,7 +15,13 @@ from .bounds import (
     check_threshold,
     threshold_bounds,
 )
-from .known_models import KNOWN_MODELS, KnownModelRow, find_known_model
+from .known_models import (
+    KNOWN_MODELS,
+    KnownModelRow,
+    default_max_images,
+    find_known_model,
+    mistral_api_max_images,
+)
 from .reasoning import (
     MIN_THINKING_BUDGET_TOKENS,
     THINKING_BUDGET_TOKENS,
@@ -43,9 +49,6 @@ from .types import (
     WarningCode,
     WireFormat,
 )
-
-# The images a request to the Mistral API may hold when the route sets no other limit.
-_MISTRAL_API_MAX_IMAGES = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,12 +126,17 @@ def compile_profile(
     image_cost, sources["image_cost"] = _first(
         None, None, known.image_cost, default=FixedImageCost()
     )
-    max_images, sources["max_images"] = _max_images(
-        adapter.wire,
-        entry.max_images,
-        known.max_images,
-        mistral_public_api=mistral_public_api,
+    max_images, sources["max_images"] = _first(
+        explicit.max_images, entry.max_images, known.max_images, default=None
     )
+    if max_images is None:
+        mistral_api = _mistral_api_max_images(
+            model, entry.name, named, adapter.wire, mistral_public_api
+        )
+        if mistral_api is not None:
+            max_images, sources["max_images"] = mistral_api, Source.MISTRAL_API
+        else:
+            max_images = default_max_images(adapter.wire)
 
     wire_max_tokens = (
         (explicit.max_tokens or max_output or REQUIRED_MAX_TOKENS_FALLBACK)
@@ -161,6 +169,19 @@ def compile_profile(
             )
         )
 
+    # TODO: read this from the model's /v1/models entry, as `reasoning` is, once the
+    # API publishes it, so a new model needs no client release.
+    picks_own_sampling = adapter.wire is WireFormat.MISTRAL and known.picks_own_sampling
+    if picks_own_sampling and explicit.sampling:
+        warnings.append(
+            CompletionWarning(
+                WarningCode.SAMPLING_LEFT_OFF,
+                model,
+                f"{model} picks its own temperature and top_p for each reasoning "
+                "effort; its requests leave the configured ones off",
+            )
+        )
+
     facts = ModelFacts(
         context_window=window,
         compaction_threshold=threshold,
@@ -178,6 +199,7 @@ def compile_profile(
         reasoning_setting=setting,
         wire_max_tokens=wire_max_tokens,
         structured_output=adapter.structured_output,
+        picks_own_sampling=picks_own_sampling,
     )
     return CompiledProfile(
         profile=CompletionProfile(
@@ -214,28 +236,30 @@ def _written_levels(
     return replace(written, control=described.control)
 
 
-def _max_images(
+def _mistral_api_max_images(
+    model: str,
+    card_name: str | None,
+    named: KnownModel | None,
     wire: WireFormat,
-    catalogue: int | None,
-    known: int | None,
-    *,
     mistral_public_api: bool,
-) -> tuple[int | None, Source]:
-    """The most images one request may hold, and the layer it came from.
+) -> int | None:
+    """The Mistral API's image count for the model, on Mistral's public API only.
 
-    The Mistral API refuses a request with more images than the route's
-    `max_number_images`: 8 unless its deployment sets another one. A model card that
-    states the route's limit wins. Older servers do not state it; there a known model's
-    own limit holds on Mistral's public API only, because another server, such as a
-    self-hosted install, can keep 8 for the same model.
+    Each Mistral deployment sets its own `max_number_images`, so another server, such
+    as a self-hosted install, can keep 8 for the same model. The card's name is looked
+    up first, as it picks the model an alias serves today; the id is the fallback.
     """
-    if catalogue is not None:
-        return catalogue, Source.CATALOGUE
-    if wire is not WireFormat.MISTRAL:
-        return None, Source.DEFAULT
-    if mistral_public_api and known is not None:
-        return known, Source.KNOWN_MODEL
-    return _MISTRAL_API_MAX_IMAGES, Source.DEFAULT
+    if wire is not WireFormat.MISTRAL or not mistral_public_api:
+        return None
+    if card_name:
+        count = mistral_api_max_images(card_name)
+        if count is not None:
+            return count
+        # A card that names a known-model row without a count keeps that row's model,
+        # as the known-model lookup does, so the id's count does not apply.
+        if named is not None:
+            return None
+    return mistral_api_max_images(model)
 
 
 def _first[T, D](
