@@ -57,9 +57,15 @@ from vibe.app_server.approvals.gate import USER_DENIAL_REASON
 from vibe.app_server.models import (
     AnsweredCallbackState,
     CancelledCallbackState,
+    CompletedEffectState,
     DiscardedGenerationOutcome,
+    FileEditEffectDetail,
+    FileEditEffectOutput,
+    FileWriteEffectDetail,
+    FileWriteEffectOutput,
     PublicAgentResultEntry,
     PublicCallbackEntry,
+    PublicEffectEntry,
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
     PublicMessageEntry,
@@ -705,6 +711,155 @@ def test_a_target_command_that_exits_non_zero_completes_as_on_a_local_session(
     assert "error" not in state
     assert {key: state["display"][key] for key in display} == display
     assert state["outputText"] == stdout + stderr
+
+
+# The target runtime's file change annotations, as its `sandbox_helpers`
+# package names them. Spelled out to pin the contract.
+_TARGET_PREVIEW_KEY = "mistralai.vibe.harness.file_diff_preview_blocks"
+_TARGET_PREVIOUS_KEY = "mistralai.vibe.harness.file_previous_content"
+
+
+def _target_file_call(
+    name: str, arguments: dict[str, JsonValue], result: dict[str, JsonValue]
+) -> list[HistoryEntry]:
+    return [
+        ToolCallHistoryEntry(
+            **_base("file-1:call", 2),
+            tool_call_id="call-file",
+            tool_kind="builtin",
+            name=name,
+            arguments=arguments,
+        ),
+        ToolResultHistoryEntry(
+            **_base("file-1:result", 3),
+            tool_call_id="call-file",
+            name=name,
+            result=result,
+            annotations={
+                _TARGET_PREVIEW_KEY: [
+                    {
+                        "old_start_line": 2,
+                        "new_start_line": 2,
+                        "old_lines": ["port = 80\n"],
+                        "new_lines": ["port = 8080\n"],
+                    }
+                ],
+                _TARGET_PREVIOUS_KEY: "[server]\nport = 80\n",
+            },
+        ),
+    ]
+
+
+def test_a_target_edit_shows_its_diff_and_the_text_it_replaced() -> None:
+    """*Prepare*: A target ``edit`` call whose result entry carries the
+        runtime's diff blocks and replaced text as annotations.
+    *Do*: Reset a projection from it.
+    *Assert*: It shows as a file edit with the diff and the replaced text, as
+        on a local Session.
+    """
+    # Prepare
+    entries = _target_file_call(
+        "file_system.edit",
+        {"file_path": FILE, "old_string": "port = 80", "new_string": "port = 8080"},
+        {"file": FILE, "lines_changed": 1, "warnings": []},
+    )
+
+    # Do
+    entry = next(
+        entry for entry in _projection(entries).history if entry.id == "file-1"
+    )
+
+    # Assert
+    assert isinstance(entry, PublicEffectEntry)
+    assert isinstance(entry.detail, FileEditEffectDetail)
+    assert isinstance(entry.state, CompletedEffectState)
+    output = FileEditEffectOutput.model_validate(entry.state.output)
+    assert output.previous_content == "[server]\nport = 80\n"
+    assert [
+        (item.start_line, item.new_start_line, item.old_text, item.new_text)
+        for item in output.occurrences
+    ] == [(2, 2, "port = 80\n", "port = 8080\n")]
+
+
+def test_a_target_write_over_an_existing_file_keeps_the_text_it_replaced() -> None:
+    """*Prepare*: A target ``write_file`` call over an existing file whose
+        result entry carries the runtime's replaced text as an annotation.
+    *Do*: Reset a projection from it.
+    *Assert*: It shows as an update that carries the replaced text.
+    """
+    # Prepare
+    entries = _target_file_call(
+        "file_system.write_file",
+        {"path": FILE, "content": "[server]\nport = 8080\n"},
+        {"path": FILE, "bytes_written": 21, "file_existed": True},
+    )
+
+    # Do
+    entry = next(
+        entry for entry in _projection(entries).history if entry.id == "file-1"
+    )
+
+    # Assert
+    assert isinstance(entry, PublicEffectEntry)
+    assert isinstance(entry.detail, FileWriteEffectDetail)
+    assert isinstance(entry.state, CompletedEffectState)
+    output = FileWriteEffectOutput.model_validate(entry.state.output)
+    assert output.file_existed is True
+    assert output.previous_content == "[server]\nport = 80\n"
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        pytest.param(
+            {"file": FILE, "_meta": {"trace": "t-1"}},
+            {
+                "file": FILE,
+                "_meta": {
+                    "trace": "t-1",
+                    _TARGET_PREVIEW_KEY: [
+                        {
+                            "old_start_line": 2,
+                            "new_start_line": 2,
+                            "old_lines": ["port = 80\n"],
+                            "new_lines": ["port = 8080\n"],
+                        }
+                    ],
+                    _TARGET_PREVIOUS_KEY: "[server]\nport = 80\n",
+                },
+            },
+            id="a result with its own _meta",
+        ),
+        pytest.param("Edited app.py", "Edited app.py", id="a result that is no object"),
+    ],
+)
+def test_a_target_file_calls_annotations_join_the_meta_of_an_object_result(
+    result: JsonValue, expected: JsonValue
+) -> None:
+    """*Prepare*: A target ``edit`` result entry carrying the runtime's file
+        change annotations, its result an object with its own ``_meta`` or a
+        bare text.
+    *Do*: Project the call.
+    *Assert*: The annotations join the object's ``_meta`` beside what it
+        held; a result that is no object stays as it is.
+    """
+    # Prepare
+    call, entry = _target_file_call(
+        "file_system.edit",
+        {"file_path": FILE, "old_string": "port = 80", "new_string": "port = 8080"},
+        {},
+    )
+    assert isinstance(call, ToolCallHistoryEntry)
+    assert isinstance(entry, ToolResultHistoryEntry)
+    entry = entry.model_copy(update={"result": result})
+
+    # Do
+    effect = _session_api_projection._raw_effect(call, SESSION_ID, entry)
+
+    # Assert
+    state = effect["state"]
+    assert isinstance(state, dict)
+    assert state["output"] == expected
 
 
 def test_a_skill_invocation_adds_its_message_and_skill_effect() -> None:

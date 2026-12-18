@@ -14,7 +14,7 @@ pub(super) fn send(
     callback: &ApprovalCallback,
     decision: ApprovalDecisionType,
 ) -> bool {
-    let output = CallbackOutput::approval(decision);
+    let output = CallbackOutput::approval_for(&callback.detail, decision);
     let Some(params) = callback
         .address
         .result_params(app.session.session_id.as_deref(), &output)

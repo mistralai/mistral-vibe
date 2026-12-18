@@ -131,6 +131,20 @@ class TestFilesystemRules:
         with pytest.raises(ValidationError):
             SandboxFilesystemConfig.model_validate({"rules": {"~/.cargo": "write"}})
 
+    @pytest.mark.parametrize(
+        "rule",
+        ["../shared", "~/a/../b", "build/..", r"..\shared", r"C:\a\..\b", "**/../.env"],
+    )
+    def test_a_parent_segment_is_refused_in_any_rule(self, rule: str) -> None:
+        with pytest.raises(ValidationError, match=r'"\.\." is not allowed'):
+            SandboxFilesystemConfig.model_validate({"rules": {rule: "blocked"}})
+
+    @pytest.mark.parametrize("rule", ["~/..cache", "a..b/c", ".../x"])
+    def test_dots_inside_a_name_are_not_a_parent_segment(self, rule: str) -> None:
+        config = SandboxFilesystemConfig.model_validate({"rules": {rule: "read"}})
+
+        assert config.rules == {rule: SandboxFilesystemAccess.READ}
+
     def test_the_schema_refuses_a_wildcard_that_allows(self) -> None:
         with pytest.raises(ValidationError, match="wildcard pattern can only be"):
             VibeConfigSchema.model_validate({

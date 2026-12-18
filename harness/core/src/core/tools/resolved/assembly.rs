@@ -87,7 +87,7 @@ fn file_system_specs(config: &HarnessConfig) -> Vec<file_system::ToolSpec> {
         return Vec::new();
     }
     file_system::exposed_tools(
-        config.settings.tools.command_environment,
+        &config.settings.tools.command_environment,
         bash_timeout(config),
         config.settings.tools.bash.descriptions,
         config.settings.tools.background_processes.is_enabled(),
@@ -125,7 +125,7 @@ fn session_filesystem_tools(config: &HarnessConfig) -> Vec<ToolBinding> {
         return Vec::new();
     }
     filesystem_tools(
-        config.settings.tools.command_environment,
+        &config.settings.tools.command_environment,
         bash_timeout(config),
         config.settings.tools.bash.descriptions,
         config.settings.tools.background_processes.is_enabled(),
@@ -134,7 +134,7 @@ fn session_filesystem_tools(config: &HarnessConfig) -> Vec<ToolBinding> {
 }
 
 fn filesystem_tools(
-    environment: CommandEnvironment,
+    environment: &CommandEnvironment,
     timeout: file_system::BashTimeout,
     descriptions: file_system::BashDescriptions,
     background: bool,
@@ -331,7 +331,7 @@ pub(crate) fn is_reserved_namespace(tools: &ToolSettings, name: &str) -> bool {
 /// programs), never a new bare one. Later releases restore a caller's saved configuration, and
 /// a bare name added here would refuse every saved configuration whose direct tool took it.
 pub(crate) fn reserved_direct_names(
-    environment: CommandEnvironment,
+    environment: &CommandEnvironment,
     skill_mode: skills::Mode,
 ) -> impl Iterator<Item = &'static str> {
     file_system::direct_names(environment)
@@ -591,7 +591,7 @@ Example:
     fn built_in_namespaces_stay_closed() {
         // Prepare
         let bindings = filesystem_tools(
-            CommandEnvironment::Unix,
+            &CommandEnvironment::Unix,
             file_system::BashTimeout::default(),
             file_system::BashDescriptions::Enabled,
             true,
@@ -1012,7 +1012,7 @@ Example:
         for config in [&without, &with, &with_list] {
             assert!(
                 reserved_direct_names(
-                    config.settings.tools.command_environment,
+                    &config.settings.tools.command_environment,
                     config.settings.tools.skills,
                 )
                 .any(|name| name == "request_sign_in")

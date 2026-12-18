@@ -7,8 +7,8 @@ shows at either end and in the Adler-32 sum.
 Three edges are pinned:
 
 - 16,000 characters: Core's large-output limit for a direct call, in characters of the
-  pretty-printed result. The local runtime turns on large-output handling, the target runtime
-  does not, and a result above 100,000 characters meets Core's hard inline limit.
+  pretty-printed result. Both runtimes turn on large-output handling: above the limit the
+  result is saved to a file and the model reads a receipt.
 - 8 MiB: the serialized result a program gets from a nested call. A larger one becomes
   ``tool_result_too_large``. Up to 8 MiB Core lets the result through, but the program's 16 MiB
   memory holds a result of 4 MiB and not one of 5 MiB (``MemoryLimitError``). The serialized size
@@ -340,12 +340,13 @@ def assert_receipt(
     """The receipt a direct call to ``tool`` got, and the file it names.
 
     The file holds the pretty-printed result, ``content``, under a name made of the tool, the
-    call and the first 16 hex digits of its SHA-256. The receipt keeps the start and the end of
-    ``content`` and says how many characters it left out.
+    call and the first 16 hex digits of its SHA-256 (the target runtime gives the call an ID of
+    its own). The receipt keeps the start and the end of ``content`` and says how many
+    characters it left out.
     """
     [saved] = list(ran.saved.rglob("tool-results/*"))
     digest = hashlib.sha256(content.encode()).hexdigest()[:16]
-    assert saved.name == f"{tool}-call_1-{digest}.json"
+    assert re.fullmatch(rf"{tool}-\w+-{digest}\.json", saved.name), saved.name
     assert saved.read_text(encoding="utf-8") == content
     if sys.platform != "win32":
         assert (saved.stat().st_mode & 0o777) == 0o600
@@ -366,27 +367,6 @@ def assert_receipt(
     assert content.endswith(tail)
     assert len(head) + omitted + len(tail) == len(content)
     assert len(excerpt) < 8_100
-
-
-def assert_hard_limit(ran: Ran, tool: str, content: str) -> None:
-    """Without large-output handling, a result above 100,000 characters is cut in the middle and no file is saved."""
-    assert list(ran.saved.rglob("tool-results")) == []
-    assert ran.message is not None
-    assert ran.message.startswith(
-        f"<system>The {tool} tool output is unreasonably large ({len(content)} characters). "
-        "To protect the context window, the hard inline safety limit is 100000 characters.\n"
-        "The excerpt below keeps about 100000 characters of the tool response: the start and "
-        "end of each long text field, or of the whole response, with the middle omitted."
-        '</system>\n<truncated-output>\n"<abcdefghij'
-    )
-    assert ran.message.endswith(
-        '>"\n</truncated-output>\n<output-type>export type Output = string\n'
-        "</output-type>\n<system>Recovery: Retry the tool with narrower parameters, or ask "
-        "for a summarized/filtered result.</system>"
-    )
-    # The 100,000-character excerpt, the fixed text around it (521 characters), the name of the
-    # tool and the digits of the size the header names.
-    assert len(ran.message) == 100_521 + len(tool) + len(str(len(content)))
 
 
 def assert_journal_full(ran: Ran) -> None:
@@ -440,13 +420,15 @@ async def test_a_direct_result_up_to_16000_characters_reaches_the_model_whole(
     [
         # (text length, characters the excerpt leaves out): the excerpt keeps about 8,000 characters.
         (INLINE_TEXT_LIMIT + 1, 8_038),
+        # 100,000 and 100,001 once marked Core's hard inline limit on the target runtime; they no
+        # longer mark an edge there and still exercise the local runtime.
         (100_000 - 2, 92_038),
         (100_000 - 1, 92_039),
         (MIB - 2, 1_040_616),
     ],
     ids=["16001", "100000", "100001", "1MiB"],
 )
-async def test_a_larger_direct_result_is_saved_on_the_local_runtime_only(
+async def test_a_larger_direct_result_is_saved_and_the_model_reads_a_receipt(
     runtime: str,
     size: int,
     omitted: int,
@@ -458,9 +440,7 @@ async def test_a_larger_direct_result_is_saved_on_the_local_runtime_only(
 ) -> None:
     """*Prepare*: A direct client tool answering 16,001, 100,000, 100,001 characters or 1 MiB once serialized.
     *Do*: Have the model call it.
-    *Assert*: The local runtime saves the result and gives the model a receipt with an excerpt. The
-    target runtime, which does not turn large-output handling on, gives the model the text up to
-    100,000 characters, then Core's hard-limit excerpt, and saves nothing.
+    *Assert*: Both runtimes save the result and give the model a receipt with an excerpt.
     """
     async with _open(
         process_services,
@@ -471,19 +451,13 @@ async def test_a_larger_direct_result_is_saved_on_the_local_runtime_only(
     ) as harness:
         ran = await harness.run("lookup", {})
 
-    text = sized_text(size)
-    if runtime == "local":
-        assert_receipt(
-            ran,
-            "lookup",
-            json.dumps(text),
-            omitted=omitted,
-            output_type="export type Output = string",
-        )
-    elif size + 2 <= 100_000:
-        assert ran.message == text
-    else:
-        assert_hard_limit(ran, "lookup", json.dumps(text))
+    assert_receipt(
+        ran,
+        "lookup",
+        json.dumps(sized_text(size)),
+        omitted=omitted,
+        output_type="export type Output = string",
+    )
 
 
 @pytest.mark.asyncio
@@ -503,7 +477,7 @@ async def test_a_direct_result_of_8_mib_fails_the_turn_on_the_local_runtime(
     *Do*: Have the model call it.
     *Assert*: The local runtime journals the result more than eight times, which overflows its
     64 MiB journal: the Turn fails and the model never reads the result. The target runtime
-    gives the model the hard-limit excerpt, as for 1 MiB. Core's 8 MiB limit is for a program's
+    saves it and gives the model a receipt, as for 1 MiB. Core's 8 MiB limit is for a program's
     nested calls, not for this call.
     """
     async with _open(
@@ -518,7 +492,14 @@ async def test_a_direct_result_of_8_mib_fails_the_turn_on_the_local_runtime(
     if runtime == "local":
         assert_journal_full(ran)
     else:
-        assert_hard_limit(ran, "lookup", json.dumps(sized_text(size)))
+        assert_receipt(
+            ran,
+            "lookup",
+            json.dumps(sized_text(size)),
+            # The result is the text and two quotes; the receipt keeps 7,960 characters of it.
+            omitted=size + 2 - 7_960,
+            output_type="export type Output = string",
+        )
 
 
 # --- A program's nested calls -----------------------------------------------------------
@@ -889,8 +870,9 @@ async def test_a_bash_result_is_saved_on_the_local_runtime_above_16000_character
     16,000 and 16,001 characters.
     *Do*: Have the model call it.
     *Assert*: Up to 16,000 characters the model reads the result as compact JSON. The local
-    runtime saves one character more and gives the model a receipt; the target runtime, which
-    does not turn large-output handling on, gives it the result.
+    runtime saves one character more and gives the model a receipt. The target runtime's own
+    edge is at another size, which is not pinned here (LATER); at these sizes it gives the model
+    the result whole.
     """
     size = _bash_size_serializing_to(16_000 + offset)
     async with _open(
@@ -961,7 +943,8 @@ async def test_a_target_bash_keeps_64000_bytes_of_output(
 ) -> None:
     """*Prepare*: A ``bash`` call that prints 63,999, 64,000 and 64,001 bytes, on the target runtime.
     *Do*: Have the model call it.
-    *Assert*: Up to 64,000 bytes the output reaches the model whole. One byte more is cut in the
+    *Assert*: The result is large, so the model reads a receipt and the file it names holds the
+    result. Up to 64,000 bytes the output in that file is whole. One byte more is cut in the
     middle: the first and the last 32,000 bytes, a note of what was left out, and a truncated flag.
     """
     monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true")
@@ -970,8 +953,17 @@ async def test_a_target_bash_keeps_64000_bytes_of_output(
     ) as harness:
         ran = await harness.run("bash", {"command": _bash_command(size)})
 
+    # The target ``bash`` keeps at most 64,000 bytes of an output in memory, and Core saves that
+    # cut text above 16,000 characters. Once the shell runner saves the whole output (#104226),
+    # the file will hold all of it and this test must change.
     assert ran.message is not None
-    result = json.loads(ran.message)
+    assert ran.message.startswith("<system>The tool output is large.")
+    [saved] = list(ran.saved.rglob("tool-results/*"))
+    assert ran.message.count(str(saved)) == 2
+    assert re.fullmatch(r"bash-\w+-[0-9a-f]{16}\.json", saved.name), saved.name
+    if sys.platform != "win32":
+        assert (saved.stat().st_mode & 0o777) == 0o600
+    result = json.loads(saved.read_text(encoding="utf-8"))
     if size <= 64_000:
         assert (result["stdout"], result["was_truncated"]) == ("x" * size, False)
     else:

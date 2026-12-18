@@ -28,6 +28,22 @@ pub struct ApprovalDetail {
     /// Keyed by the remembering answer's wire name.
     #[serde(default)]
     pub grant_scopes: HashMap<String, Vec<GrantScope>>,
+    #[serde(default)]
+    pub resolved_path: Option<String>,
+    #[serde(default)]
+    pub outside_default_scope: Option<bool>,
+}
+
+impl ApprovalDetail {
+    pub fn is_outside_default_scope(&self) -> bool {
+        self.outside_default_scope == Some(true)
+    }
+
+    pub fn resolved_path(&self) -> Option<&str> {
+        self.resolved_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

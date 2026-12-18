@@ -1,0 +1,307 @@
+{"text": "hello big.world", "at": 0, "keys": "w", "want": "hello big.world", "caret": 6, "reg": "", "lines": false}
+{"text": "hello big.world", "at": 0, "keys": "3w", "want": "hello big.world", "caret": 10, "reg": "", "lines": false}
+{"text": "hello big.world", "at": 10, "keys": "b", "want": "hello big.world", "caret": 9, "reg": "", "lines": false}
+{"text": "hello big.world", "at": 0, "keys": "e", "want": "hello big.world", "caret": 4, "reg": "", "lines": false}
+{"text": "hello big.world", "at": 0, "keys": "2e", "want": "hello big.world", "caret": 8, "reg": "", "lines": false}
+{"text": "hello big.world", "at": 14, "keys": "2b", "want": "hello big.world", "caret": 9, "reg": "", "lines": false}
+{"text": "a\n\nb", "at": 0, "keys": "w", "want": "a\n\nb", "caret": 2, "reg": "", "lines": false}
+{"text": "a\n\n\nb", "at": 2, "keys": "w", "want": "a\n\n\nb", "caret": 3, "reg": "", "lines": false}
+{"text": "a\n\nb", "at": 3, "keys": "b", "want": "a\n\nb", "caret": 2, "reg": "", "lines": false}
+{"text": "a\n\nbc", "at": 0, "keys": "e", "want": "a\n\nbc", "caret": 4, "reg": "", "lines": false}
+{"text": "  indented", "at": 8, "keys": "0", "want": "  indented", "caret": 0, "reg": "", "lines": false}
+{"text": "  indented", "at": 8, "keys": "^", "want": "  indented", "caret": 2, "reg": "", "lines": false}
+{"text": "  indented", "at": 0, "keys": "$", "want": "  indented", "caret": 9, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "2$", "want": "one two\nthree four\nfive", "caret": 17, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "j", "want": "one two\nthree four\nfive", "caret": 8, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 4, "keys": "j", "want": "one two\nthree four\nfive", "caret": 12, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 17, "keys": "k", "want": "one two\nthree four\nfive", "caret": 6, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 6, "keys": "jj", "want": "one two\nthree four\nfive", "caret": 22, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "G", "want": "one two\nthree four\nfive", "caret": 19, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 20, "keys": "gg", "want": "one two\nthree four\nfive", "caret": 0, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "2G", "want": "one two\nthree four\nfive", "caret": 8, "reg": "", "lines": false}
+{"text": "abc", "at": 0, "keys": "l", "want": "abc", "caret": 1, "reg": "", "lines": false}
+{"text": "abc", "at": 0, "keys": "5l", "want": "abc", "caret": 2, "reg": "", "lines": false}
+{"text": "abc", "at": 2, "keys": "h", "want": "abc", "caret": 1, "reg": "", "lines": false}
+{"text": "abc", "at": 2, "keys": "9h", "want": "abc", "caret": 0, "reg": "", "lines": false}
+{"text": "abc", "at": 2, "keys": "l", "want": "abc", "caret": 2, "reg": "", "lines": false}
+{"text": "café au lait", "at": 0, "keys": "w", "want": "café au lait", "caret": 6, "reg": "", "lines": false}
+{"text": "café au lait", "at": 0, "keys": "e", "want": "café au lait", "caret": 3, "reg": "", "lines": false}
+{"text": "café x", "at": 6, "keys": "b", "want": "café x", "caret": 0, "reg": "", "lines": false}
+{"text": "x = foo(1, 2);", "at": 0, "keys": "w", "want": "x = foo(1, 2);", "caret": 2, "reg": "", "lines": false}
+{"text": "x = foo(1, 2);", "at": 0, "keys": "5w", "want": "x = foo(1, 2);", "caret": 9, "reg": "", "lines": false}
+{"text": "end.", "at": 0, "keys": "e", "want": "end.", "caret": 2, "reg": "", "lines": false}
+{"text": "one.two.three", "at": 0, "keys": "f.", "want": "one.two.three", "caret": 3, "reg": "", "lines": false}
+{"text": "one.two.three", "at": 0, "keys": "2f.", "want": "one.two.three", "caret": 7, "reg": "", "lines": false}
+{"text": "one.two.three", "at": 0, "keys": "t.", "want": "one.two.three", "caret": 2, "reg": "", "lines": false}
+{"text": "one.two.three", "at": 12, "keys": "F.", "want": "one.two.three", "caret": 7, "reg": "", "lines": false}
+{"text": "one.two.three", "at": 12, "keys": "T.", "want": "one.two.three", "caret": 8, "reg": "", "lines": false}
+{"text": "xaxbx", "at": 0, "keys": "tx;", "want": "xaxbx", "caret": 3, "reg": "", "lines": false}
+{"text": "a.b.c.d", "at": 0, "keys": "f.;", "want": "a.b.c.d", "caret": 3, "reg": "", "lines": false}
+{"text": "a.b.c.d", "at": 0, "keys": "f.;,", "want": "a.b.c.d", "caret": 1, "reg": "", "lines": false}
+{"text": "a.b.c.d", "at": 6, "keys": "F.;", "want": "a.b.c.d", "caret": 3, "reg": "", "lines": false}
+{"text": "a.b.c.d", "at": 0, "keys": "f.2;", "want": "a.b.c.d", "caret": 5, "reg": "", "lines": false}
+{"text": "abc", "at": 0, "keys": "fz", "want": "abc", "caret": 0, "reg": "", "lines": false}
+{"text": "abcabca", "at": 0, "keys": "fafz;", "want": "abcabca", "caret": 3, "reg": "", "lines": false}
+{"text": "a.b", "at": 0, "keys": ";", "want": "a.b", "caret": 0, "reg": "", "lines": false}
+{"text": "tab\there", "at": 0, "keys": "f⇥", "want": "tab\there", "caret": 3, "reg": "", "lines": false}
+{"text": "one.two.three", "at": 0, "keys": "df.", "want": "two.three", "caret": 0, "reg": "one.", "lines": false}
+{"text": "one.two.three", "at": 0, "keys": "dt.", "want": ".two.three", "caret": 0, "reg": "one", "lines": false}
+{"text": "one.two.three", "at": 12, "keys": "dF.", "want": "one.twoe", "caret": 7, "reg": ".thre", "lines": false}
+{"text": "one.two.three", "at": 12, "keys": "dT.", "want": "one.two.e", "caret": 8, "reg": "thre", "lines": false}
+{"text": "abxd", "at": 1, "keys": "dtx", "want": "axd", "caret": 1, "reg": "b", "lines": false}
+{"text": "axbd", "at": 2, "keys": "dTx", "want": "axbd", "caret": 2, "reg": "", "lines": false}
+{"text": "a.b.c.d", "at": 0, "keys": "d2f.", "want": "c.d", "caret": 0, "reg": "a.b.", "lines": false}
+{"text": "abc", "at": 0, "keys": "dfz", "want": "abc", "caret": 0, "reg": "", "lines": false}
+{"text": "one.two", "at": 0, "keys": "ct.X⎋", "want": "X.two", "caret": 0, "reg": "one", "lines": false}
+{"text": "one.two", "at": 4, "keys": "yF.", "want": "one.two", "caret": 3, "reg": ".", "lines": false}
+{"text": "a.b.c.d", "at": 0, "keys": "f.0d;", "want": "b.c.d", "caret": 0, "reg": "a.", "lines": false}
+{"text": "1a2b3a4b5a6b", "at": 0, "keys": "dfafb.;", "want": "24b5a6b", "caret": 2, "reg": "b3a", "lines": false}
+{"text": "one.two", "at": 0, "keys": "vf.d", "want": "two", "caret": 0, "reg": "one.", "lines": false}
+{"text": "a,b,c", "at": 4, "keys": "dF,", "want": "a,bc", "caret": 3, "reg": ",", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "viwd", "want": " big world", "caret": 0, "reg": "hello", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "viwd", "want": "hello  world", "caret": 6, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 5, "keys": "viwd", "want": "hellobig world", "caret": 5, "reg": " ", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "diw", "want": "hello  world", "caret": 6, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "daw", "want": "hello world", "caret": 6, "reg": "big ", "lines": false}
+{"text": "hello big world", "at": 10, "keys": "daw", "want": "hello big", "caret": 8, "reg": " world", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "ciwX⎋", "want": "hello X world", "caret": 6, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "yiw", "want": "hello big world", "caret": 6, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "yaw", "want": "hello big world", "caret": 6, "reg": "big ", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "d2aw", "want": "hello", "caret": 4, "reg": " big world", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "d3iw", "want": " world", "caret": 0, "reg": "hello big", "lines": false}
+{"text": "a.b c", "at": 0, "keys": "diW", "want": " c", "caret": 0, "reg": "a.b", "lines": false}
+{"text": "a.b c", "at": 0, "keys": "daW", "want": "c", "caret": 0, "reg": "a.b ", "lines": false}
+{"text": "one  two", "at": 4, "keys": "diw", "want": "onetwo", "caret": 3, "reg": "  ", "lines": false}
+{"text": "one  two", "at": 4, "keys": "daw", "want": "one", "caret": 2, "reg": "  two", "lines": false}
+{"text": "end", "at": 1, "keys": "daw", "want": "", "caret": 0, "reg": "end", "lines": false}
+{"text": "x foo", "at": 3, "keys": "daw", "want": "x", "caret": 0, "reg": " foo", "lines": false}
+{"text": "foo bar\nbaz", "at": 4, "keys": "daw", "want": "foo\nbaz", "caret": 2, "reg": " bar", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "viwiwd", "want": "hello world", "caret": 6, "reg": "big ", "lines": false}
+{"text": "foo(bar, baz) end", "at": 5, "keys": "di(", "want": "foo() end", "caret": 4, "reg": "bar, baz", "lines": false}
+{"text": "foo(bar, baz) end", "at": 5, "keys": "da(", "want": "foo end", "caret": 3, "reg": "(bar, baz)", "lines": false}
+{"text": "foo(bar, baz) end", "at": 5, "keys": "dib", "want": "foo() end", "caret": 4, "reg": "bar, baz", "lines": false}
+{"text": "foo(bar, baz) end", "at": 5, "keys": "ci(X⎋", "want": "foo(X) end", "caret": 4, "reg": "bar, baz", "lines": false}
+{"text": "foo(bar, baz) end", "at": 3, "keys": "di(", "want": "foo() end", "caret": 4, "reg": "bar, baz", "lines": false}
+{"text": "foo(bar, baz) end", "at": 12, "keys": "da)", "want": "foo end", "caret": 3, "reg": "(bar, baz)", "lines": false}
+{"text": "a{b{c}d}e", "at": 4, "keys": "di{", "want": "a{b{}d}e", "caret": 4, "reg": "c", "lines": false}
+{"text": "a{b{c}d}e", "at": 4, "keys": "2di{", "want": "a{}e", "caret": 2, "reg": "b{c}d", "lines": false}
+{"text": "a{b{c}d}e", "at": 4, "keys": "daB", "want": "a{bd}e", "caret": 3, "reg": "{c}", "lines": false}
+{"text": "[1, [2]]", "at": 5, "keys": "di[", "want": "[1, []]", "caret": 5, "reg": "2", "lines": false}
+{"text": "<a <b>>", "at": 4, "keys": "di<", "want": "<a <>>", "caret": 4, "reg": "b", "lines": false}
+{"text": "f(\n  x\n)", "at": 5, "keys": "di(", "want": "f(\n)", "caret": 3, "reg": "  x\n", "lines": true}
+{"text": "f(\n  x\n)", "at": 5, "keys": "da(", "want": "f", "caret": 0, "reg": "(\n  x\n)", "lines": false}
+{"text": "no parens", "at": 3, "keys": "di(", "want": "no parens", "caret": 3, "reg": "", "lines": false}
+{"text": "say \"hi there\" ok", "at": 6, "keys": "di\"", "want": "say \"\" ok", "caret": 5, "reg": "hi there", "lines": false}
+{"text": "say \"hi there\" ok", "at": 6, "keys": "da\"", "want": "say ok", "caret": 4, "reg": "\"hi there\" ", "lines": false}
+{"text": "say \"hi there\" ok", "at": 0, "keys": "di\"", "want": "say \"\" ok", "caret": 5, "reg": "hi there", "lines": false}
+{"text": "say \"hi\" or \"yo\"", "at": 9, "keys": "di\"", "want": "say \"hi\"\"yo\"", "caret": 8, "reg": " or ", "lines": false}
+{"text": "it's 'x' y", "at": 6, "keys": "da'", "want": "it's y", "caret": 5, "reg": "'x' ", "lines": false}
+{"text": "a `b` c", "at": 3, "keys": "di`", "want": "a `` c", "caret": 3, "reg": "b", "lines": false}
+{"text": "a(b \"c)\" d)e", "at": 2, "keys": "di(", "want": "a()e", "caret": 2, "reg": "b \"c)\" d", "lines": false}
+{"text": "a \"x\" \"y\"", "at": 5, "keys": "ci\"Z⎋", "want": "a \"x\"Z\"y\"", "caret": 5, "reg": " ", "lines": false}
+{"text": "a \"\"", "at": 2, "keys": "di\"", "want": "a \"\"", "caret": 3, "reg": "", "lines": false}
+{"text": "\"a\" b", "at": 4, "keys": "da\"", "want": "\"a\" b", "caret": 4, "reg": "", "lines": false}
+{"text": "a(b \"c\" d)e", "at": 5, "keys": "ci\"X⎋", "want": "a(b \"X\" d)e", "caret": 5, "reg": "c", "lines": false}
+{"text": "foo(bar, baz) end", "at": 5, "keys": "vi(d", "want": "foo() end", "caret": 4, "reg": "bar, baz", "lines": false}
+{"text": "foo(bar, baz) end", "at": 5, "keys": "va(y", "want": "foo(bar, baz) end", "caret": 3, "reg": "(bar, baz)", "lines": false}
+{"text": "x \"y\" z", "at": 3, "keys": "vi\"d", "want": "x \"\" z", "caret": 3, "reg": "y", "lines": false}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 0, "keys": "dip", "want": "\nsecond para\n\nthird", "caret": 0, "reg": "first para\nstill first\n", "lines": true}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 0, "keys": "dap", "want": "second para\n\nthird", "caret": 0, "reg": "first para\nstill first\n\n", "lines": true}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 25, "keys": "dip", "want": "first para\nstill first\n\n\nthird", "caret": 24, "reg": "second para\n", "lines": true}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 25, "keys": "dap", "want": "first para\nstill first\n\nthird", "caret": 24, "reg": "second para\n\n", "lines": true}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 23, "keys": "dip", "want": "first para\nstill first\nsecond para\n\nthird", "caret": 23, "reg": "\n", "lines": true}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 40, "keys": "dap", "want": "first para\nstill first\n\nsecond para", "caret": 24, "reg": "\nthird\n", "lines": true}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 0, "keys": "yip", "want": "first para\nstill first\n\nsecond para\n\nthird", "caret": 0, "reg": "first para\nstill first\n", "lines": true}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 0, "keys": "cipX⎋", "want": "X\n\nsecond para\n\nthird", "caret": 0, "reg": "first para\nstill first\n", "lines": true}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 0, "keys": "vipd", "want": "\nsecond para\n\nthird", "caret": 0, "reg": "first para\nstill first\n", "lines": true}
+{"text": "first para\nstill first\n\nsecond para\n\nthird", "at": 0, "keys": "2dap", "want": "third", "caret": 0, "reg": "first para\nstill first\n\nsecond para\n\n", "lines": true}
+{"text": "hello big world", "at": 0, "keys": "dw", "want": "big world", "caret": 0, "reg": "hello ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "2dw", "want": "world", "caret": 0, "reg": "hello big ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "d2w", "want": "world", "caret": 0, "reg": "hello big ", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "de", "want": "hello  world", "caret": 6, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 10, "keys": "db", "want": "hello world", "caret": 6, "reg": "big ", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "d0", "want": "big world", "caret": 0, "reg": "hello ", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "d^", "want": "big world", "caret": 0, "reg": "hello ", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "d$", "want": "hello ", "caret": 5, "reg": "big world", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "D", "want": "hello ", "caret": 5, "reg": "big world", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "C!⎋", "want": "hello !", "caret": 6, "reg": "big world", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "cwX⎋", "want": "hello X world", "caret": 6, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 5, "keys": "cwX⎋", "want": "helloXbig world", "caret": 5, "reg": " ", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "ceX⎋", "want": "hello X world", "caret": 6, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "x", "want": "ello big world", "caret": 0, "reg": "h", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "3x", "want": "lo big world", "caret": 0, "reg": "hel", "lines": false}
+{"text": "hello big world", "at": 14, "keys": "x", "want": "hello big worl", "caret": 13, "reg": "d", "lines": false}
+{"text": "hello big world", "at": 14, "keys": "X", "want": "hello big word", "caret": 13, "reg": "l", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "X", "want": "hello big world", "caret": 0, "reg": "", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "2X", "want": "hellbig world", "caret": 4, "reg": "o ", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "sZ⎋", "want": "hello Zig world", "caret": 6, "reg": "b", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "2sZ⎋", "want": "hello Zg world", "caret": 6, "reg": "bi", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "rX", "want": "hello Xig world", "caret": 6, "reg": "", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "3rX", "want": "hello XXX world", "caret": 8, "reg": "", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "9rX", "want": "hello XXXXXXXXX", "caret": 14, "reg": "", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "r⇥", "want": "hello \tig world", "caret": 6, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "dd", "want": "three four\nfive", "caret": 0, "reg": "one two\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "dd", "want": "one two\nfive", "caret": 8, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 21, "keys": "dd", "want": "one two\nthree four", "caret": 8, "reg": "five\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "2dd", "want": "five", "caret": 0, "reg": "one two\nthree four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "5dd", "want": "one two", "caret": 0, "reg": "three four\nfive\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "ccX⎋", "want": "X\nthree four\nfive", "caret": 0, "reg": "one two\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "SX⎋", "want": "one two\nX\nfive", "caret": 8, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "yy", "want": "one two\nthree four\nfive", "caret": 8, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "Y", "want": "one two\nthree four\nfive", "caret": 8, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "2yy", "want": "one two\nthree four\nfive", "caret": 0, "reg": "one two\nthree four\n", "lines": true}
+{"text": "  hi there", "at": 5, "keys": "cc⎋", "want": "", "caret": 0, "reg": "  hi there\n", "lines": true}
+{"text": "one two", "at": 0, "keys": "yw", "want": "one two", "caret": 0, "reg": "one ", "lines": false}
+{"text": "one two", "at": 4, "keys": "y$", "want": "one two", "caret": 4, "reg": "two", "lines": false}
+{"text": "one", "at": 0, "keys": "dwdw", "want": "", "caret": 0, "reg": "one", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "iX⎋", "want": "Xhello big world", "caret": 0, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "aX⎋", "want": "hXello big world", "caret": 1, "reg": "", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "IX⎋", "want": "Xhello big world", "caret": 0, "reg": "", "lines": false}
+{"text": "  hi", "at": 3, "keys": "IX⎋", "want": "  Xhi", "caret": 2, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "AX⎋", "want": "hello big worldX", "caret": 15, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "oX⎋", "want": "one two\nX\nthree four\nfive", "caret": 8, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "OX⎋", "want": "one two\nX\nthree four\nfive", "caret": 8, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 21, "keys": "oX⎋", "want": "one two\nthree four\nfive\nX", "caret": 24, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "3iab⎋", "want": "abababhello big world", "caret": 5, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "2oX⎋", "want": "hello big world\nX\nX", "caret": 18, "reg": "", "lines": false}
+{"text": "abc", "at": 1, "keys": "iXY⌫⎋", "want": "aXbc", "caret": 1, "reg": "", "lines": false}
+{"text": "abc", "at": 1, "keys": "aX←Y⎋", "want": "abYXc", "caret": 2, "reg": "", "lines": false}
+{"text": "", "at": 0, "keys": "ihi⎋", "want": "hi", "caret": 1, "reg": "", "lines": false}
+{"text": "", "at": 0, "keys": "ahi⎋", "want": "hi", "caret": 1, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "vld", "want": "llo big world", "caret": 0, "reg": "he", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "vwd", "want": "ig world", "caret": 0, "reg": "hello b", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "vbd", "want": "ig world", "caret": 0, "reg": "hello b", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "v$d", "want": "", "caret": 0, "reg": "hello big world", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "vey", "want": "hello big world", "caret": 6, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "vex", "want": "hello  world", "caret": 6, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "velohd", "want": "helloworld", "caret": 5, "reg": " big ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "vllcX⎋", "want": "Xlo big world", "caret": 0, "reg": "hel", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "vllsX⎋", "want": "Xlo big world", "caret": 0, "reg": "hel", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "vllrX", "want": "XXXlo big world", "caret": 0, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "v3ld", "want": "o big world", "caret": 0, "reg": "hell", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "Vd", "want": "three four\nfive", "caret": 0, "reg": "one two\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "Vjd", "want": "five", "caret": 0, "reg": "one two\nthree four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "Vkd", "want": "five", "caret": 0, "reg": "one two\nthree four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "Vy", "want": "one two\nthree four\nfive", "caret": 8, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "VjcX⎋", "want": "X\nfive", "caret": 0, "reg": "one two\nthree four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "vjd", "want": "hree four\nfive", "caret": 0, "reg": "one two\nt", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 4, "keys": "vjy", "want": "one two\nthree four\nfive", "caret": 4, "reg": "two\nthree", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 4, "keys": "vjo⎋", "want": "one two\nthree four\nfive", "caret": 4, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "vVd", "want": "three four\nfive", "caret": 0, "reg": "one two\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "Vvd", "want": "ne two\nthree four\nfive", "caret": 0, "reg": "o", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "vjjjd", "want": "ive", "caret": 0, "reg": "one two\nthree four\nf", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 17, "keys": "vkkkd", "want": "one two\nfive", "caret": 6, "reg": "\nthree four", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "v⎋x", "want": "hello ig world", "caret": 6, "reg": "b", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "vllv", "want": "hello big world", "caret": 2, "reg": "", "lines": false}
+{"text": "abcdef", "at": 0, "keys": "vr⎋ld", "want": "cdef", "caret": 0, "reg": "ab", "lines": false}
+{"text": "abcdef", "at": 0, "keys": "vf⎋ld", "want": "cdef", "caret": 0, "reg": "ab", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "ywP", "want": "hello hello big world", "caret": 5, "reg": "hello ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "ywp", "want": "hhello ello big world", "caret": 6, "reg": "hello ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "yw$p", "want": "hello big worldhello ", "caret": 20, "reg": "hello ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "yw3p", "want": "hhello hello hello ello big world", "caret": 18, "reg": "hello ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "xp", "want": "ehllo big world", "caret": 1, "reg": "h", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "dwwP", "want": "big hello world", "caret": 9, "reg": "hello ", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "yyp", "want": "one two\none two\nthree four\nfive", "caret": 8, "reg": "one two\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "yyP", "want": "one two\none two\nthree four\nfive", "caret": 0, "reg": "one two\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "yy2p", "want": "one two\none two\none two\nthree four\nfive", "caret": 8, "reg": "one two\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "ddp", "want": "one two\nfive\nthree four", "caret": 13, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "ddP", "want": "one two\nthree four\nfive", "caret": 8, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 21, "keys": "yyp", "want": "one two\nthree four\nfive\nfive", "caret": 24, "reg": "five\n", "lines": true}
+{"text": "hello big world", "at": 0, "keys": "yiwwviwp", "want": "hello hello world", "caret": 10, "reg": "big", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "yiwwviwP", "want": "hello hello world", "caret": 10, "reg": "hello", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "yiwwviwpP", "want": "hello hellbigo world", "caret": 12, "reg": "big", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "yyjVp", "want": "one two\none two\nfive", "caret": 8, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "yiwjVp", "want": "one two\none\nfive", "caret": 8, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "yyjviwp", "want": "one two\n\none two\n four\nfive", "caret": 9, "reg": "three", "lines": false}
+{"text": "ab", "at": 0, "keys": "ylvp", "want": "ab", "caret": 0, "reg": "a", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "yiwwvp", "want": "hello helloig world", "caret": 10, "reg": "b", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "dw.", "want": "world", "caret": 0, "reg": "big ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "x..", "want": "lo big world", "caret": 0, "reg": "l", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "2x.", "want": "o big world", "caret": 0, "reg": "ll", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "dw2.", "want": "", "caret": 0, "reg": "big world", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "ciwX⎋w.", "want": "hello X X", "caret": 8, "reg": "world", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "iab⎋.", "want": "aabbhello big world", "caret": 2, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "Aab⎋j.", "want": "hello big worldabab", "caret": 18, "reg": "", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "dd.", "want": "five", "caret": 0, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "ddj.", "want": "three four", "caret": 0, "reg": "five\n", "lines": true}
+{"text": "hello big world", "at": 0, "keys": "rXl.", "want": "XXllo big world", "caret": 1, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "3rXw.", "want": "XXXlo XXX world", "caret": 8, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "2dw.", "want": "", "caret": 0, "reg": "world", "lines": false}
+{"text": "foo(bar, baz) end", "at": 5, "keys": "di(.", "want": "foo() end", "caret": 4, "reg": "bar, baz", "lines": false}
+{"text": "\"a\" \"b\"", "at": 1, "keys": "di\"w.", "want": "\"\" \"\"", "caret": 4, "reg": "b", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "xu.", "want": "ello big world", "caret": 0, "reg": "h", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "oX⎋.", "want": "one two\nX\nX\nthree four\nfive", "caret": 10, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "dwu", "want": "hello big world", "caret": 0, "reg": "hello ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "dwdwu", "want": "big world", "caret": 0, "reg": "big ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "dwdwuu", "want": "hello big world", "caret": 0, "reg": "big ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "dwdw2u", "want": "hello big world", "caret": 0, "reg": "big ", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "ciwX⎋u", "want": "hello big world", "caret": 6, "reg": "big", "lines": false}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "2ccX⎋u", "want": "one two\nthree four\nfive", "caret": 8, "reg": "one two\nthree four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 8, "keys": "ddu", "want": "one two\nthree four\nfive", "caret": 8, "reg": "three four\n", "lines": true}
+{"text": "one two\nthree four\nfive", "at": 0, "keys": "oX⎋u", "want": "one two\nthree four\nfive", "caret": 0, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "xxxu", "want": "llo big world", "caret": 0, "reg": "l", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "3xu", "want": "hello big world", "caret": 0, "reg": "hel", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "ywPu", "want": "hello big world", "caret": 0, "reg": "hello ", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "iab⎋u", "want": "hello big world", "caret": 0, "reg": "", "lines": false}
+{"text": "hello big world", "at": 6, "keys": "rXu", "want": "hello big world", "caret": 6, "reg": "", "lines": false}
+{"text": "hello big world", "at": 0, "keys": "vlldu", "want": "hello big world", "caret": 0, "reg": "hel", "lines": false}
+{"text": "abc", "at": 0, "keys": "yl", "want": "abc", "caret": 0, "reg": "a", "lines": false}
+{"text": "abc", "at": 2, "keys": "dl", "want": "ab", "caret": 1, "reg": "c", "lines": false}
+{"text": "abc", "at": 0, "keys": "5dl", "want": "", "caret": 0, "reg": "abc", "lines": false}
+{"text": "abc", "at": 1, "keys": "d5l", "want": "a", "caret": 0, "reg": "bc", "lines": false}
+{"text": "abc", "at": 1, "keys": "cl⎋X⎋", "want": "ac", "caret": 0, "reg": "b", "lines": false}
+{"text": "abc", "at": 1, "keys": "clX⎋", "want": "aXc", "caret": 1, "reg": "b", "lines": false}
+{"text": "abc", "at": 2, "keys": "dh", "want": "ac", "caret": 1, "reg": "b", "lines": false}
+{"text": "abc", "at": 2, "keys": "d9h", "want": "c", "caret": 0, "reg": "ab", "lines": false}
+{"text": "abc", "at": 0, "keys": "dh", "want": "abc", "caret": 0, "reg": "", "lines": false}
+{"text": "abc", "at": 0, "keys": "chX⎋", "want": "Xabc", "caret": 0, "reg": "", "lines": false}
+{"text": "abc", "at": 2, "keys": "yh", "want": "abc", "caret": 1, "reg": "b", "lines": false}
+{"text": "abc", "at": 0, "keys": "ylyh", "want": "abc", "caret": 0, "reg": "", "lines": false}
+{"text": "abc", "at": 0, "keys": "yldh", "want": "abc", "caret": 0, "reg": "a", "lines": false}
+{"text": "a\n\nb", "at": 2, "keys": "dl", "want": "a\n\nb", "caret": 2, "reg": "", "lines": false}
+{"text": "a\n\nb", "at": 2, "keys": "clX⎋", "want": "a\nX\nb", "caret": 2, "reg": "", "lines": false}
+{"text": "a\nbc", "at": 2, "keys": "dh", "want": "a\nbc", "caret": 2, "reg": "", "lines": false}
+{"text": "ab\ncd", "at": 1, "keys": "2dl", "want": "a\ncd", "caret": 0, "reg": "b", "lines": false}
+{"text": "abcd", "at": 0, "keys": "dl..", "want": "d", "caret": 0, "reg": "c", "lines": false}
+{"text": "abcd", "at": 3, "keys": "dh.", "want": "ad", "caret": 1, "reg": "b", "lines": false}
+{"text": "café", "at": 3, "keys": "dl", "want": "caf", "caret": 2, "reg": "é", "lines": false}
+{"text": "café", "at": 5, "keys": "dh", "want": "caé", "caret": 2, "reg": "f", "lines": false}
+{"text": "", "at": 0, "keys": "dl", "want": "", "caret": 0, "reg": "", "lines": false}
+{"text": "abc", "at": 0, "keys": "dlu", "want": "abc", "caret": 0, "reg": "a", "lines": false}
+{"text": "abc", "at": 1, "keys": "ylvp", "want": "abc", "caret": 1, "reg": "b", "lines": false}
+{"text": "ab", "at": 0, "keys": "ylvP", "want": "ab", "caret": 0, "reg": "a", "lines": false}
+{"text": "ab", "at": 0, "keys": "yllvp", "want": "aa", "caret": 1, "reg": "b", "lines": false}
+{"text": "abc", "at": 0, "keys": "ylvlp", "want": "ac", "caret": 0, "reg": "ab", "lines": false}
+{"text": "a\n\nb", "at": 0, "keys": "yljyl", "want": "a\n\nb", "caret": 2, "reg": "", "lines": false}
+{"text": "a\n\nb", "at": 0, "keys": "yljdl", "want": "a\n\nb", "caret": 2, "reg": "a", "lines": false}
+{"text": "a\n\nb", "at": 0, "keys": "yljcl⎋", "want": "a\n\nb", "caret": 2, "reg": "a", "lines": false}
+{"text": "abc", "at": 0, "keys": "ylch⎋", "want": "abc", "caret": 0, "reg": "a", "lines": false}
+{"text": "abc", "at": 0, "keys": "yl$yl", "want": "abc", "caret": 2, "reg": "c", "lines": false}
+{"text": "abc", "at": 2, "keys": "chX⎋", "want": "aXc", "caret": 1, "reg": "b", "lines": false}
+{"text": "café!", "at": 5, "keys": "dh", "want": "caf!", "caret": 3, "reg": "é", "lines": false}
+{"text": "ab\ncd", "at": 3, "keys": "d⌫", "want": "abcd", "caret": 2, "reg": "\n", "lines": false}
+{"text": "ab\ncd", "at": 3, "keys": "c⌫X⎋", "want": "abXcd", "caret": 2, "reg": "\n", "lines": false}
+{"text": "ab\ncd", "at": 3, "keys": "y⌫", "want": "ab\ncd", "caret": 1, "reg": "b", "lines": false}
+{"text": "ab\ncd", "at": 4, "keys": "3d⌫", "want": "ad", "caret": 1, "reg": "b\nc", "lines": false}
+{"text": "ab\ncd", "at": 4, "keys": "3y⌫", "want": "ab\ncd", "caret": 0, "reg": "ab\nc", "lines": false}
+{"text": "a\n\nb", "at": 3, "keys": "d⌫", "want": "a\nb", "caret": 2, "reg": "\n", "lines": true}
+{"text": "a\n\nb", "at": 2, "keys": "d⌫", "want": "a\nb", "caret": 0, "reg": "\n", "lines": false}
+{"text": "a\n\nb", "at": 3, "keys": "y⌫", "want": "a\n\nb", "caret": 2, "reg": "\n", "lines": true}
+{"text": "abc", "at": 2, "keys": "d⌫", "want": "ac", "caret": 1, "reg": "b", "lines": false}
+{"text": "abc", "at": 0, "keys": "d⌫", "want": "abc", "caret": 0, "reg": "", "lines": false}
+{"text": "abc", "at": 0, "keys": "ylc⌫X⎋", "want": "Xabc", "caret": 0, "reg": "a", "lines": false}
+{"text": "ab\ncd", "at": 3, "keys": "d⌫u", "want": "ab\ncd", "caret": 1, "reg": "\n", "lines": false}
+{"text": "ab\ncd\nef", "at": 6, "keys": "d⌫j0.", "want": "abcdef", "caret": 2, "reg": "\n", "lines": false}
+{"text": "abc", "at": 2, "keys": "2d⌫", "want": "c", "caret": 0, "reg": "ab", "lines": false}
+{"text": "ab\ncd", "at": 3, "keys": "dh", "want": "ab\ncd", "caret": 3, "reg": "", "lines": false}
+{"text": "ab\ncd", "at": 3, "keys": "d␈", "want": "abcd", "caret": 2, "reg": "\n", "lines": false}
+{"text": "abc", "at": 2, "keys": "c␈X⎋", "want": "aXc", "caret": 1, "reg": "b", "lines": false}
+{"text": "ab\ncd\nef", "at": 6, "keys": "3d⌫", "want": "ab\nef", "caret": 3, "reg": "cd\n", "lines": true}
+{"text": "a\nb\nc", "at": 4, "keys": "2c⌫X⎋", "want": "a\nXc", "caret": 2, "reg": "b\n", "lines": true}
+{"text": "ab\ncd\nef", "at": 6, "keys": "3d⌫p", "want": "ab\nef\ncd", "caret": 6, "reg": "cd\n", "lines": true}
+{"text": "  ab\ncd", "at": 5, "keys": "4d⌫", "want": " cd", "caret": 1, "reg": " ab\n", "lines": false}
+{"text": "abc\ndef", "at": 4, "keys": "2y⌫", "want": "abc\ndef", "caret": 1, "reg": "bc", "lines": false}
+{"text": "  abc\ndef", "at": 6, "keys": "5y⌫", "want": "  abc\ndef", "caret": 0, "reg": "  abc\n", "lines": true}
+{"text": "ab\n\ncd", "at": 0, "keys": "2CX⎋", "want": "X\ncd", "caret": 0, "reg": "ab\n", "lines": false}
+{"text": "ab\n\ncd", "at": 0, "keys": "c2$X⎋p", "want": "Xab\n\ncd", "caret": 1, "reg": "ab\n", "lines": false}
+{"text": " \n  \nx", "at": 2, "keys": "2d⌫", "want": "x", "caret": 0, "reg": " \n  \n", "lines": true}

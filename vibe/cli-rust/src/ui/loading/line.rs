@@ -40,16 +40,23 @@ pub(super) fn measured(app: &App, width: Option<u16>) -> Option<Vec<Span<'static
 
 fn build(app: &App, width: Option<u16>, show_egg: bool) -> Option<Vec<Span<'static>>> {
     // The main loading row is hidden while a subagent is viewed, which
-    // shows the subagent's own status instead (Running / Waiting for input).
+    // shows the subagent's own status instead (Running / Waiting for input)
+    // and the key that interrupts it.
     if let Some(child) = app.subagents.viewed_child() {
         let status = crate::subagents::subagent_loading_status(child.status)?;
         let anim = &app.view.loading;
         let color = |pos: usize| Style::default().fg(anim.color_at(pos));
-        return Some(vec![
+        let mut spans = vec![
             Span::styled(anim.snake.render(), color(0)),
             Span::raw(" "),
             Span::styled(status.to_owned(), color(1)),
-        ]);
+        ];
+        let hints = hint::running(app);
+        if !hints.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        hint::push(&mut spans, String::new(), &hints);
+        return Some(spans);
     }
     if failure::rows(app, width.unwrap_or(0)) > 0 {
         return None;

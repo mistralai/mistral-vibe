@@ -464,6 +464,7 @@ pub(crate) fn validate_settings(settings: &HarnessSettings) -> Result<(), CoreEr
         ));
     }
     settings.tools.large_output.validate()?;
+    settings.tools.command_environment.validate()?;
     if let Some(bash_timeout) = &settings.tools.bash_timeout {
         bash_timeout.validate()?;
     }

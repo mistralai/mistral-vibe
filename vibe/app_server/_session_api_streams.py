@@ -293,6 +293,10 @@ class SessionApiStreams:
         self._retry_children.add(session_id)
         return True
 
+    def is_following(self, session_id: str) -> bool:
+        """Whether this sequence still has a follower for the Session."""
+        return not self._stopped and session_id in self._followers
+
     def has_queued_batches(self, session_id: str) -> bool:
         """Whether ``session_id`` has unread batches queued for its active stream."""
         return self._queued_batches.get(session_id, 0) > 0

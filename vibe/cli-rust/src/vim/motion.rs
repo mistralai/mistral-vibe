@@ -150,6 +150,22 @@ pub(super) fn line_start(input: &str, n: usize) -> usize {
     down(input, 0, n.saturating_sub(1)).unwrap_or(0)
 }
 
+/// `n` graphemes right of `cursor`, stopping at its line's end.
+pub(super) fn right_on_line(input: &str, cursor: usize, n: usize) -> usize {
+    let end = line_bounds(input, cursor).1;
+    repeat(n, cursor, |at| if at < end { right(input, at) } else { at })
+}
+
+/// `n` graphemes left of `cursor`, stopping at its line's start.
+pub(super) fn left_on_line(input: &str, cursor: usize, n: usize) -> usize {
+    let start = line_bounds(input, cursor).0;
+    repeat(
+        n,
+        cursor,
+        |at| if at > start { left(input, at) } else { at },
+    )
+}
+
 /// `step` applied `n` times from `at`.
 pub(super) fn repeat(n: usize, at: usize, step: impl Fn(usize) -> usize) -> usize {
     (0..n).fold(at, |at, _| step(at))

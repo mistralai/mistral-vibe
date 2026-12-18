@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         MCPRouteSnapshot,
     )
     from vibe.app_server._session_data_store import ToolCallRecord
+    from vibe.app_server._target_connectors import TargetConnectorRouteSnapshot
 
 _UI_URI_SCHEME: Final = "ui://"
 
@@ -177,7 +178,9 @@ class SessionMcpApps:
         self._recorded = {**recorded, **self._recorded}
 
     def update_routes(
-        self, snapshot: ConnectorRouteSnapshot, catalog: ResolvedConnectorCatalog
+        self,
+        snapshot: ConnectorRouteSnapshot | TargetConnectorRouteSnapshot,
+        catalog: ResolvedConnectorCatalog,
     ) -> None:
         uris = {
             (connector.raw_id, tool.raw_name): tool.ui_resource_uri

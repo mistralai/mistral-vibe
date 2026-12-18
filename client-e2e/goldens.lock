@@ -407,7 +407,7 @@ conversation/subagent_stopped_result b3dfd76532fc
 
 conversation/subagent_view_complete_history e1bd74262693
 
-conversation/subagent_view_ctrl_c 7a7f2c2eabcb
+conversation/subagent_view_ctrl_c 0e8e55fe50b0
 
 conversation/subagent_view_empty 7a7f2c2eabcb
 
@@ -426,6 +426,10 @@ conversation/subagent_view_raw_toggle 912230d43606
 conversation/subagent_view_read_failed 7a7f2c2eabcb
 
 conversation/subagent_view_status 7058057c784f
+
+conversation/subagent_view_stop_hints 4e8499f257a7
+
+conversation/subagent_view_stop_keys f677406f60aa
 
 conversation/subagent_view_switch_child 54769a491eb6
 
@@ -451,7 +455,7 @@ conversation/todo_panel_escape_question 4c1376fb6751
 
 conversation/todo_panel_question c774d4977819
 
-conversation/tool_approval d26bf23b9e18
+conversation/tool_approval f93f6570451d
 
 conversation/tool_approval_click 6b1aadf043bf
 
@@ -470,6 +474,8 @@ conversation/tool_approval_long_diff c774d4977819
 conversation/tool_approval_long_values c774d4977819
 
 conversation/tool_approval_once_only ac59611ff6a4
+
+conversation/tool_approval_outside_scope 1c8d5a80528c
 
 conversation/tool_approval_scroll 3cb735560aed
 
@@ -759,6 +765,8 @@ hover/sticky_prompt a4c9f05544ca
 
 input/bash_failed e33d6d29d307
 
+input/bash_key_at_text_start 8b74ed2f17be
+
 input/bash_mode 94e92a35f39a
 
 input/bash_no_output 0b206c6b660d
@@ -793,7 +801,7 @@ input/escape_no_quit f68c2a687b76
 
 input/history_recall 168a1596c678
 
-input/literal_mode_prefix a356f74ad0ef
+input/literal_mode_prefix 39d1dfef41d4
 
 input/long_paste_click_toggle 026e27b2117b
 
@@ -810,6 +818,8 @@ input/pasted_slash_completion f017ea2887ed
 input/program_status_reply abcf4ef9747b
 
 input/prompt_while_bash_running 5af1aecd21a6
+
+input/recall_literal_prefix c774d4977819
 
 input/refusal_cleared_by_key c774d4977819
 
@@ -838,6 +848,8 @@ input/typeahead_draft f017ea2887ed
 input/typeahead_submit c26501970f8c
 
 input/typed_prompt_interrupt_hint c774d4977819
+
+input/vim_char_operators f017ea2887ed
 
 input/vim_count_repeat 3f97bb092655
 
@@ -1118,6 +1130,8 @@ markdown/table_wrap_resize 4b119ff3b100
 markdown/wide_link 6150f2170540
 
 markdown/wrapped_link_hover b3f66e9180e3
+
+mcp/connector_auth_short_terminal bb8b8bae201b
 
 mcp/connector_connect_error 31073e5fa591
 
@@ -1675,17 +1689,23 @@ queue/two_queued_prompts 50f3cce039e1
 
 rail/agents_list c774d4977819
 
-rail/agents_list_expand 6758eed194f0
+rail/agents_list_expand 91bd14170585
 
-rail/agents_list_open 8bde2b0882ad
+rail/agents_list_open 55ac78ba9aee
 
-rail/arrow_windows a6339e449891
+rail/agents_stop a589dca41fad
+
+rail/agents_stop_all cc88df69ecb1
+
+rail/agents_stop_all_failed 96ab39b67b68
+
+rail/arrow_windows 7d65100d2e99
 
 rail/child_view_esc c774d4977819
 
 rail/click_chip_closes c774d4977819
 
-rail/click_window caed905b0ad1
+rail/click_window 4b327d61dac2
 
 rail/copy_notice_above 2f402b86d1e9
 
@@ -2733,7 +2753,7 @@ text_selection/streaming_selection 3302111f515f
 
 text_selection/subagent_list_collapses_composer_selection c774d4977819
 
-text_selection/subagent_list_press_keeps_hovered_row d04f88c51365
+text_selection/subagent_list_press_keeps_hovered_row 68b35b70e25a
 
 text_selection/table_cell_autoscroll_boundary c774d4977819
 
@@ -2761,7 +2781,7 @@ text_selection/wrapped_tool_output_copy c774d4977819
 
 text_selection/wrapped_transcript_copy c774d4977819
 
-theme/ansi_dark_subagent_hover 7aba715fa38b
+theme/ansi_dark_subagent_hover 2fee59e97773
 
 theme/ansi_light_config_scrollbar 966d434865ed
 

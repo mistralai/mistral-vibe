@@ -24,7 +24,7 @@ pub(crate) fn configuration_update_changes_system_prompt(
                     .settings
                     .tools
                     .command_environment
-                    .changes_system_prompt(settings.tools.command_environment)
+                    .changes_system_prompt(&settings.tools.command_environment)
                 || current
                     .settings
                     .tools

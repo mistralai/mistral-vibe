@@ -2794,6 +2794,97 @@ def test_a_client_sessions_stdio_command_is_looked_up_on_its_path(
     assert paths == [expected]
 
 
+@pytest.mark.parametrize("client", [True, False], ids=["client", "private"])
+def test_a_sessions_stdio_server_starts_in_its_folder_unless_its_config_says(
+    tmp_path: Path, client: bool
+) -> None:
+    """*Prepare*: A session in its folder, with a client's environment or
+        none (a private app server such as vibe-acp or Desktop); stdio servers
+        whose config sets no ``cwd``, an absolute one and a relative one; an
+        HTTP server.
+    *Do*: Build the harness MCP catalog with the stdio defaults and folder
+        the adapter derives from the session.
+    *Assert*: A server with no ``cwd`` starts in the session's folder, in a
+        private session too (an app server hosting sessions in several folders
+        never starts them in its own); an absolute ``cwd`` is kept; a relative
+        one is taken under the session's folder; the HTTP server gets none.
+        The catalog an MCP app's source reads gives each server the same
+        fingerprint as the config the Runtime contacts, the client's inherited
+        variables included, so its requests are not refused as changed.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.vibe._mcp_apps import mcp_app_fingerprint
+    from vibe.app_server._session_backend_port import (
+        MCPAuthorizationRef,
+        ResolvedMCPServerConfig,
+    )
+    from vibe.app_server._unified_harness_backend_adapter import (
+        _as_session_starts,
+        _harness_mcp_catalog,
+        _mcp_session_folder,
+        _mcp_stdio_defaults,
+    )
+    from vibe.utils.session_environment import SessionEnvironment
+
+    # Prepare
+    session = tmp_path / "session"
+    context = cast(
+        Any,
+        SimpleNamespace(
+            environment=SessionEnvironment(vars={"PATH": "/client/bin"})
+            if client
+            else None,
+            workspace=SimpleNamespace(workspace=SimpleNamespace(cwd=session)),
+        ),
+    )
+    base = ResolvedMCPServerConfig(
+        name="none",
+        transport="stdio",
+        url=None,
+        command="./mcp.sh",
+        args=(),
+        cwd=None,
+        env={},
+        authorization=MCPAuthorizationRef("tools", "fp", "none", "r"),
+        prompt=None,
+        startup_timeout_s=30.0,
+        tool_timeout_s=300.0,
+        sampling_enabled=False,
+        disabled=False,
+        disabled_tools=frozenset(),
+    )
+    servers = (
+        base,
+        replace(base, name="absolute", cwd=tmp_path / "config"),
+        replace(base, name="relative", cwd=Path("tools")),
+        replace(base, name="http", transport="http", url="https://x", command=None),
+    )
+
+    resolved = ResolvedMCPCatalog(revision="test", servers=servers)
+
+    # Do
+    catalog = _harness_mcp_catalog(
+        resolved,
+        None,
+        stdio=_mcp_stdio_defaults(context),
+        session_folder=_mcp_session_folder(context),
+    )
+    app_sources = _as_session_starts(
+        resolved, _mcp_stdio_defaults(context), _mcp_session_folder(context)
+    )
+
+    # Assert
+    assert {server.name: server.cwd for server in catalog.servers} == {
+        "none": session,
+        "absolute": tmp_path / "config",
+        "relative": session / "tools",
+        "http": None,
+    }
+    assert [mcp_app_fingerprint(server) for server in app_sources.servers] == [
+        mcp_app_fingerprint(server) for server in catalog.servers
+    ]
+
+
 @pytest.mark.asyncio
 async def test_unified_harness_session_start_records_the_unified_harness(
     caplog: pytest.LogCaptureFixture, process_services: ProcessServices
@@ -15077,6 +15168,7 @@ async def test_a_move_waits_for_an_agent_note_in_flight() -> None:
     class _Session:
         started = True
         active_turn_id: str | None = None
+        cwd: str | None = None
 
         def __init__(self) -> None:
             self.instructions_agent: str | None = None

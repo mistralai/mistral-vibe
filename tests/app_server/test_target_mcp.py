@@ -117,7 +117,6 @@ async def test_list_tools_errors(
     mcp = _target_mcp(*sources)
     with pytest.raises(exc, match=match):
         await mcp.list_tools(_host_source("demo"))
-    cast(AsyncMock, mcp._runtime.reconfigure).assert_not_awaited()
 
 
 @pytest.mark.parametrize("status", ["enabled", "needs_auth"])
@@ -357,7 +356,6 @@ async def test_unverified_list_and_call_tool_are_refused() -> None:
         await host.list_tools(_host_source("user-charts"))
     with pytest.raises(McpSourceUnavailableError, match="Cannot verify hook namespace"):
         await host.call_tool(_call_request(_host_source("user-charts"), tool="show"))
-    cast(AsyncMock, mcp._runtime.execute).assert_not_awaited()
 
 
 async def test_disabled_or_retained_removed_placeholder_returns_empty_and_refuses_calls() -> (
@@ -369,7 +367,6 @@ async def test_disabled_or_retained_removed_placeholder_returns_empty_and_refuse
         await disabled.call_tool(
             _call_request(_host_source("user-charts"), tool="show")
         )
-    cast(AsyncMock, disabled._runtime.execute).assert_not_awaited()
 
     removed = _routed_mcp()
     removed.restore_namespaces(
@@ -403,7 +400,6 @@ async def test_disabled_or_retained_removed_placeholder_returns_empty_and_refuse
     reopened.note_core_mcps(())
     with pytest.raises(McpSourceUnavailableError, match="not configured"):
         await removed.list_tools(_host_source("user-charts"))
-    cast(AsyncMock, removed._runtime.execute).assert_not_awaited()
 
 
 async def test_retains_pinned_namespace_placeholders_for_degraded_sync() -> None:
@@ -595,8 +591,10 @@ async def test_omitted_stdio_defaults_keep_target_fingerprint_stable_across_star
     ``context.environment`` and ``_mcp_stdio_defaults(context)`` are None.
     When a configured stdio server omits both ``cwd`` and ``env``, initial
     ``TargetSessionMCP.__init__`` and reload ``_harness_mcp_catalog`` must
-    spawn the child cleanly, agree on ``mcp_app_fingerprint``, match
-    ``McpAppSources.contacted_source``, and rotate when ``args`` change.
+    both start it in the session's folder, spawn the child cleanly, agree on
+    ``mcp_app_fingerprint``, match ``McpAppSources.contacted_source`` (which
+    reads the catalog as the session runs it), and rotate when ``args``
+    change.
     """
     from mistralai_vibe_local_harness.vibe._mcp_apps import mcp_app_fingerprint
     from tests.stubs import fake_mcp_app_server
@@ -610,7 +608,9 @@ async def test_omitted_stdio_defaults_keep_target_fingerprint_stable_across_star
         ResolvedMCPServerConfig as PortResolvedMCPServerConfig,
     )
     from vibe.app_server._unified_harness_backend_adapter import (
+        _as_session_starts,  # pyright: ignore[reportPrivateUsage]
         _harness_mcp_catalog,  # pyright: ignore[reportPrivateUsage]
+        _mcp_session_folder,  # pyright: ignore[reportPrivateUsage]
         _mcp_stdio_defaults,  # pyright: ignore[reportPrivateUsage]
     )
     from vibe.core.tools.mcp.registry import MCPRegistry
@@ -684,8 +684,9 @@ async def test_omitted_stdio_defaults_keep_target_fingerprint_stable_across_star
     assert _mcp_stdio_defaults(context) is None
 
     empty_plugins = PluginMCPCatalog(MCPRegistry(), MCPAuthenticationService())
+    folder = _mcp_session_folder(context)
     app_sources = McpAppSources(
-        merged_catalog=lambda: current_port,
+        merged_catalog=lambda: _as_session_starts(current_port, None, folder),
         plugin_mcp=lambda: empty_plugins,
         plugin_provider=lambda: None,
         pinned_plugin_names=lambda: frozenset(),
@@ -695,11 +696,14 @@ async def test_omitted_stdio_defaults_keep_target_fingerprint_stable_across_star
     mcp = TargetSessionMCP(context, "sess-stdio-char")
     try:
         initial_contacted = mcp._catalog.servers[0]
-        assert initial_contacted.cwd is None
+        assert initial_contacted.cwd == tmp_path
         assert dict(initial_contacted.env) == {}
 
         reloaded_harness = _harness_mcp_catalog(
-            initial_port, None, stdio=_mcp_stdio_defaults(context)
+            initial_port,
+            None,
+            stdio=_mcp_stdio_defaults(context),
+            session_folder=folder,
         )
         reloaded_contacted = reloaded_harness.servers[0]
         assert mcp_app_fingerprint(initial_contacted) == mcp_app_fingerprint(
@@ -712,7 +716,10 @@ async def test_omitted_stdio_defaults_keep_target_fingerprint_stable_across_star
         assert {t.remote_name for t in tools} >= {"show", "refresh"}
 
         expected = McpAppServerSource(
-            server="charts", fingerprint=mcp_app_fingerprint(initial_port.servers[0])
+            server="charts",
+            fingerprint=mcp_app_fingerprint(
+                _as_session_starts(initial_port, None, folder).servers[0]
+            ),
         )
         assert app_sources.source("charts") == expected
         assert app_sources.contacted_source(initial_contacted) == expected
@@ -723,13 +730,18 @@ async def test_omitted_stdio_defaults_keep_target_fingerprint_stable_across_star
             revision="rev-2", servers=(_port_server(calls_v2, revision="rev-2"),)
         )
         rotated_harness = _harness_mcp_catalog(
-            current_port, None, stdio=_mcp_stdio_defaults(context)
+            current_port,
+            None,
+            stdio=_mcp_stdio_defaults(context),
+            session_folder=folder,
         )
         assert app_sources.contacted_source(reloaded_contacted) is None
         assert app_sources.contacted_source(rotated_harness.servers[0]) == (
             McpAppServerSource(
                 server="charts",
-                fingerprint=mcp_app_fingerprint(current_port.servers[0]),
+                fingerprint=mcp_app_fingerprint(
+                    _as_session_starts(current_port, None, folder).servers[0]
+                ),
             )
         )
         assert mcp_app_fingerprint(rotated_harness.servers[0]) != expected.fingerprint

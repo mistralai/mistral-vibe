@@ -502,7 +502,7 @@ fn reserved_direct_names(config: &HarnessConfig) -> impl Iterator<Item = &'stati
     tool_discovery::direct_names()
         .chain(programmatic_tool_calling::direct_names())
         .chain(assembly::reserved_direct_names(
-            config.settings.tools.command_environment,
+            &config.settings.tools.command_environment,
             config.settings.tools.skills,
         ))
 }

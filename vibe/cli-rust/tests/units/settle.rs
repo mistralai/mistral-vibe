@@ -6,17 +6,12 @@ use std::time::{Duration, Instant};
 
 use vibe_rs::utils::settle::drain_settled;
 
-fn send_spaced(tx: &mpsc::SyncSender<u32>, count: u32, gap: Duration) {
-    for value in 1..=count {
-        let _ = tx.send(value);
-        sleep(gap);
-    }
-}
-
 #[test]
 fn a_burst_that_goes_quiet_collects_every_value() {
     let (tx, rx) = mpsc::sync_channel(16);
-    send_spaced(&tx, 3, Duration::from_millis(5));
+    for value in 1..=3 {
+        let _ = tx.send(value);
+    }
     let burst = drain_settled(&rx, 0, Duration::from_millis(60), Duration::from_secs(5));
     assert_eq!(burst, vec![0, 1, 2, 3]);
 }

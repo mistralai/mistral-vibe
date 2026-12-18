@@ -157,8 +157,6 @@ fn tab<T: PartialEq + Copy>(tabs: &[(T, Rect)], open: T, at: (u16, u16)) -> Opti
 fn option(app: &mut App, target: MouseTarget, at: (u16, u16)) -> Option<Hover> {
     let list: &dyn OptionView = match target {
         MouseTarget::Approval => &app.approval.list,
-        MouseTarget::McpOAuth => &app.mcp_oauth.list,
-        MouseTarget::ConnectorAuth => &app.connector_auth.list,
         MouseTarget::OidcRecovery => &app.oidc_recovery.list,
         MouseTarget::OidcMigration => app.oidc_migration.list_at(at),
         MouseTarget::OrgPicker => app.org_picker.list_at(at),

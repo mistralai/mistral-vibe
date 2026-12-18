@@ -1787,12 +1787,25 @@ def _descriptor_fingerprint(server: ResolvedMCPServerConfig) -> str:
     on its search path, a relative path under its working folder) also counts
     the program found: hosts whose search paths or working folders give
     different programs for the same config never take each other's tools.
+    A stdio server a project declares also counts that project's root and
+    the folder it starts in: the same ``uv run server.py`` in two projects,
+    or in two folders of one project, runs two scripts.
     """
     fingerprint = server.authorization.server_fingerprint
-    if server.program is None:
+    parts: list[str] = []
+    if server.program is not None:
+        parts += ["program", server.program]
+    if server.transport == "stdio" and server.project_root is not None:
+        parts += [
+            "project",
+            str(server.project_root),
+            "cwd",
+            working_folder(server.cwd),
+        ]
+    if not parts:
         return fingerprint
     digest = hashlib.sha256()
-    for part in (fingerprint, "program", server.program):
+    for part in (fingerprint, *parts):
         digest.update(part.encode())
         digest.update(b"\0")
     return digest.hexdigest()

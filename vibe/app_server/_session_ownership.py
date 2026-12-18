@@ -131,7 +131,7 @@ def no_holder(session_id: str) -> RequestFailure:
     return RequestFailure(
         ProtocolErrorCode.CONFLICT,
         f"Session {session_id} runs with no client holding it",
-        {"reason": NO_HOLDER},
+        {"reason": NO_HOLDER, "sessionId": session_id},
     )
 
 

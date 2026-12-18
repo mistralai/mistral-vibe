@@ -25,15 +25,33 @@ const ANSWERS: [(&str, &str, ApprovalDecisionType); 4] = [
 
 /// Older servers send no `choices`: they offer every answer.
 pub fn options(detail: &ApprovalDetail) -> Vec<ApprovalOption> {
+    let outside = detail.is_outside_default_scope();
+    let outside_has_path = detail.resolved_path().is_some();
     ANSWERS
         .iter()
-        .filter(|(wire, ..)| detail.choices.is_empty() || detail.choices.iter().any(|c| c == wire))
+        .filter(|(wire, _, decision)| {
+            if outside {
+                let allowed = match decision {
+                    ApprovalDecisionType::Deny => true,
+                    ApprovalDecisionType::Approve => outside_has_path,
+                    _ => false,
+                };
+                if !allowed {
+                    return false;
+                }
+            }
+            detail.choices.is_empty() || detail.choices.iter().any(|c| c == wire)
+        })
         .map(|&(wire, label, decision)| {
-            let scope = detail
-                .grant_scopes
-                .get(wire)
-                .map(|scopes| scope_text(scopes))
-                .unwrap_or_default();
+            let scope = if outside {
+                String::new()
+            } else {
+                detail
+                    .grant_scopes
+                    .get(wire)
+                    .map(|scopes| scope_text(scopes))
+                    .unwrap_or_default()
+            };
             let label = if scope.is_empty() {
                 label.to_owned()
             } else {

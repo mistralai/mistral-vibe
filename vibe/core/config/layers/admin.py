@@ -70,6 +70,14 @@ ENFORCED_LAYERS: frozenset[str] = frozenset({
 })
 
 
+def enforced_layers(
+    orchestrator: ConfigOrchestrator[Any],
+) -> list[AdminConfigLayer | LocalManagedConfigLayer]:
+    """The enforced layers present, highest precedence first: cloud admin, then the managed file."""
+    layers = (admin_layer(orchestrator), local_managed_layer(orchestrator))
+    return [layer for layer in layers if layer is not None]
+
+
 def enforced_keys(orchestrator: ConfigOrchestrator[Any]) -> list[str]:
     """The keys the cloud org config currently enforces; empty without an admin layer."""
     layer = admin_layer(orchestrator)
@@ -80,9 +88,7 @@ def defines_provider(orchestrator: ConfigOrchestrator[Any], name: str) -> bool:
     """Whether an enforced config layer defines provider ``name``, which replaces any
     other layer's provider of that name.
     """
-    for layer in (admin_layer(orchestrator), local_managed_layer(orchestrator)):
-        if layer is None:
-            continue
+    for layer in enforced_layers(orchestrator):
         providers = layer.snapshot().get("providers")
         if isinstance(providers, list) and any(
             isinstance(provider, dict) and provider.get("name") == name

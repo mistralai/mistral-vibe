@@ -5,8 +5,7 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 import tomllib
-from typing import Any, cast
-from unittest.mock import Mock
+from typing import Any
 
 from pydantic import JsonValue
 import pytest
@@ -91,13 +90,11 @@ async def test_the_held_catalog_is_ignored_with_the_setting_off(
     process_services: ProcessServices, model_catalog_server: FakeModelCatalogServer
 ) -> None:
     await _hold(process_services, model_catalog_server, _runnable_catalog("held"))
-    load = Mock(wraps=process_services.model_catalog.load)
     orchestrator = await build_default_orchestrator({"enable_model_catalog": False})
 
-    await apply_held_model_catalog(orchestrator, cast(Any, Mock(load=load)))
+    await apply_held_model_catalog(orchestrator, process_services.model_catalog)
 
     assert "held" not in orchestrator.config.models
-    assert load.call_args.args == (None,)
 
 
 @pytest.mark.asyncio

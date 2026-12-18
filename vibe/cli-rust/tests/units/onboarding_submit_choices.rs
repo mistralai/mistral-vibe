@@ -10,12 +10,12 @@ use vibe_rs::setup::wizard::OnboardingState;
 
 fn custom_domain_state() -> OnboardingState {
     let mut state = OnboardingState::default();
-    state.context.provider.api_base = "https://api.globalaegis.net/v1".into();
-    state.context.provider.browser_auth_base_url = Some("https://console.globalaegis.net".into());
+    state.context.provider.api_base = "https://api.acme.example/v1".into();
+    state.context.provider.browser_auth_base_url = Some("https://console.acme.example".into());
     state.context.provider.browser_auth_api_base_url =
-        Some("https://console.globalaegis.net/api".into());
+        Some("https://console.acme.example/api".into());
     state.context.provider.browser_auth_allow_origin_rewrite = true;
-    state.context.console_base_url = "https://console.globalaegis.net".into();
+    state.context.console_base_url = "https://console.acme.example".into();
     state
 }
 
@@ -29,17 +29,17 @@ fn the_provider_view_rides_the_wire_as_the_six_field_camelcase_frame() {
     assert_eq!(
         json!({
             "name": "mistral",
-            "apiBase": "https://api.globalaegis.net/v1",
+            "apiBase": "https://api.acme.example/v1",
             "apiKeyEnvVar": "MISTRAL_API_KEY",
-            "browserAuthBaseUrl": "https://console.globalaegis.net",
-            "browserAuthApiBaseUrl": "https://console.globalaegis.net/api",
+            "browserAuthBaseUrl": "https://console.acme.example",
+            "browserAuthApiBaseUrl": "https://console.acme.example/api",
             "browserAuthAllowOriginRewrite": true,
         }),
         serde_json::to_value(&provider).expect("view serializes")
     );
     assert_eq!(
         choices.console_base_url.as_deref(),
-        Some("https://console.globalaegis.net")
+        Some("https://console.acme.example")
     );
     assert_eq!(
         choices.vibe_base_url.as_deref(),
@@ -51,7 +51,7 @@ fn the_provider_view_rides_the_wire_as_the_six_field_camelcase_frame() {
 #[test]
 fn the_base_urls_always_submit_with_the_provider() {
     let mut state = OnboardingState::default();
-    state.context.vibe_base_url = "https://vibe.globalaegis.net".into();
+    state.context.vibe_base_url = "https://vibe.acme.example".into();
     let choices = submit::choices(&state);
     assert!(
         choices.provider.is_some(),
@@ -59,7 +59,7 @@ fn the_base_urls_always_submit_with_the_provider() {
     );
     assert_eq!(
         choices.vibe_base_url.as_deref(),
-        Some("https://vibe.globalaegis.net")
+        Some("https://vibe.acme.example")
     );
     assert_eq!(
         choices.console_base_url.as_deref(),

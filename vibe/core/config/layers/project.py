@@ -4,12 +4,28 @@ import asyncio
 import copy
 from pathlib import Path
 
-from vibe.core.config.layer import RawConfig
+from vibe.core.config.layer import ConfigLayer, RawConfig
 from vibe.core.config.layers._base import BaseTomlConfigLayer
 from vibe.core.config.models import normalize_mcp_server_name
 from vibe.core.paths._vibe_home import VIBE_HOME
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
 from vibe.utils.session_environment import fallback_cwd
+
+
+def layer_declares_mcp_server(layer: ConfigLayer[RawConfig], name: str) -> bool:
+    """Whether ``layer``'s loaded config declares an MCP server named ``name``.
+
+    ``name`` is the merged config's, which normalizes each server's name, so
+    the raw name is normalized the same way before comparing.
+    """
+    data = layer.cached_data
+    servers = None if data is None else data.model_dump().get("mcp_servers")
+    return isinstance(servers, list) and any(
+        isinstance(server, dict)
+        and isinstance(raw := server.get("name"), str)
+        and normalize_mcp_server_name(raw) == name
+        for server in servers
+    )
 
 
 class ProjectConfigLayer(BaseTomlConfigLayer):
@@ -66,18 +82,9 @@ class ProjectConfigLayer(BaseTomlConfigLayer):
     def declares_mcp_server(self, name: str) -> bool:
         """Whether the loaded config declares an MCP server named ``name``.
 
-        ``name`` is the merged config's, which normalizes each server's name,
-        so the raw TOML name is normalized the same way before comparing. Only
-        a trusted layer loads data, so an untrusted project declares none.
+        Only a trusted layer loads data, so an untrusted project declares none.
         """
-        data = self.cached_data
-        servers = None if data is None else data.model_dump().get("mcp_servers")
-        return isinstance(servers, list) and any(
-            isinstance(server, dict)
-            and isinstance(raw := server.get("name"), str)
-            and normalize_mcp_server_name(raw) == name
-            for server in servers
-        )
+        return layer_declares_mcp_server(self, name)
 
     @property
     def _target_path(self) -> Path:

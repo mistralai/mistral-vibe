@@ -19,8 +19,7 @@ pub const LOADING_PLACEHOLDER: &str = "Loading subagent transcript…";
 pub const EMPTY_PLACEHOLDER: &str = "No transcript yet.";
 pub const ERROR_PLACEHOLDER: &str =
     "This subagent is closed. Its transcript is no longer available.";
-pub const READ_ONLY_MESSAGE: &str = "You can't interact with a subagent directly. Return to Main conversation and ask the main agent to stop it.";
-pub const READY_MESSAGE: &str = "This subagent is ready for a new instruction. Return to Main conversation and ask the main agent to give it a new goal or stop it.";
+pub const READY_MESSAGE: &str = "This subagent is ready for a new instruction. Return to Main conversation to give it a new goal.";
 
 /// The failed child's row: its history never records the failed Turn, so the error shows here.
 pub fn failed_message(error: Option<&str>) -> String {

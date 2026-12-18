@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.protocol import RustHarnessConfig
@@ -38,8 +38,6 @@ if TYPE_CHECKING:
         HarnessSessionSubscription,
         LocalRuntimeAdapterConfig,
         MCPRouteSnapshot,
-        ResolvedConnectorCatalog,
-        ResolvedConnectorSelection,
         ResolvedMCPCatalog,
         SessionConfig,
         SessionWorkspace,
@@ -52,6 +50,7 @@ if TYPE_CHECKING:
         MCPToolDescriptor,
     )
     from mistralai_vibe_local_harness.vibe._storage import PluginLockV1, SessionPin
+    from vibe.app_server._target_connectors import TargetConnectorRouteSnapshot
 
 
 class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter calls today
@@ -239,15 +238,13 @@ class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter 
         self, *, name: str, tool_name: str | None
     ) -> MCPRouteSnapshot: ...
 
-    async def read_connectors(self) -> ConnectorRouteSnapshot: ...
+    async def read_connectors(
+        self,
+    ) -> ConnectorRouteSnapshot | TargetConnectorRouteSnapshot: ...
 
     async def reconfigure_connectors(
-        self,
-        catalog: ResolvedConnectorCatalog,
-        selection: ResolvedConnectorSelection,
-        *,
-        push_to_core: bool = True,
-    ) -> ConnectorRouteSnapshot: ...
+        self, catalog: Any, selection: Any, *, push_to_core: bool = True
+    ) -> ConnectorRouteSnapshot | TargetConnectorRouteSnapshot: ...
 
     async def push_connector_capabilities(self) -> None: ...
 
@@ -257,7 +254,7 @@ class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter 
 
     async def suspend_connectors(
         self, *, alias: str, tool_name: str | None
-    ) -> ConnectorRouteSnapshot: ...
+    ) -> ConnectorRouteSnapshot | TargetConnectorRouteSnapshot: ...
 
     async def read_plugin_info(self) -> PluginInfo: ...
 

@@ -268,6 +268,10 @@ fn handle_key_inner(
                 subagents::handle_list_key(app, key);
                 return false;
             }
+            KeyCode::Char(letter) if plain => {
+                subagents::stop::key(app, client, letter);
+                return false;
+            }
             // App-level bindings still run while the list is focused.
             KeyCode::Char('o') if ctrl => {}
             _ => return false,

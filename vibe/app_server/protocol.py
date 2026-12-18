@@ -13,6 +13,7 @@ from pydantic import (
     Field,
     JsonValue,
     PrivateAttr,
+    StrictBool,
     StrictInt,
     StrictStr,
     StringConstraints,
@@ -238,6 +239,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "session/approvalPolicy/update",
     "session/backgroundProcess/output",
     "session/backgroundProcess/stop",
+    "session/clientLoss/update",
     "session/compact",
     "session/continue",
     "session/context/inject",
@@ -818,6 +820,18 @@ class SessionStopParams(ProtocolModel):
 
 class SessionStopResponse(ProtocolModel):
     closed: bool = True
+
+
+class SessionClientLossUpdateParams(ProtocolModel):
+    """The connection's keep-running switch, for the shared server: whether
+    the session it holds runs on with no client, as a background session, if
+    the connection ends without ``session/stop`` (a quit, a crash, a closed
+    terminal), or stops as ``session/stop`` would (the default). It stays set
+    when the connection opens another session. Other app servers ignore it.
+    """
+
+    session_id: str
+    keep_running: StrictBool
 
 
 class SessionSubagentsWaitParams(ProtocolModel):

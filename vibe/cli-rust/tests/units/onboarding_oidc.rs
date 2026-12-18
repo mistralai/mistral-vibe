@@ -62,7 +62,7 @@ fn non_browser_provider_auth_routing_respects_oidc_flag() {
         let mut state = OnboardingState::default();
         state.context.supports_browser_sign_in = false;
         state.context.oidc_enabled = enabled;
-        state.context.provider.name = "internal-ai-gateway".into();
+        state.context.provider.name = "example-gateway".into();
         state.context.provider.browser_auth_base_url = None;
         state.context.provider.browser_auth_api_base_url = None;
         state.config = state.context.clone();

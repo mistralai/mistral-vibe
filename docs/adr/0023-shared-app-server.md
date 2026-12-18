@@ -56,11 +56,23 @@ with `CI` set. The wire contract is in the
   terminal, SIGHUP, closed Windows console), the server reads the switch: keep
   parks a session whose turn runs, with no holder (never one on the target
   runtime, which is stopped as with the switch off); stop stops it as
-  `session/stop` does. Nothing has to run in the CLI as it goes, and the CLI
-  sends `session/stop` only when its session is to stop. A background turn
-  that waits for an approval or a question is stopped, since nobody can answer
-  it. With session logging enabled, `vibe --resume` continues the saved turn
-  with the approval or question still open. Queued prompts do not survive a stop.
+  `session/stop` does. With either switch value, the server stops a session
+  if it or a subagent needs an approval or answer at client loss or later in
+  the background. A CLI handling SIGHUP, SIGTERM or terminal loss while waiting
+  closes without `session/stop` and never reports the session as kept. A
+  deliberate quit while waiting sends `session/stop`. Saved turns retain open
+  approvals and questions. Queued prompts do not survive a stop.
+- **Offer interrupted work at startup.** With session logging enabled, the
+  shared server records cuts the CLI may never see. If closing a session on
+  client loss or after parking cuts a recoverable descendant's turn short,
+  the server writes `stopped` on the root, replacing `kept` if present. This
+  does not extend parking or server lifetime. The CLI lists interrupted roots
+  from the configured user store regardless of the client's folder. It shows
+  `vibe --resume <id>` with the full ID and explains where to run it. Merely
+  opening and releasing another owner's session leaves its interrupted work
+  and record intact. A completed hello `stop` drain clears affected records,
+  even with `--force`; abrupt termination may leave them. An update does not
+  cut a background turn.
 - **The server says why it closes.** Before it ends the connections of a
   drain, it sends each client `server/closing` with its reason (today `stop`
   or `signal`; values may be added), so that a CLI tells a stop from a crash

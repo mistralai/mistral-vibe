@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{ApprovalDecisionType, UserQuestionResult};
+use super::{ApprovalDecisionType, ApprovalDetail, UserQuestionResult};
 
 /// The callback to answer; `session_id` is missing when an older server omits it (ADR 0014).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -59,12 +59,33 @@ pub enum CallbackOutput {
 pub struct ApprovalDecision {
     #[serde(rename = "type")]
     pub kind: ApprovalDecisionType,
+    #[serde(
+        rename = "allowOutsideDefaultScope",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub allow_outside_default_scope: bool,
 }
 
 impl CallbackOutput {
     pub fn approval(decision: ApprovalDecisionType) -> Self {
         Self::Approval {
-            decision: ApprovalDecision { kind: decision },
+            decision: ApprovalDecision {
+                kind: decision,
+                allow_outside_default_scope: false,
+            },
+            feedback: None,
+        }
+    }
+
+    pub fn approval_for(detail: &ApprovalDetail, decision: ApprovalDecisionType) -> Self {
+        let allow_outside_default_scope = detail.is_outside_default_scope()
+            && detail.resolved_path().is_some()
+            && decision == ApprovalDecisionType::Approve;
+        Self::Approval {
+            decision: ApprovalDecision {
+                kind: decision,
+                allow_outside_default_scope,
+            },
             feedback: None,
         }
     }

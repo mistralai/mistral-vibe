@@ -1,4 +1,4 @@
-"""Killing the viewed subagent keeps the view and its read-only notice."""
+"""Killing the viewed subagent keeps its view open."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ handshake = {
 request_methods = frozenset({"session/read"})
 
 
-screen_contains = ("Viewing Explore 1 read-only", "[stopped]", _CHILD_RESULT)
+screen_contains = ("Viewing Explore 1", "[stopped]", _CHILD_RESULT)
 
 timeline: Timeline = [
     f"{_PROMPT}\r",

@@ -1,6 +1,6 @@
 //! Steady-state event selection.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::app::Status;
 use crate::{completion_manager, event_handler, turn_summary, ui};
@@ -37,7 +37,8 @@ impl EventLoop {
         loop {
             if self.app.suspend_requested {
                 self.app.suspend_requested = false;
-                suspend_once(&mut self.app, &mut self.terminal, &mut self.terminal_guard)?;
+                suspend_once(&mut self.app, &mut self.terminal, &mut self.terminal_guard)
+                    .context("resume after suspend")?;
                 continue;
             }
             let file = self.app.external_editor_file.take();
@@ -57,7 +58,8 @@ impl EventLoop {
                     &mut deferred_notification,
                     file,
                 )
-                .await?
+                .await
+                .context("take the terminal back from the editor")?
                 {
                     return Ok(LoopExit::Quit(QuitReason::Signal(signal)));
                 }
@@ -101,13 +103,16 @@ impl EventLoop {
                 // before re-entering.
                 _ = redraw_tick.tick(), if state.redraw_pending => {
                     let mouse = self.app.session.startup_config.enable_mouse_capture;
-                    self.terminal_guard.set_mouse_capture(mouse)?;
+                    self.terminal_guard
+                        .set_mouse_capture(mouse)
+                        .context("set mouse capture")?;
                     let (animating, mounting) = redraw_frame(
                         &mut self.app,
                         &self.client,
                         &mut self.terminal,
                         replaying,
-                    )?;
+                    )
+                    .context("draw the frame")?;
                     if mounting {
                         // Slow draws must leave time for input and newer session replies.
                         redraw_tick.reset();

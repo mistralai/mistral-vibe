@@ -194,7 +194,7 @@ async fn complete_oidc_submits_choices_without_changing_the_gateway() {
         ..Default::default()
     };
     wizard.context.oidc_enabled = true;
-    wizard.context.provider.name = "internal-ai-gateway".into();
+    wizard.context.provider.name = "example-gateway".into();
     wizard.context.provider.api_base = "https://gateway.invalid".into();
     wizard.context.provider.browser_auth_base_url = None;
     wizard.context.provider.browser_auth_api_base_url = None;

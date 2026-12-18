@@ -291,7 +291,8 @@ PLATFORM_EAGER_IMPORTS: Mapping[str, tuple[str, ...]] = {
 
 _TARGET_RUNTIME = (
     "Only target runtime Sessions import it (experimental_target_runtime, off"
-    " by default), and it loads that runtime's SDK: about 45 MB and 1 s more."
+    " by default), and it loads that runtime's SDK: about 75 MB and 0.45 s more"
+    " on harness 0.1.49 (HAR-1784)."
     " A process that expects target Sessions loads it before it serves"
     " (_target_preload)."
 )

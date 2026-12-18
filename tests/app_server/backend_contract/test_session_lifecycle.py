@@ -322,11 +322,15 @@ async def _running_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client_message_id", ["user-running", None], ids=["with id", "without id"]
+)
 async def test_fork_during_a_turn_copies_the_session_before_that_turn(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     backend_contract_gated_mistral_response: Callable[..., httpx.Response],
     backend_contract_persistent_session: AppServerSession,
+    client_message_id: str | None,
 ) -> None:
     started, release = asyncio.Event(), asyncio.Event()
     backend_contract_mistral_api.mock(
@@ -340,7 +344,7 @@ async def test_fork_during_a_turn_copies_the_session_before_that_turn(
     session = backend_contract_persistent_session
     await _act(session, "First", "user-1")
 
-    async with _running_turn(session, started, release) as turn:
+    async with _running_turn(session, started, release, client_message_id) as turn:
         fork = await session.resources.sessions.fork(attach=False)
         running = not turn.done()
 
@@ -383,31 +387,6 @@ async def test_fork_during_a_steered_turn_copies_the_session_before_that_turn(
         )
         release.set()
         await asyncio.wait_for(steered.wait(), timeout=5)
-        fork = await session.resources.sessions.fork(attach=False)
-
-    assert _texts(fork.state.history) == ["First", "First answer"]
-
-
-@pytest.mark.asyncio
-async def test_fork_during_a_turn_without_a_client_message_id_copies_the_session_before_it(
-    backend_contract_mistral_api: respx.Route,
-    backend_contract_mistral_response: Callable[..., httpx.Response],
-    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
-    backend_contract_persistent_session: AppServerSession,
-) -> None:
-    started, release = asyncio.Event(), asyncio.Event()
-    backend_contract_mistral_api.mock(
-        side_effect=[
-            backend_contract_mistral_response("First answer"),
-            backend_contract_gated_mistral_response(
-                "Running answer", started=started, release=release
-            ),
-        ]
-    )
-    session = backend_contract_persistent_session
-    await _act(session, "First", "user-1")
-
-    async with _running_turn(session, started, release, client_message_id=None):
         fork = await session.resources.sessions.fork(attach=False)
 
     assert _texts(fork.state.history) == ["First", "First answer"]

@@ -19,6 +19,7 @@ import pytest
 
 from tests.app_server.process.test_posix_process_group import (
     _assert_reaped_after_last_signal,
+    _caller_pipe,
     _ChildExitProbe,
     _install_fake_waitid,
     _py,
@@ -198,17 +199,22 @@ async def test_watcher_setup_failure_aborts_unwatched_child_without_leak(
     monkeypatch.setattr(os, "waitid", None, raising=False)
     monkeypatch.setattr(asyncio.get_running_loop(), "add_reader", fail_add_reader)
 
-    with pytest.raises(RuntimeError, match="cannot monitor POSIX process exit"):
-        await spawn_posix_process_group(
-            ["/bin/sh", "-c", "sleep 30"], cwd=tmp_path, stdout=subprocess.PIPE
-        )
+    with _caller_pipe() as (read_fd, write_fd, close_write):
+        with pytest.raises(RuntimeError, match="cannot monitor POSIX process exit"):
+            await spawn_posix_process_group(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=tmp_path,
+                stdout=write_fd,
+            )
 
-    assert len(spawned) == 1
-    proc = spawned[0]
-    assert proc.returncode is not None
-    assert proc.stdout is not None and proc.stdout.closed
-    with pytest.raises(ChildProcessError):
-        real_waitpid(proc.pid, os.WNOHANG)
+        assert len(spawned) == 1
+        proc = spawned[0]
+        assert proc.returncode is not None
+        assert proc.stdout is None
+        close_write()
+        assert os.read(read_fd, 16) == b""
+        with pytest.raises(ChildProcessError):
+            real_waitpid(proc.pid, os.WNOHANG)
 
 
 @pytest.mark.asyncio

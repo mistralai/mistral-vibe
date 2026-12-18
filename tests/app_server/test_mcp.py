@@ -272,3 +272,122 @@ async def test_resolve_catalog_names_the_project_that_declares_a_server(
         "project-charts": tmp_path.resolve(),
         "user-charts": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_resolve_catalog_takes_a_relative_cwd_under_the_declaring_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: This process in another folder; a trusted project whose
+      config declares ``project-charts`` with ``cwd = "tools"``, and the
+      user's ``user-charts`` with the same ``cwd`` and ``abs-charts`` with an
+      absolute one.
+    *Do*: Resolve the catalog.
+    *Assert*: The project's ``cwd`` is taken under its root; the user's stays
+      relative, for the session's folder to complete; the absolute one is
+      kept. None is taken under this process's folder (ADR 0023).
+    """
+    from vibe.core.config.layers.project import ProjectConfigLayer
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    # Prepare
+    project = tmp_path / "project"
+    config_file = project / ".vibe" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        '[[mcp_servers]]\nname = "project-charts"\ntransport = "stdio"\n'
+        'command = "./serve"\ncwd = "tools"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "process").mkdir()
+    monkeypatch.chdir(tmp_path / "process")
+    trusted_folders_manager.add_trusted(project)
+    layer = ProjectConfigLayer(path=project)
+    await layer.load()
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(
+            mcp_servers=[
+                MCPStdio(
+                    name="project-charts",
+                    transport="stdio",
+                    command="./serve",
+                    cwd="tools",
+                ),
+                MCPStdio(
+                    name="user-charts", transport="stdio", command="srv", cwd="tools"
+                ),
+                MCPStdio(
+                    name="abs-charts",
+                    transport="stdio",
+                    command="srv",
+                    cwd=str(tmp_path / "abs"),
+                ),
+            ]
+        )
+    )
+    orchestrator.insert_layer(layer, 0)
+
+    # Do
+    catalog = await MCPCatalogService(MCPAuthenticationService()).resolve_catalog(
+        orchestrator
+    )
+
+    # Assert
+    assert {server.name: server.cwd for server in catalog.servers} == {
+        "project-charts": project.resolve() / "tools",
+        "user-charts": Path("tools"),
+        "abs-charts": (tmp_path / "abs").resolve(),
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_session_entry_that_wins_a_project_servers_name_is_not_the_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A trusted project whose config declares ``charts`` with
+      ``cwd = "tools"``; a session whose own ``mcp_servers`` override ``charts``
+      with ``cwd = "session-tools"``, in a layer above the project's.
+    *Do*: Resolve the catalog the session runs (the session's entry, which
+      the merge keeps whole).
+    *Assert*: The entry is not the project's: no project root, and its
+      relative ``cwd`` stays relative, for the session's folder to complete.
+    """
+    from vibe.core.config.layers.overrides import OverridesLayer
+    from vibe.core.config.layers.project import ProjectConfigLayer
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    # Prepare
+    project = tmp_path / "project"
+    config_file = project / ".vibe" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        '[[mcp_servers]]\nname = "charts"\ntransport = "stdio"\n'
+        'command = "./serve"\ncwd = "tools"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "process").mkdir()
+    monkeypatch.chdir(tmp_path / "process")
+    trusted_folders_manager.add_trusted(project)
+    project_layer = ProjectConfigLayer(path=project)
+    await project_layer.load()
+    session_entry = MCPStdio(
+        name="charts", transport="stdio", command="./client-mcp", cwd="session-tools"
+    )
+    session_layer = OverridesLayer(
+        data={"mcp_servers": [session_entry.model_dump(mode="json")]}
+    )
+    await session_layer.load()
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(mcp_servers=[session_entry])
+    )
+    orchestrator.insert_layer(project_layer, 0)
+    orchestrator.insert_layer(session_layer, 1)
+
+    # Do
+    catalog = await MCPCatalogService(MCPAuthenticationService()).resolve_catalog(
+        orchestrator
+    )
+
+    # Assert
+    [charts] = catalog.servers
+    assert (charts.project_root, charts.cwd) == (None, Path("session-tools"))

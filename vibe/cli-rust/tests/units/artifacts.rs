@@ -288,7 +288,7 @@ fn the_same_pr_under_another_id_replaces_it_instead_of_listing_it_twice() {
     let mut app = App::default();
     app.session.session_id = Some(SESSION.into());
     let mut first = github("a1", 72279, T1);
-    first.external_key = "github.com/mistralai/dashboard/pull/72279".into();
+    first.external_key = "github.com/acme/app/pull/72279".into();
     let mut again = github("a2", 72279, T2);
     again.external_key = first.external_key.clone();
 

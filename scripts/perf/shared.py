@@ -971,7 +971,9 @@ async def _run_live_scenario(
         for ch in open_channels:
             await driver.close_channel(ch)
         await asyncio.sleep(POST_CLOSE_DELAY_S)
-        snapshots["after_close"] = await driver.snapshot()
+        snapshots["after_close"] = await snapshot_once_closed(
+            driver.snapshot, timeout_s=CLOSED_COLLECT_TIMEOUT_S
+        )
         return finalize_scenario(
             name=name,
             counts=counts,
@@ -1164,7 +1166,9 @@ async def run_scenario_history(
         for ch in open_channels:
             await driver.close_channel(ch)
         await asyncio.sleep(POST_CLOSE_DELAY_S)
-        snapshots["after_close"] = await driver.snapshot()
+        snapshots["after_close"] = await snapshot_once_closed(
+            driver.snapshot, timeout_s=CLOSED_COLLECT_TIMEOUT_S
+        )
         scenario = finalize_scenario(
             name="first_send" if send_after_resume else "history",
             counts=spec.counts,
@@ -1268,7 +1272,9 @@ async def snapshot_once_closed(
 ) -> dict[str, Any]:
     """The first snapshot at which no closed session's objects are left.
 
-    The app server collects closed sessions at most once every
+    ``turn/completed`` comes before the turn's task ends: a channel closed
+    meanwhile parks its session, which stops only once that task ends. The
+    app server collects closed sessions at most once every
     ``ReleasedSessionCollector.MIN_INTERVAL_S``. The resident scenario closes in
     two batches, the released channels then the rest, so the second batch's
     sessions outlive a snapshot taken a fixed delay after the last close. Its

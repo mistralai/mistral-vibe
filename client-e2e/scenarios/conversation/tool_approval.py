@@ -82,7 +82,7 @@ timeline: Timeline = [
     tool_approval_added(
         "bash",
         "shell",
-        {"command": "printf 'denied\\n'"},
+        {"command": "printf 'denied\\n'", "description": "Print denied"},
         required_permissions=_PERMISSIONS,
         callback_id="callback-deny",
         session_id=_CHILD_SESSION_ID,
@@ -90,7 +90,7 @@ timeline: Timeline = [
     tool_approval(
         "bash",
         "shell",
-        {"command": "printf 'denied\\n'"},
+        {"command": "printf 'denied\\n'", "description": "Print denied"},
         required_permissions=_PERMISSIONS,
         callback_id="callback-deny",
         request_id=9004,

@@ -105,12 +105,28 @@ pub fn cleared(
         .cloned()
         .and_then(|state| serde_json::from_value::<PublicSessionState>(state).ok())
     {
-        Some(state) => Reply::Cleared {
-            state: Box::new(state),
-            previous_session_id,
-            seed,
-        },
+        Some(mut state) => {
+            drop_carried_history(&mut state);
+            Reply::Cleared {
+                state: Box::new(state),
+                previous_session_id,
+                seed,
+            }
+        }
         None => Reply::ClearFailed("Clearing the history returned no session state.".to_owned()),
+    }
+}
+
+/// The server carries the old conversation over before a `clear` checkpoint; the new one shows only what follows it.
+fn drop_carried_history(state: &mut PublicSessionState) {
+    let Some(history) = state.history.as_mut() else {
+        return;
+    };
+    if let Some(checkpoint) = history
+        .iter()
+        .rposition(|entry| entry["type"] == "checkpoint" && entry["kind"] == "clear")
+    {
+        history.drain(..=checkpoint);
     }
 }
 

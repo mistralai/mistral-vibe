@@ -46,4 +46,4 @@ timeline: Timeline = [
     "\r",  # Enter — view the child again
 ]
 
-screen_contains = ("Viewing Explore 1 read-only", _RESULT)
+screen_contains = ("Viewing Explore 1", _RESULT)

@@ -91,8 +91,9 @@ def test_a_process_that_expects_target_sessions_freezes_the_target_runtime_too(
 
     assert local["target_runtime_loaded"] is False
     assert target["target_runtime_loaded"] is True
-    # The target runtime's modules are about 140k objects.
-    assert target["frozen"] - local["frozen"] > 100_000
+    # Frozen, the target runtime's modules add about 139k objects; loaded after
+    # the freeze, they add none. The bound is about half that.
+    assert target["frozen"] - local["frozen"] > 70_000
 
 
 @pytest.mark.timeout(60)
@@ -147,7 +148,7 @@ async def test_a_failed_guess_or_preload_still_freezes_and_serves(
     await tune_gc_for_serving(target_sessions_possible=True)
 
     assert gc.get_freeze_count() > 0
-    assert gc.get_threshold()[0] == _gc_tuning._YOUNG_THRESHOLD
+    assert gc.get_threshold()[0] == 50_000
 
 
 @pytest.mark.asyncio

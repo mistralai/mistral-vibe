@@ -57,6 +57,7 @@ pub struct State {
     pub detail_callback_id: Option<String>,
     pub detail_width: u16,
     pub detail_preview: Option<crate::server::FileEditEffectOutput>,
+    pub outside_scope_notice_visible: Option<bool>,
     responding: bool,
     recent_approvals: VecDeque<(String, String)>,
     expired_notified_ids: VecDeque<String>,
@@ -164,6 +165,10 @@ impl State {
         Some(callback)
     }
 
+    pub fn is_outside_scope_notice_visible(&self) -> bool {
+        self.outside_scope_notice_visible == Some(true)
+    }
+
     /// Close the open approval without remembering it closed, so a redelivery opens it again.
     pub(super) fn drop_active(&mut self) -> Option<ApprovalCallback> {
         let callback = self.active.take()?;
@@ -175,6 +180,7 @@ impl State {
         self.detail_callback_id = None;
         self.detail_width = 0;
         self.detail_preview = None;
+        self.outside_scope_notice_visible = None;
         self.responding = false;
         Some(callback)
     }
@@ -192,7 +198,16 @@ pub fn active_options(app: &App) -> Vec<ApprovalOption> {
     app.approval
         .active
         .as_ref()
-        .map(|callback| options(&callback.detail))
+        .map(|callback| {
+            let mut opts = options(&callback.detail);
+            if callback.detail.is_outside_default_scope()
+                && (!app.approval.is_outside_scope_notice_visible()
+                    || callback.detail.resolved_path().is_none())
+            {
+                opts.retain(|option| option.decision != ApprovalDecisionType::Approve);
+            }
+            opts
+        })
         .unwrap_or_default()
 }
 
@@ -251,6 +266,7 @@ pub fn show_pending(app: &mut App) {
     app.approval.detail_scroll = 0;
     app.approval.detail_callback_id = None;
     app.approval.detail_preview = None;
+    app.approval.outside_scope_notice_visible = None;
     preview::load(app);
 }
 
@@ -287,6 +303,13 @@ fn respond(app: &mut App, client: &Arc<Client>, decision: ApprovalDecisionType) 
     let Some(callback) = app.approval.active.as_ref() else {
         return;
     };
+    if callback.detail.is_outside_default_scope()
+        && decision == ApprovalDecisionType::Approve
+        && (!app.approval.is_outside_scope_notice_visible()
+            || callback.detail.resolved_path().is_none())
+    {
+        return;
+    }
     app.approval.responding = request::send(app, client, callback, decision);
 }
 

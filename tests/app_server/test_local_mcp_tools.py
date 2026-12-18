@@ -153,6 +153,7 @@ async def test_a_stdio_servers_tools_are_listed_with_their_approval_and_called(
         ("rich", "chart"): "ask",
         ("rich", "echo"): "always",
         ("rich", "fail"): "ask",
+        ("rich", "pid"): "ask",
     }
     # The server's CallToolResult, whole: not flattened to text.
     assert called == {
@@ -180,16 +181,17 @@ async def test_a_tool_error_is_the_servers_result_not_a_refusal(
 
 @pytest.mark.asyncio
 async def test_the_servers_run_on_the_shared_stdio_pool(
-    client: AppServerClient, config_dir: Path, process_services: ProcessServices
+    client: AppServerClient, config_dir: Path
 ) -> None:
     _write_user_config(config_dir, mcp_servers=[_stdio("rich")])
 
     await _list(client)
-    await _call(client, "rich", "echo", {"text": "a"})
-    await _call(client, "rich", "echo", {"text": "b"})
+    first = await _call(client, "rich", "pid", {})
+    second = await _call(client, "rich", "pid", {})
 
-    pool = process_services.mcp_stdio_pool.pool()
-    assert len(pool._connections) == 1  # pyright: ignore[reportPrivateUsage]
+    # One pooled subprocess serves both calls.
+    assert first == second
+    assert first["result"]["isError"] is False
 
 
 def _free_port() -> int:
@@ -243,6 +245,7 @@ async def test_an_http_servers_tools_are_listed_and_called(
         ("remote", "chart"),
         ("remote", "echo"),
         ("remote", "fail"),
+        ("remote", "pid"),
     ]
     assert called["result"]["structuredContent"] == {"title": "q3", "points": [1, 2, 3]}
     assert called["result"]["_meta"] == {"ui": {"resourceUri": "ui://rich/chart"}}
@@ -290,6 +293,7 @@ async def test_a_local_plugins_server_is_listed_and_called_under_its_catalog_nam
         ("charts", "chart"): "ask",
         ("charts", "echo"): "always",
         ("charts", "fail"): "ask",
+        ("charts", "pid"): "ask",
     }
     assert called["result"]["content"] == [{"type": "text", "text": "echo: hi"}]
 
@@ -373,7 +377,7 @@ async def test_a_tool_set_to_never_or_turned_off_is_not_listed_and_is_refused(
     never = await _refused(client, "rich", "echo")
     turned_off = await _refused(client, "rich", "fail")
 
-    assert sorted(_tools(listed)) == [("rich", "chart")]
+    assert sorted(_tools(listed)) == [("rich", "chart"), ("rich", "pid")]
     assert never == (ProtocolErrorCode.FORBIDDEN, {"code": TOOL_DENIED})
     assert turned_off == (ProtocolErrorCode.FORBIDDEN, {"code": TOOL_DENIED})
 
@@ -512,7 +516,7 @@ async def test_closed_tools_refuse_and_dropped_ones_open_again(
         await first.server_tools("rich")
     assert second is not None
     assert second is not first
-    assert {tool.name for tool in reopened.tools} == {"chart", "echo", "fail"}
+    assert {tool.name for tool in reopened.tools} == {"chart", "echo", "fail", "pid"}
     assert refused.value.data == {"code": UNAVAILABLE}
 
 
@@ -612,7 +616,7 @@ async def test_a_listing_from_cached_tools_refreshes_old_ones_in_the_background(
     await refresh
     await tools.aclose()
 
-    assert {tool.name for tool in listed.tools} == {"chart", "echo", "fail"}
+    assert {tool.name for tool in listed.tools} == {"chart", "echo", "fail", "pid"}
     assert not current.runtime.discovery_due
 
 

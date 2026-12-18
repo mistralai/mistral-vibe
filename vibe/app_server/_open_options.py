@@ -22,6 +22,7 @@ from pathlib import Path
 
 from pydantic import JsonValue, ValidationError
 
+from vibe.app_server._runtime_host_port import TARGET_JOURNAL
 from vibe.app_server._worktree_session import overlaps, worktree_source_checkout
 from vibe.app_server.protocol import SessionOptions
 from vibe.core.trusted_folders import TrustedFoldersManager
@@ -46,6 +47,10 @@ _KEPT_FIELDS = frozenset({
     "todo_plan",
 })
 
+_DEFAULT_KEPT = SessionOptions().model_dump(
+    mode="json", include=set(_KEPT_FIELDS), by_alias=False
+)
+
 
 def save_open_options(
     session_dir: Path, owner: JsonValue, options: SessionOptions
@@ -56,14 +61,19 @@ def save_open_options(
     if owner is None:
         return
     kept = options.model_dump(mode="json", include=set(_KEPT_FIELDS), by_alias=False)
-    body: dict[str, JsonValue] = {"owner": owner, "options": kept}
-    granted = options.cwd or options.workdir
-    if granted is not None and (resolved := _resolved(granted)) is not None:
-        body["cwd"] = str(resolved)
-    payload = json.dumps(body, sort_keys=True).encode()
     target = session_dir / _FILE_NAME
     try:
-        if not (session_dir / "CURRENT").is_file() or _holds(target, payload):
+        stored = (session_dir / "CURRENT").is_file() or (
+            session_dir / TARGET_JOURNAL
+        ).is_file()
+        if not stored or (kept == _DEFAULT_KEPT and not target.exists()):
+            return
+        body: dict[str, JsonValue] = {"owner": owner, "options": kept}
+        granted = options.cwd or options.workdir
+        if granted is not None and (resolved := _resolved(granted)) is not None:
+            body["cwd"] = str(resolved)
+        payload = json.dumps(body, sort_keys=True).encode()
+        if _holds(target, payload):
             return
         atomic_write_bytes(target, payload)
     except OSError:

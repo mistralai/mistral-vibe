@@ -360,6 +360,9 @@ class ApprovalDecisionType(StrEnum):
 class ApprovalDecision(ProtocolModel):
     type: ApprovalDecisionType
     path_scope: PathGrantScope | None = None
+    allow_outside_default_scope: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class ApprovalGate(StrEnum):
@@ -419,6 +422,12 @@ class ApprovalCallbackDetail(ProtocolModel):
     # What each remembering answer offered would cover.
     grant_scopes: dict[ApprovalDecisionType, list[GrantScope]] = Field(
         default_factory=dict
+    )
+    resolved_path: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    outside_default_scope: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
 

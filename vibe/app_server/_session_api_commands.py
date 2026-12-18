@@ -168,6 +168,10 @@ from vibe.user_content import UserBlobResource, UserResourceLink, UserTextResour
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mistralai.vibe.harness.app_server.session import (
+        MistralConnectorConfiguration as AgentMistralConnectorConfiguration,
+    )
+
     from mistralai_vibe_local_harness.session_protocol import JsonObject
     from vibe.app_server._runtime_session_port import RuntimeSessionPort
     from vibe.app_server._target_runtime_session import TargetRuntimeSession
@@ -867,12 +871,20 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
             )
 
     async def write_connectors(
-        self, connectors: MistralConnectorConfiguration | None
+        self, connectors: AgentMistralConnectorConfiguration | None
     ) -> None:
+        coerced = (
+            None
+            if connectors is None
+            else MistralConnectorConfiguration.model_validate(
+                connectors.model_dump(mode="json", by_alias=True)
+            )
+        )
         async with self.refusals(self._active_turn_id):
             await self._config.update(
-                lambda current: current.model_copy(update={"connectors": connectors}),
+                lambda current: current.model_copy(update={"connectors": coerced}),
                 admission=self._target_admission,
+                force=coerced is not None,
             )
 
     async def write_plugins(

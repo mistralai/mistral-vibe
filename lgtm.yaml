@@ -7,3 +7,5 @@ defaults:
   blocking: false
 rules:
   - '.github/CODEOWNERS': {owners: '@mistralai/engineering-vibe-code-local', blocking: true}
+  # Security engineering owns the vulnerability disclosure policy.
+  - '/SECURITY.md': {owners: '@mistralai/security-engineering', blocking: true}

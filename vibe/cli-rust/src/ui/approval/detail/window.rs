@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::ui::styled_text;
 use crate::utils::text::split_at_width;
 
+#[derive(Default)]
 pub(in crate::ui::approval) struct Rows {
     pub(in crate::ui::approval) lines: Vec<Line<'static>>,
     pub(in crate::ui::approval) total: usize,
@@ -28,6 +29,16 @@ impl Builder {
             seen: 0,
             known_total,
             lines: Vec::with_capacity(count),
+        }
+    }
+
+    pub fn unbounded() -> Self {
+        Self {
+            start: 0,
+            end: usize::MAX,
+            seen: 0,
+            known_total: None,
+            lines: Vec::new(),
         }
     }
 
@@ -70,6 +81,25 @@ pub(super) fn push_wrapped(builder: &mut Builder, text: &str, width: u16, style:
         builder.push_text(row, style);
         !builder.done()
     });
+}
+
+/// Push verbatim wrapped header text preserving every character (including spaces) across wraps.
+pub(super) fn push_header_verbatim_wrapped(
+    builder: &mut Builder,
+    text: &str,
+    width: u16,
+    style: Style,
+) {
+    let max_width = usize::from(width.max(1));
+    let mut remaining = text;
+    loop {
+        let (head, tail, _) = split_at_width(remaining, max_width);
+        builder.push_text(head, style);
+        if tail.is_empty() {
+            return;
+        }
+        remaining = tail;
+    }
 }
 
 pub(super) fn push_prefixed_wrapped(

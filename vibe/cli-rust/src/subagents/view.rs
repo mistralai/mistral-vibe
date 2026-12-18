@@ -233,15 +233,3 @@ pub fn reset_views(app: &mut App) {
     refresh_context_progress(app);
     update_sessions(app);
 }
-
-/// A local row scolding the Ctrl+C, then anchor the viewed transcript.
-pub fn append_read_only_message(app: &mut App, session_id: &str) {
-    app.subagents.transcripts.append_local_user_message(
-        session_id,
-        super::READ_ONLY_MESSAGE,
-        super::Severity::Error,
-    );
-    if app.subagents.viewed_subagent_id.as_deref() == Some(session_id) {
-        anchor(app);
-    }
-}

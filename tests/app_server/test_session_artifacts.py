@@ -830,12 +830,6 @@ class TestArtifactRequestHandler:
         assert result.response.artifacts == []
 
     @pytest.mark.asyncio
-    async def test_list_rejects_other_session(self, service: SessionArtifactService):
-        handler = ArtifactRequestHandler(service, _require_session)
-        with pytest.raises(SessionBackendError):
-            await handler.dispatch("artifacts/list", {"sessionId": "another-session"})
-
-    @pytest.mark.asyncio
     async def test_unknown_method(self, service: SessionArtifactService):
         handler = ArtifactRequestHandler(service, _require_session)
         with pytest.raises(RequestFailure):

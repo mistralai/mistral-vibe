@@ -111,6 +111,14 @@ class _KeepAliveModelServer:
                 await writer.wait_closed()
 
 
+async def _until_no_active_connections(server: _KeepAliveModelServer) -> None:
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while server.active_connections:
+        if asyncio.get_running_loop().time() > deadline:
+            pytest.fail("connections stayed open after close")
+        await asyncio.sleep(0.02)
+
+
 @pytest.mark.asyncio
 async def test_shared_http_transport_pool_local_lazy_init_and_clean_close() -> None:
     pool = SharedHttpTransportPool()
@@ -246,7 +254,7 @@ async def test_multiplexed_channels_share_local_pool_with_zero_leaks(
         await proc_a.close()
         await proc_b.close()
         await services.close()
-        await asyncio.sleep(0.05)
+        await _until_no_active_connections(server)
         active_after_close = server.active_connections
         await server.close()
 
@@ -320,7 +328,7 @@ async def test_multiplexed_channels_share_target_pool_with_zero_leaks(
     finally:
         await target_host.close()
         await services.close()
-        await asyncio.sleep(0.05)
+        await _until_no_active_connections(server)
         active_after_close = server.active_connections
         await server.close()
 

@@ -152,6 +152,7 @@ from mistralai_vibe_local_harness.vibe._request_origin import (
     FROM_SESSION_META_KEY,
     LOOP_ORIGIN_META_KEY,
 )
+from mistralai_vibe_local_harness.vibe._session_owner import read_owner
 from mistralai_vibe_local_harness.vibe._storage import (
     SessionLease,
     SessionPin,
@@ -1418,6 +1419,10 @@ if TYPE_CHECKING:
     from vibe.app_server._sandbox_skills import SandboxSessionSkills
     from vibe.app_server._session_api_commands import SessionApiCommands
     from vibe.app_server._session_api_path import SessionApiPath
+    from vibe.app_server._target_connectors import (
+        TargetConnectorAuthSignal,
+        TargetConnectorRouteSnapshot,
+    )
     from vibe.app_server._target_observations import CompactionRecord, TargetObservation
     from vibe.app_server._target_runtime_session import TargetRuntimeSession
     from vibe.app_server._tool_bridge import SessionToolBridge
@@ -3833,6 +3838,9 @@ class _McpPublishConfig:
     # Where the session's MCP stdio servers start, and what they inherit, when
     # its client sent an environment of its own.
     mcp_stdio_defaults: _MCPStdioDefaults | None = None
+    # The session's folder: its MCP stdio servers start there when their config
+    # sets no ``cwd`` (and take a relative one under it), environment or not.
+    mcp_session_folder: Path | None = None
 
 
 def _mcp_publish_config(context: UnifiedSessionContext) -> _McpPublishConfig:
@@ -3849,6 +3857,7 @@ def _mcp_publish_config(context: UnifiedSessionContext) -> _McpPublishConfig:
         mcp_stdio_pool=context.mcp_stdio_pool,
         mcp_principal_scope=context.mcp_principal_scope,
         mcp_stdio_defaults=_mcp_stdio_defaults(context),
+        mcp_session_folder=_mcp_session_folder(context),
     )
 
 
@@ -4972,7 +4981,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
     ) -> SessionLifecycleResult:
         context = await self._read_context(SessionOptions())
         host = await self._stored_session_host(context.storage_root, params.session_id)
-        cwd = await host.session_cwd(params.session_id)
+        cwd = await host.reopen_cwd(params.session_id)
         saved = await asyncio.to_thread(
             lambda: load_open_options(
                 unified_session_dir(context.storage_root, params.session_id),
@@ -5039,7 +5048,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
             # folder of a closed target Session.
             else await (
                 await self._host_for(context.storage_root, source_id)
-            ).session_cwd(source_id)
+            ).reopen_cwd(source_id)
         )
         trust_store = context.harness_files.trust_store
         safe = await asyncio.to_thread(
@@ -5057,6 +5066,40 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
             merged = merged.model_copy(update={"cwd": cwd})
         return merged, inherited
 
+    async def _fork_widened_roots(
+        self,
+        source_id: str,
+        source: UnifiedHarnessBackendAdapter | None,
+        requested: SessionOptions | None,
+        requested_options: SessionOptions,
+        inherited: SessionOptions | None,
+        storage_root: str,
+    ) -> tuple[Path, ...]:
+        if (
+            source is None
+            or source.runtime_host.runtime_type != "target"
+            or not source._session.widened_roots
+        ):
+            return ()
+        if opens_with_options(requested_options) or (
+            requested is not None and "workspace_roots" in requested.model_fields_set
+        ):
+            return ()
+        if inherited is not None:
+            return source._session.widened_roots
+        source_owner = (
+            source._open_options[0]
+            if source._open_options is not None
+            else await asyncio.to_thread(
+                read_owner, unified_session_dir(storage_root, source_id)
+            )
+        )
+        return (
+            source._session.widened_roots
+            if source_owner is not None and self._client_owner() == source_owner
+            else ()
+        )
+
     async def fork(self, params: SessionForkParams) -> SessionForkResult:
         # A fork runs its source's approval policy: a client cannot name one.
         options = (params.agent_config or SessionOptions()).model_copy(
@@ -5066,6 +5109,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
         source = self._adapters.get(params.source_session_id)
         if source is not None and source._closed:
             source = None
+        requested_options = options
         options, inherited = await self._fork_open_options(
             params.source_session_id, source, params.agent_config, options
         )
@@ -5171,6 +5215,14 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
                     Path(source.cwd or _session_cwd(options)),
                     source._worktree_trust_store,
                 )
+            inherit_widened = await self._fork_widened_roots(
+                params.source_session_id,
+                source,
+                params.agent_config,
+                requested_options,
+                inherited,
+                context.storage_root,
+            )
             await self._prepare_opened_backend(
                 backend,
                 _in_order(
@@ -5184,6 +5236,19 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
                     ),
                     backend.copy_subscriptions_from_fork(params.source_session_id),
                     backend.restore_host_effects(),
+                    *(
+                        (
+                            backend.widen_for_client(
+                                SessionOptions(
+                                    workspace_roots=[
+                                        str(root) for root in inherit_widened
+                                    ]
+                                )
+                            ),
+                        )
+                        if inherit_widened
+                        else ()
+                    ),
                     backend.carry_dismissed_artifacts(
                         source._artifact_service.list_dismissed()
                         if source is not None
@@ -8777,6 +8842,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
                     rewound=(anchor, source_history),
                 )
         except BaseException:
+            source._install_context(source._context)
             # A target fork left whole would list a copy of the source.
             if on_target:
                 await self._rollback_failed_fork(
@@ -10684,6 +10750,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
                 catalog,
                 _mcp_tool_filter(publish.config_orchestrator.config),
                 stdio=publish.mcp_stdio_defaults,
+                session_folder=publish.mcp_session_folder,
             ),
             publish.mcp_authorization_adapter,
             cache_root=publish.mcp_cache_root,
@@ -10875,6 +10942,7 @@ class _UnifiedHarnessMCPAdapter:
                     configuration,
                     _mcp_tool_filter(self.mcp_config_orchestrator.config),
                     stdio=_mcp_stdio_defaults(self._context),
+                    session_folder=_mcp_session_folder(self._context),
                 ),
                 force_remote_discovery=force_remote_discovery,
             )
@@ -11100,13 +11168,13 @@ class _UnifiedHarnessConnectorAdapter:
         return self._context.config_orchestrator
 
     def _project_connectors(
-        self, snapshot: HarnessConnectorRouteSnapshot
+        self, snapshot: HarnessConnectorRouteSnapshot | TargetConnectorRouteSnapshot
     ) -> SessionConnectorState:
         self._publish_connector_routes(snapshot)
         return _session_connector_state(snapshot)
 
     def _publish_connector_routes(
-        self, snapshot: HarnessConnectorRouteSnapshot
+        self, snapshot: HarnessConnectorRouteSnapshot | TargetConnectorRouteSnapshot
     ) -> None:
         """Name the routes Core holds, for permissions and for MCP Apps."""
         self._context.provided_names.register(
@@ -11222,13 +11290,20 @@ class _UnifiedHarnessConnectorAdapter:
         filtered_catalog = filter_connector_catalog_for_web_fetch(
             catalog, resolved_source=resolved_source
         )
-        snapshot = await harness_call(
-            self._session.reconfigure_connectors(
+        host = getattr(self, "runtime_host", None)
+        if host is not None and host.runtime_type == "target":
+            reconfigure = cast(
+                "TargetRuntimeSession", self._session
+            ).reconfigure_connectors(
+                filtered_catalog, selection, push_to_core=push_to_core
+            )
+        else:
+            reconfigure = self._session.reconfigure_connectors(
                 _harness_connector_catalog(filtered_catalog),
                 _harness_connector_selection(selection),
                 push_to_core=push_to_core,
             )
-        )
+        snapshot = await harness_call(reconfigure)
         self._connector_catalog = catalog
         self._connector_selection = selection
         self._applied_web_fetch_source = resolved_source
@@ -11699,9 +11774,12 @@ class _UnifiedSessionMetadataAdapter(_UnifiedSessionPersistence):
     def _backfill_first_prompt_preview(self) -> None:
         """Record a target Session's first prompt once its first Turn ended: the
         save made as a Turn starts can run before the history holds its prompt.
+        A Session saved to disk takes the save made at the end of each Turn
+        instead, which records it too.
         """
         if (
             self.runtime_host.runtime_type != "target"
+            or self._persists_to_disk()
             or self._metadata is None
             or self._metadata.first_prompt_preview is not None
         ):
@@ -11713,6 +11791,28 @@ class _UnifiedSessionMetadataAdapter(_UnifiedSessionPersistence):
         )
         self._background_announcements.add(task)
         task.add_done_callback(self._background_announcements.discard)
+
+    def _save_metadata_after_turn(self) -> None:
+        """Save a target Session's ``meta.json`` again once a Turn ended, so a
+        listing or a reopen in another process reads that Turn's usage, context
+        size and end time, not those of the save made as it started: the target
+        listing reads them from ``meta.json``. A local Session's listing reads
+        them from the local runtime's own catalog, so it takes no save here.
+        """
+        if self.runtime_host.runtime_type != "target" or not self._persists_to_disk():
+            return
+        task = asyncio.create_task(
+            self._save_metadata_to_the_end(), name="vibe-turn-end-metadata"
+        )
+        self._background_announcements.add(task)
+        task.add_done_callback(self._background_announcements.discard)
+
+    async def _save_metadata_to_the_end(self) -> None:
+        # The close cancels this task, then saves: a write already under way
+        # must end before that save starts, or its older values could land last.
+        await run_to_the_end(
+            self._persist_session_metadata_best_effort(), reraise_cancelled=False
+        )
 
     async def _read_target_first_prompt_preview(self) -> str | None:
         """A target Session's first prompt, ``None`` when it cannot be read."""
@@ -11777,7 +11877,7 @@ class _UnifiedSessionMetadataAdapter(_UnifiedSessionPersistence):
         """``first_prompt``: what a read made before taking the lock found;
         unchanged, the first prompt is not looked for: a lookup is a Session API
         round trip, which a caller holding the lock must not wait for. The next
-        save, or the backfill at the end of the first Turn, records it.
+        save, such as the one made at the end of the Turn, records it.
         """
         result = await harness_call(
             self._session.read(
@@ -14165,7 +14265,14 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         )
         self._mcp_apps = SessionMcpApps(record=self._record_mcp_app)
         self._mcp_app_sources = McpAppSources(
-            merged_catalog=lambda: self._mcp_merged_catalog,
+            # As the Runtime runs it: a stdio server's fingerprint reads the
+            # folder it starts in and its variable names, which the session's
+            # folder and its client's environment complete.
+            merged_catalog=lambda: _as_session_starts(
+                self._mcp_merged_catalog,
+                _mcp_stdio_defaults(self._context),
+                _mcp_session_folder(self._context),
+            ),
             plugin_mcp=lambda: self._context.plugin_mcp,
             plugin_provider=lambda: self._plugin_provider,
             pinned_plugin_names=lambda: frozenset(
@@ -16194,7 +16301,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
 
     def _publish_auth_required(
         self,
-        signal: MCPAuthorizationRequiredSignal | ConnectorAuthorizationRequiredSignal,
+        signal: MCPAuthorizationRequiredSignal
+        | ConnectorAuthorizationRequiredSignal
+        | TargetConnectorAuthSignal,
     ) -> None:
         """Publish an MCP or connector sign-in signal immediately onto the event stream."""
         from mistralai_vibe_local_harness.vibe._mcp_models import (
@@ -16869,6 +16978,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self._require_readable_session(params.session_id)
         if params.session_id != self.session_id:
             # A live child reads as the state its events were diffed from.
+            if self._api_path is not None and params.session_id in self._child_states:
+                await self._api_path.catch_up_child(params.session_id)
             live = self._child_states.get(params.session_id)
             if live is None and self._api_path is None:
                 live = await self._read_listed_child(params.session_id)
@@ -19459,7 +19570,10 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         """
         # Only called for a move on the target runtime (``on_target``).
         session = cast("TargetRuntimeSession", self._session)
-        if session.started:
+        same_folder = session.cwd is not None and await asyncio.to_thread(
+            lambda current=session.cwd: Path(current).resolve() == target.resolve()
+        )
+        if session.started and not same_folder:
             # After a note of the running agent in flight, such as a Turn end's:
             # it would otherwise land after the move, on what the move replaced.
             async with self._noting_agent:
@@ -28513,7 +28627,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             if await commands.runs_in(str(workspace.cwd)):
                 session.entered(workspace, keep_widened=keep_widened)
                 try:
-                    await moved(workspace)
+                    await moved(session.workspace)
                 except Exception:
                     logger.warning(
                         "Following an interrupted worktree move failed", exc_info=True
@@ -28523,7 +28637,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             raise
         undo_entered = session.entered(workspace, keep_widened=keep_widened)
         try:
-            await moved(workspace)
+            await moved(session.workspace)
         except Exception as exc:
             try:
                 await commands.enter_folder(str(previous.cwd))
@@ -28789,8 +28903,6 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         """Widen the running session with ``roots``, keeping its AGENTS.md
         access roots for the workspace that results.
         """
-        # Direct runtime call: the Session API has no widening of a running
-        # Session yet (ADR 0020), so a target Session ignores it.
         before = self._session.workspace
         await self._session.widen_workspace(roots)
         after = self._session.workspace
@@ -31119,6 +31231,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                         completed=app_event.turn.status is PublicTurnStatus.COMPLETED
                     )
                     self._backfill_first_prompt_preview()
+                    self._save_metadata_after_turn()
                 self._notify_turn_ended(app_event.turn, current)
                 self._record_turn_failure(app_event.turn)
             if isinstance(app_event, TurnCompleted) and updated:
@@ -34700,9 +34813,46 @@ def _mcp_stdio_defaults(context: UnifiedSessionContext) -> _MCPStdioDefaults | N
     """The session's folder and the client's values of the variables an MCP
     stdio server inherits, for a session with an environment of its own.
     """
-    return mcp_stdio_defaults(
-        context.environment,
-        None if context.workspace is None else context.workspace.workspace.cwd,
+    return mcp_stdio_defaults(context.environment, _mcp_session_folder(context))
+
+
+def _mcp_session_folder(context: UnifiedSessionContext) -> Path | None:
+    return None if context.workspace is None else context.workspace.workspace.cwd
+
+
+def _stdio_cwd(server: ResolvedMCPServerConfig, folder: Path | None) -> Path | None:
+    """The folder a stdio server starts in, for a session in ``folder``: its
+    config ``cwd``, a relative one taken under ``folder``, else ``folder``.
+    """
+    if server.transport != "stdio" or folder is None:
+        return server.cwd
+    if server.cwd is None:
+        return folder
+    return server.cwd if server.cwd.is_absolute() else folder / server.cwd
+
+
+def _as_session_starts(
+    catalog: ResolvedMCPCatalog, stdio: _MCPStdioDefaults | None, folder: Path | None
+) -> ResolvedMCPCatalog:
+    """``catalog`` with each stdio server's ``cwd`` and ``env`` as its session
+    starts it: what the Runtime runs, and so what an MCP app's fingerprint
+    reads. ``stdio``, for a session with an environment of its own, supplies
+    the folder and the variables the server inherits; else ``folder``.
+    """
+    if stdio is None and folder is None:
+        return catalog
+    return replace(
+        catalog,
+        servers=tuple(
+            server
+            if server.transport != "stdio"
+            else replace(
+                server,
+                cwd=_stdio_cwd(server, folder if stdio is None else stdio.cwd),
+                env=server.env if stdio is None else stdio.env_for(server.env),
+            )
+            for server in catalog.servers
+        ),
     )
 
 
@@ -34711,21 +34861,17 @@ def _harness_mcp_catalog(
     tool_filter: MCPToolFilter | None,
     *,
     stdio: _MCPStdioDefaults | None = None,
+    session_folder: Path | None = None,
 ) -> HarnessResolvedMCPCatalog:
     """``stdio``, for a session with an environment of its own, fills what a
     stdio server's config leaves out. Both join the server's identity, so two
     sessions share one process only when both agree.
+
+    A stdio server whose config sets no ``cwd`` starts in the session's
+    folder, and a relative ``cwd`` is taken under it, in a private session
+    too: an app server hosting sessions in several folders never starts their
+    servers in its own.
     """
-
-    def cwd(server: ResolvedMCPServerConfig) -> Path | None:
-        if stdio is None or server.transport != "stdio" or server.cwd is not None:
-            return server.cwd
-        return stdio.cwd
-
-    def env(server: ResolvedMCPServerConfig) -> Mapping[str, str]:
-        if stdio is None or server.transport != "stdio":
-            return server.env
-        return stdio.env_for(server.env)
 
     def command_search_path(server: ResolvedMCPServerConfig) -> str | None:
         # The ``PATH`` the server starts with, which on Windows the MCP SDK
@@ -34739,6 +34885,7 @@ def _harness_mcp_catalog(
             return None
         return stdio.search_path_for(server.env)
 
+    started = _as_session_starts(catalog, stdio, session_folder)
     return HarnessResolvedMCPCatalog(
         revision=catalog.revision,
         servers=tuple(
@@ -34748,8 +34895,8 @@ def _harness_mcp_catalog(
                 url=server.url,
                 command=server.command,
                 args=server.args,
-                cwd=cwd(server),
-                env=env(server),
+                cwd=server.cwd,
+                env=server.env,
                 command_search_path=command_search_path(server),
                 authorization=HarnessMCPAuthorizationRef(
                     server_name=server.authorization.server_name,
@@ -34765,7 +34912,7 @@ def _harness_mcp_catalog(
                 disabled_tools=server.disabled_tools,
                 project_root=server.project_root,
             )
-            for server in catalog.servers
+            for server in started.servers
         ),
         tool_filter=tool_filter,
     )
@@ -34916,7 +35063,7 @@ def _published_mcp_names(snapshot: HarnessMCPRouteSnapshot) -> dict[str, str]:
 
 
 def _published_connector_names(
-    snapshot: HarnessConnectorRouteSnapshot,
+    snapshot: HarnessConnectorRouteSnapshot | TargetConnectorRouteSnapshot,
 ) -> dict[str, str]:
     return {
         connector_effect_tool_name(
@@ -35031,7 +35178,7 @@ def _published_mcp_tools(
 
 
 def _session_connector_state(
-    snapshot: HarnessConnectorRouteSnapshot,
+    snapshot: HarnessConnectorRouteSnapshot | TargetConnectorRouteSnapshot,
 ) -> SessionConnectorState:
     sources = tuple(
         SessionConnectorSourceState(

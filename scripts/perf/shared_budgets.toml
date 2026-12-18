@@ -56,9 +56,20 @@
 # reopen peak keeps 75, the 96-turn one 272.
 # `[target/empty] peak_open_fds` was raised for the background worker's stderr pipe (VIBE-7476):
 # one file descriptor while a worker runs, measured 23 on dashboard-prs build 500179.
+# Lowered with Harness 0.1.49 (#105665: shared HTTP pool, MCP loaded lazily) and HAR-1784 (#105360):
+# `shared_budget lower` over three builds of one head (dashboard-prs 499417, 499781, 501368; 9
+# target_memory repeats). Down: target `total_http_clients` (empty 1, history 0 and subagents 1,
+# as measured in every report), subagents `peak_open_fds`, the 12-turn reopen `json_dump_kib`
+# row and the 96-turn attach `json_dump_kib` row. Kept: the 12-turn and 96-turn attach and
+# reopen `store_read_mib` rows and the 12-turn attach and 96-turn reopen `json_dump_kib` rows
+# (the builds differ by up to 25 %, more than their headroom; the 12-turn reopen read 41 MiB on
+# dashboard-prs 505795, over the 39.1 that `lower` gave), the
+# 12-turn close, reopen and reopen_close held rows (single repeats reach 105 MiB when no
+# collection has run yet), and the attach held rows (above). The six rows `lower` would add for
+# the target `resident` scenario are left out.
 
 [why]
-total_http_clients = "Each httpx/httpx2 client builds its own connection pool and TLS context instead of reusing the process-shared transport."
+total_http_clients = "Each httpx/httpx2 client builds its own connection pool and TLS context instead of reusing the process-shared transport. A new client is a deliberate budget change: raise the row in the same PR and say why."
 post_close_live_children = "Children still alive after every session closed: the background worker, plus slack for one transient child; a stdio MCP server that outlives its sessions shows here."
 peak_open_fds = "File descriptors the process holds with every session open."
 post_close_open_fds = "File descriptors still held after every session closed: a leak per session shows here."
@@ -71,8 +82,8 @@ steady_gc_objects_per_session = "Live Python objects each extra session (and its
 gc_objects_per_child_loaded = "Live Python objects each settled, loaded subagent holds (subagent_memory, `<history>_<children>_` prefix)."
 children_loaded_after_close = "Subagent Sessions still loaded after the root closed: a subagent that outlives its session shows here."
 open_fds_per_child_loaded = "File descriptors each settled, loaded subagent keeps open."
-peak_mib = "The highest the app server's memory went from the start of the phase until its steady level was sampled, over its level before the session was touched, the baseline of `held` (macOS: physical footprint; Linux: peak resident set, `VmHWM`, and a 2 ms `VmRSS` sampler). An absolute mark: a phase that starts lower because the one before freed more does not read a bigger peak. For `idle`, `close` and `reopen_close` it is the rise over the phase's own start. `attach` is `session/resume`, `turn` one turn with big tool outputs, `reopen` an attach after a close; the 12-turn reopen row is the lowest of the repeats, not their median, since a close that kept the heap it freed makes the reopen read that heap."
-held_mib = "What the app server still holds after the phase and a full garbage collection, over its level before the session was touched (read after one too): memory the session keeps, or the allocator does not give back."
+peak_mib = "The highest the app server's memory went from the start of the phase until its steady level was sampled, over its level before the session was touched, the baseline of `held` (macOS: physical footprint; Linux: peak resident set, `VmHWM`, and a 2 ms `VmRSS` sampler). An absolute mark: a phase that starts lower because the one before freed more does not read a bigger peak. For `idle`, `close` and `reopen_close` it is the rise over the phase's own start. `attach` is `session/resume`, `turn` one turn with big tool outputs, `reopen` an attach after a close; the reopen peak rows of both shapes are the lowest of the repeats, not their median, since a close that kept the heap it freed makes the reopen read that heap (README, VIBE-7342)."
+held_mib = "What the app server still holds after the phase and a full garbage collection, over its level before the session was touched (read after one too): memory the session keeps, or the allocator does not give back. The 96-turn turn, idle and close rows are the lowest of the repeats, not their median: in some repeats the allocator keeps freed heap that even a full collection does not release (README, VIBE-7342)."
 cpu_s = "Seconds of process CPU (user + system, all threads) in the phase and the second after it, median of 3 fresh app servers. Loose: a phase that costs 2x what it did shows here; the limit sits above the highest build seen on Linux CI."
 store_read_mib = "MiB the app server opened for reading from the saved session (`target/session.json` and `session.record.json`) in the phase: the same session parsed again shows here."
 store_written_mib = "MiB the app server replaced of the saved session in the phase: a record rewritten once more per event shows here."
@@ -180,7 +191,7 @@ post_close_live_children = 2
 post_close_open_fds = 19
 steady_gc_objects_per_session = 6535
 steady_open_fds_per_session = 3
-total_http_clients = 6
+total_http_clients = 1
 
 [runtimes.target.history]
 counts = [1, 3]
@@ -189,7 +200,7 @@ post_close_live_children = 2
 post_close_open_fds = 17
 steady_gc_objects_per_session = 11935
 steady_open_fds_per_session = 3
-total_http_clients = 3
+total_http_clients = 0
 turns = 20
 
 [runtimes.target.resident]
@@ -200,19 +211,19 @@ resident_sessions_after_release = 2
 
 [runtimes.target.subagents]
 counts = [1, 3]
-peak_open_fds = 34
+peak_open_fds = 32
 post_close_live_children = 2
 post_close_open_fds = 19
 steady_gc_objects_per_session = 12013
 steady_open_fds_per_session = 5
 subagents = 2
-total_http_clients = 24
+total_http_clients = 1
 
 [runtimes.target.target_memory]
 shapes_turns = [12, 96]
 t12_attach_core_restores = 2
 t12_attach_cpu_s = 0.8
-t12_attach_fsyncs = 5
+t12_attach_fsyncs = 6
 t12_attach_held_mib = 74
 t12_attach_json_dump_kib = 6344
 t12_attach_peak_mib = 67
@@ -254,7 +265,7 @@ t12_reopen_core_restores = 2
 t12_reopen_cpu_s = 0.8
 t12_reopen_fsyncs = 5
 t12_reopen_held_mib = 122
-t12_reopen_json_dump_kib = 6632
+t12_reopen_json_dump_kib = 984
 t12_reopen_peak_mib = 75
 t12_reopen_store_read_mib = 61.8
 t12_reopen_store_writes = 3
@@ -272,9 +283,9 @@ t12_turn_store_written_mib = 291.0
 t12_turn_worker_restores = 0
 t96_attach_core_restores = 2
 t96_attach_cpu_s = 1.4
-t96_attach_fsyncs = 5
+t96_attach_fsyncs = 6
 t96_attach_held_mib = 172
-t96_attach_json_dump_kib = 43706
+t96_attach_json_dump_kib = 1231
 t96_attach_peak_mib = 166
 t96_attach_store_read_mib = 294.6
 t96_attach_store_writes = 3

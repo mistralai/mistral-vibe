@@ -262,6 +262,8 @@ pub(crate) fn option_list(app: &mut App, target: MouseTarget) -> Option<&mut dyn
         MouseTarget::ConfigTargets => &mut app.config_screen.edit.as_mut()?.targets,
         MouseTarget::Question => &mut app.question_app.list,
         MouseTarget::SubagentList => &mut app.subagents.list.options,
+        MouseTarget::McpOAuth => &mut app.mcp_oauth.list,
+        MouseTarget::ConnectorAuth => &mut app.connector_auth.list,
         _ => return None,
     })
 }

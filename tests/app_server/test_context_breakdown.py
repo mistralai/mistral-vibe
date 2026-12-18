@@ -459,10 +459,18 @@ async def test_flushes_finish_when_their_saves_queue_behind_them(
         ThreadPoolExecutor(max_workers=sessions)
     )
     release = threading.Event()
+    all_roots_holding = threading.Event()
+    holding = threading.Lock()
+    held_count = 0
     write_sizes = _context_breakdown._write_sizes
 
     def held_write(session_dir: Path, sizes: PayloadSizes) -> None:
+        nonlocal held_count
         if session_dir.name.startswith("root-"):
+            with holding:
+                held_count += 1
+                if held_count == sessions:
+                    all_roots_holding.set()
             release.wait(5)
         write_sizes(session_dir, sizes)
 
@@ -475,9 +483,13 @@ async def test_flushes_finish_when_their_saves_queue_behind_them(
         log.bind(f"root-{index}", tmp_path)
         log.record(_system_request("turn-abc", "root"))
         logs.append(log)
-    await asyncio.sleep(0.05)
     flushes = [asyncio.ensure_future(log.flush()) for log in logs]
-    await asyncio.sleep(0.05)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while not all_roots_holding.is_set():
+        if loop.time() > deadline:
+            pytest.fail("the root saves never all reached their hold")
+        await asyncio.sleep(0.01)
     for index, log in enumerate(logs):
         log.record(_system_request(f"child-{index}:turn:1", "child"))
     release.set()

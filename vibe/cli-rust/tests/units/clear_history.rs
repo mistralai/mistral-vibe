@@ -122,6 +122,41 @@ fn clearing_adopts_the_replacement_session() {
 }
 
 #[test]
+fn clearing_hides_the_history_the_server_carries_over() {
+    let todo = serde_json::json!({
+        "id": "todo-1",
+        "type": "effect",
+        "detail": {"kind": "todo"},
+        "state": {"status": "completed", "output": {"todos": [
+            {"id": "1", "content": "Old plan", "status": "in_progress"},
+        ]}},
+    });
+    let checkpoint = serde_json::json!({
+        "id": "checkpoint:clear:1",
+        "type": "checkpoint",
+        "kind": "clear",
+        "message": "New conversation started",
+    });
+    let history = vec![
+        crate::support::message("u1", "user", "hi"),
+        crate::support::message("a1", "assistant", "hello"),
+        todo,
+        checkpoint,
+        crate::support::message("u2", "user", "next"),
+    ];
+    let result = serde_json::json!({
+        "state": {"eventId": 1, "session": {"id": "new-session"}, "history": history},
+    });
+    let Reply::Cleared { state, .. } = cleared(result, None, None) else {
+        panic!("expected a cleared event");
+    };
+    let mut app = App::default();
+    apply_cleared(&mut app, &crate::support::stub(), &state);
+    assert_eq!(messages(&app), vec![("user".to_owned(), "next".to_owned())]);
+    assert!(app.todo_tracker.todos().is_empty());
+}
+
+#[test]
 fn a_response_without_state_is_an_error() {
     assert!(matches!(
         cleared(serde_json::json!({}), None, None),

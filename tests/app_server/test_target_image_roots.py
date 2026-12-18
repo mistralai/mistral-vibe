@@ -84,8 +84,9 @@ async def test_a_file_that_grows_past_the_limit_while_read_is_refused(
 def _session(tmp_path: Path, workspace: Path) -> TargetRuntimeSession:
     session = object.__new__(TargetRuntimeSession)
     session._attachments_root = tmp_path / "sessions" / "s1" / "attachments"
-    session._workspace = SessionWorkspace(cwd=workspace)
-    session._workspace_roots = (workspace, tmp_path / "access")
+    session._workspace = SessionWorkspace(
+        cwd=workspace, roots=(workspace, tmp_path / "access")
+    )
     session._widened_roots = ()
     return session
 
@@ -103,16 +104,19 @@ def test_the_image_roots_are_the_workspace_roots_the_widened_roots_and_the_attac
 
 
 @pytest.mark.asyncio
-async def test_a_widened_root_joins_the_image_roots_and_a_move_keeps_it(
+async def test_a_widened_root_joins_the_image_roots_and_a_move_replaces_them(
     tmp_path: Path, workspace: Path
 ) -> None:
     session = _session(tmp_path, workspace)
     cache = tmp_path / "desktop-cache"
     await session.widen_workspace((cache,))
+    assert cache in session.image_source_roots
+
     moved = tmp_path / "worktree"
+    # Relocation folds carried widened roots into the new derivation's workspace.
     derivation = SimpleNamespace(
         adapter_config=SimpleNamespace(
-            workspace=SimpleNamespace(roots=(moved, tmp_path / "access"))
+            workspace=SimpleNamespace(roots=(moved, tmp_path / "access", cache))
         ),
         session_config=None,
     )
@@ -123,6 +127,7 @@ async def test_a_widened_root_joins_the_image_roots_and_a_move_keeps_it(
     assert cache in roots
     assert moved in roots
     assert workspace not in roots
+    assert session.widened_roots == ()
 
 
 @pytest.mark.asyncio

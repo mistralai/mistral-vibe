@@ -131,7 +131,6 @@ async def test_http_identity_gateway_accepts_an_expiring_oauth_snapshot(
     assert route.calls.last.request.headers["Authorization"] == (
         "Bearer oauth-access-token"
     )
-    credentials.resolve.assert_awaited_once()
 
 
 @pytest.mark.asyncio

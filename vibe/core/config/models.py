@@ -227,6 +227,11 @@ class SandboxNetworkAccess(StrEnum):
 
 
 _WILDCARD_CHARS = frozenset("*?[")
+_PATH_SEPARATORS = re.compile(r"[/\\]")
+
+
+def is_sandbox_pattern(rule: str) -> bool:
+    return not _WILDCARD_CHARS.isdisjoint(rule)
 
 
 class SandboxFilesystemConfig(BaseModel):
@@ -243,11 +248,25 @@ class SandboxFilesystemConfig(BaseModel):
         for pattern, access in rules.items():
             if access is SandboxFilesystemAccess.BLOCKED:
                 continue
-            if _WILDCARD_CHARS.isdisjoint(pattern):
+            if not is_sandbox_pattern(pattern):
                 continue
             raise ValueError(
                 f'[sandbox.filesystem] rule "{pattern}" = "{access}": a wildcard'
                 ' pattern can only be "blocked". Use a plain path to allow access.'
+            )
+        return rules
+
+    @field_validator("rules", mode="after")
+    @classmethod
+    def no_parent_segments(
+        cls, rules: dict[str, SandboxFilesystemAccess]
+    ) -> dict[str, SandboxFilesystemAccess]:
+        for rule in rules:
+            if ".." not in _PATH_SEPARATORS.split(rule):
+                continue
+            raise ValueError(
+                f'[sandbox.filesystem] rule "{rule}": ".." is not allowed in a path'
+                " or pattern. Write the path without it."
             )
         return rules
 

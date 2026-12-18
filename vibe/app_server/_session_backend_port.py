@@ -731,6 +731,13 @@ def strongest_turn_status(statuses: Iterable[OwnTurnStatus]) -> OwnTurnStatus:
     return "none"
 
 
+def waits_for_user(facts: TurnFacts) -> bool:
+    """Whether the session's turn, or a subagent's, waits for an answer from
+    the user: an approval or a question.
+    """
+    return "waiting_for_user" in {facts.status, facts.subagent_status}
+
+
 def status_runs(status: PublicSessionStatus) -> bool:
     return own_turn_status(status) != "none"
 

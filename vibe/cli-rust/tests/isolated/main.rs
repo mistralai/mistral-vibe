@@ -109,6 +109,7 @@ mod startup_telemetry_ready;
 mod suspend_lifecycle;
 mod terminal_disconnect;
 mod terminal_init;
+mod terminal_size_error;
 mod theme_picker_state;
 mod tls_custom_roots;
 mod tmux_focus_poller;

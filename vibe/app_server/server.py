@@ -368,6 +368,7 @@ from vibe.app_server.protocol import (
     SessionArchiveParams,
     SessionArchiveResponse,
     SessionBotApprovalParams,
+    SessionClientLossUpdateParams,
     SessionCompactParams,
     SessionContinueParams,
     SessionContinueResponse,
@@ -786,7 +787,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._root: SessionBackend | None = None
         self._root_owner: Owner | None = None
         # With ``open_sessions``: a session still running when the channel
-        # closes keeps running, parked, rather than stop.
+        # closes keeps running, parked, rather than stop. On the shared server
+        # it is the connection's keep-running switch, off until its client
+        # sets it with ``session/clientLoss/update``.
         self._park_on_close = park_on_close
         # The client process at the other end, when the transport tells it:
         # the shared server names it to a connection it refuses a write.
@@ -2051,7 +2054,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if request.method == "session/stop":
             await self.close()
 
-    async def _dispatch_request(  # noqa: PLR0911, PLR0912 - explicit route ownership
+    async def _dispatch_request(  # noqa: PLR0911, PLR0912, PLR0915 - explicit route ownership
         self, method: str, raw_params: dict[str, Any]
     ) -> DispatchResult:
         if method not in SERVER_METHODS:
@@ -2095,6 +2098,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return self._events_read(raw_params)
         if method == "session/view":
             return self._view(raw_params)
+        if method == "session/clientLoss/update":
+            return self._update_client_loss(raw_params)
         if method in {"session/leftTurns/read", "session/leftTurns/interrupt"}:
             return await self._dispatch_left_turns(method, raw_params)
         if method in {"session/turnsInFlight/read", "session/turnsInFlight/interrupt"}:
@@ -2256,10 +2261,35 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             )
         if self._root is None:
             return await self._dispatch_without_root(method, raw_params)
+        if method == "session/stop" and self._enforces_ownership():
+            # Whatever the switch says, even when the stop fails and the
+            # connection closes after it.
+            self._park_on_close = False
         result = await self._dispatch_to_root(method, raw_params)
         if method == "session/stop":
             await self._close_attached_runtime()
         return result
+
+    def _update_client_loss(self, raw_params: dict[str, Any]) -> DispatchResult:
+        """The connection's keep-running switch, read when it ends without
+        ``session/stop``. Only the shared server has it: the ownership rule
+        refused any connection but the holder already. In a multiplexed
+        process a running session parks when its channel closes, on a private
+        server it stops, whatever the switch says.
+        """
+        params = validate_params(SessionClientLossUpdateParams, raw_params, strict=True)
+        if not self._enforces_ownership():
+            return DispatchResult(EmptyResponse())
+        # As a request naming a session the connection does not hold is
+        # refused: before any session, then for another one.
+        if self._root is None:
+            raise RequestFailure(ProtocolErrorCode.CONFLICT, _NO_SESSION_MESSAGE)
+        if self._attached_root(params.session_id) is None:
+            raise RequestFailure(
+                ProtocolErrorCode.NOT_FOUND, f"Session not found: {params.session_id}"
+            )
+        self._park_on_close = params.keep_running
+        return DispatchResult(EmptyResponse())
 
     def _events_read(self, raw_params: dict[str, Any]) -> DispatchResult:
         """Serve bounded in-memory replay of sequenced session notifications."""

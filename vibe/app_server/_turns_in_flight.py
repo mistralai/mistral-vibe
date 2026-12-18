@@ -41,6 +41,7 @@ from vibe.app_server._session_backend_port import (
     TurnFacts,
     own_turn_status,
     strongest_turn_status,
+    waits_for_user,
 )
 from vibe.app_server._session_states import SessionStatesWatch
 from vibe.app_server._turns_in_flight_peers import SessionStatesChangeHeard
@@ -186,7 +187,7 @@ def held_turn_state(facts: TurnFacts) -> HeldTurnState | None:
     """
     if not facts.is_root:
         return None
-    if "waiting_for_user" in {facts.status, facts.subagent_status}:
+    if waits_for_user(facts):
         return "waiting_for_user"
     if facts.status == "running" or facts.has_turn_work:
         return "running"

@@ -7,7 +7,7 @@ use ratatui::Frame;
 use super::popup_box;
 use super::theme::{self, on_bg};
 use crate::app::App;
-use crate::utils::text::wrap_hard;
+use crate::utils::text::{ellipsize, wrap_hard};
 
 /// Columns the option list loses to the border, the padding and its own gutter.
 const GUTTER: u16 = 6;
@@ -54,30 +54,39 @@ pub struct View {
     pub help: Vec<Span>,
 }
 
-/// Draw the whole screen with the auth app replacing the input box; returns the
-/// option-list viewport so the caller can route mouse clicks to it.
+/// Draw the whole screen with the auth app replacing the input box. `layout`
+/// lays the option list out on its visible viewport and returns its scroll.
 pub fn draw(
     app: &mut App,
     f: &mut Frame,
     area: Rect,
     view: &View,
     target: crate::mouse::MouseTarget,
-) -> Rect {
+) {
     let detail = detail_lines(&view.detail, area.width);
     let help = help_lines(&view.help, area.width.saturating_sub(4) as usize);
-    let height = box_height(view.rows.len(), detail.len()) + help.len().saturating_sub(1) as u16;
-    let mut options = Rect::default();
+    // The detail and help keep their rows; a short terminal shrinks the option list.
+    let fixed = box_height(0, detail.len()) + help.len().saturating_sub(1) as u16;
+    let rows = view.rows.len() as u16;
+    let room = super::bottom_app::room(app, area);
+    let list_rows = rows.min(room.saturating_sub(fixed)).max(rows.min(1));
     let kind = if target == crate::mouse::MouseTarget::McpOAuth {
         super::bottom_app::Kind::McpOAuth
     } else {
         super::bottom_app::Kind::ConnectorAuth
     };
-    super::bottom_app::draw(app, f, area, height, kind, |app, f, area| {
-        let list_area;
-        (list_area, options) = draw_box(f, area, view, &detail, &help);
+    super::bottom_app::draw(app, f, area, fixed + list_rows, kind, |app, f, area| {
+        let (list_area, options) = list_rects(area, list_rows, help.len() as u16);
+        let lines = option_lines(&view.rows);
+        let scroll =
+            crate::mouse::option_list(app, target).map_or(0, |list| list.layout(&lines, options));
+        if area.height >= 5 {
+            draw_box(f, area, view, options, scroll, &detail, &help);
+        }
         crate::mouse::register_region(app, list_area, target);
+        let total = view.rows.len();
+        super::scrollbar::column(app, f, target, options.right(), options, total, scroll);
     });
-    options
 }
 
 /// Total box height: 2 borders + title + blank + options + the detail static
@@ -86,8 +95,14 @@ fn box_height(options: usize, detail: usize) -> u16 {
     (options + detail) as u16 + 7
 }
 
+/// One painted detail line; `continues` when the next line is the rest of its logical line.
+struct DetailLine {
+    spans: Vec<Span>,
+    continues: bool,
+}
+
 /// Fold the detail static, whose spans are one logical line each.
-fn detail_lines(detail: &[Span], width: u16) -> Vec<Vec<Span>> {
+fn detail_lines(detail: &[Span], width: u16) -> Vec<DetailLine> {
     let inner = width.saturating_sub(4) as usize;
     let mut lines: Vec<Vec<Span>> = vec![Vec::new()];
     for (text, key) in detail {
@@ -102,7 +117,17 @@ fn detail_lines(detail: &[Span], width: u16) -> Vec<Vec<Span>> {
     }
     lines
         .into_iter()
-        .flat_map(|line| fold(line, inner))
+        .flat_map(|line| {
+            let parts = fold(line, inner);
+            let last = parts.len().saturating_sub(1);
+            parts
+                .into_iter()
+                .enumerate()
+                .map(move |(index, spans)| DetailLine {
+                    spans,
+                    continues: index < last,
+                })
+        })
         .collect()
 }
 
@@ -169,20 +194,38 @@ pub fn option_lines(rows: &[Row]) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// Returns the mouse capture rect (inside the border) and the option-bar rect.
+/// The mouse capture rect (inside the border) and the option-bar rect, cut to
+/// the rows inside the box: empty when the box is too short to paint.
+fn list_rects(area: Rect, rows: u16, help: u16) -> (Rect, Rect) {
+    if area.height < 5 {
+        return (Rect::default(), Rect::default());
+    }
+    let top = area.y + 3;
+    // Hints are never cut: the list leaves the help and the blank row above it.
+    let below = super::bottom_app::content(area)
+        .bottom()
+        .saturating_sub(top)
+        .saturating_sub(help + 1);
+    let visible = rows.min(below);
+    (
+        Rect::new(area.x + 1, top, area.width.saturating_sub(2), visible),
+        Rect::new(area.x + 3, top, area.width.saturating_sub(GUTTER), visible),
+    )
+}
+
 fn draw_box(
     f: &mut Frame,
     area: Rect,
     view: &View,
-    detail: &[Vec<Span>],
+    options: Rect,
+    scroll: usize,
+    detail: &[DetailLine],
     help: &[Vec<Span>],
-) -> (Rect, Rect) {
-    if area.height < 5 {
-        return (Rect::default(), Rect::default());
-    }
+) {
     popup_box::frame(f, area, on_bg::border());
     popup_box::title(f, area, &view.title);
-    let top = area.y + 3;
+    // A box taller than its area is clipped: paint only what fits inside its border.
+    let clip = super::bottom_app::content(area);
     let highlighted = view
         .rows
         .iter()
@@ -190,43 +233,64 @@ fn draw_box(
         .filter(|(_, row)| row.selectable)
         .nth(view.selected)
         .map(|(index, _)| index);
-    for (index, row) in view.rows.iter().enumerate() {
-        draw_row(f, area, top + index as u16, row, highlighted == Some(index));
+    let lines = options.y..options.bottom();
+    for (y, (index, row)) in lines.zip(view.rows.iter().enumerate().skip(scroll)) {
+        draw_row(f, options, y, row, highlighted == Some(index));
     }
 
     // `margin: 1 0` on the detail static leaves a blank row on each side.
-    let mut y = top + view.rows.len() as u16 + 1;
-    for line in detail {
-        draw_spans(f, area.x + 2, y, line, base_style());
-        y += 1;
+    let detail_top = options.bottom() + 1;
+    let natural = detail_top + detail.len() as u16 + 1;
+    // Hints are never cut: a clipped box keeps the help on its last rows and cuts the detail.
+    let help_top = natural.min(clip.bottom().saturating_sub(help.len() as u16));
+    let detail_clip = Rect {
+        height: help_top.saturating_sub(1).saturating_sub(clip.y),
+        ..clip
+    };
+    let shown = usize::from(detail_clip.bottom().saturating_sub(detail_top));
+    for (index, (y, line)) in (detail_top..).zip(detail).enumerate().take(shown) {
+        if index + 1 == shown && line.continues {
+            // A wrapped line cut before its end shows `…`, so a cut URL never reads as complete.
+            let text: String = line.spans.iter().map(|(text, _)| text.as_str()).collect();
+            let key = line.spans.first().is_some_and(|(_, key)| *key);
+            let inner = usize::from(area.width.saturating_sub(4));
+            let cut = vec![(ellipsize(&format!("{text}…"), inner), key)];
+            draw_spans(f, detail_clip, area.x + 2, y, &cut, base_style());
+        } else {
+            draw_spans(f, detail_clip, area.x + 2, y, &line.spans, base_style());
+        }
     }
     let muted = on_bg::muted();
-    for (row, line) in (y + 1..).zip(help) {
-        draw_spans(f, area.x + 2, row, line, muted);
+    for (row, line) in (help_top.max(detail_top)..).zip(help) {
+        draw_spans(f, clip, area.x + 2, row, line, muted);
     }
-    let rows = view.rows.len() as u16;
-    (
-        Rect::new(area.x + 1, top, area.width.saturating_sub(2), rows),
-        Rect::new(area.x + 3, top, area.width.saturating_sub(GUTTER), rows),
-    )
 }
 
 fn base_style() -> Style {
     on_bg::plain().fg(theme::foreground())
 }
 
-fn draw_row(f: &mut Frame, area: Rect, y: u16, row: &Row, highlighted: bool) {
+fn draw_row(f: &mut Frame, options: Rect, y: u16, row: &Row, highlighted: bool) {
     let mut style = base_style();
     if highlighted {
-        let bar = Rect::new(area.x + 3, y, area.width.saturating_sub(GUTTER), 1);
-        super::list_cursor::paint(f, bar);
+        super::list_cursor::paint(
+            f,
+            Rect {
+                y,
+                height: 1,
+                ..options
+            },
+        );
         style = super::list_cursor::style();
     }
-    draw_spans(f, area.x + 3, y, &row.spans, style);
+    draw_spans(f, options, options.x, y, &row.spans, style);
 }
 
-/// Paint one line, giving every `shortcut()` span the bold `$primary` style.
-fn draw_spans(f: &mut Frame, x: u16, y: u16, spans: &[Span], style: Style) {
+/// Paint one line inside `clip`, giving every `shortcut()` span the bold `$primary` style.
+fn draw_spans(f: &mut Frame, clip: Rect, x: u16, y: u16, spans: &[Span], style: Style) {
+    if y >= clip.bottom() {
+        return;
+    }
     let mut cursor = x;
     for (text, key) in spans {
         // `shortcut()` is `b not dim $primary`, so a key drops the muted dim.
@@ -237,7 +301,7 @@ fn draw_spans(f: &mut Frame, x: u16, y: u16, spans: &[Span], style: Style) {
         } else {
             style
         };
-        f.buffer_mut().set_string(cursor, y, text, style);
-        cursor += text.chars().count() as u16;
+        let room = clip.right().saturating_sub(cursor) as usize;
+        cursor = f.buffer_mut().set_stringn(cursor, y, text, room, style).0;
     }
 }

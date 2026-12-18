@@ -89,6 +89,7 @@ from vibe.app_server._unified_history_projection import (
     approval_call_display,
     project_raw_history_entry,
 )
+from vibe.app_server._unified_tool_projection import TARGET_FILE_CHANGE_ANNOTATION_KEYS
 from vibe.app_server._vibe_annotations import (
     CHECKPOINT_KIND,
     EFFECT,
@@ -1249,7 +1250,7 @@ def _raw_effect(
         and result.result is not None
         and state.get("status") in {"completed", "failed"}
     ):
-        state["output"] = result.result
+        state["output"] = _settled_output(result)
     # As in _base: only "generating" runs, so a status a newer host added reads
     # as completed.
     finished = result is not None and result.generation_status != "generating"
@@ -1272,6 +1273,29 @@ def _raw_effect(
         # as a manual shell command, is its own call, and the client already
         # holds it, as it streamed, without one.
         **({"toolCallId": call.tool_call_id} if call.tool_call_id != entry_id else {}),
+    }
+
+
+def _settled_output(result: ToolResultHistoryEntry) -> JsonValue:
+    """A settled call's output, with the target runtime's file change
+    annotations in its ``_meta``, where the tool projection reads a file
+    tool's diff blocks and replaced text, as the local runtime sends them.
+    A failed call's output carries them too; the tool projection reads them
+    only from a completed one. ``_meta`` is an object, as MCP defines it:
+    anything else in its place is dropped.
+    """
+    file_change = {
+        key: result.annotations[key]
+        for key in TARGET_FILE_CHANGE_ANNOTATION_KEYS
+        if key in result.annotations
+    }
+    output = result.result
+    if not file_change or not isinstance(output, dict):
+        return output
+    meta = output.get("_meta")
+    return {
+        **output,
+        "_meta": {**(meta if isinstance(meta, dict) else {}), **file_change},
     }
 
 

@@ -172,7 +172,7 @@ impl AcceptedProgramGroups {
 
     fn compose(config: &HarnessConfig) -> Self {
         let provided_groups = config.tool_groups().collect::<Vec<_>>();
-        let command_environment = config.settings.tools.command_environment;
+        let command_environment = &config.settings.tools.command_environment;
         let mut callable = Vec::new();
         if config.settings.tools.file_system.is_enabled() {
             callable.push(CallableProgramGroup {
@@ -361,7 +361,7 @@ impl ProgramTool {
 }
 
 fn filesystem_program_tools(
-    environment: CommandEnvironment,
+    environment: &CommandEnvironment,
     timeout: file_system::BashTimeout,
     descriptions: file_system::BashDescriptions,
     background: bool,
@@ -491,7 +491,7 @@ fn agent_search_description(mode: &subagents::Mode, prompts: &subagents::Prompts
 }
 
 fn search_description(
-    environment: CommandEnvironment,
+    environment: &CommandEnvironment,
     namespace: &str,
     provided_description: &str,
 ) -> String {

@@ -53,5 +53,5 @@ timeline: Timeline = [
     "\r",  # Enter — view the second child
 ]
 
-screen_contains = ("Viewing Explore 2 read-only", "sleep 4", _SECOND_RESULT)
+screen_contains = ("Viewing Explore 2", "sleep 4", _SECOND_RESULT)
 screen_excludes = (_FIRST_RESULT,)

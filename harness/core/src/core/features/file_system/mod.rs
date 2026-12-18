@@ -62,7 +62,7 @@ fn read_file_description(support: ReadFileSupport, exposure: Exposure) -> String
         .join(" ")
 }
 
-pub(crate) fn search_description(environment: CommandEnvironment) -> String {
+pub(crate) fn search_description(environment: &CommandEnvironment) -> String {
     match environment.profile() {
         Some(profile) => format!(
             "Tools to interact with the file system: read, write, edit, and {}.",
@@ -187,7 +187,7 @@ pub(crate) enum ToolName {
 impl ToolName {
     const ALL: [Self; 4] = [Self::ReadFile, Self::WriteFile, Self::Edit, Self::Bash];
 
-    pub(crate) fn direct_name(self, environment: CommandEnvironment) -> Option<&'static str> {
+    pub(crate) fn direct_name(self, environment: &CommandEnvironment) -> Option<&'static str> {
         match self {
             Self::ReadFile => Some("read_file"),
             Self::WriteFile => Some("write_file"),
@@ -228,17 +228,17 @@ impl ToolName {
 
     fn spec(
         self,
-        environment: CommandEnvironment,
+        environment: &CommandEnvironment,
         timeout: BashTimeout,
         descriptions: BashDescriptions,
         background: bool,
     ) -> Option<ToolSpec> {
         let direct_name = self.direct_name(environment)?;
         let description = match self {
-            Self::ReadFile => READ_FILE_DESCRIPTION,
-            Self::WriteFile => WRITE_FILE_DESCRIPTION,
-            Self::Edit => EDIT_DESCRIPTION,
-            Self::Bash => environment.profile()?.bash_description(background),
+            Self::ReadFile => READ_FILE_DESCRIPTION.to_string(),
+            Self::WriteFile => WRITE_FILE_DESCRIPTION.to_string(),
+            Self::Edit => EDIT_DESCRIPTION.to_string(),
+            Self::Bash => environment.bash_description(background)?.into_owned(),
         };
         let (mut input_schema, output_schema) = self.schemas(timeout, descriptions);
         if self == Self::Bash
@@ -251,7 +251,7 @@ impl ToolName {
         Some(ToolSpec {
             name: self,
             direct_name,
-            description: description.to_string(),
+            description,
             input_schema,
             output_schema,
         })
@@ -276,7 +276,7 @@ pub(crate) struct RuntimeToolContract {
 /// enabled; only then does the bash tool advise starting long work in the
 /// background.
 pub(crate) fn tools(
-    environment: CommandEnvironment,
+    environment: &CommandEnvironment,
     timeout: BashTimeout,
     descriptions: BashDescriptions,
     background: bool,
@@ -290,7 +290,7 @@ pub(crate) fn tools(
 /// The file system tools as `exposure` shows them: `read_file` also says what
 /// the Runtime declared it returns.
 pub(crate) fn exposed_tools(
-    environment: CommandEnvironment,
+    environment: &CommandEnvironment,
     timeout: BashTimeout,
     descriptions: BashDescriptions,
     background: bool,
@@ -328,7 +328,7 @@ pub(crate) fn runtime_contracts(
 }
 
 /// The model-facing names of the tools this feature offers in `environment`.
-pub(crate) fn direct_names(environment: CommandEnvironment) -> impl Iterator<Item = &'static str> {
+pub(crate) fn direct_names(environment: &CommandEnvironment) -> impl Iterator<Item = &'static str> {
     ToolName::ALL
         .into_iter()
         .filter_map(move |tool_name| tool_name.direct_name(environment))
@@ -347,7 +347,7 @@ mod tests {
         // Prepare
         let edit = ToolName::Edit
             .spec(
-                CommandEnvironment::Unix,
+                &CommandEnvironment::Unix,
                 BashTimeout::default(),
                 BashDescriptions::Disabled,
                 false,

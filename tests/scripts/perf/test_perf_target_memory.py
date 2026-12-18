@@ -696,7 +696,10 @@ def test_the_report_renders_a_table_with_the_meter_and_the_ratios() -> None:
 
     assert "Meter `linux_vmhwm`: a 24 MiB transient reads 23.9 MiB" in text
     assert "| attach | 50 | 5 | 200 | 20 | 4 | 1 |" in text
-    assert "(the lowest for t12_reopen_peak_mib)" in text
+    assert (
+        "(the lowest for t12_reopen_peak_mib, t96_close_held_mib, t96_idle_held_mib, t96_reopen_peak_mib, t96_turn_held_mib)"
+        in text
+    )
 
 
 class _FakeMeter:
@@ -1015,11 +1018,11 @@ def test_calibration_is_the_worst_median_of_three_over_every_choice_of_repeats()
     )
 
 
-def test_the_12_turn_reopen_peak_is_the_lowest_repeat_not_the_heap_a_close_kept() -> (
-    None
-):
+def test_the_reopen_peak_is_the_lowest_repeat_not_the_heap_a_close_kept() -> None:
     # On main a 12-turn close keeps about 100 MiB of freed heap in about 1 repeat of 6 and the
-    # reopen runs inside it: 51 to 68 MiB, or the close's held plus about 6.
+    # reopen runs inside it: 51 to 68 MiB, or the close's held plus about 6. A 96-turn close keeps
+    # freed heap the allocator does not give back in about 1 repeat of 5 (VIBE-7342), and its
+    # reopen peak reads that too.
     def repeat(reopen_peak: float) -> shared_target_memory._Run:
         return _run(100, **{**_all_phases(60, 30), "reopen": (reopen_peak, 60, 1.0)})
 
@@ -1031,12 +1034,44 @@ def test_the_12_turn_reopen_peak_is_the_lowest_repeat_not_the_heap_a_close_kept(
     summary = shared_target_memory.summarize(runs)
 
     assert summary["t12_reopen_peak_mib"] == 58
-    assert summary["t96_reopen_peak_mib"] == 190  # still the median
+    assert summary["t96_reopen_peak_mib"] == 140  # the lowest, not the median 190
     assert summary["t12_reopen_held_mib"] == 60
     assert summary["t12_attach_peak_mib"] == 60
 
 
-def test_calibration_of_the_12_turn_reopen_peak_is_the_worst_lowest_of_three() -> None:
+def test_the_96_turn_held_rows_are_the_lowest_repeat_not_the_heap_a_close_kept() -> (
+    None
+):
+    # VIBE-7342: on main the 96-turn turn, idle and close held rows sit inside the noise a close
+    # leaves when the allocator keeps the heap it freed (98 to 305 MiB over 141 repeats against
+    # the 241 limit, and a full collection does not release it), so their median fails about one
+    # main attempt in seven. The lowest repeat is the one that gave the heap back. The reopen and
+    # reopen_close held rows keep the median: their limits cover the noise.
+    def repeat(held: float, reopen_peak: float) -> shared_target_memory._Run:
+        return _run(
+            100, **{**_all_phases(60, held), "reopen": (reopen_peak, held, 1.0)}
+        )
+
+    runs = {
+        12: [repeat(held, 60) for held in (20, 30, 40)],
+        96: [repeat(held, peak) for held, peak in ((250, 300), (190, 240), (210, 260))],
+    }
+
+    summary = shared_target_memory.summarize(runs)
+
+    assert summary["t96_turn_held_mib"] == 190  # the lowest, not the median 210
+    assert summary["t96_idle_held_mib"] == 190
+    assert summary["t96_close_held_mib"] == 190
+    assert summary["t96_reopen_peak_mib"] == 240  # the lowest, not the median 260
+    assert summary["t96_reopen_held_mib"] == 210  # still the median
+    assert summary["t96_reopen_close_held_mib"] == 210  # still the median
+    assert summary["t96_attach_held_mib"] == 210  # still the median
+    assert (
+        summary["t12_close_held_mib"] == 30
+    )  # a 12-turn held row keeps the median, not the lowest 20
+
+
+def test_calibration_of_the_lowest_rows_is_the_worst_lowest_of_three() -> None:
     scenario = _scenario_with_runs(
         small=[58, 59, 105, 108, 110], big=[140, 150, 190, 230, 240]
     )
@@ -1044,9 +1079,13 @@ def test_calibration_of_the_12_turn_reopen_peak_is_the_worst_lowest_of_three() -
     figures = shared_target_memory.calibration(scenario)
 
     assert figures["t12_reopen_peak_mib"] == 105  # the triple 105, 108, 110
-    assert figures["t96_reopen_peak_mib"] == 230  # a median row: 190, 230, 240
+    assert (
+        figures["t96_reopen_peak_mib"] == 190
+    )  # a lowest row: the triple 190, 230, 240
+    assert figures["t96_turn_held_mib"] == 190  # a lowest row too
+    assert figures["t96_close_held_mib"] == 190
     assert figures["t12_attach_peak_mib"] == 108  # a median row: 59, 108, 110
-    assert figures["t96_turn_held_mib"] == 230  # a median row
+    assert figures["t96_attach_peak_mib"] == 230  # a median row: 190, 230, 240
 
 
 def test_a_report_with_all_its_repeats_sets_limits_a_lane_run_stays_under() -> None:

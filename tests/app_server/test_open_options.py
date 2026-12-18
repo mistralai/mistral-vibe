@@ -6,6 +6,7 @@ from pathlib import Path
 from pydantic import JsonValue
 import pytest
 
+from vibe.app_server import _open_options
 from vibe.app_server._open_options import (
     admissible_roots,
     load_open_options,
@@ -269,3 +270,52 @@ def test_saved_options_without_cwd_fail_closed_for_trust(
     assert loaded is not None
     assert not loaded.trust_workspace
     assert loaded.access_roots == []
+
+
+def test_save_open_options_writes_for_target_session_and_skips_unsaved(
+    tmp_path: Path, trust_store: TrustedFoldersManager
+) -> None:
+    cwd, ws = _folders(tmp_path)
+    acc = (tmp_path / "acc").resolve()
+    acc.mkdir()
+    d = tmp_path / "t"
+    (d / "target").mkdir(parents=True)
+    o = SessionOptions(cwd=str(cwd), workspace_roots=[str(ws)], access_roots=[str(acc)])
+    save_open_options(d, _OWNER, o)
+    assert not (d / "open_options.json").exists()
+    (d / "target" / "session.json").write_text("{}")
+    save_open_options(d, _OWNER, o)
+    got = load_open_options(d, _OWNER, cwd, trust_store)
+    assert got and got.workspace_roots == [str(ws)] and got.access_roots == [str(acc)]
+
+
+def test_save_open_options_skips_absent_defaults_revokes_existing_and_skips_unchanged(
+    session_dir: Path,
+    tmp_path: Path,
+    trust_store: TrustedFoldersManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cwd, _extra = _folders(tmp_path)
+    target = session_dir / "open_options.json"
+    writes = 0
+    real_write = _open_options.atomic_write_bytes
+
+    def count_write(path: Path, data: bytes) -> None:
+        nonlocal writes
+        writes += 1
+        real_write(path, data)
+
+    monkeypatch.setattr(_open_options, "atomic_write_bytes", count_write)
+    save_open_options(session_dir, _OWNER, SessionOptions(cwd=str(cwd)))
+    assert not target.exists() and writes == 0
+
+    trusted = SessionOptions(cwd=str(cwd), trust_workspace=True)
+    save_open_options(session_dir, _OWNER, trusted)
+    save_open_options(session_dir, _OWNER, trusted)
+    assert target.exists() and writes == 1
+
+    save_open_options(session_dir, _OWNER, SessionOptions(cwd=str(cwd)))
+    save_open_options(session_dir, _OWNER, SessionOptions(cwd=str(cwd)))
+    loaded = load_open_options(session_dir, _OWNER, cwd, trust_store)
+    assert target.exists() and writes == 2
+    assert loaded is not None and not loaded.trust_workspace

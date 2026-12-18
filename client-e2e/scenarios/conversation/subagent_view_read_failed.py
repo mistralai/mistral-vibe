@@ -25,7 +25,7 @@ handshake = {
 request_methods = frozenset({"session/read"})
 
 screen_contains = (
-    "Viewing Explore 1 read-only",
+    "Viewing Explore 1",
     "This subagent is closed. Its transcript is no longer available.",
 )
 screen_excludes = ("Loading subagent transcript…",)

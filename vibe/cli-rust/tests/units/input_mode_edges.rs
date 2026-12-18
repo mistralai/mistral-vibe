@@ -137,3 +137,36 @@ fn a_bare_slash_never_expands_a_skill() {
         bare_slash
     );
 }
+
+#[test]
+fn typing_after_the_start_switch_prepends_to_the_kept_text() {
+    let mut app = App::default();
+    app.chat_input.input = "config".into();
+    app.chat_input.cursor = 0;
+
+    send_key(&mut app, KeyCode::Char('/').into());
+    assert_eq!(app.chat_input.mode, InputMode::Slash);
+    assert_eq!(app.chat_input.input, "config");
+
+    // The caret stays at the start, the mirror of Backspace there leaving the mode.
+    send_key(&mut app, KeyCode::Char('x').into());
+    assert_eq!(app.chat_input.input, "xconfig");
+    assert_eq!(app.chat_input.cursor, 1);
+}
+
+#[test]
+fn the_start_switch_skips_text_that_already_starts_with_a_mode_character() {
+    for (kept, key, inserted) in [
+        ("/tmp/foo", '/', "//tmp/foo"),
+        ("!ls", '/', "/!ls"),
+        ("/config", '!', "!/config"),
+    ] {
+        let mut app = App::default();
+        app.chat_input.input = kept.into();
+        app.chat_input.cursor = 0;
+
+        send_key(&mut app, KeyCode::Char(key).into());
+        assert_eq!(app.chat_input.mode, InputMode::Prompt, "{kept}");
+        assert_eq!(app.chat_input.input, inserted, "{kept}");
+    }
+}

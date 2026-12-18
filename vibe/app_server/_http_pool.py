@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractAsyncContextManager
 import importlib
 import threading
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from vibe.utils.http import client_certificate, system_trust_store_enabled
 
@@ -20,6 +21,13 @@ class TargetHttpTransportPool(Protocol):
 
     @property
     def is_closed(self) -> bool: ...
+
+    def borrow_client(
+        self,
+        *,
+        pool_class: Literal["completion", "mcp", "catalogue"] = ...,
+        follow_redirects: bool = ...,
+    ) -> AbstractAsyncContextManager[Any]: ...
 
     async def aclose(self) -> None: ...
 

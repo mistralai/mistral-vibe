@@ -1,8 +1,10 @@
 """Load the target runtime before the app server freezes its startup heap,
 when this process expects to run target Sessions.
 
-The target runtime's modules (the harness and the MCP, HTTP and logging stacks
-it imports: about 140k objects) live as long as the process. Loaded before
+The target runtime's modules (the harness and the HTTP and logging stacks it
+imports: about 139k objects) live as long as the process; the MCP SDK is not
+among them: a Session loads it when it first lists an MCP server's tools (HTTP
+or stdio) or makes its first MCP or connector tool call. Loaded before
 ``tune_gc_for_serving`` freezes the heap, no collection walks them; loaded by
 the first target Session, every full collection does. Freezing again then is
 no way out: it would also keep the Sessions alive at that moment out of every

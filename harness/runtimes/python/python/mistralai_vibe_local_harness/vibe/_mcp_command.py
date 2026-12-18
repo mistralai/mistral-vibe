@@ -99,13 +99,18 @@ def path_program(command: str, folder: str) -> str:
     servers started in different folders never share one. Left as written,
     ``CreateProcess`` would complete it under this process's working
     directory on Windows. A path that names no file there is refused, as a
-    bare name its search path does not find.
+    bare name its search path does not find, and so, on POSIX, is a file
+    that cannot run (no ``chmod +x``, or a missing ``#!`` interpreter).
     """
     if sys.platform == "win32":
         found = _windows_find(command, [folder])
     else:
         path = os.path.join(folder, command)
         found = path if os.path.isfile(path) else None
+        if found is not None and not _runs(found):
+            raise MCPCommandNotFound(
+                _cannot_run_message(command, f"in its working folder at {found!r}")
+            )
     if found is None:
         raise MCPCommandNotFound(path_not_found_message(command, folder))
     return found
@@ -131,11 +136,16 @@ def _posix_program(command: str, search_path: str) -> str:
         unrunnable = unrunnable or path
     if unrunnable is not None:
         raise MCPCommandNotFound(
-            f"MCP stdio server command {command!r} was found on the session PATH"
-            f" at {unrunnable!r}, but it cannot run: it is not executable, or"
-            " its #! interpreter is missing"
+            _cannot_run_message(command, f"on the session PATH at {unrunnable!r}")
         )
     raise MCPCommandNotFound(not_found_message(command))
+
+
+def _cannot_run_message(command: str, where: str) -> str:
+    return (
+        f"MCP stdio server command {command!r} was found {where}, but it cannot"
+        " run: it is not executable, or its #! interpreter is missing"
+    )
 
 
 def _runs(path: str) -> bool:
