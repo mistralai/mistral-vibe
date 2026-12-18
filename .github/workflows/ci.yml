@@ -61,6 +61,9 @@ jobs:
           key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
 
       - name: Run pre-commit
+        # Pyright peaks around 4 GB on this tree, Node's default heap limit on this runner.
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: uv run pre-commit run --all-files --show-diff-on-failure
 
   tests:
