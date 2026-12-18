@@ -97,6 +97,8 @@ class SideQuestionAnswerer:
                 telemetry=context.telemetry,
                 credentials=context.credentials,
                 fixed_model=(model, provider),
+                # Sample as the session does: greedy sends top_p 1, which Claude refuses.
+                use_model_temperature=True,
                 thinking=thinking,
                 http_transport_pool=context.http_transport_pool,
                 on_text=None if throttle is None else throttle.tell,

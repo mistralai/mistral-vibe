@@ -49,6 +49,7 @@ def test_popular_settings_are_valid_fields() -> None:
         "bypass_tool_permissions",
         "autocopy_to_clipboard",
         "ask_confirmation_on_exit",
+        "enable_notifications",
         "voice_mode_enabled",
         "enable_telemetry",
         "providers",

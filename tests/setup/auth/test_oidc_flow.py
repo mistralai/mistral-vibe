@@ -1234,6 +1234,8 @@ async def test_cancel_during_login_save_reports_storage_outcome(
         stored[service, username] = password
 
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    if write_fails:
+        monkeypatch.setenv("VIBE_TOKEN_STORE", "keyring")
     monkeypatch.setattr(keyring, "set_password", blocked_write)
     flow.service.store = OidcCredentialStore()
     flow.service.on_attempt_done = lambda attempt, status: outcomes.append(status)
@@ -1261,7 +1263,10 @@ async def test_cancel_during_login_save_reports_storage_outcome(
         assert bool(stored) is not write_fails
         if write_fails:
             assert attempt.error_type == "storage_error"
-            assert ACCESS_TOKEN not in (attempt.detail or "")
+            assert attempt.detail is not None
+            assert "VIBE_TOKEN_STORE=file" in attempt.detail
+            assert "VIBE_TOKEN_STORE=memory" in attempt.detail
+            assert ACCESS_TOKEN not in attempt.detail
         assert callback.closed
         assert all(session.is_closed for session in flow.sessions)
     finally:

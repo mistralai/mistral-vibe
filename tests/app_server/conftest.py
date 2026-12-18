@@ -16,7 +16,12 @@ from tests.stubs.process_services import (
     FakeOrgConfigServer,
     fake_process_services,
 )
-from vibe.app_server import _left_turns, _process_services, _target_tail_reads
+from vibe.app_server import (
+    _left_turns,
+    _process_services,
+    _target_session_transport,
+    _target_tail_reads,
+)
 from vibe.app_server._process_services import ProcessServices
 
 
@@ -150,20 +155,31 @@ def explore_off(config_dir: Path) -> None:
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Skip the tests that need a harness with the reopen with only the newest history when the
-    installed harness lacks it; a run that sets ``VIBE_REQUIRE_TARGET_TAIL_READS`` (the CI lane
-    that installs this tree's target harness) fails instead of skipping them.
+    """Skip the tests that need a harness feature the installed harness lacks; a run that sets
+    ``VIBE_REQUIRE_TARGET_TAIL_READS`` (the CI lane that installs this tree's target harness)
+    fails instead of skipping them.
     """
-    if _target_tail_reads.TAIL_READS is not None:
-        return
-    needing = [item for item in items if item.get_closest_marker("target_tail_reads")]
-    if not needing:
-        return
-    if os.environ.get("VIBE_REQUIRE_TARGET_TAIL_READS"):
-        raise pytest.UsageError(
-            "VIBE_REQUIRE_TARGET_TAIL_READS is set but the installed harness lacks the "
-            "reopen with only the newest history"
-        )
-    skip = pytest.mark.skip(reason="the installed harness lacks the tail reopen")
-    for item in needing:
-        item.add_marker(skip)
+    lacking = {
+        "target_tail_reads": (
+            _target_tail_reads.TAIL_READS is None,
+            "the reopen with only the newest history",
+        ),
+        "target_compact_pages": (
+            not {"history", "turns"}
+            <= set(
+                _target_session_transport.target_procedures.SessionCompactParams.model_fields
+            ),
+            "a compaction that takes page requests",
+        ),
+    }
+    for marker, (missing, feature) in lacking.items():
+        needing = [item for item in items if item.get_closest_marker(marker)]
+        if not missing or not needing:
+            continue
+        if os.environ.get("VIBE_REQUIRE_TARGET_TAIL_READS"):
+            raise pytest.UsageError(
+                f"VIBE_REQUIRE_TARGET_TAIL_READS is set but the installed harness lacks {feature}"
+            )
+        skip = pytest.mark.skip(reason=f"the installed harness lacks {feature}")
+        for item in needing:
+            item.add_marker(skip)

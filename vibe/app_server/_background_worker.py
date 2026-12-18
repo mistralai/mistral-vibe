@@ -23,6 +23,7 @@ from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
 import itertools
 import json
+import os
 import queue
 import subprocess
 import sys
@@ -40,6 +41,8 @@ _IDLE_TIMEOUT_S = 60.0
 # Past this many deaths in the window, wait for the next job to start it again.
 _MAX_RECOVERIES = 3
 _RECOVERY_WINDOW_S = 60.0
+_STDERR_TAIL_LINES = 20
+_STDERR_TAIL_BYTES = 4096
 
 
 class BackgroundWorkerError(Exception): ...
@@ -48,7 +51,16 @@ class BackgroundWorkerError(Exception): ...
 class BackgroundWorkerClosedError(BackgroundWorkerError): ...
 
 
-class BackgroundWorkerDiedError(BackgroundWorkerError): ...
+class BackgroundWorkerDiedError(BackgroundWorkerError):
+    def __init__(self, returncode: int, stderr: str = "") -> None:
+        super().__init__(returncode)
+        self.returncode = returncode
+        self.stderr = stderr
+
+    def __str__(self) -> str:
+        if not self.stderr:
+            return str(self.returncode)
+        return f"{self.returncode}; stderr:\n{self.stderr}"
 
 
 class BackgroundWorkerOutdatedError(BackgroundWorkerError):
@@ -81,16 +93,51 @@ class _Request:
     line: bytes
 
 
+class _StderrTail:
+    """The worker's last stderr lines, drained as written so a full pipe never blocks it."""
+
+    def __init__(self, stream: IO[bytes]) -> None:
+        self._lock = threading.Lock()
+        self._lines: deque[bytes] = deque(maxlen=_STDERR_TAIL_LINES)
+        self._thread = threading.Thread(
+            target=self._drain,
+            args=(stream,),
+            name="vibe-background-stderr",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def wait_text(self) -> str:
+        # A process the worker started can hold the pipe open past the worker's end.
+        self._thread.join(_CLOSE_TIMEOUT_S)
+        with self._lock:
+            tail = b"".join(self._lines)[-_STDERR_TAIL_BYTES:]
+        return tail.decode(errors="replace").strip()
+
+    def _drain(self, stream: IO[bytes]) -> None:
+        try:
+            with stream:
+                while line := stream.readline(_STDERR_TAIL_BYTES):
+                    with self._lock:
+                        self._lines.append(line)
+                    _forward_to_stderr(line)
+        except (OSError, ValueError):
+            pass
+
+
 @dataclass(slots=True)
 class _Running:
     process: subprocess.Popen[bytes]
     generation: int
     stdin: IO[bytes] = field(init=False)
+    stderr: _StderrTail = field(init=False)
     stopping_idle: bool = False
 
     def __post_init__(self) -> None:
         assert self.process.stdin is not None
+        assert self.process.stderr is not None
         self.stdin = self.process.stdin
+        self.stderr = _StderrTail(self.process.stderr)
 
 
 class BackgroundWorker:
@@ -272,6 +319,7 @@ class BackgroundWorker:
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 # The worker reads VIBE_HOME as this process does, and stands
                 # outside every worktree: on Windows a working directory cannot
                 # be deleted.
@@ -323,12 +371,16 @@ class BackgroundWorker:
             idle_stop = running.stopping_idle
             recover = not closing and not idle_stop and self._may_recover()
             recoveries = tuple(self._recoveries)
+        stopped = closing or idle_stop
+        stderr = "" if stopped and not lost else running.stderr.wait_text()
         for entry in lost:
-            _fail(entry.future, BackgroundWorkerDiedError(returncode))
-        if closing or idle_stop:
+            _fail(entry.future, BackgroundWorkerDiedError(returncode, stderr))
+        if stopped:
             return
         logger.warning(
-            "Background worker %s exited with %s", running.process.pid, returncode
+            "Background worker %s exited with %s",
+            running.process.pid,
+            BackgroundWorkerDiedError(returncode, stderr),
         )
         if not recover:
             return
@@ -417,12 +469,30 @@ def _default_command() -> list[str]:
     # and its entry point serves the worker on FLAG.
     if getattr(sys, "frozen", False):
         return [sys.executable, FLAG]
+    # A wrapped interpreter (Nix) gets Vibe's packages on sys.path from its
+    # launcher script, which the bare interpreter run here does not run.
     return [
         sys.executable,
         "-P",
         "-c",
+        f"import sys; path = {_import_path()!r}; "
+        "sys.path[:] = [*path, *(entry for entry in sys.path if entry not in path)]; "
         "from vibe.app_server._background_worker_process import main; main()",
     ]
+
+
+def _import_path() -> list[str]:
+    # Without -P the first entry is the script's or the working directory: never the worker's.
+    entries = sys.path if sys.flags.safe_path else sys.path[1:]
+    return [entry for entry in entries if os.path.isabs(entry)]
+
+
+def _forward_to_stderr(line: bytes) -> None:
+    try:
+        sys.stderr.write(line.decode(errors="replace"))
+        sys.stderr.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
 
 
 def _resolve(future: Future[Any], result: Any) -> None:

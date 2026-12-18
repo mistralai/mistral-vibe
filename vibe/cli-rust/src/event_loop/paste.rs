@@ -24,6 +24,7 @@ pub fn route(app: &mut App, client: &Arc<Client>, text: String) {
         | Focus::ThinkingPicker
         | Focus::ModePicker
         | Focus::ContextApp
+        | Focus::Scratchpad
         | Focus::UsageApp => {}
         Focus::RailWindow => {
             if !crate::transcript_search::paste(app, &text) {

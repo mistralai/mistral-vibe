@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.6] - 2026-12-18
+
+### Added
+
+- `/scratchpad` opens a panel to browse and read the agent's scratchpad notes, or open one read-only in your editor, without a model call
+- Vim `f`/`F`/`t`/`T` to a character on the line, `;`/`,` to repeat that search, with counts, `d`/`c`/`y` and Visual mode
+- Vim text objects for brackets (`i(`, `a{`, `ib`, `iB`, `i[`, `i<`, ...), quoted strings (`i"`, `a'`, ...) and paragraphs (`ip`, `ap`), after `d`/`c`/`y` and in Visual mode
+
+### Changed
+
+- Prompts queued while the agent works are now sent one at a time, each as its own turn, instead of merged into a single turn
+- An empty Enter on a busy session steers only the oldest queued prompt into the running turn; the others stay queued
+- `/config` now describes `enable_notifications` when you open it.
+- Alias rows in the `/` command menu, such as `/new`, now say which command they alias
+
+### Fixed
+
+- Linux Secret Service keyring errors crashing credential storage, session startup, or server initialization when the keyring is unavailable or its config file is unreadable
+- Linux OIDC sign-in now falls back to a private 0600 token file in auto mode when Secret Service fails, while keeping locked keyrings and `VIBE_TOKEN_STORE=keyring` fail-closed
+- `/compact` no longer fails on very long sessions, and compacting a long reopened session no longer reads its whole saved history back into memory
+- Vim `Esc` after `r` in Visual mode now cancels it and keeps the selection
+- Vim `v`/`V` keep the column `j`/`k` aim at, and Visual-mode `j`/`k`/`Up`/`Down` no longer jump to the line start or end on the first or last line
+- Vim undo after `2cc` puts the caret where Vim does
+- Vim `r` followed by `Tab` now replaces with a Tab, in Normal and Visual mode
+- `/btw` no longer fails on models that refuse `top_p`
+
 ## [3.2.5] - 2026-12-17
 
 ### Added

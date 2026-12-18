@@ -38,6 +38,7 @@ READS: Final = frozenset({
     "session/turns/list",
     "session/turn/queue/read",
     "session/context/read",
+    "session/scratchpad/read",
     "session/subagents/read",
     "session/subagents/wait",
     "session/rewind/read",

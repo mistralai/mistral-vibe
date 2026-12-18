@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
 use super::edit::past_mention;
+use super::find;
 use super::operator::Pending;
 use super::{Mode, Plan, Vim};
 use crate::app::ChatInput;
@@ -164,8 +165,9 @@ pub(super) fn plan(vim: &mut Vim, chat: &ChatInput, c: char, count: Option<usize
         false => last_char(input, at),
     };
     let n = count.unwrap_or(1);
+    // Visual mode never recalls history, so its `j` and `k` stop at the draft's edges like counted ones.
     let vertical = |code| Plan {
-        counted: count.is_some(),
+        counted: count.is_some() || visual,
         ..Plan::keys(vec![KeyEvent::new(code, KeyModifiers::NONE); n])
     };
     Some(match c {
@@ -205,6 +207,15 @@ pub(super) fn plan(vim: &mut Vim, chat: &ChatInput, c: char, count: Option<usize
             vim.op_count = count;
             Plan::default()
         }
+        'f' | 'F' | 't' | 'T' => {
+            vim.pending = Some(Pending::Find(None, c));
+            vim.op_count = count;
+            Plan::default()
+        }
+        ';' | ',' => match vim.find {
+            Some(last) => find::motion(chat, last.again(c == ','), n, true),
+            None => Plan::default(),
+        },
         _ => return None,
     })
 }

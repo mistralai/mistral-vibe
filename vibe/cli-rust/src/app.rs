@@ -1064,6 +1064,8 @@ pub struct App {
     pub skills_browser: crate::skills_browser::State,
     /// The `/context` bottom app.
     pub context_app: crate::context_app::State,
+    /// The `/scratchpad` bottom app.
+    pub scratchpad: crate::scratchpad::State,
     /// The `/usage` bottom app.
     pub usage_app: crate::usage_app::State,
     /// The `/btw` side question and its answer.
@@ -1164,6 +1166,8 @@ impl App {
             self.session.wait_target = None;
             self.session.loops.clear();
             crate::loops::close(self);
+            // The notes shown and their editor copies are the old session's.
+            crate::scratchpad::session_changed(self);
             crate::side_question::reset(self);
             self.session.taking_back = false;
             self.session.take_back_sent = false;

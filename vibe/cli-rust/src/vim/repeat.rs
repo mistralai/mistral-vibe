@@ -256,8 +256,21 @@ pub(super) fn retype(app: &mut App, run: &mut dyn FnMut(&mut App, KeyEvent) -> b
 }
 
 /// `.`: replay the last change, with `count` in place of its own when given. A command that fails stops the
-/// replay, as in Vim, so the text of its Insert session is not run as Normal-mode commands.
+/// replay, as in Vim, so the text of its Insert session is not run as Normal-mode commands. As in Vim, a replayed
+/// `f`, `F`, `t` or `T` leaves the find that `;` and `,` repeat.
 pub(super) fn dot(
+    app: &mut App,
+    count: Option<usize>,
+    run: &mut dyn FnMut(&mut App, KeyEvent) -> bool,
+) -> bool {
+    let find = app.vim.find;
+    let exit = replay_last(app, count, run);
+    app.vim.find = find;
+    exit
+}
+
+/// Replay the last change for `dot`.
+fn replay_last(
     app: &mut App,
     count: Option<usize>,
     run: &mut dyn FnMut(&mut App, KeyEvent) -> bool,

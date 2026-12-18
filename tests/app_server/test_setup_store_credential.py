@@ -1119,3 +1119,52 @@ async def test_store_credential_unknown_entrypoint_skips_cli_mechanism_and_oidc_
 
     assert written == [("ai.mistral.vibe", "MISTRAL_API_KEY", "unknown-key")]
     assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+
+
+@pytest.mark.asyncio
+async def test_store_credential_falls_back_to_env_file_on_linux_secret_storage_error(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """VIBE-CLI-2Q0: raw ``secretstorage.ItemNotFoundException`` escaping
+    ``keyring.backends.SecretService`` must normalize to ``KeyringError`` so
+    ``setup/store-credential`` falls back cleanly to ``$VIBE_HOME/.env``.
+    """
+    import sys
+    import types
+
+    class _FakeSecretStorageError(Exception):
+        pass
+
+    class _FakeItemNotFoundError(_FakeSecretStorageError):
+        pass
+
+    fake_ss = types.ModuleType("secretstorage")
+    fake_ss.SecretStorageException = _FakeSecretStorageError  # type: ignore[attr-defined]
+    fake_ss.ItemNotFoundException = _FakeItemNotFoundError  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "secretstorage", fake_ss)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+    def _secret_service_boom(service: str, username: str, password: str) -> None:
+        raise _FakeItemNotFoundError("Item does not exist!")
+
+    monkeypatch.setattr(keyring, "set_password", _secret_service_boom)
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        response = await _store(client, api_key="sk-fallback-linux")
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert response.outcome == "completed"
+    assert response.detail is None
+    assert GLOBAL_ENV_FILE.path.is_file()
+    assert (
+        dotenv_values(GLOBAL_ENV_FILE.path).get("MISTRAL_API_KEY")
+        == "sk-fallback-linux"
+    )
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(GLOBAL_ENV_FILE.path).st_mode) == 0o600

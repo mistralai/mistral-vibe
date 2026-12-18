@@ -432,13 +432,15 @@ class RuntimeResource:
     def has_tool(self, name: str) -> bool:
         return self._state.has_tool(name)
 
-    async def wait_until_ready(self) -> None:
+    async def wait_until_ready(self, *, model_catalog: bool = False) -> None:
         client = await self._connection.connect()
         response = validate_wire(
             SessionReadyWaitResponse,
             await client.request(
                 "session/ready/wait",
-                SessionReadyWaitParams(session_id=self._state.session_id),
+                SessionReadyWaitParams(
+                    session_id=self._state.session_id, model_catalog=model_catalog
+                ),
             ),
         )
         self._state.ready = True

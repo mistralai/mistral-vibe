@@ -174,6 +174,13 @@ fn replace_char_replaces_in_place_and_stays_in_normal_mode() {
     assert_edit("hello", 1, "r⎋l", ("hello", 2));
     assert_edit("hello", 1, "r⌫l", ("hello", 2));
     assert_eq!(run("hello", 1, "rau").0, "hello");
+    // Tab replaces with a Tab, in Normal and Visual mode.
+    for (keys, want) in [("r", "\tbc"), ("2r", "\t\tc"), ("vlr", "\t\tc")] {
+        let mut tab = app(Mode::Normal, "abc", 0);
+        type_keys(&mut tab, keys);
+        send_key(&mut tab, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(tab.chat_input.input, want, "{keys}");
+    }
 
     let mut redo = app(Mode::Normal, "hello", 1);
     type_keys(&mut redo, "rau");

@@ -50,6 +50,7 @@ from vibe.setup.auth._oidc_config import (
 
 if TYPE_CHECKING:
     from vibe.setup.auth._oidc_credentials import (
+        OidcSaveOutcome,
         OidcTenant as StoredOidcTenant,
         OidcTokens,
     )
@@ -241,8 +242,13 @@ class SetupOidcHandler:
             if self._service is not None:
                 await self._service.cancel()
         finally:
-            if self._telemetry is not None:
-                await self._telemetry.aclose()
+            if (
+                self._service is not None
+                and getattr(self._service, "on_token_store_fallback", None)
+                == self._token_store_fallback
+            ):
+                self._service.on_token_store_fallback = None
+            telemetry = self._telemetry
             self._telemetry = None
             self._buffered_start = None
             self._deferred_attempts.clear()
@@ -252,6 +258,8 @@ class SetupOidcHandler:
             self._completed_attempt_tokens = None
             self._completed_attempt_storage_notice = None
             self._attempt_triggers.clear()
+            if telemetry is not None:
+                await telemetry.aclose()
 
     async def _configure_service_hooks(self, client_info: ClientInfo | None) -> None:
         service = self._service
@@ -269,8 +277,16 @@ class SetupOidcHandler:
             self._telemetry = await self._telemetry_factory(client_info)
             service.on_attempt_started = self._attempt_started
             service.on_attempt_done = self._attempt_done
+            service.on_token_store_fallback = self._token_store_fallback
         except Exception:
             pass
+
+    def _token_store_fallback(self, outcome: OidcSaveOutcome) -> None:
+        if self._telemetry is None:
+            return
+        self._telemetry.send_oidc_token_store_fallback(
+            token_store=outcome.token_store, fallback_reason=outcome.fallback_reason
+        )
 
     def _properties(self, attempt: OidcAttempt) -> dict[str, Any]:
         properties: dict[str, Any] = {
@@ -351,7 +367,14 @@ class SetupOidcHandler:
         if flow_fallback is not None:
             properties["flow_fallback"] = flow_fallback
         self._attempt_triggers.pop(attempt.attempt_id, None)
-        if status != "success":
+        if status == "success":
+            token_store = getattr(attempt, "token_store", None)
+            if token_store is not None:
+                properties["token_store"] = token_store
+            fallback_reason = getattr(attempt, "fallback_reason", None)
+            if fallback_reason is not None:
+                properties["fallback_reason"] = fallback_reason
+        else:
             properties["error_type"] = (
                 "cancelled" if status == "cancelled" else attempt.error_type
             )

@@ -1,14 +1,19 @@
-//! The second key of a Normal-mode operator (`d`, `c`, `y`), prefix (`g`) or character command (`r`).
+//! The second key of a Normal-mode operator (`d`, `c`, `y`), prefix (`g`) or character command (`r`, `f`...).
+
+mod lines;
 
 use super::edit::past_mention;
+use super::find::{self, Find};
 use super::motion::{
-    down, first_non_blank, first_non_blank_caret, line_start, next_word_start, prev_word_start,
-    repeat, right, word_end, word_end_here,
+    down, first_non_blank_caret, line_start, next_word_start, prev_word_start, repeat, right,
+    word_end, word_end_here,
 };
 use super::plan::Land;
 use super::{insert, Plan, Vim};
 use crate::app::ChatInput;
 use crate::utils::input_edit::line_bounds;
+pub(super) use lines::{change_lines, delete_lines, lines, whole_lines};
+use lines::{toward_indent, yank};
 
 /// A Normal-mode command waiting for its next key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,8 +22,10 @@ pub enum Pending {
     Count,
     /// Motion-taking operator (`d`, `c`, `y`) or prefix (`g`).
     Operator(char),
-    /// Literal-character command (`r`, and future `f`/`F`/`t`/`T`).
+    /// Literal-character command (`r`).
     Char(char),
+    /// `f`, `F`, `t` or `T` waiting for the character it finds, after the operator (`d`, `c`, `y`) it moves for.
+    Find(Option<char>, char),
     /// Text object prefix `i` (false) or `a` (true) after `d`, `c`, `y`, or in Visual mode (`v`).
     Object(char, bool),
 }
@@ -51,6 +58,17 @@ pub(super) fn operator(
     match (op, motion) {
         ('g', 'g') => return Plan::caret(first_non_blank_caret(input, line_start(input, n))),
         ('d', 'd') | ('c', 'c') | ('y', 'y') => return lines(vim, op, chat, n),
+        ('c' | 'd' | 'y', 'f' | 'F' | 't' | 'T') => {
+            vim.pending = Some(Pending::Find(Some(op), motion));
+            vim.op_count = count;
+            return Plan::default();
+        }
+        ('c' | 'd' | 'y', ';' | ',') => {
+            return match vim.find {
+                Some(last) => found(vim, op, chat, last.again(motion == ','), n, true),
+                None => Plan::default(),
+            }
+        }
         ('c' | 'd' | 'y', _) => {}
         _ => return Plan::default(),
     }
@@ -69,31 +87,26 @@ pub(super) fn operator(
     }
 }
 
-/// `dd`, `cc` or `yy` over `n` lines from the caret's; it fails from the last line when `n > 1`.
-pub(super) fn lines(vim: &mut Vim, op: char, chat: &ChatInput, n: usize) -> Plan {
+/// `op` over what `find` moves across `n` times: through its target forward, up to the caret backward. A find
+/// that fails cancels the operator.
+pub(super) fn found(
+    vim: &mut Vim,
+    op: char,
+    chat: &ChatInput,
+    find: Find,
+    n: usize,
+    again: bool,
+) -> Plan {
     let (input, cursor) = (chat.input.as_str(), chat.cursor);
-    let Some(last) = down(input, cursor, n - 1) else {
+    let Some(at) = find::target(input, cursor, find, n, again) else {
         return Plan::default();
     };
-    let (start, end) = (line_bounds(input, cursor).0, line_bounds(input, last).1);
-    if op != 'y' {
-        vim.repeat.ran();
-    }
-    match op {
-        'd' => toward_indent(input, cursor, delete_lines(input, start, end)),
-        'c' => toward_indent(input, cursor, change_lines(vim, start, end)),
-        _ => yank(start, end, true, None),
-    }
-}
-
-/// Copy `from..to` to the register and the clipboard, moving the caret to `caret`.
-fn yank(from: usize, to: usize, lines: bool, caret: Option<usize>) -> Plan {
-    Plan {
-        register: Some((from, to, lines)),
-        copy: true,
-        caret,
-        ..Plan::default()
-    }
+    let (from, to) = match find.forward {
+        true => (cursor, right(input, at)),
+        false => (at, cursor),
+    };
+    let (from, to) = chat.mentions.widen(from, to);
+    range(vim, op, from, to, !find.forward, input)
 }
 
 /// `op` (`d`, `c` or `y`) over `from..to`, after Vim's exclusive and linewise adjustments.
@@ -124,7 +137,7 @@ pub(super) fn range(
         }
         (_, true) => {
             let (start, end) = line_span();
-            change_lines(vim, start, end)
+            change_lines(vim, input, from, start, end)
         }
         // An inclusive change on an empty line still empties the register.
         ('c', false) => insert(
@@ -135,6 +148,8 @@ pub(super) fn range(
                 ..Plan::delete(from, to)
             },
         ),
+        // A delete that takes nothing still moves the caret to where it starts.
+        _ if from == to => Plan::caret(from),
         _ => Plan::delete(from, to),
     }
 }
@@ -205,47 +220,5 @@ fn adjust(input: &str, op: char, from: usize, to: usize, exclusive: bool) -> (us
         from,
         to,
         op == 'd' && spans_lines(to) && blank_after && in_indent,
-    )
-}
-
-/// `plan` with undo and redo leaving the caret at `cursor`, or on its line's first non-blank when past it.
-pub(super) fn toward_indent(input: &str, cursor: usize, plan: Plan) -> Plan {
-    Plan {
-        undo_at: Some(first_non_blank(input, cursor).min(cursor)),
-        ..plan
-    }
-}
-
-/// Delete whole lines `start..end` and one newline into the register, leaving the caret on the remaining line's first non-blank; an empty draft has none.
-pub(super) fn delete_lines(input: &str, start: usize, end: usize) -> Plan {
-    if input.is_empty() {
-        return Plan::default();
-    }
-    let (from, to, after) = match end < input.len() {
-        true => (
-            start,
-            end + 1,
-            first_non_blank(input, end + 1) - (end + 1 - start),
-        ),
-        false if start > 0 => (start - 1, end, first_non_blank(input, start - 1)),
-        false => (start, end, start),
-    };
-    Plan {
-        register: Some((start, end, true)),
-        undo_at: Some(start),
-        after: Some(after),
-        ..Plan::delete(from, to)
-    }
-}
-
-/// Empty whole lines `start..end` into the register and insert where they were.
-pub(super) fn change_lines(vim: &mut Vim, start: usize, end: usize) -> Plan {
-    insert(
-        vim,
-        Plan {
-            caret: Some(start),
-            register: Some((start, end, true)),
-            ..Plan::delete(start, end)
-        },
     )
 }

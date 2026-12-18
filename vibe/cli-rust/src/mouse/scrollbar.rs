@@ -258,6 +258,11 @@ fn apply_position(app: &mut App, target: MouseTarget, position: usize, max: usiz
             let details = &mut app.loops.details;
             details.scroll = position.min(details.lines.saturating_sub(details.visible));
         }
+        MouseTarget::ScratchpadNote => {
+            if let Some(reader) = app.scratchpad.reader.as_mut() {
+                reader.pane.scroll_to(position);
+            }
+        }
         MouseTarget::Trust => app.trust.scroll = position,
         MouseTarget::ConfigDetails => {
             let details = &mut app.config_screen.details;

@@ -163,7 +163,14 @@ fn has_stored_oidc_session_detects_auto_fallback_bundle_only_in_auto_mode() {
         assert!(oidc::has_stored_oidc_session());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        assert!(oidc::has_stored_oidc_session());
+        std::env::set_var("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22");
+        assert!(oidc::has_stored_oidc_session());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         assert!(!oidc::has_stored_oidc_session());
         std::env::set_var("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22");

@@ -97,39 +97,41 @@ pub fn executable_matches_uv_install(executable: &Path, tool_dir: &Path, receipt
         .any(|install_path| paths_same(executable, install_path))
 }
 
-/// The `install-path` of every entrypoint the receipt records, in either
-/// layout uv has written: an inline-table array or an array of tables.
+/// The `install-path` of every entrypoint the receipt records.
 fn install_paths_from_receipt(receipt: &str) -> Vec<std::path::PathBuf> {
-    let Ok(document) = receipt.parse::<toml_edit::DocumentMut>() else {
+    let Ok(mut document) = receipt.parse::<toml_edit::DocumentMut>() else {
         return Vec::new();
     };
-    let Some(entrypoints) = document
-        .get("tool")
-        .and_then(|tool| tool.get("entrypoints"))
-    else {
-        return Vec::new();
+    let mut paths = Vec::new();
+    for_each_tool_table(&mut document, "entrypoints", &mut |entry| {
+        if let Some(path) = entry.get("install-path").and_then(toml_edit::Item::as_str) {
+            paths.push(std::path::PathBuf::from(path));
+        }
+    });
+    paths
+}
+
+/// Every table under `[tool].<key>`, in either layout uv has written: an inline-table array or an array of tables.
+pub(super) fn for_each_tool_table(
+    document: &mut toml_edit::DocumentMut,
+    key: &str,
+    visit: &mut dyn FnMut(&mut dyn toml_edit::TableLike),
+) {
+    let Some(entrypoints) = document.get_mut("tool").and_then(|tool| tool.get_mut(key)) else {
+        return;
     };
-    if let Some(values) = entrypoints.as_array() {
-        return values
-            .iter()
-            .filter_map(|value| {
-                value
-                    .as_inline_table()
-                    .and_then(|table| table.get("install-path"))
-                    .and_then(toml_edit::Value::as_str)
-            })
-            .map(std::path::PathBuf::from)
-            .collect();
+    if let Some(values) = entrypoints.as_array_mut() {
+        for table in values
+            .iter_mut()
+            .filter_map(toml_edit::Value::as_inline_table_mut)
+        {
+            visit(table);
+        }
+    } else if let Some(tables) = entrypoints.as_array_of_tables_mut() {
+        for table in tables.iter_mut() {
+            visit(table);
+        }
     }
-    let Some(tables) = entrypoints.as_array_of_tables() else {
-        return Vec::new();
-    };
-    tables
-        .iter()
-        .filter_map(|table| table.get("install-path").and_then(toml_edit::Item::as_str))
-        .map(str::to_owned)
-        .map(std::path::PathBuf::from)
-        .collect()
 }
 
 /// Same file, following the symlinks a shim directory may carry.

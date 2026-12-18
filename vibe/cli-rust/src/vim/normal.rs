@@ -3,9 +3,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::count;
+use super::find::{self, Find};
 use super::motion::{self, first_non_blank, left, repeat, right};
-use super::object;
-use super::operator::{char_command, lines, operator, Pending};
+use super::object::{self, Object};
+use super::operator::{char_command, found, lines, operator, Pending};
 use super::plan::Land;
 use super::register::put;
 use super::{insert, Mode, Plan, Vim, VisualKind};
@@ -20,15 +21,12 @@ pub(super) fn normal(vim: &mut Vim, chat: &ChatInput, key: KeyEvent) -> Plan {
     if vim.pending.is_none() {
         (vim.count, vim.op_count) = (None, None);
     }
-    if let Some(Pending::Char(cmd)) = vim.pending {
+    if let Some(pending @ (Pending::Char(_) | Pending::Find(..))) = vim.pending {
         vim.pending = None;
         vim.repeat.record(key);
         let count = count::take(vim);
         vim.repeat.count(count);
-        return match (key.code, plain) {
-            (KeyCode::Char(c), true) => char_command(cmd, c, chat, count),
-            _ => Plan::default(),
-        };
+        return literal(vim, chat, pending, key, count);
     }
     let counting = matches!(
         vim.pending,
@@ -69,9 +67,9 @@ pub(super) fn normal(vim: &mut Vim, chat: &ChatInput, key: KeyEvent) -> Plan {
         }
         Some(Pending::Operator(op)) => return operator(vim, op, c, chat, count),
         Some(Pending::Object(op, around)) => {
-            return match c {
-                'w' | 'W' => object::operate(vim, op, around, c == 'W', chat, count),
-                _ => Plan::default(),
+            return match Object::named(c) {
+                Some(object) => object::operate(vim, op, around, object, chat, count),
+                None => Plan::default(),
             }
         }
         _ => {}
@@ -80,6 +78,32 @@ pub(super) fn normal(vim: &mut Vim, chat: &ChatInput, key: KeyEvent) -> Plan {
         return plan;
     }
     command(vim, chat, key, c, count)
+}
+
+/// The character `key` types for the pending `r`, `f`, `F`, `t` or `T`; any other key cancels the command.
+fn literal(
+    vim: &mut Vim,
+    chat: &ChatInput,
+    pending: Pending,
+    key: KeyEvent,
+    count: Option<usize>,
+) -> Plan {
+    let Some(typed) = find::typed(key) else {
+        return Plan::default();
+    };
+    match pending {
+        Pending::Char(cmd) => char_command(cmd, typed, chat, count),
+        Pending::Find(op, cmd) => {
+            let find = Find::new(cmd, typed);
+            vim.find = Some(find);
+            let n = count.unwrap_or(1);
+            match op {
+                Some(op) => found(vim, op, chat, find, n, false),
+                None => find::motion(chat, find, n, false),
+            }
+        }
+        _ => Plan::default(),
+    }
 }
 
 /// A Normal-mode command other than a motion, run `count` times where it takes one.
@@ -113,7 +137,7 @@ fn command(vim: &mut Vim, chat: &ChatInput, key: KeyEvent, c: char, count: Optio
                 kind,
                 anchor: cursor,
             };
-            Plan::caret(cursor)
+            Plan::default()
         }
         // `x` and `X` are `dl` and `dh`: with nothing to take, `.` still repeats them.
         'x' | 'X' => {

@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vibe_rs::sessions_page::left_opens_now;
 use vibe_rs::vim::{caret, selection, takes_esc, Mode, VisualKind};
 
-use crate::support::{key, send_key};
+use crate::support::{ctrl, key, send_key};
 use crate::vim::{app, assert_edit, type_keys};
 
 #[test]
@@ -64,6 +64,35 @@ fn visual_char_motions_and_operators() {
     assert_edit("hello world", 6, "v$s!", ("hello !", 7));
     // Multibyte / grapheme selection includes the full cluster.
     assert_edit("aé😀b", 1, "vld", ("ab", 1));
+}
+
+#[test]
+fn entering_visual_keeps_the_column_j_and_k_aim_at() {
+    for (text, keys, want) in [
+        ("abc\nabcdef", "$vj⎋", 9),
+        ("\nabcdef", "$Vj⎋", 6),
+        ("abcdefgh\nab\nabcdefgh", "$jvj⎋", 19),
+        // On the first or last line, `k` and `j` fail and leave the caret.
+        ("hello big world", "wvj⎋", 6),
+        ("hello big world", "wvk⎋", 6),
+    ] {
+        let mut a = app(Mode::Normal, text, 0);
+        a.view.input_area.width = 40;
+        assert_eq!(type_keys(&mut a, keys).1, want, "{keys} on {text:?}");
+    }
+    // `Up` and `Down`, and `Ctrl+P` and `Ctrl+N`, fail at the edges too, so the selection keeps its one character.
+    for (cursor, arrow, want) in [
+        (1, key(KeyCode::Up), "ac\nabc"),
+        (5, key(KeyCode::Down), "abc\nac"),
+        (1, ctrl('p'), "ac\nabc"),
+        (5, ctrl('n'), "abc\nac"),
+    ] {
+        let mut a = app(Mode::Normal, "abc\nabc", cursor);
+        a.view.input_area.width = 40;
+        type_keys(&mut a, "v");
+        send_key(&mut a, arrow);
+        assert_eq!(type_keys(&mut a, "d").0, want, "{arrow:?}");
+    }
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 mod count;
 mod edit;
+mod find;
 pub mod motion;
 mod normal;
 mod object;
@@ -19,6 +20,7 @@ use crate::app::{App, ChatInput};
 use crate::utils::input_edit::line_bounds;
 use edit::{apply, copy, move_caret, settle, stick_to_line_ends, store};
 pub use edit::{caret, normal_caret};
+pub use find::Find;
 use motion::left;
 use normal::normal;
 pub use operator::Pending;
@@ -42,7 +44,7 @@ pub enum Mode {
 pub struct Vim {
     pub enabled: bool,
     pub mode: Mode,
-    /// The count, operator (`d`, `c`, `y`), prefix (`g`) or character command (`r`) waiting for its next key.
+    /// The count, operator (`d`, `c`, `y`), prefix (`g`) or character command (`r`, `f`...) waiting for its next key.
     pub pending: Option<Pending>,
     /// The count being typed, read only while a command is pending.
     pub count: Option<usize>,
@@ -50,6 +52,8 @@ pub struct Vim {
     pub op_count: Option<usize>,
     /// The command being typed and the last change, for `.`.
     pub repeat: repeat::Repeat,
+    /// The last `f`, `F`, `t` or `T`, which `;` and `,` repeat.
+    pub find: Option<Find>,
     /// Normal mode was entered since vim mode turned on; its first entry is recorded once.
     pub used: bool,
 }
@@ -128,6 +132,10 @@ fn dispatch(app: &mut App, key: KeyEvent, run: &mut dyn FnMut(&mut App, KeyEvent
         });
     if !keeps_column {
         app.chat_input.vertical_column = None;
+    }
+    // A native selection never outlives the start of a Visual one.
+    if mode == Mode::Normal && matches!(app.vim.mode, Mode::Visual { .. }) {
+        app.chat_input.anchor = None;
     }
     // The change that opens an Insert session and its typing undo as one step.
     if app.vim.mode == Mode::Insert {

@@ -71,17 +71,6 @@ async fn next_request(wired: &mut Wired, method: &str) -> Value {
     }
 }
 
-fn user_texts(app: &App) -> Vec<String> {
-    app.view
-        .transcript
-        .lines()
-        .filter_map(|line| match line.entry {
-            HistoryEntry::Message(message) if message.role == "user" => Some(message.text("\n")),
-            _ => None,
-        })
-        .collect()
-}
-
 fn command_errors(app: &App) -> Vec<String> {
     let mut errors = Vec::new();
     for line in app.view.transcript.lines() {
@@ -234,7 +223,7 @@ async fn a_prompt_deferred_before_an_interrupt_leaves_the_queue_held() {
 }
 
 #[tokio::test]
-async fn removing_the_head_of_a_merged_group_hands_the_entry_id_to_the_survivor() {
+async fn removing_the_head_prompt_removes_only_its_own_server_item() {
     let mut wired = busy(Wired::ready());
     wired.app.view.transcript.add(
         &user("queued-3", "survivor")
@@ -243,38 +232,18 @@ async fn removing_the_head_of_a_merged_group_hands_the_entry_id_to_the_survivor(
             .set("pending", true)
             .wrapped(),
     );
-    wired.app.queue.items.push(QueueItem {
-        queue_item_id: Some("q-2".into()),
-        server_message_id: QUEUED_ID.into(),
-        ..queued("queued-3", "survivor")
-    });
+    wired.app.queue.items.push(queued("queued-3", "survivor"));
     assert!(mq::enter(&mut wired.app));
     mq::select_older(&mut wired.app);
 
     mq::remove_selected(&mut wired.app, &wired.client);
 
-    let replace = next_request(&mut wired, "session/turn/queue/replace").await;
-    let entry = &replace["params"]["entries"][0];
-    assert_eq!(entry["entryId"], "queued-3");
-    assert_eq!(entry["content"][0]["text"], "survivor");
-
-    // The server promotes the item and echoes the merged entry under the id it was sent.
-    let turn =
-        json!({"id": "t-2", "sessionId": "session", "status": "running", "queueItemId": "q-2"});
-    wired.notify(
-        notification::TURN_STARTED,
-        json!({"sessionId": "session", "turn": turn}),
-    );
-    let echo = json!({"id": entry["entryId"], "type": "message", "role": "user",
-        "content": [{"type": "text", "text": "survivor"}], "generationStatus": "completed"});
-    wired.notify(
-        notification::HISTORY_ENTRY_ADDED,
-        json!({"sessionId": "session", "entry": echo}),
-    );
+    let remove = next_request(&mut wired, "session/turn/queue/remove").await;
+    assert_eq!(remove["params"]["queueItemId"], "q-2");
+    assert_eq!(queued_texts(&wired.app), ["survivor"]);
     assert_eq!(
-        user_texts(&wired.app),
-        ["block queue", "survivor"],
-        "shown once"
+        wired.app.queue.items[0].queue_item_id.as_deref(),
+        Some("q-queued-3")
     );
 }
 

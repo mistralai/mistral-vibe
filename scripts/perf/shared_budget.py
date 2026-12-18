@@ -124,6 +124,16 @@ HEADER = """\
 # 0.2 s); no limit was raised (README, "A steady measurement").
 # `t12_reopen_store_read_mib` was raised once more for the input read-back of a window that
 # starts inside a Turn (#97535): dashboard-prs build 457493 measured 61.2; limit at that plus 1 %.
+# Target Sessions save a large tool result to a file (large-output handling turned on for the target
+# runtime). In the one `turn` phase (a turn with big tool outputs) the 12-turn session is saved 54 times,
+# not 50 (one more Core action per result, and its file's fsync). The 96-turn session sits just under the
+# 800,000-token compaction threshold (about 750,000 tokens of context): the three outputs, inline,
+# pushed it over, so the turn compacted it (15 more model calls, 83 saves, the Core checkpoint
+# `session.json` cut from 12.8 MiB to 0.4 MiB); as receipts they do not, so it saves 54 times and the
+# reopen rewrites the 12.8 MiB checkpoint three times (49 MiB, not 25.6). Measured in build 504036 and
+# its retry (identical counts) and in a local A/B of the one policy switch. `t12_turn_fsyncs`,
+# `_store_writes`, `_store_written_mib` and `t96_reopen_store_written_mib` are raised to those counts
+# plus the row's headroom; the `t96_turn` work rows are lowered with `shared_budget lower`.
 # `[target/subagents] peak_open_fds` was raised for the released-session collector (VIBE-6483):
 # its full collection after sessions close costs two file descriptors at the subagents peak,
 # measured 30.
@@ -150,6 +160,8 @@ HEADER = """\
 # more room. The two attach held rows sit above their peak rows (67 and 166) and so fail nothing
 # today: the peak rows guard attach until main reports of this meter can lower them. The 12-turn
 # reopen peak keeps 75, the 96-turn one 272.
+# `[target/empty] peak_open_fds` was raised for the background worker's stderr pipe (VIBE-7476):
+# one file descriptor while a worker runs, measured 23 on dashboard-prs build 500179.
 """
 
 

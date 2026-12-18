@@ -81,7 +81,7 @@ def find_cli_binary(name: str) -> str | None:
     2. **C — Bundled binary**: ``VIBE_ROOT / "bin" / name[.exe]`` — binary
        shipped in the PyInstaller bundle (onedir → ``_internal/vibe/bin/``).
        Guarantees ``gh``/``glab`` are available in the standalone distribution
-       even without a prior installation.
+       even without a prior installation, except ``glab`` on Windows arm64.
 
     Returns ``None`` if neither is found (e.g. dev mode without bundled binary
     and without ``gh``/``glab`` installed).

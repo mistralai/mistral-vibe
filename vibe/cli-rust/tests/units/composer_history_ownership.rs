@@ -24,6 +24,7 @@ fn queued_app() -> App {
         ever_sent: false,
         revision: 0,
         replacing: false,
+        behind_compact: false,
     });
     app
 }

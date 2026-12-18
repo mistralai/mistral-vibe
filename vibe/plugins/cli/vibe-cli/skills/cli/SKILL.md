@@ -99,7 +99,9 @@ Other keys in the main view:
 Vibe never updates silently. With `enable_update_checks = true` (default), it
 checks for a newer `mistral-vibe` daily and prompts on the next launch when
 one exists. uv tool installs ask `uv tool list --outdated`, so uv settings such
-as `exclude-newer` apply; other installs, and uv older than 0.10.10, poll PyPI. Accepting runs
+as `exclude-newer` apply; other installs, and uv older than 0.10.10, poll PyPI. A uv
+registry install on uv 0.10.10+ pre-runs the upgrade on a throwaway copy in the background
+(unless pinned or dismissed), leaving the installed tool untouched, so the real upgrade hits uv's cache. Accepting runs
 `uv tool upgrade mistral-vibe`, then `brew upgrade mistral-vibe` as a fallback,
 while the dialog shows the package manager's last few output lines (uv reports only its downloads
 before it finishes). On
@@ -339,9 +341,10 @@ mode, labelled `INSERT` on its bottom border with a bar caret; `Esc` enters Norm
 mode, unlabelled with a block caret.
 In Normal mode `Esc` interrupts a running turn and `Esc Esc` on an empty prompt
 opens rewind; it never clears the draft. Normal mode supports
-`h l w b e 0 ^ $ gg G j k`, `i a I A o O`, `x X r s S D C dd cc yy Y`, `d`/`c`/`y`
-with `w e b 0 ^ $` or a word object `iw aw iW aW` (any unbound key cancels a
-pending `d`/`c`/`y`/`g`/`r`), `y` copying to the kill buffer and clipboard, `p`/`P`
+`h l w b e 0 ^ $ gg G j k`, `f F t T` to a character on the line and `;`/`,` to
+repeat that search, `i a I A o O`, `x X r s S D C dd cc yy Y`, `d`/`c`/`y` with
+`w e b 0 ^ $ f F t T ; ,` or a text object (any unbound key cancels a pending
+`d`/`c`/`y`/`g`/`r`/`f`), `y` copying to the kill buffer and clipboard, `p`/`P`
 to put the kill buffer after/before the caret (as whole lines after `dd`, `cc`,
 `yy`, `S` or a Visual Line command), `v`/`V` (Visual / Visual Line mode), `u` and
 `Ctrl+R` (redo, not history search), and `.` to repeat the last Normal-mode
@@ -351,11 +354,15 @@ it, and any other key that is not typing (a selection, undo, `Ctrl+Y`, accepting
 a completion) ends what it types and drops an Insert count. A count before a command or
 its motion repeats it (`3w`, `2dd`, `d3w`, `3x`, `5rx`, `3p`, `2u`, `3ia`); a
 count on `.` replaces the change's own, and a count too large to apply (over
-1 MiB of text, or over 1,000 replayed keys) does nothing. `/` or `!` on an empty prompt opens that mode, and `←` opens the
-Sessions page (unless a count or a `d`/`c`/`y`/`g`/`r` operator is pending). Visual mode (`VISUAL` / `VISUAL LINE` on
+1 MiB of text, or over 1,000 replayed keys) does nothing. Text objects
+are words (`iw aw iW aW`), bracket blocks (`i( a(`, also `ib`/`ab` and `)`;
+`i[ a[`; `i{ a{`, also `iB`/`aB`; `i< a<`), quoted strings on the caret's line
+(`i"`, `a"`, `i'`, `a'`, ``i` ``, ``a` ``) and paragraphs (`ip ap`, as whole lines); a count reaches
+an outer block (`2di(`). `/` or `!` on an empty prompt opens that mode, and `←` opens the
+Sessions page (unless a count or a `d`/`c`/`y`/`g`/`r`/`f` command is pending). Visual mode (`VISUAL` / `VISUAL LINE` on
 the bottom border) supports the same motions and counts (`l` and `$` reach the line break)
-plus `o`/`O` to swap ends, `iw aw iW aW` to select a word or grow the selection by
-one, `d`/`x`/`Delete` to delete, `c`/`s` to change, `r<char>` to replace every
+plus `o`/`O` to swap ends, text objects to select a word, block, string or
+paragraph or grow the selection to the next one, `d`/`x`/`Delete` to delete, `c`/`s` to change, `r<char>` to replace every
 selected character, `y` to yank to the kill buffer and clipboard, `p`/`P` to
 replace the selection with the kill buffer (`p` keeps the replaced text, `P`
 keeps the kill buffer), and `Esc` / `v` / `V` to return to Normal mode.
@@ -517,6 +524,19 @@ A text run whose agent finishes without an answer says so on stderr.
   first model call that follows a compaction (until then the view says usage
   appears after the next response); a resumed session shows its total alone
   until its next model call.
+- `/scratchpad` - Open a panel listing the notes the agent saved in its
+  scratchpad (its per-session working files, which outlive summarization), each
+  with its line count. It reads them without a model call and adds nothing to
+  the conversation the model sees; it also works while a turn runs. `↑↓`/`jk`
+  (or the mouse) move through the list, `Enter` shows the highlighted note in
+  place (`↑↓`/`jk` scroll it, `PgUp`/`PgDn` page, `Home`/`End` jump, `Esc`
+  goes back to the list), `o` opens a read-only copy of the note in `$VISUAL`
+  or `$EDITOR` (kept until Vibe exits or the session changes, so an editor
+  that returns at once still reads it; nothing saved there reaches the
+  scratchpad), `r` reads the notes again, also from a note (the panel does not
+  follow new notes on its own) and `Esc` closes. Past 100,000 characters, the rest is left out:
+  a cut note is marked `partial` and the panel says how many notes it left
+  out. It shows the main session's notes, not a subagent's.
 - `/whoami` - Display the Mistral signed-in user, workspace, and plan
 - `/org`, `/workspace` - Switch the active Mistral organization and workspace in-session (when signed in with a Mistral account via OIDC). Opens a searchable split-pane picker; type to filter, arrows move, Right/Tab switches to workspaces, Enter switches and reloads session configuration, Esc goes back or cancels.
 - `/usage` - Open the usage view in place of the input box. Its Vibe plan part
@@ -1038,17 +1058,18 @@ The input box's top border names the active model with its thinking level (`mist
 ## Input Queue
 
 Prompts submitted while the agent is running are accepted by the app server
-and merged into a single follow-up turn, so everything queued during one
-generation is delivered to the agent together (not one turn per prompt) once
-it finishes. Each queued prompt keeps its own message so it stays individually
-editable and removable. This includes plain prompts, `/skill ...`
+and sent one at a time: each queued prompt becomes its own turn once the
+previous one finishes, like in Vibe Desktop. Each queued prompt stays
+individually editable and removable. This includes plain prompts, `/skill ...`
 prompts, and prompts with `@` mentions. `!bash` and non-side-channel slash
 commands require an idle session and are rejected while busy
 with a notice above the input that stays until the next key. **Ctrl+C** removes the newest queued prompt (LIFO); **Esc**
 interrupts the active turn and pauses the remaining queue; pressing Enter
 (empty or not) on a paused queue resumes it. The queue's keys (`Enter steer`,
 `Ctrl+C cancel last queued message`) show on its `» Queued` header, which
-leaves the loading line to the interrupt hint and the status rail.
+leaves the loading line to the interrupt hint and the status rail. An empty
+Enter (or Ctrl+Enter) steers the oldest queued prompt into the running turn;
+the others stay queued.
 
 A prompt submitted while a `!` command runs is queued the same way: its turn
 starts once the command ends, so the agent sees the command's output, also when

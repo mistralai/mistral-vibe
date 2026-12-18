@@ -66,6 +66,10 @@ pub enum MouseTarget {
     ConfigDetails,
     /// The `/loop` add or edit form: a click focuses a field and moves its caret.
     LoopsForm,
+    /// The `/scratchpad` notes list.
+    Scratchpad,
+    /// The note `/scratchpad` shows, scrolled on its own.
+    ScratchpadNote,
     GoalConfirm,
     SessionsPage,
     /// The Sessions page preview's scrollbar: a drag scrolls its conversation.
@@ -388,6 +392,12 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         MouseTarget::ArtifactsModal => crate::artifacts_modal::navigate(app, !up),
         MouseTarget::Loops => crate::loops::navigate(app, !up),
         MouseTarget::LoopsDetails => app.loops.details.scroll_by(!up, MOUSE_SCROLL_STEP as usize),
+        MouseTarget::Scratchpad => crate::scratchpad::navigate(app, !up),
+        MouseTarget::ScratchpadNote => {
+            if let Some(reader) = app.scratchpad.reader.as_mut() {
+                reader.pane.scroll_by(!up, MOUSE_SCROLL_STEP as usize);
+            }
+        }
         MouseTarget::ConfigDetails => app
             .config_screen
             .details

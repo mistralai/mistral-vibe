@@ -51,6 +51,7 @@ from vibe.app_server.models import (
     validate_history_entry,
 )
 from vibe.app_server.protocol import (
+    ArtifactCreatedParams,
     ArtifactDismissedParams,
     ArtifactUpdatedParams,
     HistoryEntryAddedParams,
@@ -521,30 +522,41 @@ async def test_an_announcement_during_an_update_follows_its_events(
         session_id, watermark = await _start(connection, tmp_path)
         root = connection.server._root
         assert isinstance(root, UnifiedHarnessBackendAdapter)
+        services = root._services
+        assert services is not None
+        notify = services.notify
         record_unseen = root._record_unseen_transition
+        created: list[ArtifactCreatedParams] = []
         fired = False
+
+        # Key on the server's announcement: the client's reader can lag past
+        # the turn's last update.
+        async def capture(method: str, params: Any) -> None:
+            if method == "artifacts/created":
+                created.append(params)
+            await notify(method, params)
 
         async def record(previous: Any, current: Any) -> Any:
             nonlocal fired
-            if not fired and connection.of("artifacts/created"):
+            if not fired and created:
                 fired = True
-                [created] = connection.of("artifacts/created")
                 await connection.server.notify(
                     "artifacts/updated",
-                    ArtifactUpdatedParams.model_validate({
-                        "eventId": 0,
-                        "sessionId": session_id,
-                        "emittedAt": now_ms(),
-                        "artifact": created["artifact"],
-                    }),
+                    ArtifactUpdatedParams(
+                        event_id=0,
+                        session_id=session_id,
+                        emitted_at=now_ms(),
+                        artifact=created[0].artifact,
+                    ),
                 )
             return await record_unseen(previous, current)
 
+        monkeypatch.setattr(services, "notify", capture)
         monkeypatch.setattr(root, "_record_unseen_transition", record)
         await _run_turn(connection, session_id, "Open the PR")
+        assert fired
         await connection.until("artifacts/updated")
 
-        assert fired
         _assert_one_sequence(connection.numbered(session_id), watermark)
 
 

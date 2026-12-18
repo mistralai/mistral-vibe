@@ -191,6 +191,7 @@ from vibe.app_server.protocol import (
     ServerWarningParams,
     SessionArchiveParams,
     SessionCompactParams,
+    SessionCompactResponse,
     SessionContinueParams,
     SessionDeleteParams,
     SessionForkParams,
@@ -1412,6 +1413,77 @@ async def test_a_resumed_session_never_reads_its_whole_saved_history(
         "first",
         "second",
         "again",
+    ]
+    assert whole_reads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.target_tail_reads
+@pytest.mark.target_compact_pages
+@pytest.mark.usefixtures("no_resident_history")
+async def test_a_compaction_of_a_resumed_session_never_reads_its_whole_saved_history(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Session ran two Turns and was stopped; a reopen keeps none of its saved
+        history in memory.
+    *Do*: Resume it in another app server and compact it.
+    *Assert*: The compaction answers with its summary and the state the app server reads, the
+        target's own reply carries no history page the caller did not ask for, and no read took
+        the whole saved history from disk: only bounded pages of it.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _run_turn(vibe_client, session_id, "second")
+    await stop_session(vibe_client, session_id)
+    whole_reads: list[int] = []
+    reads = _target_tail_reads.TAIL_READS
+    assert reads is not None
+    entries = reads.cold_history.entries
+
+    def bounded_entries(
+        self: Any, start: int = 0, stop: int | None = None
+    ) -> list[Any]:
+        if start == 0 and stop is None and self.count:
+            whole_reads.append(self.count)
+        return entries(self, start, stop)
+
+    monkeypatch.setattr(reads.cold_history, "entries", bounded_entries)
+    compactions: list[Any] = []
+    send = TargetSessionApiTransport._request
+
+    async def recording(self: Any, method: str, params: Any, result_type: Any) -> Any:
+        result = await send(self, method, params, result_type)
+        if method.endswith("session/compact"):
+            compactions.append(result)
+        return result
+
+    monkeypatch.setattr(TargetSessionApiTransport, "_request", recording)
+    target_model.mock(
+        return_value=backend_contract_mistral_response(
+            "<summary>The first two turns.</summary>"
+        )
+    )
+
+    # Do
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        response = SessionCompactResponse.model_validate(
+            await client.request(
+                "session/compact", SessionCompactParams(session_id=session_id)
+            )
+        )
+
+    # Assert
+    assert response.summary
+    assert response.state.history
+    assert [(reply.state.history, reply.state.turns) for reply in compactions] == [
+        (None, None)
     ]
     assert whole_reads == []
 

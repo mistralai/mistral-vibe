@@ -1609,9 +1609,12 @@ async def test_direct_compaction_keeps_a_full_subscription_window(
             assert methods.index("turn/queueUpdated") < methods.index(
                 "history/entryUpdated"
             )
-            assert client.state.session == result.response.state.session
-            assert client.history == result.response.state.history
-            assert client.last_event_id == result.response.state.event_id
+            # The reply carries the subscription's window and pages the rest.
+            reply = result.response.state
+            assert client.state.session == reply.session
+            assert client.history[-2:] == reply.history
+            assert reply.history_before_cursor is not None
+            assert client.last_event_id == reply.event_id
             assert len({e.id for e in client.history}) == len(client.history) == 3
 
 

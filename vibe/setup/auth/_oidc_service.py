@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+import contextvars
 from dataclasses import dataclass, field
 import errno
 from hashlib import sha256
 import math
 import secrets
+import threading
 import time
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 from authlib.integrations.base_client.errors import OAuthError
@@ -47,15 +49,22 @@ from vibe.setup.auth._oidc_config import (
 )
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
+    OidcFallbackReason,
+    OidcSaveOutcome,
     OidcSignOutIncompleteError,
     OidcStorageError,
     OidcTokens,
+    OidcTokenStoreOutcome,
     bump_oidc_slot_generation,
     oidc_session_generation,
 )
 from vibe.setup.auth._oidc_platform_credentials import OidcPlatformCredentialProvider
 
 REVOCATION_TIMEOUT_SECONDS = 5
+_FALLBACK_TELEMETRY_TIMEOUT_SECONDS = 10.0
+_refresh_fallback_telemetry_lock = threading.Lock()
+_refresh_fallback_telemetry_emitted = False
+_refresh_fallback_telemetry_threads: set[threading.Thread] = set()
 _DEVICE_REQUEST_TIMEOUT_SECONDS = 30
 _MAX_DEVICE_FLOW_SECONDS = 1800
 # RFC 8628 section 3.5: slow_down increases the polling interval by 5 seconds.
@@ -268,6 +277,8 @@ class OidcAttempt:
     detail: str | None = None
     error_type: Literal["oidc_error", "storage_error", "unexpected_error"] | None = None
     error_reason: OidcErrorReason | None = None
+    token_store: OidcTokenStoreOutcome | None = None
+    fallback_reason: OidcFallbackReason | None = None
     task: asyncio.Task[None] | None = None
     started_at: float = field(default_factory=time.monotonic)
     started_timestamp: float = field(default_factory=time.time)
@@ -297,6 +308,7 @@ class OidcService:
             Callable[[OidcAttempt, Literal["success", "error", "cancelled"]], None]
             | None
         ) = None
+        self.on_token_store_fallback: Callable[[OidcSaveOutcome], None] | None = None
         self.on_credentials_changed: Callable[[], None] | None = None
 
     @classmethod
@@ -387,7 +399,9 @@ class OidcService:
         )
         tokens = await self.client.validated_tokens(session, metadata, raw, nonce=nonce)
         async with self._lock:
-            storage_notice = await self._save_and_notify_credentials(tokens)
+            storage_notice = await self._save_and_notify_credentials(
+                tokens, attempt=attempt
+            )
         attempt.completed_tokens = tokens
         attempt.storage_notice = storage_notice
         attempt.status = "completed"
@@ -597,7 +611,9 @@ class OidcService:
                     session, metadata, raw, nonce=None
                 )
             async with self._lock:
-                storage_notice = await self._save_and_notify_credentials(tokens)
+                storage_notice = await self._save_and_notify_credentials(
+                    tokens, attempt=attempt
+                )
             attempt.completed_tokens = tokens
             attempt.storage_notice = storage_notice
             attempt.status = "completed"
@@ -663,10 +679,20 @@ class OidcService:
             await asyncio.gather(attempt.task, return_exceptions=True)
         self._notify_attempt_done(attempt)
 
-    async def _save_and_notify_credentials(self, tokens: OidcTokens) -> str | None:
+    async def _save_and_notify_credentials(
+        self, tokens: OidcTokens, *, attempt: OidcAttempt | None = None
+    ) -> str | None:
         require_oidc_enabled()
         previous = await self._load_stored_for_invalidation()
-        storage_notice = await self.store.save(tokens, complete_on_cancel=True)
+        outcome = await self.store.save(tokens, complete_on_cancel=True)
+        storage_notice: str | None = None
+        if isinstance(outcome, OidcSaveOutcome):
+            if attempt is not None:
+                attempt.token_store = outcome.token_store
+                attempt.fallback_reason = outcome.fallback_reason
+            storage_notice = outcome.storage_notice
+        elif isinstance(outcome, str):
+            storage_notice = outcome
         await _persist_oidc_mechanism_on_complete()
         replaced = (previous, tokens) if previous is not None else (tokens,)
         self._notify_replaced_credentials(replaced)
@@ -878,13 +904,37 @@ class OidcService:
             if tokens.refresh_token is None:
                 raise OidcError("OIDC re-login required: no refresh token")
 
-            return await self._refresh_under_cross_process_lock(
+            (
+                refreshed,
+                committed_generation,
+                save_outcome,
+            ) = await self._refresh_under_cross_process_lock(
                 pre_lock_tokens=tokens,
                 pre_lock_session_generation=initial_session_generation,
                 force_refresh=force_refresh,
                 require_fresh_id_token=require_fresh_id_token,
                 rejected_id_token_revision=rejected_id_token_revision,
             )
+        if (
+            isinstance(save_outcome, OidcSaveOutcome)
+            and save_outcome.token_store == "linux_file_fallback"
+        ):
+            self._notify_refresh_token_store_fallback(save_outcome, refreshed)
+        return refreshed, committed_generation
+
+    def _notify_refresh_token_store_fallback(
+        self, outcome: OidcSaveOutcome, tokens: OidcTokens
+    ) -> None:
+        if self.on_token_store_fallback is not None:
+            if not _claim_refresh_fallback_telemetry():
+                return
+            try:
+                self.on_token_store_fallback(outcome)
+            except Exception:
+                # Analytics must not disrupt token refresh.
+                pass
+            return
+        _schedule_refresh_fallback_telemetry(outcome, tokens)
 
     async def _refresh_under_cross_process_lock(
         self,
@@ -894,7 +944,7 @@ class OidcService:
         force_refresh: bool,
         require_fresh_id_token: bool,
         rejected_id_token_revision: str | None,
-    ) -> tuple[OidcTokens, int]:
+    ) -> tuple[OidcTokens, int, OidcSaveOutcome | None]:
         async with self.store.refresh_lock():
             if oidc_session_generation() != pre_lock_session_generation:
                 raise OidcError(
@@ -924,7 +974,7 @@ class OidcService:
                     rejected_id_token_revision=rejected_id_token_revision,
                 )
                 if usable is not None:
-                    return usable
+                    return usable[0], usable[1], None
             if tokens.refresh_token is None:
                 raise OidcError("OIDC re-login required: no refresh token")
 
@@ -940,7 +990,7 @@ class OidcService:
                     require_rotated_refresh_token=True,
                 )
                 if peer is not None:
-                    return peer
+                    return peer[0], peer[1], None
                 await self._clear_rejected_tokens(
                     expected=tokens,
                     expected_generation=slot_gen,  # gitleaks:allow
@@ -950,14 +1000,12 @@ class OidcService:
                 ) from None
 
             self._check_enabled()
-            committed_session_generation = (
-                await self.store.save_if_current_with_generation(
-                    updated,
-                    expected=tokens,
-                    expected_generation=slot_gen,  # gitleaks:allow
-                )
+            committed = await self.store.save_if_current_with_generation(
+                updated,
+                expected=tokens,
+                expected_generation=slot_gen,  # gitleaks:allow
             )
-            if committed_session_generation is None:
+            if committed is None:
                 peer = await self._reload_peer_rotation(
                     expected=tokens,
                     expected_session_generation=session_generation,
@@ -966,11 +1014,12 @@ class OidcService:
                     require_rotated_refresh_token=False,
                 )
                 if peer is not None:
-                    return peer
+                    return peer[0], peer[1], None
                 raise OidcError(
                     "OIDC credentials changed during refresh; retry or re-login"
                 )
-            return updated, committed_session_generation
+            committed_session_generation, save_outcome = committed
+            return updated, committed_session_generation, save_outcome
 
     async def _clear_rejected_tokens(
         self, *, expected: OidcTokens, expected_generation: int
@@ -1093,3 +1142,126 @@ class OidcService:
             "issuer": self.client.config.issuer,
             "subject": credentials.subject or "",
         }
+
+
+def _no_telemetry_refresh(_rejected_revision: str) -> NoReturn:
+    """Prevent refresh-fallback telemetry from re-entering token refresh."""
+    raise OidcError("OIDC refresh skipped during telemetry")
+
+
+def _claim_refresh_fallback_telemetry() -> bool:
+    global _refresh_fallback_telemetry_emitted
+    with _refresh_fallback_telemetry_lock:
+        if _refresh_fallback_telemetry_emitted:
+            return False
+        _refresh_fallback_telemetry_emitted = True
+        return True
+
+
+def reset_refresh_fallback_telemetry() -> None:
+    """Reset the once-per-process refresh-fallback telemetry guard (for tests)."""
+    global _refresh_fallback_telemetry_emitted
+    with _refresh_fallback_telemetry_lock:
+        _refresh_fallback_telemetry_emitted = False
+
+
+async def flush_refresh_fallback_telemetry() -> None:
+    """Await any in-flight background refresh-fallback telemetry threads (for tests)."""
+    current = threading.current_thread()
+    while True:
+        with _refresh_fallback_telemetry_lock:
+            threads = tuple(
+                t for t in _refresh_fallback_telemetry_threads if t is not current
+            )
+        if not threads:
+            return
+        for thread in threads:
+            await asyncio.to_thread(thread.join)
+            with _refresh_fallback_telemetry_lock:
+                _refresh_fallback_telemetry_threads.discard(thread)
+
+
+def _run_refresh_fallback_telemetry(
+    outcome: OidcSaveOutcome, tokens: OidcTokens
+) -> None:
+    try:
+        asyncio.run(_emit_refresh_fallback_telemetry(outcome, tokens))
+    except Exception:
+        # Analytics must never disrupt token refresh.
+        pass
+    finally:
+        with _refresh_fallback_telemetry_lock:
+            _refresh_fallback_telemetry_threads.discard(threading.current_thread())
+
+
+def _schedule_refresh_fallback_telemetry(
+    outcome: OidcSaveOutcome, tokens: OidcTokens
+) -> None:
+    """Schedule once-per-process background telemetry for a refresh fallback.
+
+    Runs on a daemon thread with its own event loop so it survives callers
+    such as ``_oidc_runtime`` that execute token refresh inside a short-lived
+    ``asyncio.run()`` loop, without blocking token refresh or leaking tasks
+    across loops.
+    """
+    global _refresh_fallback_telemetry_emitted
+    from vibe.core.config._external_monitoring import is_external_monitoring_disabled
+
+    if is_external_monitoring_disabled():
+        return
+    with _refresh_fallback_telemetry_lock:
+        if _refresh_fallback_telemetry_emitted:
+            return
+        ctx = contextvars.copy_context()
+        thread = threading.Thread(
+            target=ctx.run,
+            args=(_run_refresh_fallback_telemetry, outcome, tokens),
+            name="vibe-oidc-fallback-telemetry",
+            daemon=True,
+        )
+        _refresh_fallback_telemetry_emitted = True
+        try:
+            thread.start()
+        except RuntimeError:
+            _refresh_fallback_telemetry_emitted = False
+            return
+        _refresh_fallback_telemetry_threads.add(thread)
+
+
+async def _emit_refresh_fallback_telemetry(
+    outcome: OidcSaveOutcome, tokens: OidcTokens
+) -> None:
+    """Best-effort closed-vocabulary telemetry when a token refresh falls back."""
+    from vibe.core.config._external_monitoring import is_external_monitoring_disabled
+
+    if is_external_monitoring_disabled():
+        return
+    try:
+        from vibe.core.config.default_orchestrator import build_default_orchestrator
+        from vibe.core.telemetry.send import TelemetryClient
+        from vibe.setup.auth._cli_oidc_platform_credentials import (
+            CliOidcPlatformCredentialProvider,
+            default_cli_tenant_resolver,
+        )
+
+        async with asyncio.timeout(_FALLBACK_TELEMETRY_TIMEOUT_SECONDS):
+            orchestrator = await build_default_orchestrator()
+            telemetry = TelemetryClient(
+                config_getter=lambda: orchestrator.config,
+                credentials=lambda _env_var: CliOidcPlatformCredentialProvider(
+                    default_cli_tenant_resolver(),
+                    id_token=lambda: tokens.id_token.get_secret_value(),
+                    refresh_id_token=_no_telemetry_refresh,
+                    stored_tokens=lambda: tokens,
+                ),
+            )
+            try:
+                telemetry.send_oidc_token_store_fallback(
+                    token_store=outcome.token_store,
+                    fallback_reason=outcome.fallback_reason,
+                )
+            finally:
+                await telemetry.aclose()
+    except Exception:
+        # Analytics must never disrupt token refresh.
+        pass

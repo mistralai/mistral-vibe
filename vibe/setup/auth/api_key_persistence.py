@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import stat
+import sys
 
 from dotenv import dotenv_values, set_key, unset_key
 from keyring.errors import KeyringError, NoKeyringError, PasswordDeleteError
@@ -33,8 +34,14 @@ from vibe.utils.api_keys import (
 )
 from vibe.utils.env_names import lookup
 from vibe.utils.keyring import (
+    API_KEY_KEYRING_SERVICE,
+    LEGACY_API_KEY_KEYRING_SERVICES,
+    SKIP_KEYRING_SIGN_OUT_ENV_VAR,
     delete_api_key_from_keyring,
+    forget_api_key_in_keyring_cache,
+    format_keyring_manual_delete_hint,
     is_keyring_disabled,
+    is_keyring_sign_out_skipped,
     set_api_key_in_keyring,
 )
 from vibe.utils.platform import is_windows
@@ -422,11 +429,18 @@ def _is_env_var_name(name: str) -> bool:
     return "=" not in name and "\0" not in name
 
 
-def remove_stored_api_key(env_key: str) -> bool:
+def remove_stored_api_key(
+    env_key: str, *, ignore_keyring_errors_on_skip_flag: bool = False
+) -> bool:
     """Remove ``env_key`` from OS keyring and ``$VIBE_HOME/.env``, and forget
     the copies setup keeps in this process (the key it holds, and the copies
     for children). Never writes the process
     environment: a key the parent shell exports stays, as it is the user's.
+
+    When ``ignore_keyring_errors_on_skip_flag`` is ``True`` (sign-out only) and
+    ``VIBE_SKIP_KEYRING_SIGN_OUT`` is set, keyring deletion is still attempted
+    first; only a failed keyring delete is downgraded to a warning so local
+    sign-out can finish when the OS keyring stays inaccessible.
 
     Returns ``True`` when at least one copy (keyring, ``.env``, or the one
     setup held in this process) was removed: a held key is the active
@@ -444,10 +458,27 @@ def remove_stored_api_key(env_key: str) -> bool:
         # No keyring backend, or nothing stored to remove: both are no-ops for sign-out.
         pass
     except KeyringError as exc:
-        # Deletion was attempted but failed: still clear the other copies, then
-        # surface the failure so sign-out does not look successful while the
-        # credential is still in the keyring.
-        keyring_error = exc
+        if ignore_keyring_errors_on_skip_flag and is_keyring_sign_out_skipped():
+            logger.warning(
+                "Could not remove %s from OS keyring during sign-out; "
+                "continuing because %s is set. The keyring copy was not "
+                "removed and will sign you back in once the keyring works "
+                "again; delete it manually in %s.",
+                env_key,
+                SKIP_KEYRING_SIGN_OUT_ENV_VAR,
+                format_keyring_manual_delete_hint(
+                    API_KEY_KEYRING_SERVICE,
+                    legacy_services=LEGACY_API_KEY_KEYRING_SERVICES,
+                    platform=sys.platform,
+                    windows=is_windows(),
+                ),
+            )
+            forget_api_key_in_keyring_cache(env_key)
+        else:
+            # Deletion was attempted but failed: still clear the other copies, then
+            # surface the failure so sign-out does not look successful while the
+            # credential is still in the keyring.
+            keyring_error = exc
     else:
         removed_keyring = not keyring_disabled
     # Even when ``.env`` below cannot be read: the keyring no longer holds it.
@@ -460,5 +491,10 @@ def remove_stored_api_key(env_key: str) -> bool:
     return removed_keyring or removed_env_file or released_held
 
 
-def remove_api_key(provider: ProviderConfig) -> None:
-    remove_stored_api_key(provider.api_key_env_var)
+def remove_api_key(
+    provider: ProviderConfig, *, ignore_keyring_errors_on_skip_flag: bool = False
+) -> None:
+    remove_stored_api_key(
+        provider.api_key_env_var,
+        ignore_keyring_errors_on_skip_flag=ignore_keyring_errors_on_skip_flag,
+    )

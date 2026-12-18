@@ -1152,3 +1152,81 @@ class TestEnvFileSafetyGuards:
             api_key_persistence.has_unremovable_env_file_api_key("CUSTOM_API_KEY")
             is False
         )
+
+
+def test_remove_stored_api_key_skip_flag_is_sign_out_only_and_skip_on_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``VIBE_SKIP_KEYRING_SIGN_OUT=1`` must only downgrade failed keyring
+    deletes when ``ignore_keyring_errors_on_skip_flag=True`` (sign-out);
+    working keyrings are always cleared, and default callers (e.g. OIDC
+    migration) still raise on keyring failure.
+    """
+    import logging
+
+    from vibe.utils.keyring import (
+        SKIP_KEYRING_SIGN_OUT_ENV_VAR,
+        get_api_key_from_keyring,
+        set_api_key_in_keyring,
+    )
+
+    stored: dict[tuple[str, str], str] = {}
+
+    def _get(service: str, username: str) -> str | None:
+        return stored.get((service, username))
+
+    def _set(service: str, username: str, password: str) -> None:
+        stored[(service, username)] = password
+
+    def _delete(service: str, username: str) -> None:
+        if (service, username) not in stored:
+            raise PasswordDeleteError("missing")
+        del stored[(service, username)]
+
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.setattr("vibe.utils.keyring._should_use_macos_security", lambda: False)
+    monkeypatch.setattr(keyring, "get_password", _get)
+    monkeypatch.setattr(keyring, "set_password", _set)
+    monkeypatch.setattr(keyring, "delete_password", _delete)
+    monkeypatch.setenv(SKIP_KEYRING_SIGN_OUT_ENV_VAR, "1")
+
+    # 1. Working keyring + sign-out flag -> STILL deletes from keyring!
+    set_api_key_in_keyring("CUSTOM_API_KEY", "sk-working-1")
+    assert (
+        remove_stored_api_key("CUSTOM_API_KEY", ignore_keyring_errors_on_skip_flag=True)
+        is True
+    )
+    assert get_api_key_from_keyring("CUSTOM_API_KEY") is None
+    assert stored == {}
+
+    # 2. Working keyring + default caller -> STILL deletes from keyring!
+    set_api_key_in_keyring("CUSTOM_API_KEY", "sk-working-2")
+    assert remove_stored_api_key("CUSTOM_API_KEY") is True
+    assert get_api_key_from_keyring("CUSTOM_API_KEY") is None
+
+    def _broken_delete(_service: str, _username: str) -> None:
+        raise KeyringError("keyring unavailable")
+
+    monkeypatch.setattr(keyring, "delete_password", _broken_delete)
+
+    # 3. Broken keyring + default caller (e.g. OIDC migration) -> MUST raise!
+    with pytest.raises(KeyringError):
+        remove_stored_api_key("CUSTOM_API_KEY")
+
+    # 4. Broken keyring + sign-out caller -> logs warning and clears .env!
+    env_path = GLOBAL_ENV_FILE.path
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text("CUSTOM_API_KEY=sk-dotenv\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        removed = remove_stored_api_key(
+            "CUSTOM_API_KEY", ignore_keyring_errors_on_skip_flag=True
+        )
+    assert removed is True
+    assert "CUSTOM_API_KEY" not in dotenv_values(env_path)
+    assert any(
+        SKIP_KEYRING_SIGN_OUT_ENV_VAR in record.getMessage()
+        and "was not removed" in record.getMessage()
+        and "will sign you back in once the keyring works again" in record.getMessage()
+        and "ai.mistral.vibe" in record.getMessage()
+        for record in caplog.records
+    )

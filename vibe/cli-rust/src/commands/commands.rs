@@ -116,6 +116,7 @@ const COMMANDS: &[Command] = &[
     cmd(&["/status"], "Display agent statistics and model and provider details", true),
     cmd(&["/btw"], "Ask a side question without interrupting the agent or adding to the conversation", true).args("[question]"),
     cmd(&["/context"], "Show what fills the context window (system prompt, skills, conversation)", true),
+    cmd(&["/scratchpad"], "Show the notes the agent saved in its scratchpad, without asking the model", true),
     cmd(&["/whoami"], "Display the Mistral signed-in user, workspace, and plan", true),
     cmd(&["/org", "/workspace"], "Switch active Mistral organization and workspace", false),
     cmd(&["/usage"], "Show Vibe plan usage, its reset date, and agent statistics", true),
@@ -256,7 +257,8 @@ pub fn builtin(on: impl Fn(Feature) -> bool) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The full popup entry list, expanding aliases into individual entries,
+/// The full popup entry list, expanding aliases into individual entries
+/// (each alias row names its canonical command),
 /// merging with skills as `/name`, sorted by name then description. A skill
 /// named like a built-in is left out while typing its name runs the built-in.
 pub fn entries(skills: &[Skill], on: impl Fn(Feature) -> bool) -> Vec<CompletionEntry> {
@@ -268,7 +270,11 @@ pub fn entries(skills: &[Skill], on: impl Fn(Feature) -> bool) -> Vec<Completion
                 .filter(|a| a.starts_with('/'))
                 .map(|a| CompletionEntry {
                     label: (*a).to_owned(),
-                    description: command.description.to_owned(),
+                    description: if *a == command.aliases[0] {
+                        command.description.to_owned()
+                    } else {
+                        format!("Alias of {}: {}", command.aliases[0], command.description)
+                    },
                     origin: None,
                 })
                 .collect::<Vec<_>>()

@@ -1059,10 +1059,15 @@ async def test_sign_out_removes_the_stored_key(
     Assert the removal ran for the active provider.
     """
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    removed: list[str] = []
+    removed: list[tuple[str, bool]] = []
 
-    def _record_removal(provider: object) -> None:
-        removed.append(getattr(provider, "name", "unknown"))
+    def _record_removal(
+        provider: object, *, ignore_keyring_errors_on_skip_flag: bool = False
+    ) -> None:
+        removed.append((
+            getattr(provider, "name", "unknown"),
+            ignore_keyring_errors_on_skip_flag,
+        ))
 
     monkeypatch.setattr("vibe.app_server._setup.remove_api_key", _record_removal)
     monkeypatch.setattr(
@@ -1078,7 +1083,7 @@ async def test_sign_out_removes_the_stored_key(
         await client_transport.close()
         await server_transport.close()
 
-    assert removed == ["mistral"]
+    assert removed == [("mistral", True)]
 
 
 @pytest.mark.asyncio

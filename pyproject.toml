@@ -1,6 +1,6 @@
 [project]
 name = "mistral-vibe"
-version = "3.2.5"
+version = "3.2.6"
 description = "Minimal CLI coding agent by Mistral"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -339,6 +339,7 @@ markers = [
     "both_paths: backend contract test run with the Session API switch off and on",
     "one_path: backend contract test run with the Session API switch on only",
     "target_tail_reads: needs a harness that reopens a Session with only its newest history loaded",
+    "target_compact_pages: needs a target harness whose compaction takes page requests for its answer",
     "online_setup: e2e test that reaches the network to build or install, then goes offline itself",
 ]
 filterwarnings = [

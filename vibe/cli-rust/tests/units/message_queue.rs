@@ -40,15 +40,20 @@ async fn enqueue_when_busy_mounts_a_pending_prompt() {
 }
 
 #[tokio::test]
-async fn busy_time_prompts_merge_into_the_first_server_group() {
+async fn busy_time_prompts_each_get_their_own_server_item() {
     let mut app = generating_app();
     let client = stub();
     mq::enqueue_prompt(&mut app, &client, "one".to_owned());
     mq::enqueue_prompt(&mut app, &client, "two".to_owned());
 
-    let first = app.queue.items[0].server_message_id.clone();
-    assert_eq!(app.queue.items[1].server_message_id, first);
-    assert!(!app.queue.items[1].sent);
+    for item in &app.queue.items {
+        assert_eq!(item.server_message_id, item.message_id);
+    }
+    assert!(app.queue.items[0].sent, "the first is enqueued on its own");
+    assert!(
+        !app.queue.items[1].sent,
+        "the second waits for the first's answer"
+    );
     assert_ne!(app.queue.items[1].message_id, app.queue.items[0].message_id);
 }
 
@@ -291,8 +296,8 @@ fn replace_selected_rewrites_an_unsent_prompt_in_place() {
     assert_eq!(app.queue.items[1].message_id, "b");
 }
 
-#[test]
-fn replace_selected_copies_when_the_prompt_already_left() {
+#[tokio::test]
+async fn replace_selected_copies_when_the_prompt_already_left() {
     let mut app = generating_app();
     app.queue.items = vec![item("a", "first", None)];
     app.queue.selected = Some("consumed".into());

@@ -1,4 +1,4 @@
-//! Serialized rewrites of the merged server queue item.
+//! Serialized rewrites of a server queue item.
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use crate::server::{
     method, Client, PreparedPrompt, RequestFailure, TurnQueueEditSaveParams, TurnQueueReplaceParams,
 };
 
-/// Fold all individually rendered busy-time prompts into one server queue item.
+/// Rewrite a server queue item with its prompt's current content.
 pub(super) fn replace_group(app: &mut App, client: &Arc<Client>, server_message_id: &str) {
     replace_group_with_edit(app, client, server_message_id, None);
 }

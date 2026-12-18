@@ -32,6 +32,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     EventsReadParams,
     MessageSendParams,
     MessageSendResponse,
+    SessionCompactParams,
     SessionReadParams,
     SessionReadResponse,
     TurnStartParams,
@@ -173,6 +174,20 @@ def test_each_completion_type_gets_the_model_settings_its_config_takes(
     assert set(fields) - {"model"} == {
         key for key in _SETTINGS if key in type(parsed).model_fields
     }
+
+
+def test_a_compaction_asks_the_target_for_the_smallest_pages_of_its_state() -> None:
+    """The app server reads the state it replies with itself: the target need not decode it."""
+    # Do
+    wire = _transport._paged(
+        SessionCompactParams(session_id=SESSION_ID, instructions="short")
+    ).model_dump(mode="json", by_alias=True)
+
+    # Assert
+    smallest = PageRequest(limit=1).model_dump(mode="json", by_alias=True)
+    assert wire["history"] == smallest
+    assert wire["turns"] == smallest
+    assert wire["instructions"] == "short"
 
 
 def test_a_model_write_clears_the_threshold_its_model_does_not_know() -> None:

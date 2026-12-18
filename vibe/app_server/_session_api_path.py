@@ -2157,7 +2157,13 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 # updates: it all goes out ahead of it.
                 await adapter._flush_queued_host_events()
                 await self._flush_subscribers()
-                return hold.prepared if include_state else None
+                if not include_state:
+                    return None
+                # The live state holds every entry since the Session opened;
+                # the reply carries one window of it, as a read does.
+                state = await self._state_from_read(settled)
+                window = self._read_response(state, settled[0]).state
+                return _from_window_start(hold.prepared, window)
         if not include_state:
             return None
         state = await self._state_from_read(settled)
@@ -5508,6 +5514,24 @@ def _with_older_history(
             )
     # The live window already reaches further back than the wide read.
     return live
+
+
+def _from_window_start(
+    live: PublicSessionState, window: PublicSessionState
+) -> PublicSessionState:
+    """``live`` from ``window``'s first entry on, with its older-history cursor."""
+    if not window.history:
+        return live
+    start = window.history[0].id
+    for index, entry in enumerate(live.history or []):
+        if entry.id == start:
+            return live.model_copy(
+                update={
+                    "history": (live.history or [])[index:],
+                    "history_before_cursor": window.history_before_cursor,
+                }
+            )
+    return _with_older_history(live, window)
 
 
 def _split_before(

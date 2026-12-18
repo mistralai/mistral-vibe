@@ -20,6 +20,7 @@ from vibe.app_server._background_worker import (
 )
 from vibe.app_server._background_worker_process import FLAG
 from vibe.app_server._storage_usage.files import _alive
+from vibe.core.paths import VIBE_HOME
 
 _TEST_JOBS = "tests.stubs.background_worker_jobs:test_jobs"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -218,6 +219,74 @@ def test_a_frozen_build_runs_itself_as_the_worker(
     monkeypatch.setattr(sys, "executable", "/Applications/Vibe/vibe-app-server")
 
     assert _default_command() == ["/Applications/Vibe/vibe-app-server", FLAG]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_worker_that_died_names_the_cause_it_wrote_to_stderr() -> None:
+    worker = BackgroundWorker(
+        command=[
+            sys.executable,
+            "-c",
+            "import sys; sys.stdin.readline(); sys.stderr.write('noise\\n' * 50000); "
+            "sys.stderr.write(\"ModuleNotFoundError: No module named 'vibe'\\n\"); "
+            "sys.exit(1)",
+        ]
+    )
+    worker.add_jobs(_TEST_JOBS)
+    try:
+        with pytest.raises(BackgroundWorkerDiedError) as error:
+            await worker.run("test.pid")
+    finally:
+        await worker.close()
+
+    message = str(error.value)
+    assert error.value.args == (1,)
+    assert message.endswith("ModuleNotFoundError: No module named 'vibe'")
+    assert len(message) < 5000
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_the_worker_imports_what_the_launcher_put_on_the_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A Nix wrapper adds the packages Vibe needs to sys.path from its launcher script.
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "launcher_site_jobs.py").write_text(
+        "from vibe.app_server._background_worker_process import Job\n\n\n"
+        "def jobs():\n"
+        "    return {'site.ping': Job(lambda _args: 'pong')}\n"
+    )
+    monkeypatch.setattr(sys, "path", [*sys.path, str(site)])
+    worker = BackgroundWorker()
+    worker.add_jobs("launcher_site_jobs:jobs")
+    try:
+        assert await worker.run("site.ping") == "pong"
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("absolute", [False, True])
+async def test_the_worker_never_imports_from_its_working_directory(
+    monkeypatch: pytest.MonkeyPatch, absolute: bool
+) -> None:
+    home = VIBE_HOME.path
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "working_directory_jobs.py").write_text("def jobs():\n    return {}\n")
+    # `python -m` puts the absolute cwd first, `python -c` an empty entry.
+    first = str(home) if absolute else ""
+    monkeypatch.setattr(sys, "path", [first, *sys.path])
+    worker = BackgroundWorker()
+    worker.add_jobs("working_directory_jobs:jobs")
+    try:
+        with pytest.raises(BackgroundWorkerDiedError, match="working_directory_jobs"):
+            await worker.run("test.pid")
+    finally:
+        await worker.close()
 
 
 @pytest.mark.asyncio

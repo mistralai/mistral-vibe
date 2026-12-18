@@ -11,6 +11,15 @@ pub fn describe(error: &anyhow::Error) -> String {
     }
 }
 
+/// Whether the server does not know the method: an older app server, or the legacy backend.
+pub fn unsupported(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<RequestFailure>(),
+        Some(RequestFailure::Rpc(rpc))
+            if matches!(rpc.code().as_str(), "not_implemented" | "method_not_found" | "-32601")
+    )
+}
+
 /// The failure's code, for analytics: the server's own code, else what broke on this side.
 pub fn code(error: &anyhow::Error) -> String {
     match error.downcast_ref::<RequestFailure>() {

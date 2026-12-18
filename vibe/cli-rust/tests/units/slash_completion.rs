@@ -67,6 +67,12 @@ fn an_alias_is_suggested_under_its_own_name() {
         type_slash(&mut app, "new").first().map(String::as_str),
         Some("/new")
     );
+    let new = app.completion.entries[0].description.clone();
+    assert!(
+        new.starts_with("Alias of /clear: Start a new conversation"),
+        "{new}"
+    );
+    type_slash(&mut app, "clear");
     let clear = app.completion.entries[0].description.clone();
     assert!(clear.starts_with("Start a new conversation"), "{clear}");
 }

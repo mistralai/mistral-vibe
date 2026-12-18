@@ -33,6 +33,7 @@ from .common import (
     UnknownValue,
     Uri,
 )
+from .configuration import HookType
 from .content import ContentBlock, TextContentBlock, refuse_unsupported_blocks
 
 type FileChangeStatus = Literal["proposed", "approved", "denied", "applied", "failed"]
@@ -74,12 +75,16 @@ type OutboundsChangeCheckpointKind = Annotated[
 sends its events to writes it; its `details` hold `sessionId`, the Session that wrote it, and
 `held`, the outbounds it holds from then on, in order: each `{"declaredId"}`, an outbound its
 agent declares, or `{"form"}`, the worker form of one of its own."""
+type HookRunCheckpointKind = Annotated[Literal["hook_run"], Field(json_schema_extra=EXPERIMENTAL)]
+"""Experimental: a minor release may change or remove it. A Hook that ran writes it; its `details`
+are a `HookRunDetails`. The model does not see it."""
 type CheckpointKind = (
     Literal["compaction", "rollback", "resume", "custom", "model_change"]
     | RelocationCheckpointKind
     | PluginsChangeCheckpointKind
     | AppToolCallCheckpointKind
     | OutboundsChangeCheckpointKind
+    | HookRunCheckpointKind
 )
 type HistoryEntryType = Annotated[
     Literal[
@@ -411,6 +416,36 @@ class CheckpointHistoryEntry(HistoryEntryBase):
     checkpoint_kind: CheckpointKind | UnknownValue
     message: str | None = None
     details: JsonValue = None
+
+
+type HookRunOutcome = Annotated[
+    Literal["continue", "skip", "accept", "retry", "reject", "failed"],
+    Field(json_schema_extra=EXPERIMENTAL),
+]
+
+
+class HookRunDetails(SessionModel):
+    """The ``details`` of a ``hook_run`` checkpoint.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    hook: str | None
+    """The Hook's binding id, or null when the Hooks of the point failed before any ran."""
+    point: HookType | UnknownValue
+    """The hook point it ran at."""
+    outcome: HookRunOutcome | UnknownValue
+    """What the Hook decided, or ``"failed"``."""
+    reason: str | None = None
+    """The text of a skip or reject, cut to 2000 characters."""
+    error: ProtocolError | None = None
+    """Why the Hook failed."""
+    tool_call_id: ToolCallId | None = None
+    """The tool call a tool call Hook ran for."""
+    duration_ms: Annotated[int, Field(ge=0)] | None = None
+    """How long the Hook ran, in milliseconds."""
 
 
 class ErrorHistoryEntry(HistoryEntryBase):

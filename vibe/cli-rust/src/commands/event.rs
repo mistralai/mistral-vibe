@@ -22,6 +22,8 @@ pub enum CommandEvent {
     Skills(Box<crate::skills_browser::Event>),
     /// The `/context` breakdown read, with the generation it was requested at.
     Context(Box<(u64, crate::context_app::Event)>),
+    /// The `/scratchpad` notes read, with the generation it was requested at.
+    Scratchpad(Box<(u64, crate::scratchpad::Event)>),
     /// A `/btw` answer, with the number of the question it answers.
     SideQuestion(u64, Result<String, String>),
     /// `/logout` cleared stored credentials; exit the TUI and print this line.

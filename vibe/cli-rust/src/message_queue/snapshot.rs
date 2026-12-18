@@ -80,6 +80,11 @@ pub(super) fn apply(
     for queued_turn in &queue.items {
         restore(app, queued_turn);
     }
+    let listed: Vec<&str> = (queue.items.iter())
+        .flat_map(|queued_turn| &queued_turn.entries)
+        .filter_map(|entry| entry.entry_id.as_deref())
+        .collect();
+    app.queue.forget_unlisted_removals(&listed);
     super::busy::follow(app);
 }
 
@@ -112,6 +117,10 @@ fn restore(app: &mut App, queued_turn: &QueuedTurn) {
     let Some(message_id) = entry.entry_id.as_deref() else {
         return;
     };
+    // Removed before its enqueue answer: the answer removes it on the server.
+    if app.queue.was_removed(message_id) {
+        return;
+    }
     let text = entry
         .content
         .iter()
@@ -161,5 +170,6 @@ fn restore(app: &mut App, queued_turn: &QueuedTurn) {
         ever_sent: true,
         revision,
         replacing: false,
+        behind_compact: false,
     });
 }

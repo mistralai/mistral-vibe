@@ -44746,6 +44746,62 @@ async def test_ready_wait_waits_for_the_integration_loads_only_when_asked(
 
 
 @pytest.mark.asyncio
+async def test_ready_wait_waits_for_the_model_catalog_only_when_asked(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["enable_model_catalog"] = True
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    released = asyncio.Event()
+
+    async def _slow_fetch(_api_base: object, _credentials: object) -> object:
+        await released.wait()
+        return runnable_catalog("fetched-model")
+
+    monkeypatch.setattr(process_services.model_catalog, "_fetch_catalog", _slow_fetch)
+    session = _RecordingSession()
+    adapter = await _skill_adapter(tmp_path, session, process_services=process_services)
+    monkeypatch.setattr(adapter, "_announce_runtime", AsyncMock())
+    monkeypatch.setattr(adapter, "wait_announced", AsyncMock())
+    adapter._start_model_catalog_fetch()
+    # The session's own model is defined locally: its start does not wait.
+    assert not adapter._model_catalog_fetch.holds_start
+
+    plain = await asyncio.wait_for(
+        adapter.dispatch_extension("session/ready/wait", {}), timeout=5
+    )
+    waiting = asyncio.create_task(
+        adapter.dispatch_extension("session/ready/wait", {"modelCatalog": True})
+    )
+    await asyncio.sleep(0.01)
+    waited_for_catalog = not waiting.done()
+    released.set()
+    await asyncio.wait_for(waiting, timeout=5)
+
+    assert plain.response.ready is True
+    assert waited_for_catalog is True
+    assert "fetched-model" in adapter._context.config_orchestrator.config.models
+
+
+@pytest.mark.asyncio
+async def test_ready_wait_refuses_a_model_catalog_flag_that_is_not_a_boolean(
+    tmp_path: Path,
+) -> None:
+    adapter = _inert_adapter(_RecordingSession(), str(tmp_path), str(tmp_path))
+
+    with pytest.raises(SessionBackendError) as exc_info:
+        await adapter.dispatch_extension("session/ready/wait", {"modelCatalog": 1})
+
+    assert exc_info.value.code is ProtocolErrorCode.INVALID_PARAMS
+
+
+@pytest.mark.asyncio
 async def test_ready_wait_with_integrations_waits_for_a_recovered_turn(
     tmp_path: Path,
 ) -> None:

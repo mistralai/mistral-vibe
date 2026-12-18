@@ -144,6 +144,7 @@ fn should_offer_in_forced_mode_ignores_typing_and_resume_but_still_gates_non_tty
         ever_sent: false,
         revision: 0,
         replacing: false,
+        behind_compact: false,
     });
     assert!(!oidc_migration::should_offer(
         &app,

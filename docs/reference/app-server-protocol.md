@@ -1784,6 +1784,29 @@ the config it last read still decides its calls, and revoking any
 {"revoked": ["ra-1"], "failed": [], "approvals": []}
 ```
 
+### Scratchpad
+
+The agent saves working notes in a private per-session scratchpad with the
+`unified_harness_scratchpad` tool. **`session/scratchpad/read`** `{sessionId}`
+returns those notes so a client can show them without a model call; it writes
+nothing, and accepts a running turn. `sessionId` is the session the connection
+serves: a subagent's scratchpad is not read (`not_found`).
+
+It returns `{files: ScratchpadFile[], omittedFiles}`, sorted by path. Each
+`ScratchpadFile` is `{path, content, truncated}`: `path` is relative to the
+scratchpad, `content` is the note's text, and `truncated` is true when
+`content` stops before the end of the file. Paths and contents together stay
+within 100,000 characters: the note that crosses the limit is cut, and the
+notes after it are left out and counted in `omittedFiles`. A session whose
+agent saved no note returns no file. Like the tool, the read leaves out
+symbolic and hard links that may reach outside the scratchpad, and returns no
+file when the scratchpad directory itself is reached through a symlink.
+
+```json
+{"method": "session/scratchpad/read", "params": {"sessionId": "s1"}}
+{"files": [{"path": "plan.md", "content": "Ship it", "truncated": false}], "omittedFiles": 0}
+```
+
 ## Product resources and child sessions
 
 Resource APIs expose canonical public values rather than managers. When a
@@ -2565,7 +2588,7 @@ Requests that any connection may send for a session it does not hold:
 - reads: `events/read`, `session/read`, `session/list`, `session/history/get`,
   `session/history/list`, `session/log/read`,
   `session/turns/list`, `session/turn/queue/read`, `session/context/read`,
-  `session/subagents/read`, `session/subagents/wait`, `session/rewind/read`,
+  `session/scratchpad/read`, `session/subagents/read`, `session/subagents/wait`, `session/rewind/read`,
   `session/leftTurns/read`, `session/turnsInFlight/read`,
   `session/backgroundProcess/output`, `session/rememberedApprovals/list`,
   `session/ready/read`, `session/ready/wait`, `session/states/subscribe`,
@@ -2582,7 +2605,7 @@ Everything else is a write. That includes:
 - session state: `goal/set`, `goal/clear`, `session/compact`, `session/rewind`,
   `session/history/clear`, `session/move`, `session/relocate`,
   `session/settings/update`, `session/agent/update`,
-  `session/approvalPolicy/update`;
+  `session/approvalPolicy/update`, `session/clientLoss/update`;
 - processes: `session/shellCommand`, `session/subagents/interrupt`,
   `session/backgroundProcess/stop`;
 - interrupts and stops: `session/leftTurns/interrupt`,
@@ -2618,9 +2641,8 @@ access checks: they are processes of the same user.
 
 On the shared server, a message from one session to another (`send_to_session`,
 or the reports of a session another session started) is a write to the target
-session, and is refused in this milestone. Background sessions and scheduled
-tasks as sub-sessions (VIBE-6438, VIBE-6468) decide when one session may write
-to another.
+session, and is refused. Take-over and scheduled tasks as sub-sessions
+(VIBE-6438, VIBE-6468) decide when one session may write to another.
 
 The shared server takes no write from another app-server process through the
 loopback registry. Another process's `session/pendingCallback/answer` for a
@@ -2641,40 +2663,164 @@ only turns of sessions the calling connection holds. They answer every other
 turn that `session/turnsInFlight/read` lists (another connection's on this
 server, or another process's) with outcome `running_elsewhere`.
 
-In this milestone the shared server resumes no left turn (it lends no channel
-to one, its own or another process's), reopens no session to run a due
-scheduled loop, and parks no CLI session. A loop of a session a connection
-holds runs as before. So the shared server runs no turn without a holder, and `session/leftTurns/interrupt` has none of its own to
-interrupt. A turn a CLI left running stays saved and continues with
-`vibe --resume`, as today. Background sessions (VIBE-6433, VIBE-6437) decide
-when the shared server runs turns with no holder, and who may interrupt them;
-scheduled tasks as sub-sessions (VIBE-6468) decide when it reopens scheduled
-loops.
+The shared server resumes no left turn (it lends no channel to one, its own or
+another process's) and reopens no session to run a due scheduled loop. A loop
+of a session a connection holds runs as before. The only turns it runs without
+a holder are those of [background sessions](#background-sessions), and
+`session/leftTurns/interrupt` has none of its own to interrupt. Scheduled tasks
+as sub-sessions (VIBE-6468) decide when it reopens scheduled loops.
 
 On the shared server, a write to a session that **no connection holds but that
-is still open in the server** (parked, or running a left turn) is refused with
-`conflict` and `data.reason: "no_holder"`. This includes
-`session/pendingCallback/answer`. Attaching to such a session is a take-over.
-Take-over will need a connection that passed the access checks and a user
-action in that client, and it is not offered yet:
-- VIBE-6438 owns take-over;
-- VIBE-6433 and VIBE-6437 own background sessions, which are what creates
-  sessions with no holder.
-
-Until those tickets ship, CLI sessions are never parked (see
-[Lifetime](#lifetime)). Opening a session that no server has open is not a
-take-over.
+is still open in the server** (a background session) is refused with
+`conflict`, `data.reason: "no_holder"` and `data.sessionId`. This includes
+`session/pendingCallback/answer`, `session/fork`, and `session/continue` when
+the session it picks is a background session. The one exception is taking a
+background session back with `session/resume` (see
+[Background sessions](#background-sessions)). Any other
+take-over, such as watching a background session from a second client or
+answering its callbacks without taking it back, is not offered yet (VIBE-6438).
+Opening a session that no server has open is not a take-over.
 
 Desktop's multiplexed processes keep their current behavior: one channel may
 answer the pending callbacks of a session another channel holds. The rule
 applies on the shared server.
 
-The hold ends when the holder closes its connection or its process dies.
+The hold ends when the holder closes its connection or its process dies. The
+session then stops, or runs on as a background session, as its connection's
+switch says (see [Background sessions](#background-sessions)).
 
 `initialize` reserves an optional `holdToken` (string), which the shared server
 ignores for now. A later version may let a client that reconnects present the
 token of its previous connection to reclaim its sessions without a take-over
 (remote track). Clients do not send it yet.
+
+### Background sessions
+
+On the shared server, a CLI session may run on after its connection ends: it is
+then a **background session**, parked with no holder as a session whose
+channel closed in a multiplexed process (see
+[Reconnect, shutdown and security](#reconnect-shutdown-and-security)), and its
+lease stays the server's, with no `client` label. A private server is
+unchanged: its sessions stop with it. CLI connections declare no
+`platformCredentials`, so they neither lend nor borrow a sign-in: a closed
+connection keeps its credential selection for the session it parked, and the
+background turn goes on with it.
+
+Taking back a live session does not require a saved copy. Once the session
+stops, only a saved session can be reopened. With `session_logging.enabled`
+set to `false`, reopening it with `session/resume` fails with `not_found`.
+
+**The keep-running switch.** Each connection has one switch, set with
+`session/clientLoss/update` `{sessionId, keepRunning: boolean}`, answered `{}`.
+It says what the server does with the session the connection holds when the
+connection ends without `session/stop`:
+
+- `keepRunning: false`, the default of every connection: the server stops the
+  session as `session/stop` does. In a saved session, `session/resume`
+  continues the stopped turn.
+- `keepRunning: true`: a session with turn work (a running or settling turn,
+  or a queued prompt that can run), a manual compaction or turn-end actions
+  runs on as a background session. A paused queue or scheduled loops alone
+  do not keep an idle session open. As with `false`, the server stops it.
+  A session on the target runtime (`experimental_target_runtime`) is
+  never kept running either: the server cannot tell from memory whether it
+  waits for the user, so it stops it as with `false`.
+
+It is a write: `sessionId` must name the session the connection holds.
+Otherwise it fails, with existing errors:
+
+- on a connection that holds no session yet: `conflict` ("Start, resume, or
+  continue a session before using this method");
+- for a session another connection holds: `conflict` with
+  `held_by_another_connection`;
+- for a background session: `conflict` with `no_holder`;
+- for any other session id (one the connection does not hold and that is not
+  a background session): `not_found`.
+
+The last value set wins, and it stays set when the connection opens another
+session. The server reads it only
+when the connection ends, however it ends: a client that quits and closes its
+connection without `session/stop`, a crash, a closed terminal, SIGHUP, a closed
+Windows console. Nothing has to run in the client as it goes. `session/stop`
+never keeps a session running, whatever the switch says. Other app servers
+accept the request and ignore it.
+
+On the shared server, the CLI sends `session/stop` only when its session is to
+stop. With the switch on, it closes its connection without `session/stop` while
+a turn runs or the queue has prompts and is not paused, even on a signal.
+An idle session, one waiting for the user, or one only compacting gets
+`session/stop` and the usual exit. The CLI sets the switch when it
+opens a session, from the user setting `running_sessions_on_exit` (`keep` sets
+`true`; `ask`, the default, and `stop` set `false`). At quit it reads that
+setting again and sets the switch from it, or from the user's answer to its quit
+question, and waits for the `{}` before it closes the connection. When the
+session waits for the user at quit, the CLI neither keeps it running nor offers
+to (it would be stopped at once): it stops it as before.
+
+**Waiting for the user.** No connection can answer a background session's
+approval or question (`no_holder`). So when a turn of a background session, or
+of one of its subagents, waits for the user (a tool approval or a question),
+whether it already waited when the connection ended or starts to wait later,
+the server stops the session as `session/stop` does. With session logging
+enabled, the turn stays saved as running with its approval or question open.
+The next `session/resume` continues the turn and asks again (see
+[Reconnect, shutdown and security](#reconnect-shutdown-and-security)).
+As with any stop, the server discards [queued prompts](#accepted-turn-queue),
+even with `keepRunning: true`.
+
+**Taking it back.** A `session/resume` of a background session, from a
+connection that passed the access checks, attaches to it as a resume does in a
+multiplexed process: the connection becomes its holder. The server sends
+`turn/started` again only if a turn is still running when the connection
+attaches. Only the resume's `historyLimit`,
+`interruptLeftTurn` (which ends the running turn as interrupted) and the
+workspace roots of its `agentConfig` (which widen the folders the session may
+use) apply; the session keeps the client tools, plugins, environment and folder
+it runs with until it stops. A connection that declares other client tools
+still takes it back: a client tool it did not declare fails as a tool error
+when called. The resume fails with `conflict`:
+
+- when the connection reported another `account` than the one that left the
+  session;
+- when another connection took it back first: that one is now its holder, and
+  the resume gets `held_by_another_connection`;
+- when the connection holds a session that is busy (a turn, a compaction or
+  turn-end actions).
+
+A connection that holds an idle session first checks that the background
+session can be attached, then lets go of its own session as a resume that
+replaces it does (it is stopped), then attaches. If the attach fails after
+that, the connection holds no session. A failed take-back leaves the session in
+the background.
+
+A `session/resume` with `viewing: true` does not take it back: it is refused
+with `no_holder`. Nor does `session/continue`: when the session it picks is a
+background session, it is refused with `no_holder`. On the shared server,
+`no_holder` carries `data.sessionId`, the background session's id, and the CLI
+turns a refused `vibe --continue` into the hint that the session runs in the
+background, with `vibe --resume <id>`. The CLI sends a take-back resume only on
+a user action: `vibe --resume <id>`, or opening the session in the Sessions
+page. A client interrupts a background turn by taking the session back first,
+since `session/turnsInFlight/interrupt` reaches only turns of sessions the
+calling connection holds.
+
+After an update, the updated `vibe` cannot take back a session that still runs
+on the old server: its resume, on the new server, fails as for any session
+another process has open, with `conflict`, `data.harnessCode` `session_busy`
+and, when known, the holder's process in `data.details.process_id`, until that
+turn ends. Once the old server stops the session, `vibe --resume <id>` can
+reopen it if it was saved.
+
+**Lifetime.** A background turn keeps the server up, and the server stops about
+its 5 s grace after the last one ends with no client connected (see
+[Lifetime](#lifetime)). A background session's manual compaction or turn-end
+actions do not keep it up: an idle stop stops them, as `session/stop` would.
+
+Not decided here: watching a background session live from a second client, and
+answering its callbacks without taking it back (VIBE-6438); forking a session
+that runs (VIBE-6788), which will amend this rule. Background turns run with
+the environment and folder of the client that left them, and sessions with no
+holder are in the scope of the security review of VIBE-6440.
 
 ### Connection environment
 
@@ -2782,8 +2928,9 @@ the only exception.
 
 The values are kept in memory with the session and never persisted.
 Process-wide background tasks (catalog refreshes, sweeps) run with no session
-environment. Whether attaching to or resuming a running session replaces its
-stored environment is decided with background sessions (VIBE-6433, VIBE-6438).
+environment. Taking back a [background session](#background-sessions) keeps
+the environment it runs with until it stops. Whether watching a running
+session from another client changes it is decided with VIBE-6438.
 
 A connection that sends `environment` never gets a session on the target
 runtime (`experimental_target_runtime`) until that runtime supports a
@@ -2895,7 +3042,9 @@ while the connection is open.
 
 - The server counts open `connect` connections.
 - It stops when there are none and no session runs a turn, after a 5 s grace
-  that a new connection cancels.
+  that a new connection cancels. A [background session](#background-sessions)'s
+  turn counts: while one runs the server stays up, and it stops about 5 s after
+  the last one ends with no client connected.
 - When the grace ends, it first removes its socket path, so that no new client
   can reach it, then accepts the connections already queued on its listener. If
   one of them is a `connect`, the server cancels the stop, binds its socket
@@ -2909,8 +3058,20 @@ while the connection is open.
 - While draining (after an idle stop, `vibe stop`, SIGTERM, a changed install,
   or a lost socket or lock file), it stops taking connections, closes the
   queued ones without serving them (their clients start a new server), removes
-  its endpoint if it is still its own, then stops each session as
-  `session/stop` does, then releases its lock.
+  its endpoint if it is still its own, sends `server/closing` to each
+  connected client, ends their connections, then stops each session, background
+  sessions included, as `session/stop` does, then releases its lock.
+- `server/closing` `{reason}` is a notification the shared server sends once to
+  each connected client, after it stops taking connections and before it ends
+  that client's connection. `reason` is why it stops. A client sees today `stop`
+  (hello `stop`, as `vibe stop` sends) or `signal` (SIGTERM, as at logout);
+  every other drain waits until no client is connected. Values may be added; a
+  client shows one it does not know as a stop of the server. A client that got
+  it treats the end of the stream that follows as the server's stop, not as a
+  crash. It shows `vibe --resume <id>` only for a saved session. The server
+  sends `server/closing` on a best-effort basis (a connection whose notifications
+  are paused, see below, does not get it), so a client still handles an end of
+  stream without it as before.
 - Until the server runs from its own per-version install (VIBE-6432), it checks
   every 30 s whether its install's `dist-info` changed (an update replaced its
   files). If so, it removes its endpoint and stops taking connections, keeps
@@ -2918,15 +3079,21 @@ while the connection is open.
   clients of the updated build use a new key. The CLI's updater neither stops
   the old server nor waits for it. A client of the old build that loses its
   connection after that cannot connect again (the old server takes no new
-  connections, and a new one is of another build); the user resumes its
-  session with `vibe --resume` from the updated `vibe`.
+  connections, and a new one is of another build); the user can reopen a
+  saved session with `vibe --resume` from the updated `vibe`. A
+  [background session](#background-sessions) still running on the old server
+  cannot be taken back from the updated `vibe` until its turn ends (the resume
+  fails with `conflict`, `data.harnessCode` `session_busy`, as for a session
+  another process has open).
 - Not yet in place (a sub-issue of VIBE-6432): once its endpoint is published,
   the server imports in the background the modules it otherwise loads on
   first use, without delaying its start, so that an update replacing its
   files later breaks fewer of them.
-- A client that disconnects without `session/stop` (crash, closed terminal) has
-  its session stopped as `session/stop` would. The turn stays saved as running
-  and `session/resume` continues it.
+- A client that disconnects without `session/stop` (a quit, a crash, a closed
+  terminal) has its session handled by its connection's keep-running switch
+  (see [Background sessions](#background-sessions)). By default it is stopped
+  as `session/stop` would. For a saved session, `session/resume` continues
+  the stopped turn.
 - A client that stops reading (suspended with Ctrl-Z, frozen) is not
   disconnected and keeps its sessions:
   - responses and requests from the server (such as `callback/call`) are never
@@ -3029,13 +3196,13 @@ kept until closed by the client otherwise). Once archived, by the user, another
 session or itself, either release waits only `ARCHIVED_SESSION_RELEASE_GRACE_S`;
 a restore before then keeps it.
 
-In a multiplexed process (`--multiplex`), closing a channel whose session still
-has turn work (a turn running, waiting on a callback, queued or settling) does
-not stop the session: it keeps running with no channel, and its lease stays
-held. A `session/resume` of it on any channel of the process attaches to the
-running session, with `turn/started` and its open callbacks sent again, as for
-any resume. A session with no channel stops once its turn work ends, and when
-the process exits. Meanwhile its model calls use the sign-in of another channel
+In a multiplexed process (`--multiplex`), a session keeps running after its
+channel closes if a turn is running, waiting on a callback or settling, or a
+queued prompt can run. Its lease stays held. A `session/resume` on any channel
+of the process attaches to the session. If a turn is still running, the server
+sends `turn/started` and its open callbacks again, as for any resume. A session
+with no channel stops when its turn work ends or the process exits.
+Meanwhile its model calls use the sign-in of another channel
 of the same account (`initialize.account`), an ID token only when it names the
 account's organization and the user the session first ran as; with none, a call
 waits for one, then fails the turn with `credential_unavailable`. A client tool
@@ -3044,12 +3211,17 @@ call (`tools/call`) in flight when the channel closes fails with
 again, since the client may already have run it; callbacks stay open for the
 next channel. An idle session still stops when its channel closes. The close
 acknowledgement of a channel whose session runs on therefore does not mean its
-lease is free. A resume that attaches it applies only its `historyLimit` and
-`interruptLeftTurn` (which ends the running turn as interrupted); it fails with
-`conflict` on a channel that already has a session, that reported another
-`account`, or that declared other client tools or client requests
-(`capabilities.clientTools`, `agentPlugins`, `clientToolDefinitions`) than the
-one that started it.
+lease is free. A resume that attaches it applies only its `historyLimit`,
+`interruptLeftTurn` (which ends the running turn as interrupted) and the
+workspace roots of its `agentConfig` (which widen the folders the session may
+use); the session keeps the client tools and plugins it opened with until it
+closes, and a client tool the attaching channel did not declare fails as a
+tool error when called. It fails with `conflict` on a channel that already has
+a session, or that reported another `account`. A session kept open only for
+its scheduled loops, between their turns, is closed instead when the channel
+declares other client tools or client requests (`capabilities.clientTools`,
+`agentPlugins`, `clientToolDefinitions`), and the resume opens it from its
+store.
 
 A client that sends `initialize.capabilities.resumeLeftTurns: true` with an
 `account` has the server carry on, by itself, the turns that owner (its
@@ -3181,9 +3353,10 @@ gets `no_account`, and the sessions its entrypoint's clients run with no
 account: no one resumes those, so a quit would lose them.
 
 `session/stop` does not end a running turn, and neither does closing the
-channel, losing the client or the app server exiting. The turn stops where it
-is and stays saved as running, as a crash leaves it, and the next
-`session/resume` continues it, and the client receives `turn/started` for it:
+channel, losing the client or the app server exiting. When the session stops
+with session logging enabled, the turn stays saved as running, as a crash
+leaves it. The next `session/resume` continues it, and the client receives
+`turn/started` for it:
 
 - A model call the stop cut is sent again. Under a completion budget it is
   admitted like a new call, so a spent budget ends the turn with `token_limit`.
