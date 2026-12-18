@@ -294,7 +294,8 @@ def test_setup_renders_onboarding(binary: Path) -> None:
 
 
 async def test_acp_session(binary: Path) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
+    # On Windows a child of the binary can still hold vibe.log open after it stops.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         # The session must see the bundled skills only, not the user's.
         home = Path(tmp) / "home"
         home.mkdir()
