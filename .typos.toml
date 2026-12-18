@@ -60,4 +60,6 @@ extend-exclude = [
   "client-e2e/goldens/**/*.svg",
   # Third-party sources, kept byte-identical to upstream.
   "vibe/cli-rust/vendor/**",
+  # Vim parity cases: Vim key sequences and the word fragments they leave.
+  "vibe/cli-rust/tests/units/vim_parity/cases.jsonl",
 ]

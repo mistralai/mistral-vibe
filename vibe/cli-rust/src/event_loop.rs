@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::{mpsc, watch};
 
 use crate::app::App;
@@ -21,7 +21,7 @@ mod handoff;
 mod helpers;
 pub(crate) mod keys;
 #[doc(hidden)]
-pub use keys::route_key;
+pub use keys::{handle_resize, route_key};
 pub mod notifications;
 mod paste;
 #[doc(hidden)]
@@ -169,7 +169,7 @@ impl EventLoop {
                 event,
             );
         }
-        crate::terminal::draw(&mut self.terminal, &mut self.app)?;
+        crate::terminal::draw(&mut self.terminal, &mut self.app).context("draw the first frame")?;
         crate::program_resume::flush(&mut self.app);
         crate::terminal_cwd::flush(&mut self.app);
         timings.record("first_draw");

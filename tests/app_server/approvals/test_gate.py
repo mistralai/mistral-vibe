@@ -271,6 +271,7 @@ def approval(
     arguments: Mapping[str, JsonValue] | None = None,
     builtin: bool | None = None,
     opened_at_ms: int | None = None,
+    outside_default_scope: bool = False,
 ) -> OpenApproval:
     """``builtin`` defaults to whether ``tool_id`` is in a runtime namespace."""
     namespace = tool_id.partition(".")[0]
@@ -287,6 +288,7 @@ def approval(
             else namespace in {"file_system", "process", "skill", "agents", "self"}
         ),
         opened_at_ms=opened_at_ms,
+        outside_default_scope=outside_default_scope,
     )
 
 
@@ -2292,6 +2294,134 @@ async def test_gate_unshown_timeout_retry_does_not_block_prompt_lock_for_later_a
     answers_by_id = {cid: out for _, cid, out in harness.transport.answers}
     assert answers_by_id["callback-2"] == {"decision": "allow", "scope": "once"}
     assert answers_by_id["callback-1"]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_outside_default_scope_ignores_bypass_allow_rules_and_smart_approve() -> (
+    None
+):
+    policy = FakePolicy(decision=Allow("safe"))
+    harness = Harness(
+        bypass=True,
+        smart=True,
+        policy=policy,
+        prompts=FakePrompts(
+            replies=[UserAnswer("approve", allow_outside_default_scope=True)]
+        ),
+    )
+    harness.rules.builtin_modes["file_system.write_file"] = "allow"
+    harness.rules.answers[("file_system.write_file", None)] = RuleAnswer("allow")
+
+    await settle(
+        harness.gate(),
+        approval(
+            "file_system.write_file",
+            arguments={"path": "/outside/file.txt", "content": "x"},
+            outside_default_scope=True,
+        ),
+    )
+
+    assert [cid for cid, _, _ in harness.prompts.shown] == ["callback-1"]
+    assert policy.decided == []
+    assert harness.transport.answers == [
+        (
+            ROOT,
+            "callback-1",
+            {"decision": "allow", "scope": "once", "allowOutsideDefaultScope": True},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_outside_default_scope_headless_denies_without_headless_prompt_flag() -> (
+    None
+):
+    harness = Harness(headless=True)
+    harness.rules.builtin_modes["file_system.read_file"] = "allow"
+
+    await settle(
+        harness.gate(),
+        approval(
+            "file_system.read_file",
+            arguments={"path": "/outside/file.txt"},
+            outside_default_scope=True,
+        ),
+    )
+
+    assert harness.prompts.shown == []
+    assert harness.headless_denials == [("callback-1", False)]
+    assert harness.transport.answers[0][2]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_outside_default_scope_queued_recheck_does_not_auto_allow() -> None:
+    gate_hold = asyncio.Event()
+    prompts = FakePrompts(
+        replies=[UserAnswer("approve_for_session"), UserAnswer("deny")], hold=gate_hold
+    )
+    harness = Harness(prompts=prompts)
+    gate = harness.gate()
+
+    gate.opened(
+        approval(
+            "file_system.write_file",
+            number=1,
+            arguments={"path": "/work/a.txt", "content": "a"},
+        )
+    )
+    gate.opened(
+        approval(
+            "file_system.write_file",
+            number=2,
+            arguments={"path": "/outside/b.txt", "content": "b"},
+            outside_default_scope=True,
+        )
+    )
+    gate_hold.set()
+    await gate.wait_idle()
+
+    assert [cid for cid, _, _ in prompts.shown] == ["callback-1", "callback-2"]
+    answers_by_id = {cid: out for _, cid, out in harness.transport.answers}
+    assert answers_by_id["callback-1"] == ALLOW_ONCE
+    assert answers_by_id["callback-2"]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outside", "answer", "expected_output"),
+    [
+        (True, UserAnswer("approve", allow_outside_default_scope=False), None),
+        (
+            True,
+            UserAnswer("approve_for_session", allow_outside_default_scope=True),
+            None,
+        ),
+        (False, UserAnswer("approve", allow_outside_default_scope=True), ALLOW_ONCE),
+    ],
+)
+async def test_outside_default_scope_answer_validation_and_in_scope_stripping(
+    outside: bool, answer: UserAnswer, expected_output: Mapping[str, JsonValue] | None
+) -> None:
+    harness = Harness(prompts=FakePrompts(replies=[answer]))
+
+    await settle(
+        harness.gate(),
+        approval(
+            "file_system.write_file",
+            arguments={"path": "/outside/x.txt", "content": "x"},
+            outside_default_scope=outside,
+        ),
+    )
+
+    assert harness.rules.granted == []
+    assert len(harness.transport.answers) == 1
+    actual = harness.transport.answers[0][2]
+    if expected_output is None:
+        assert actual["decision"] == "deny"
+        assert "allowOutsideDefaultScope" not in actual
+        assert harness.rules.remembered == set()
+    else:
+        assert actual == expected_output
 
 
 @pytest.mark.asyncio

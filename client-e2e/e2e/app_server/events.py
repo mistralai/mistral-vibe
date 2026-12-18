@@ -92,11 +92,16 @@ def _turn(
     )
 
 
-def cleared_state() -> dict[str, Any]:
-    """Build the empty replacement state a `session/history/clear` answers with."""
+def cleared_state(*carried: AppServerEvent) -> dict[str, Any]:
+    """Build the replacement state a `session/history/clear` answers with, carrying `carried` before its checkpoint."""
     state = json.loads(json.dumps(_fixture["handshake"]["session/start"]["state"]))
     state["session"]["id"] = CLEARED_SESSION_ID
-    state["history"] = []
+    state["history"] = [event["params"]["entry"] for event in carried]
+    if carried:
+        checkpoint = _entry(
+            "checkpoint", kind="clear", message="New conversation started"
+        )
+        state["history"].append(checkpoint)
     return state
 
 

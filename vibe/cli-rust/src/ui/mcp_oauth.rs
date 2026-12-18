@@ -15,10 +15,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         detail: vec![(mcp_oauth::detail(app), false)],
         help: mcp_oauth::help_text(app),
     };
-    let list_area = auth_app::draw(app, f, area, &view, crate::mouse::MouseTarget::McpOAuth);
-    app.mcp_oauth
-        .list
-        .layout(&auth_app::option_lines(&view.rows), list_area);
+    auth_app::draw(app, f, area, &view, crate::mouse::MouseTarget::McpOAuth);
 }
 
 fn rows(app: &App) -> Vec<Row> {

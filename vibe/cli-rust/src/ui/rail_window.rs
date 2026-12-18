@@ -174,10 +174,10 @@ fn title(app: &App, item: Item) -> Vec<Span<'static>> {
         // The loop manager has its own box, the tasks window its own title.
         Item::Loops | Item::Tasks => return Vec::new(),
         Item::Agents => match app.subagents.viewed_child() {
-            Some(child) => (
-                format!("Viewing {}", crate::subagents::display_name(&child.name)),
-                "read-only".to_owned(),
-            ),
+            Some(child) => {
+                let name = crate::subagents::display_name(&child.name);
+                return vec![Span::styled(format!("Viewing {name}"), bold)];
+            }
             None => {
                 let (running, listed) = rail::agent_counts(app);
                 let detail = match running {
@@ -217,8 +217,13 @@ fn hints(app: &App, item: Item, scrolls: bool) -> Vec<Hint> {
     }
     let expanded = app.rail.expanded;
     let mut hints = match item {
-        Item::Agents if app.subagents.viewed_subagent_id.is_some() => vec![hints::BACK],
-        Item::Agents => vec![hints::NAVIGATE, (key::ENTER, action::VIEW), hints::CLOSE],
+        Item::Agents if app.subagents.viewed_subagent_id.is_some() => {
+            crate::subagents::stop::view_hints(app)
+        }
+        Item::Agents => {
+            let view = vec![hints::NAVIGATE, (key::ENTER, action::VIEW)];
+            [view, crate::subagents::stop::hints(app), vec![hints::CLOSE]].concat()
+        }
         Item::Prs => artifacts_modal::hints(app),
         Item::Goal => match &app.goal.goal {
             Some(goal) => goal_panel::detail_hints(goal),

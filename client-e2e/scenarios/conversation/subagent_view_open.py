@@ -61,6 +61,6 @@ timeline: Timeline = [
     "\x18",  # Ctrl+X — focus the rail on its agents item
     "\r",  # Enter — open the subagent list on the Main row
     "\x1b[B",  # Down — highlight the child row
-    "\r",  # Enter — open the read-only child view (Loading, then history)
+    "\r",  # Enter — open the child view (Loading, then history)
     "\x1b",  # Esc — return to the main conversation
 ]

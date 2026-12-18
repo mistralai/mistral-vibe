@@ -132,6 +132,7 @@ class OpenApproval:
     builtin: bool
     """Whether the runtime runs the tool itself, from the callback's ``tool_kind``."""
     opened_at_ms: int | None = None
+    outside_default_scope: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +170,7 @@ class UserAnswer:
     """``exact`` or ``directory_recursive``, among the scopes the prompt offered."""
     feedback: str | None = None
     """Optional note the user gave when denying the call."""
+    allow_outside_default_scope: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -572,6 +574,8 @@ class ApprovalGate:
                 _deny(rules.reason or "Tool execution denied by approval policy"),
                 line.make("skip", "never", "never", reason="policy_deny"),
             )
+        if approval.outside_default_scope:
+            return await self._ask_user(approval, tool, rules, None)
         if self.mode.bypass():
             return _Decided(_ALLOW_ONCE, line.make("execute", "always", "bypass"))
         if not self._uses_policy_for(tool):
@@ -662,7 +666,7 @@ class ApprovalGate:
     ) -> _Decided | None:
         # A tool call policy's prompt has reasons of its own (a classifier's,
         # a guard's), which the gate does not report yet.
-        policy_asks = self._uses_policy_for(tool)
+        policy_asks = not approval.outside_default_scope and self._uses_policy_for(tool)
         line = _LineFor(approval, None if policy_asks else "plain_ask")
         if not self.mode.can_ask_user():
             # Nobody can answer a headless prompt; deny as the headless CLI does.
@@ -676,9 +680,12 @@ class ApprovalGate:
                 # them: a git hold limits them only when a policy asks, as the
                 # gate drops it before any other prompt.
                 headless_prompt=(
-                    not policy_asks
-                    or rules.git_hold is None
-                    or rules.git_hold.can_remember
+                    not approval.outside_default_scope
+                    and (
+                        not policy_asks
+                        or rules.git_hold is None
+                        or rules.git_hold.can_remember
+                    )
                 ),
             )
         # Rules an earlier answer turned to "allow" while this call waited.
@@ -813,6 +820,8 @@ class ApprovalGate:
         *,
         uses_policy: bool,
     ) -> tuple[_Decided | None, tuple[RuleAnswer, str | None] | None, RuleAnswer]:
+        if approval.outside_default_scope:
+            return None, None, rules
         recheck_memorable_allow = (
             uses_policy
             and rules.decision == "allow"
@@ -864,12 +873,22 @@ class ApprovalGate:
         answer: UserAnswer,
         line: _LineFor,
     ) -> _Decided:
-        decided = self._from_user_answer(tool, rules, answer, line)
+        decided = self._from_user_answer(
+            tool,
+            rules,
+            answer,
+            line,
+            outside_default_scope=approval.outside_default_scope,
+        )
         grant = None if decided.settlement is None else decided.settlement.grant
         remembers = (
-            grant in {"session", "always"}
-            if rules.git_hold is None
-            else rules.git_hold.can_remember and grant == "session"
+            False
+            if approval.outside_default_scope
+            else (
+                grant in {"session", "always"}
+                if rules.git_hold is None
+                else rules.git_hold.can_remember and grant == "session"
+            )
         )
         if remembers:
             await self._remember_call(
@@ -922,7 +941,13 @@ class ApprovalGate:
             mark_expired(callback_id, reason)
 
     def _from_user_answer(
-        self, tool: GatedTool, rules: RuleAnswer, answer: UserAnswer, line: _LineFor
+        self,
+        tool: GatedTool,
+        rules: RuleAnswer,
+        answer: UserAnswer,
+        line: _LineFor,
+        *,
+        outside_default_scope: bool = False,
     ) -> _Decided:
         match answer.choice:
             case "cancel_turn":
@@ -945,6 +970,20 @@ class ApprovalGate:
                 grant = "session"
             case "approve_permanently":
                 grant = "always"
+        if outside_default_scope:
+            if grant != "once" or not answer.allow_outside_default_scope:
+                return _Decided(
+                    _deny(
+                        "Outside-workspace file approval requires explicit one-time confirmation."
+                    ),
+                    line.make("skip", "ask", "user"),
+                    Settlement("denied", "user", None),
+                )
+            return _Decided(
+                _ALLOW_ONCE_OUTSIDE_DEFAULT_SCOPE,
+                line.make("execute", "ask", "user", grant="once"),
+                Settlement("allowed", "user", "once"),
+            )
         # The rules decide how wide a grant may be: an MCP tool with no
         # call scope is granted whole, a scoped builtin never is.
         pending_grant = (
@@ -1043,6 +1082,11 @@ class ApprovalGate:
 
 
 _ALLOW_ONCE: Mapping[str, JsonValue] = {"decision": "allow", "scope": "once"}
+_ALLOW_ONCE_OUTSIDE_DEFAULT_SCOPE: Mapping[str, JsonValue] = {
+    "decision": "allow",
+    "scope": "once",
+    "allowOutsideDefaultScope": True,
+}
 
 
 def scoped_permissions(

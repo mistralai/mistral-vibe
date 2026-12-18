@@ -72,6 +72,6 @@ timeline: Timeline = [
     "\x1b[B",  # Down — the rail's first chip, its agents item
     "\r",  # Enter — open the subagent list on the Main row
     "\x1b[B",  # Down — highlight the child row
-    "\r",  # Enter — open the read-only child view with its history
+    "\r",  # Enter — open the child view with its history
     "\x0f",  # Ctrl+O — unfold the loop prompt
 ]

@@ -29,10 +29,9 @@ from vibe.core.config.harness_files import (
     HarnessFilesManager,
     get_harness_files_manager,
 )
-from vibe.core.config.layers.admin import ENFORCED_LAYERS, AdminConfigLayer, admin_layer
+from vibe.core.config.layers.admin import ENFORCED_LAYERS, enforced_layers
 from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.growthbook import GrowthbookLayer
-from vibe.core.config.layers.managed import LocalManagedConfigLayer, local_managed_layer
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.utils import name_matches
 from vibe.observability.logging import logger
@@ -618,7 +617,7 @@ def _org_agent_list(
     """The cloud admin list, else the managed file's; ``disabled_agents`` joins both."""
     lists = [
         value
-        for layer in _org_layers(orchestrator)
+        for layer in enforced_layers(orchestrator)
         if isinstance(value := layer.snapshot().get(key), list) and value
     ]
     if key != "disabled_agents":
@@ -628,14 +627,7 @@ def _org_agent_list(
 
 def _org_value(orchestrator: ConfigOrchestrator[VibeConfigSchema], key: str) -> object:
     """The cloud admin value, else the managed file's."""
-    for layer in _org_layers(orchestrator):
+    for layer in enforced_layers(orchestrator):
         if key in (snapshot := layer.snapshot()):
             return snapshot[key]
     return None
-
-
-def _org_layers(
-    orchestrator: ConfigOrchestrator[VibeConfigSchema],
-) -> list[AdminConfigLayer | LocalManagedConfigLayer]:
-    layers = (admin_layer(orchestrator), local_managed_layer(orchestrator))
-    return [layer for layer in layers if layer is not None]

@@ -212,8 +212,7 @@ fn handle_input_event(
         }
         Some(Event::Resize(width, _)) => {
             let _ = crate::terminal::sync_pixel_reports();
-            crate::config_edit::resized(app);
-            crate::sessions_page::folders::resized(app, width);
+            handle_resize(app, width);
             InputOutcome::Redraw { reset_blink: false }
         }
         Some(Event::FocusGained) => {
@@ -234,6 +233,13 @@ fn handle_input_event(
         Some(_) => InputOutcome::Ignore,
         None => InputOutcome::Exit(QuitReason::TerminalLost),
     }
+}
+
+/// Cancel stale approval press state and sync layout-dependent overlays on terminal resize.
+pub fn handle_resize(app: &mut App, width: u16) {
+    app.approval.list.cancel();
+    crate::config_edit::resized(app);
+    crate::sessions_page::folders::resized(app, width);
 }
 
 /// Input a bottom app consumes can rewrite its box under a screen-anchored selection.

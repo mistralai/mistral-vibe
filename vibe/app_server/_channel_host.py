@@ -71,8 +71,10 @@ class ChannelHost:
         multiplexed stdio stream or the shared server's local socket.
         ``park_on_client_loss``: whether a session still running when the
         client channel of :meth:`serve` closes keeps running, parked, rather
-        than stop as ``session/stop`` would. The process's own channels always
-        park theirs.
+        than stop as ``session/stop`` would. Under the ownership rule it is
+        where each connection's keep-running switch starts, which its client
+        sets with ``session/clientLoss/update``. The process's own channels
+        always park theirs.
         """
         self._services = services
         self._additional_builtin_plugin_roots = additional_builtin_plugin_roots
@@ -188,8 +190,9 @@ class ChannelHost:
             open_sessions=services.open_sessions,
             left_turns=services.left_turns,
             scheduled_loops=services.scheduled_loops,
-            # The shared server resumes no left turn in milestone 1, its own
-            # or another process's: no connection lends it a channel.
+            # The shared server resumes no left turn, its own or another
+            # process's: no connection lends it a channel. The only turns it
+            # runs with no holder are its background sessions'.
             open_left_turn_channel=None
             if services.open_sessions.enforces_ownership
             else self._open_left_turn_channel,

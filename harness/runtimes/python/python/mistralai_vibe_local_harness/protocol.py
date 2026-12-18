@@ -406,8 +406,26 @@ class RustPowerShellCommandEnvironment(RustProtocolModel):
     mode: Literal["powershell"] = "powershell"
 
 
+RustInMemoryBashUnavailableCapability = Literal[
+    "network", "archives", "timing", "binary_documents"
+]
+
+
 class RustInMemoryBashCommandEnvironment(RustProtocolModel):
     mode: Literal["in_memory_bash"] = "in_memory_bash"
+    unavailable_capabilities: list[RustInMemoryBashUnavailableCapability] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        json_schema_extra={"uniqueItems": True},
+    )
+
+    @field_validator("unavailable_capabilities")
+    @classmethod
+    def reject_duplicate_capabilities(
+        cls, value: list[RustInMemoryBashUnavailableCapability]
+    ) -> list[RustInMemoryBashUnavailableCapability]:
+        _reject_duplicates("unavailable capability", list(value))
+        return value
 
 
 class RustDisabledCommandEnvironment(RustProtocolModel):
@@ -2557,6 +2575,7 @@ __all__ = [
     "RustImageContentBlock",
     "RustImageCostRule",
     "RustInMemoryBashCommandEnvironment",
+    "RustInMemoryBashUnavailableCapability",
     "RustInputConflictRejection",
     "RustInstructionsDeleteEvent",
     "RustInstructionsSettings",

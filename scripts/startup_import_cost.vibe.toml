@@ -17,3 +17,10 @@ budget = 620
 label = "import vibe.app_server.stdio"
 code = "import vibe.app_server.stdio"
 budget = 888
+
+# Mostly the harness's modules: measured on mistralai-vibe-harness 0.1.49 (1591).
+# A harness bump that fails it re-measures and raises it in the bump PR.
+[[commands]]
+label = "import vibe.app_server._target_session_store"
+code = "import vibe.app_server._target_session_store"
+budget = 1750

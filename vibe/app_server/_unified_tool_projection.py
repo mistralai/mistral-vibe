@@ -88,6 +88,12 @@ _FILE_DIFF_PREVIEW_BLOCKS_ANNOTATION_KEY = (
     "mistralai.vibe.harness.file_diff_preview_blocks"
 )
 _FILE_PREVIOUS_CONTENT_ANNOTATION_KEY = "mistralai.vibe.harness.file_previous_content"
+# Where the target runtime puts them: on the result history entry, beside its
+# result, which the Session API projection copies into the result's `_meta`.
+TARGET_FILE_CHANGE_ANNOTATION_KEYS = (
+    _FILE_DIFF_PREVIEW_BLOCKS_ANNOTATION_KEY,
+    _FILE_PREVIOUS_CONTENT_ANNOTATION_KEY,
+)
 # The target runtime's edit warning when it dropped diff blocks past its preview
 # limits: the blocks it kept cover only part of the change.
 _TARGET_PREVIEW_TRUNCATED_WARNING = (
@@ -2710,6 +2716,7 @@ _TOOL_CATEGORIES: dict[str, UnifiedToolCategory] = {
 
 
 __all__ = [
+    "TARGET_FILE_CHANGE_ANNOTATION_KEYS",
     "UnifiedToolCategory",
     "is_large_output_receipt",
     "project_unified_history_entry",

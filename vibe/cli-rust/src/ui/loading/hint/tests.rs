@@ -283,3 +283,26 @@ fn the_elapsed_time_stays_when_no_hint_applies() {
         "(12s Esc to interrupt)"
     );
 }
+
+#[test]
+fn a_child_view_offers_ctrl_c_alone_while_the_viewed_subagent_can_be_stopped() {
+    let mut app = App::default();
+    app.subagents
+        .replace_child_session(crate::server::PublicChildSession {
+            id: "child".into(),
+            status: crate::server::SessionStatus::Running,
+            active_turn_id: Some("turn".into()),
+            ..Default::default()
+        });
+    crate::subagents::refresh(&mut app);
+    crate::subagents::show_subagent_chat(&mut app, "child");
+    assert_eq!(
+        running(&app),
+        [("Ctrl+C", "interrupt")],
+        "Esc only goes back"
+    );
+
+    let asked = ("child".to_owned(), "turn".to_owned());
+    app.subagents.stop_requested.insert(asked);
+    assert!(running(&app).is_empty(), "the stop is already sent");
+}

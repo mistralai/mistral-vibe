@@ -57,6 +57,8 @@ pub struct PublicChildSession {
     pub status: SessionStatus,
     /// The error a `failed` status carries; `None` for every other status.
     pub failure: Option<String>,
+    /// The turn a `running` or `blocked` status carries, which stopping it names.
+    pub active_turn_id: Option<String>,
     /// The model its agent type declares; `None` runs on the session's.
     pub model: Option<ChildModel>,
     pub token_usage: TokenUsage,
@@ -90,8 +92,10 @@ impl From<WireChildSession> for PublicChildSession {
             SessionStatus::Failed => wire.status.get("message").and_then(Value::as_str),
             _ => None,
         };
+        let active_turn_id = wire.status.get("activeTurnId").and_then(Value::as_str);
         Self {
             failure: failure.map(str::to_owned),
+            active_turn_id: active_turn_id.map(str::to_owned),
             id: wire.id,
             name: wire.name,
             agent_type: wire.agent_type,

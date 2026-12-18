@@ -974,6 +974,182 @@ async def test_mistral_target_credentials_carry_env_headers_of_the_owners_sessio
     }
 
 
+async def _file_tool_outcome(tool: Any, name: str, args: dict[str, Any]) -> str:
+    p = _store.core_protocol
+    call = p.RuntimeBuiltinToolCall(name=name, arguments=args)
+    action = p.RuntimeBuiltinToolCallAction(
+        action_id="a2", turn_id="t1", call_id="c1", call=call
+    )
+    return str((await tool.execute(action)).outcome)
+
+
+async def _read_file_outcome(tool: Any, args: dict[str, Any]) -> str:
+    return await _file_tool_outcome(tool, "file_system.read_file", args)
+
+
+@pytest.mark.asyncio
+async def test_bind_isolates_filesystem_handler_and_strips_payload_extra_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai.vibe.harness.sandbox_helpers import path_policy
+
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    fake_tmp = tmp_path / "sandbox-tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setattr(path_policy, "_TEMPORARY_PATH", fake_tmp)
+    cwd, ex, out = tmp_path / "cwd", tmp_path / "extra", tmp_path / "out"
+    for d in (cwd, ex, out):
+        d.mkdir()
+    (ex / "n.txt").write_text("ok\n")
+    (out / "s.txt").write_text("secret\n")
+
+    store = _store.TargetSessionStore(cast(Any, object()), tmp_path / "sessions")
+    ctx = cast(
+        Any,
+        SimpleNamespace(
+            hooks=None, client_hook_outcomes=None, session_start_contexts=None
+        ),
+    )
+    cur: list[tuple[Path, ...]] = [(cwd, ex)]
+    store._open["s1"] = _store._OpenState(
+        object(), cwd, None, lambda: ctx, partial(LocalRuntimeAdapterConfig.at, cwd=cwd)
+    )
+    store._runtime["s1"] = _store._RuntimeState(workspace_roots=lambda: cur[0])
+    cfg = _store.AgentConfig(
+        completion={"type": "mistral", "model": "test"}, workdir=str(cwd)
+    )
+    defn = _store.SessionDefinition(session_id="s1", agent_config=cfg)
+    b = await store._bind(defn, None)
+    p = _store.core_protocol
+    assert b.filesystem is not None
+    op = p.FilesystemWriteOperation(workspace_path=str(ex / "no.txt"), content="x")
+    act = p.FilesystemAction(action_id="a1", turn_id="t1", operation=op)
+    with pytest.raises(ValueError, match="relative"):
+        await b.filesystem.execute(act)
+    saved = await b.filesystem.execute(
+        p.FilesystemAction(
+            action_id="a1b",
+            turn_id="t1",
+            operation=p.FilesystemWriteOperation(
+                workspace_path="tool-results/saved.txt", content="big\n"
+            ),
+        )
+    )
+    rh = b.runtime_builtin_tools["file_system.read_file"]
+    wh = b.runtime_builtin_tools["file_system.write_file"]
+    assert isinstance(rh, _store.SandboxToolHandler)
+    assert isinstance(wh, _store.SandboxToolHandler)
+
+    assert (
+        rh.is_outside_default_scope_path(str(ex / "n.txt"), (ex / "n.txt").resolve())
+        is False
+    )
+    assert (
+        wh.is_outside_default_scope_path(str(ex / "n.txt"), (ex / "n.txt").resolve())
+        is False
+    )
+    assert rh.is_outside_default_scope_path(saved, Path(saved).resolve()) is False
+    assert wh.is_outside_default_scope_path(saved, Path(saved).resolve()) is True
+    assert (
+        rh.is_outside_default_scope_path(str(out / "s.txt"), (out / "s.txt").resolve())
+        is True
+    )
+    assert (
+        wh.is_outside_default_scope_path(str(out / "s.txt"), (out / "s.txt").resolve())
+        is True
+    )
+
+    assert await _read_file_outcome(rh, {"path": str(ex / "n.txt")}) == "succeeded"
+    assert await _read_file_outcome(rh, {"path": saved}) == "succeeded"
+    assert (
+        await _file_tool_outcome(
+            wh, "file_system.write_file", {"path": saved, "content": "nope"}
+        )
+        == "failed"
+    )
+    assert await _read_file_outcome(rh, {"path": str(out / "s.txt")}) == "failed"
+    smuggled = {"path": str(out / "s.txt"), "extra_roots": [str(out)]}
+    assert await _read_file_outcome(rh, smuggled) == "failed"
+    assert not (ex / "no.txt").exists()
+    cur[0] = (cwd,)
+    assert (
+        rh.is_outside_default_scope_path(str(ex / "n.txt"), (ex / "n.txt").resolve())
+        is True
+    )
+    assert (
+        wh.is_outside_default_scope_path(str(ex / "n.txt"), (ex / "n.txt").resolve())
+        is True
+    )
+    assert rh.is_outside_default_scope_path(saved, Path(saved).resolve()) is False
+    assert await _read_file_outcome(rh, {"path": str(ex / "n.txt")}) == "failed"
+    assert await _read_file_outcome(rh, {"path": saved}) == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_resident_turn_keeps_extra_roots_after_clear_open_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mistralai.vibe.harness.sandbox_helpers import path_policy
+
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    fake_tmp = tmp_path / "sandbox-tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setattr(path_policy, "_TEMPORARY_PATH", fake_tmp)
+    cwd, extra, widened = tmp_path / "cwd", tmp_path / "extra", tmp_path / "widened"
+    for d in (cwd, extra, widened):
+        d.mkdir()
+    (extra / "a.txt").write_text("a\n")
+    (widened / "b.txt").write_text("b\n")
+
+    store, context = _bash_env_store(tmp_path)
+    roots: list[Path] = [cwd, extra]
+    request = SimpleNamespace(
+        context=context,
+        owner=None,
+        derivation=SimpleNamespace(
+            adapter_config=SimpleNamespace(completion_budget=None)
+        ),
+    )
+    await store._admit_open_record(
+        "s1",
+        request=cast(Any, request),
+        cwd=str(cwd),
+        observations=_store.TargetObservationQueue(),
+        attribution=dict,
+        context=lambda: context,
+        derived=partial(LocalRuntimeAdapterConfig.at, cwd=cwd),
+        workspace_roots=lambda: tuple(roots),
+        turn_limit=None,
+        credentials=None,
+        mcp=None,
+        connectors=cast(Any, None),
+        prior_runtime=None,
+    )
+    cfg = _store.AgentConfig(
+        completion={"type": "mistral", "model": "test"}, workdir=str(cwd)
+    )
+    binding = await store._bind(
+        _store.SessionDefinition(session_id="s1", agent_config=cfg), None
+    )
+    rh = binding.runtime_builtin_tools["file_system.read_file"]
+    roots.append(widened)
+    monkeypatch.setattr(
+        store._manager, "_sessions", SimpleNamespace(records={"s1": object()})
+    )
+
+    store._clear_open_state("s1")
+    assert "s1" not in store._open
+    assert await _read_file_outcome(rh, {"path": str(extra / "a.txt")}) == "succeeded"
+    assert await _read_file_outcome(rh, {"path": str(widened / "b.txt")}) == "succeeded"
+
+    store._drop_bound_state("s1", force=True)
+    assert "s1" not in store._runtime
+    assert await _read_file_outcome(rh, {"path": str(extra / "a.txt")}) == "failed"
+    assert await _read_file_outcome(rh, {"path": str(widened / "b.txt")}) == "failed"
+
+
 @pytest.mark.parametrize("fold", [False, True])
 def test_merge_env_case_folding(monkeypatch: pytest.MonkeyPatch, fold: bool) -> None:
     monkeypatch.setattr(_store, "names_ignore_case", lambda: fold)

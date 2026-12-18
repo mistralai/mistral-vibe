@@ -80,7 +80,7 @@ fn command_environments_change_model_tools_without_changing_the_runtime_route() 
             "run a one-off PowerShell command",
         ),
         (
-            CommandEnvironment::InMemoryBash,
+            CommandEnvironment::in_memory_bash(),
             "bash",
             "lightweight virtual filesystem environment",
         ),
@@ -307,6 +307,130 @@ fn enabling_bash_descriptions_between_turns_replaces_the_catalog() {
         action["call"]["arguments"]["description"],
         "Show the current directory"
     );
+}
+
+///
+/// *Prepare*: A session using `in_memory_bash` with default settings (no `unavailable_capabilities`).
+/// *Do*: Inspect its bash description, reconfigure with a subset of `unavailable_capabilities` out of canonical order, inspect the updated catalog, and reject duplicate capabilities on creation.
+/// *Assert*: Omitted `unavailable_capabilities` preserves the base description unchanged, declared capabilities render only their bullets in canonical order while replacing only the tool catalog (not the system prompt), and duplicate entries are rejected.
+///
+#[test]
+fn in_memory_bash_unavailable_capabilities_customize_bash_description_without_changing_default() {
+    let bash_description = |completion: &Value| -> String {
+        completion["model_input"]["tool_catalog"]["tools"]
+            .as_array()
+            .expect("completion carries replacement tool catalog")
+            .iter()
+            .find(|tool| tool["name"] == "bash")
+            .expect("bash is direct")["description"]
+            .as_str()
+            .expect("bash description is text")
+            .to_string()
+    };
+    let with_in_memory_env = |command_environment: Value| -> Value {
+        let mut raw = serde_json::to_value(config()).unwrap();
+        raw["settings"]["tools"]["command_environment"] = command_environment;
+        raw
+    };
+
+    // Default `in_memory_bash` keeps base description untouched.
+    let base_config: HarnessConfig =
+        serde_json::from_value(with_in_memory_env(json!({"mode": "in_memory_bash"}))).unwrap();
+    let mut runtime = SynchronousRuntime::new(base_config.clone());
+    let base_completion = runtime.start_turn("turn-base", "check files");
+    let base_description = bash_description(&base_completion);
+    assert!(!base_description.contains("## Not Available in Lightweight Bash"));
+    assert!(!base_description.contains("`curl`"));
+    assert!(!base_description.contains("`unzip`"));
+    assert!(!base_description.contains("`sleep`"));
+    assert!(
+        base_description
+            .contains("- Node.js and Python interpreters are not available in this environment.")
+    );
+    runtime.finish_turn_with_text("turn-base", &base_completion, "ok");
+
+    // Reconfiguring with declared capabilities replaces only the tool catalog (not system prompt)
+    // and renders declared categories in canonical order.
+    let subset_raw = with_in_memory_env(json!({
+        "mode": "in_memory_bash",
+        "unavailable_capabilities": ["timing", "network"],
+    }));
+    let subset_config: HarnessConfig = serde_json::from_value(subset_raw).unwrap();
+    runtime.reconfigure_settings(
+        subset_config.settings,
+        completed("turn-base", vec![json!({"type": "text", "text": "ok"})]),
+    );
+    let subset_completion = runtime
+        .apply(
+            user_message("turn-subset", "check again", "queue"),
+            running("turn-subset")
+                .dispatch(llm_call(0))
+                .observe(turn_started("turn-subset", "check again")),
+        )
+        .only_action();
+    assert_eq!(
+        subset_completion["model_input"]["tool_catalog"]["type"],
+        "replace"
+    );
+    assert_eq!(
+        subset_completion["model_input"]["messages"]["type"],
+        "append"
+    );
+    let subset_description = bash_description(&subset_completion);
+    let network_pos = subset_description
+        .find("- Network: `curl`, `wget`.")
+        .expect("network bullet present");
+    let timing_pos = subset_description
+        .find("- Timing: `sleep`, `timeout`.")
+        .expect("timing bullet present");
+    let interpreters_pos = subset_description
+        .find("- Interpreters: `node`, `python`, `python3`.")
+        .expect("interpreters bullet present");
+    assert!(network_pos < timing_pos);
+    assert!(timing_pos < interpreters_pos);
+    assert!(!subset_description.contains("- Archives:"));
+    assert!(!subset_description.contains("- Binary documents"));
+    assert!(
+        !subset_description
+            .contains("- Node.js and Python interpreters are not available in this environment.")
+    );
+    assert!(subset_description.contains("If no substitute exists, stop and explain."));
+    runtime.finish_turn_with_text("turn-subset", &subset_completion, "done");
+
+    // All four declared capabilities render every bullet.
+    let all_config: HarnessConfig = serde_json::from_value(with_in_memory_env(json!({
+        "mode": "in_memory_bash",
+        "unavailable_capabilities": ["network", "archives", "timing", "binary_documents"],
+    })))
+    .unwrap();
+    let mut all_runtime = SynchronousRuntime::new(all_config);
+    let all_completion = all_runtime.start_turn("turn-all", "check all");
+    let all_description = bash_description(&all_completion);
+    for expected in [
+        "## Not Available in Lightweight Bash",
+        "- Network: `curl`, `wget`. Use web or page-reading tools if offered, or native execution if offered and network access is allowed; arbitrary downloads are not supported in lightweight bash.",
+        "- Archives: `unzip`, `zip`, `tar`.",
+        "- Timing: `sleep`, `timeout`. Use `timeout_seconds` to bound a call; there is no shell sleep, so do not busy-wait.",
+        "- Interpreters: `node`, `python`, `python3`.",
+        "- Binary documents (PDF, Office):",
+        "If no substitute exists, stop and explain.",
+    ] {
+        assert!(
+            all_description.contains(expected),
+            "missing expected text: {expected}"
+        );
+    }
+    assert!(!all_description.contains("advertised limit"));
+
+    // Duplicate capabilities are rejected by validation.
+    let dup_raw = with_in_memory_env(json!({
+        "mode": "in_memory_bash",
+        "unavailable_capabilities": ["network", "network"],
+    }));
+    let dup_err = HarnessSession::create(serde_json::from_value(dup_raw).unwrap())
+        .err()
+        .expect("duplicate capabilities must be rejected");
+    assert!(dup_err.to_string().contains("unavailable_capabilities"));
 }
 
 ///

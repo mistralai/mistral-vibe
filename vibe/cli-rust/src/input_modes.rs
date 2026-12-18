@@ -167,25 +167,33 @@ impl ChatInput {
         self.mode = mode;
     }
 
-    /// Open a typed mode over empty or fully selected text, or leave it on Backspace at the start.
+    /// Open a typed mode over empty or fully selected text, or at the very first
+    /// character keeping the text; leave it on Backspace at the start.
     pub fn apply_mode_key(&mut self, key: &KeyEvent) -> bool {
         // Some terminals send Ctrl+H for Backspace.
         let ctrl_h =
             key.code == KeyCode::Char('h') && key.modifiers.contains(KeyModifiers::CONTROL);
+        let at_start = self.cursor == 0
+            && crate::chat_input::selection_range(&self.input, self.cursor, self.anchor).is_none();
         if let (KeyCode::Char(character), false) = (key.code, ctrl_h) {
             let modified = key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-            let Some(mode) =
-                InputMode::opened_by(character).filter(|_| !modified && self.replaces_all())
-            else {
+            let Some(mode) = InputMode::opened_by(character).filter(|_| !modified) else {
                 return false;
             };
-            self.open_mode(mode);
-            return true;
+            if self.replaces_all() {
+                self.open_mode(mode);
+                return true;
+            }
+            // Opens its mode at the very first character, keeping text not already mode-prefixed.
+            if self.mode == InputMode::Prompt && at_start && !self.input.starts_with(['/', '!']) {
+                self.mode = mode;
+                self.anchor = None;
+                return true;
+            }
+            return false;
         }
-        let at_start = self.cursor == 0
-            && crate::chat_input::selection_range(&self.input, self.cursor, self.anchor).is_none();
         if !(key.code == KeyCode::Backspace || ctrl_h)
             || self.mode == InputMode::Prompt
             || !at_start

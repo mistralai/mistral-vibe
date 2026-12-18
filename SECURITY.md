@@ -45,6 +45,6 @@ Avoid service disruption and accessing or modifying other users' data.
 Current Mistral security contacts are published in
 [security.txt](https://mistral.ai/.well-known/security.txt).
 
-For reports submitted through
-[Mistral's HackerOne program](https://hackerone.com/58acc269-165e-4d18-a2d8-61f296cdea60/embedded_submissions/new),
-the program's published scope and terms apply.
+To join our private bug bounty program on HackerOne, email
+[security@mistral.ai](mailto:security@mistral.ai) with your handle name. The
+program's scope and terms apply to reports submitted through it.

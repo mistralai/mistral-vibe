@@ -48,7 +48,7 @@ request_methods = frozenset({"session/read"})
 
 
 screen_contains = (
-    "Viewing Explore 1 read-only",
+    "Viewing Explore 1",
     f"This subagent failed: {_ERROR}",
     "It keeps its work so far. Return to Main conversation and ask the main agent to resume",
     _CHILD_RESULT,

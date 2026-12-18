@@ -414,7 +414,9 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         | MouseTarget::SubagentList
         | MouseTarget::TasksPanel
         | MouseTarget::TranscriptSearch
-        | MouseTarget::Question => {
+        | MouseTarget::Question
+        | MouseTarget::McpOAuth
+        | MouseTarget::ConnectorAuth => {
             if let Some(list) = option_list(app, target) {
                 list.wheel(!up, MOUSE_SCROLL_STEP as usize);
             }
@@ -451,8 +453,6 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         | MouseTarget::BottomApp
         | MouseTarget::LoopsForm
         | MouseTarget::HooksForm
-        | MouseTarget::McpOAuth
-        | MouseTarget::ConnectorAuth
         | MouseTarget::OidcRecovery
         | MouseTarget::BottomBar
         | MouseTarget::Onboarding

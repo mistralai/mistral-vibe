@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 import errno
 import os
 from pathlib import Path
@@ -227,6 +227,27 @@ def _spy_monitor_lifecycle(
         loop, "remove_reader", lambda fd: (removed.append(fd), real_remove(fd))[1]
     )
     return opened, closed, added, removed
+
+
+@contextmanager
+def _caller_pipe() -> Iterator[tuple[int, int, Callable[[], None]]]:
+    read_fd, write_fd = os.pipe()
+    write_open = True
+
+    def close_write() -> None:
+        nonlocal write_open
+        if write_open:
+            write_open = False
+            os.close(write_fd)
+
+    try:
+        os.set_blocking(read_fd, False)
+        yield read_fd, write_fd, close_write
+    finally:
+        with suppress(OSError):
+            close_write()
+        with suppress(OSError):
+            os.close(read_fd)
 
 
 @asynccontextmanager
@@ -891,27 +912,32 @@ async def test_spawn_skips_group_signal_only_when_constructor_establishes_owners
 
     reaped_pids: set[int] = set()
     try:
-        with pytest.raises(expected_error) as exc_info:
-            await spawn_posix_process_group(
-                ["/bin/sh", "-c", "sleep 30"], cwd=tmp_path, stdout=subprocess.PIPE
-            )
-        assert exc_info.value.errno == expected_errno
+        with _caller_pipe() as (read_fd, write_fd, close_write):
+            with pytest.raises(expected_error) as exc_info:
+                await spawn_posix_process_group(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    cwd=tmp_path,
+                    stdout=write_fd,
+                )
+            assert exc_info.value.errno == expected_errno
 
-        assert len(spawned) == 1
-        proc = spawned[0]
-        assert proc.stdout is not None and proc.stdout.closed
-        if expect_signal:
-            assert signals_sent == [(proc.pid, signal.SIGKILL)]
-            assert proc.returncode is not None
-            with pytest.raises(ChildProcessError):
-                real_waitpid(proc.pid, os.WNOHANG)
-            reaped_pids.add(proc.pid)
-        else:
-            assert signals_sent == []
-            assert proc.returncode == sys.maxsize
-            _assert_popen_finalizer_disarmed(proc)
-            if case == "waitid_after_descriptor":
-                assert removed_fds == [99125] and closed_fds == [99125]
+            assert len(spawned) == 1
+            proc = spawned[0]
+            assert proc.stdout is None
+            close_write()
+            if expect_signal:
+                assert signals_sent == [(proc.pid, signal.SIGKILL)]
+                assert proc.returncode is not None
+                with pytest.raises(ChildProcessError):
+                    real_waitpid(proc.pid, os.WNOHANG)
+                assert os.read(read_fd, 16) == b""
+                reaped_pids.add(proc.pid)
+            else:
+                assert signals_sent == []
+                assert proc.returncode == sys.maxsize
+                _assert_popen_finalizer_disarmed(proc)
+                if case == "waitid_after_descriptor":
+                    assert removed_fds == [99125] and closed_fds == [99125]
     finally:
         monkeypatch.setattr(os, "kill", real_kill)
         monkeypatch.setattr(os, "killpg", real_killpg)
@@ -1002,7 +1028,9 @@ async def test_cancelled_delayed_spawn_keeps_pipe_open_and_leaves_no_orphan(
         nonlocal write_fd
         try:
             await spawn_posix_process_group(
-                ["/bin/sh", "-c", "sleep 30"], cwd=tmp_path, stdout=write_fd
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=tmp_path,
+                stdout=write_fd,
             )
         finally:
             if write_fd >= 0:
@@ -1055,6 +1083,111 @@ async def test_cancelled_delayed_spawn_keeps_pipe_open_and_leaves_no_orphan(
         for proc in spawned:
             if proc.returncode is None:
                 _cleanup_live_test_group(proc.pid, real_killpg, real_waitpid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group test")
+@pytest.mark.parametrize(
+    ("stdin", "stdout", "stderr"),
+    [
+        (subprocess.PIPE, None, None),
+        (subprocess.DEVNULL, subprocess.PIPE, None),
+        (subprocess.DEVNULL, None, subprocess.PIPE),
+    ],
+    ids=["stdin", "stdout", "stderr"],
+)
+async def test_rejects_pipe_stdio_before_spawning_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdin: int | None,
+    stdout: int | None,
+    stderr: int | None,
+) -> None:
+    popen_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def fail_if_spawned(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        popen_calls.append((args, kwargs))
+        raise AssertionError("subprocess.Popen must not be called for PIPE stdio")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_if_spawned)
+
+    with pytest.raises(ValueError, match=r"subprocess\.PIPE"):
+        await spawn_posix_process_group(
+            ["echo", "hi"], cwd=tmp_path, stdin=stdin, stdout=stdout, stderr=stderr
+        )
+
+    assert popen_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group test")
+async def test_preserves_caller_owned_capture_fds(tmp_path: Path) -> None:
+    script = (
+        "import sys; "
+        "sys.stdout.buffer.write(b'out'); sys.stdout.buffer.flush(); "
+        "sys.stderr.buffer.write(b'err'); sys.stderr.buffer.flush()"
+    )
+    with (
+        _caller_pipe() as (out_read, out_write, close_out_write),
+        _caller_pipe() as (err_read, err_write, close_err_write),
+    ):
+        managed = await spawn_posix_process_group(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
+            stdout=out_write,
+            stderr=err_write,
+        )
+        try:
+            close_out_write()
+            close_err_write()
+            await managed.wait()
+            assert managed.release_on_exit()
+        finally:
+            managed.close()
+
+        assert managed.returncode == 0
+        assert os.read(out_read, 64) == b"out"
+        assert os.read(out_read, 64) == b""
+        assert os.read(err_read, 64) == b"err"
+        assert os.read(err_read, 64) == b""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group test")
+def test_isolates_devnull_stdin_from_readable_parent_stdin(tmp_path: Path) -> None:
+    child_script = (
+        "import sys; data = sys.stdin.buffer.read(); sys.exit(0 if data == b'' else 11)"
+    )
+    helper_script = (
+        "import asyncio, sys\n"
+        "from vibe.app_server._process._posix_process_group import (\n"
+        "    spawn_posix_process_group,\n"
+        ")\n"
+        "async def main() -> None:\n"
+        "    managed = await spawn_posix_process_group("
+        f"[sys.executable, '-c', {child_script!r}], cwd={str(tmp_path)!r})\n"
+        "    try:\n"
+        "        await managed.wait()\n"
+        "        released = managed.release_on_exit()\n"
+        "    finally:\n"
+        "        managed.close()\n"
+        "    if not released or managed.returncode != 0:\n"
+        "        raise SystemExit(f'child failed: rc={managed.returncode}')\n"
+        "asyncio.run(main())\n"
+        "parent_stdin = sys.stdin.buffer.read()\n"
+        "if parent_stdin != b'parent-stdin':\n"
+        "    raise SystemExit(f'parent stdin mutated: {parent_stdin!r}')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    result = subprocess.run(
+        [sys.executable, "-c", helper_script],
+        input=b"parent-stdin",
+        capture_output=True,
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
 
 
 @pytest.mark.asyncio

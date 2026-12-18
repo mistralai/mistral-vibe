@@ -294,10 +294,15 @@ fn boost(label: &str) -> i64 {
 /// Matching commands, best score first; ties keep the alphabetical entry order
 /// (a stable sort on the score).
 fn slash_entries(app: &App) -> Vec<CompletionEntry> {
-    // Complete on the word up to the caret, not the whole word.
+    // Complete on the text up to the caret, or the whole text at the very start.
     let input = &app.chat_input.input;
     let end = crate::chat_input::clamp_offset(input, app.chat_input.cursor);
-    let query = input[..end].to_lowercase();
+    let query = if end == 0 {
+        input.as_str()
+    } else {
+        &input[..end]
+    }
+    .to_lowercase();
     let entries = commands::entries(&app.completion.skills, |feature| feature.is_on(app));
     let mut scored: Vec<(i64, CompletionEntry)> = entries
         .into_iter()

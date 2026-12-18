@@ -16,7 +16,7 @@ pub(super) fn load(app: &App) {
     let Some(callback) = app.approval.active.as_ref() else {
         return;
     };
-    if callback.detail.effect.kind != "file_edit" {
+    if callback.detail.effect.kind != "file_edit" || callback.detail.is_outside_default_scope() {
         return;
     }
     let callback_id = callback.address.callback_id.clone();

@@ -207,3 +207,38 @@ fn tab_and_enter_accept_the_highlighted_row() {
         }
     );
 }
+
+#[test]
+fn at_the_very_start_the_whole_word_filters_as_if_typed_in_order() {
+    let mut app = App::default();
+    app.chat_input.mode = InputMode::Slash;
+    app.chat_input.input = "config".into();
+
+    app.chat_input.cursor = 0;
+    completion::input_changed(&mut app);
+    let labels: Vec<String> = app
+        .completion
+        .entries
+        .iter()
+        .map(|entry| entry.label.clone())
+        .collect();
+    assert_eq!(labels, ["/config"]);
+
+    // Mid-word, only the text up to the caret filters.
+    app.chat_input.cursor = 2;
+    completion::input_changed(&mut app);
+    let labels: Vec<String> = app
+        .completion
+        .entries
+        .iter()
+        .map(|entry| entry.label.clone())
+        .collect();
+    assert_eq!(labels.first().map(String::as_str), Some("/config"));
+    assert!(labels.contains(&"/compact".to_owned()), "{labels:?}");
+
+    // Tab at the very start completes to the command the kept text names.
+    app.chat_input.cursor = 0;
+    completion::input_changed(&mut app);
+    completion::tab(&mut app);
+    assert_eq!(app.chat_input.input, "config ");
+}

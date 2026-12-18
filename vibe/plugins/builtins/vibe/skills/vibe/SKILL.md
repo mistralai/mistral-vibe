@@ -659,6 +659,12 @@ and repeatable `--header NAME=VALUE`.
 Add local standard input/output (stdio) servers with
 `vibe mcp add NAME --transport stdio --command COMMAND`, repeatable
 `--arg VALUE` (use `--arg=-y` for flags), and `--env NAME=VALUE`.
+A stdio server starts in its `cwd`, else the session folder. A relative
+`cwd` is taken under the root of the project whose `.vibe/config.toml`
+declares the server, else under the session folder. A `command` written as a
+relative path (`./mcp.sh`) names a file in that folder: a missing file is
+reported as "was not found in its working folder", and one without
+`chmod +x` as "was found in its working folder ... but it cannot run".
 A string stdio `command` is split into words like a shell line; on native
 Windows a backslash is a path separator, not an escape, so quote a path that
 contains spaces: `command = '"C:\Program Files\tool\tool.exe" --stdio'`.

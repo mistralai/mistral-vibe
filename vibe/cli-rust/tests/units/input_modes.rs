@@ -159,17 +159,52 @@ fn leading_whitespace_before_a_mode_character_survives_submission_and_reload() {
 }
 
 #[test]
-fn a_mode_character_opens_its_mode_only_over_empty_or_fully_selected_text() {
+fn a_mode_character_opens_its_mode_over_empty_selected_or_leading_text() {
     let mut input = ChatInput::default();
     assert!(input.apply_mode_key(&key(KeyCode::Char('/'))));
     assert_eq!((input.mode, input.input.as_str()), (InputMode::Slash, ""));
 
+    // At the very first character the key opens its mode and keeps the text.
     let mut input = prompt("config", 0, None);
+    assert!(input.apply_mode_key(&key(KeyCode::Char('/'))));
+    assert_eq!(
+        (input.mode, input.input.as_str()),
+        (InputMode::Slash, "config")
+    );
+    assert_eq!((input.cursor, input.anchor), (0, None));
+
+    let mut input = prompt("config", 0, None);
+    assert!(input.apply_mode_key(&key(KeyCode::Char('!'))));
+    assert_eq!(
+        (input.mode, input.input.as_str()),
+        (InputMode::Bash, "config")
+    );
+    assert_eq!((input.cursor, input.anchor), (0, None));
+
+    // Anywhere else, after a whitespace included, the key stays literal text.
+    let mut input = prompt("hello world", 6, None);
     assert!(!input.apply_mode_key(&key(KeyCode::Char('/'))));
     assert_eq!(input.mode, InputMode::Prompt);
 
+    let mut input = prompt("hello world", 6, None);
+    assert!(!input.apply_mode_key(&key(KeyCode::Char('!'))));
+    assert_eq!(input.mode, InputMode::Prompt);
+
+    let mut input = prompt("hello", 2, None);
+    assert!(!input.apply_mode_key(&key(KeyCode::Char('/'))));
+
     let mut input = prompt("hello", 5, Some(1));
     assert!(!input.apply_mode_key(&key(KeyCode::Char('!'))));
+
+    let mut input = prompt("hello", 0, Some(3));
+    assert!(!input.apply_mode_key(&key(KeyCode::Char('/'))));
+    assert_eq!(input.mode, InputMode::Prompt);
+
+    // In a mode already, the key stays literal text.
+    let mut input = prompt("config", 0, None);
+    input.mode = InputMode::Slash;
+    assert!(!input.apply_mode_key(&key(KeyCode::Char('/'))));
+    assert_eq!(input.mode, InputMode::Slash);
 
     let mut input = prompt("hello", 5, Some(0));
     assert!(input.apply_mode_key(&key(KeyCode::Char('!'))));

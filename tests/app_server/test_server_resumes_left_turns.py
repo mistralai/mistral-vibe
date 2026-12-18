@@ -5,18 +5,36 @@ its owner left mid-flight, with no ``session/resume`` of its own.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing, asynccontextmanager
 import json
 import os
 from pathlib import Path
 import shutil
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from mistralai_vibe_local_harness.protocol import (
     RustCompletionResultToolCallPart,
+    RustLLMCallAction,
     RustTextContentBlock,
+)
+from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    Event,
+    TurnTerminatedEvent,
+)
+from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+    EventsReadParams,
+    SessionReadParams as ApiSessionReadParams,
+    SessionReadResponse as ApiSessionReadResponse,
+)
+from mistralai_vibe_local_harness.vibe._session_api_extensions import (
+    StreamBatch,
+    VibeSessionReadResponse,
+)
+from mistralai_vibe_local_harness.vibe._session_api_transport import (
+    LocalSessionApiTransport,
 )
 from tests.app_server._session_api_harness import model_answer
 from tests.app_server.test_interrupted_session_listing import (
@@ -33,7 +51,7 @@ from tests.app_server.test_interrupted_session_listing import (
 from tests.app_server.test_parked_sessions import _browser_tools
 from tests.stubs.local_sandbox import build_trusted_project
 from tests.stubs.subagent_programs import spawn_only
-from vibe.app_server import _left_turns
+from vibe.app_server import _left_turns, _session_api_path
 from vibe.app_server._connection_protocol import InitializeParams
 from vibe.app_server._left_turns import (
     LeftKind,
@@ -48,6 +66,7 @@ from vibe.app_server._scheduled_loop_registry import (
     LoopWakeResult,
     fire_loop_on_own_channel,
 )
+from vibe.app_server.client import AppServerClient
 from vibe.app_server.multiplex import ChannelOpen, serve_multiplexed
 from vibe.app_server.transport import JsonRpcTransport, memory_transport_pair
 from vibe.core.agents.models import ApprovalPolicyName
@@ -1755,6 +1774,193 @@ async def test_a_subagent_turn_left_mid_flight_is_carried_on_and_reaches_its_par
     assert read["state"]["history"][-1]["content"] == [
         {"type": "text", "text": "used the reader findings"}
     ]
+
+
+def _hold_subagent_finish(
+    monkeypatch: pytest.MonkeyPatch, parent_id: str, *, release_after_read: bool
+) -> tuple[asyncio.Event, asyncio.Event]:
+    held, release = asyncio.Event(), asyncio.Event()
+    read_stream = LocalSessionApiTransport.read_stream
+    read_with_extensions = LocalSessionApiTransport.read_with_extensions
+
+    async def hold_finish(
+        transport: LocalSessionApiTransport, params: EventsReadParams
+    ) -> AsyncGenerator[StreamBatch]:
+        stream = cast(AsyncGenerator[StreamBatch], read_stream(transport, params))
+        async with aclosing(stream) as batches:
+            async for batch in batches:
+                if (
+                    transport.session_id == parent_id
+                    and params.session_id != parent_id
+                    and any(
+                        isinstance(item, Event)
+                        and isinstance(item.payload, TurnTerminatedEvent)
+                        for item in batch.events
+                    )
+                ):
+                    held.set()
+                    await release.wait()
+                yield batch
+
+    async def read_child(
+        transport: LocalSessionApiTransport, params: ApiSessionReadParams
+    ) -> tuple[ApiSessionReadResponse, VibeSessionReadResponse]:
+        child_read = (
+            transport.session_id == parent_id and params.session_id != parent_id
+        )
+        reply = await read_with_extensions(transport, params)
+        if child_read and held.is_set() and release_after_read:
+            release.set()
+        return reply
+
+    monkeypatch.setattr(LocalSessionApiTransport, "read_stream", hold_finish)
+    monkeypatch.setattr(LocalSessionApiTransport, "read_with_extensions", read_child)
+    return held, release
+
+
+@asynccontextmanager
+async def _subagent_with_unpublished_finish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    *,
+    release_after_read: bool,
+) -> AsyncGenerator[tuple[AppServerClient, dict[str, str], dict[str, str], Any]]:
+    model = _ParentAndHeldReader(parent_waits=False)
+    monkeypatch.setattr(_local_actions, "execute_completion", model)
+    project = build_trusted_project(tmp_path / "project", monkeypatch)
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="stdio",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    try:
+        await client.request(
+            "initialize",
+            {
+                "clientInfo": {"name": "test", "version": "1", "entrypoint": "desktop"},
+                "account": DESKTOP["account"],
+            },
+        )
+        await client.notify("initialized")
+        started = await client.request(
+            "session/start",
+            {
+                "agentConfig": {
+                    "cwd": str(project),
+                    "approvalPolicy": ApprovalPolicyName.AUTO_APPROVE.value,
+                    "trustWorkspace": True,
+                }
+            },
+        )
+        parent = {"sessionId": started["state"]["session"]["id"]}
+        held, release = _hold_subagent_finish(
+            monkeypatch, parent["sessionId"], release_after_read=release_after_read
+        )
+        try:
+            await client.request(
+                "turn/start",
+                {**parent, "message": [{"type": "text", "text": _DELEGATE}]},
+            )
+            await asyncio.wait_for(model.reader_started.wait(), timeout=5)
+            async with asyncio.timeout(5):
+                while (await client.request("session/read", parent))["state"][
+                    "session"
+                ]["status"]["type"] != "idle":
+                    await asyncio.sleep(0.02)
+            [reader] = (await client.request("session/subagents/read", parent))[
+                "subagents"
+            ]
+            child = {"sessionId": reader["sessionId"]}
+            published = await client.request("session/read", child)
+            assert [turn["status"] for turn in published["state"]["turns"]] == [
+                "in_progress"
+            ]
+
+            model.reader_release.set()
+            await asyncio.wait_for(held.wait(), timeout=5)
+            [reader] = (await client.request("session/subagents/read", parent))[
+                "subagents"
+            ]
+            assert reader["status"] == "idle"
+            yield client, parent, child, published
+        finally:
+            release.set()
+            model.reader_release.set()
+    finally:
+        await client.close()
+
+
+def _assert_published_conversation(conversation: Any, published: Any) -> None:
+    assert conversation["state"]["turns"] == published["state"]["turns"]
+    assert conversation["lastEventId"] == published["lastEventId"]
+    assert conversation["lastEventId"] == conversation["state"]["eventId"]
+
+
+@pytest.mark.asyncio
+async def test_subagent_read_returns_the_completed_turn_after_catch_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    async with _subagent_with_unpublished_finish(
+        tmp_path, monkeypatch, process_services, release_after_read=True
+    ) as (client, _, child, _):
+        async with asyncio.timeout(3):
+            conversation = await client.request("session/read", child)
+
+    state = conversation["state"]
+    assert [turn["status"] for turn in state["turns"]] == ["completed"]
+    assert conversation["lastEventId"] == state["eventId"]
+
+
+@pytest.mark.asyncio
+async def test_subagent_read_returns_the_published_turn_when_catch_up_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    monkeypatch.setattr(_session_api_path, "_DRAIN_TIMEOUT_SECONDS", 0.1)
+    async with _subagent_with_unpublished_finish(
+        tmp_path, monkeypatch, process_services, release_after_read=False
+    ) as (client, _, child, published):
+        async with asyncio.timeout(3):
+            conversation = await client.request("session/read", child)
+
+    _assert_published_conversation(conversation, published)
+
+
+@pytest.mark.asyncio
+async def test_subagent_read_returns_the_published_turn_during_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    summarizing, finish_summary = asyncio.Event(), asyncio.Event()
+    async with _subagent_with_unpublished_finish(
+        tmp_path, monkeypatch, process_services, release_after_read=False
+    ) as (client, parent, child, published):
+        complete = _local_actions.execute_completion
+
+        async def pause_summary(
+            action: RustLLMCallAction, *args: Any, **kwargs: Any
+        ) -> Any:
+            if action.trigger != "manual":
+                return await complete(action, *args, **kwargs)
+            summarizing.set()
+            await finish_summary.wait()
+            return model_answer(
+                action, [RustTextContentBlock(text="<summary>Done</summary>")]
+            )
+
+        monkeypatch.setattr(_local_actions, "execute_completion", pause_summary)
+        compact = asyncio.create_task(client.request("session/compact", parent))
+        try:
+            await asyncio.wait_for(summarizing.wait(), timeout=5)
+            async with asyncio.timeout(3):
+                conversation = await client.request("session/read", child)
+            assert not compact.done()
+        finally:
+            finish_summary.set()
+            await asyncio.wait_for(compact, timeout=5)
+
+    _assert_published_conversation(conversation, published)
 
 
 @pytest.mark.asyncio

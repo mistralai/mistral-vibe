@@ -15,16 +15,13 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         detail: connector_auth::detail(app),
         help: connector_auth::help_text(app),
     };
-    let list_area = auth_app::draw(
+    auth_app::draw(
         app,
         f,
         area,
         &view,
         crate::mouse::MouseTarget::ConnectorAuth,
     );
-    app.connector_auth
-        .list
-        .layout(&auth_app::option_lines(&view.rows), list_area);
 }
 
 fn rows(app: &App) -> Vec<Row> {

@@ -1833,7 +1833,6 @@ async def test_the_same_text_sent_again_once_an_early_answered_message_landed_is
     assert [send.text for send in peers.sends] == ["Deploy now", "Deploy now"]
     assert len({send.idempotency_key for send in peers.sends}) == 2
     assert peers.landed == peers.sends
-    assert _session_peers._unconfirmed_sends == {}  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.asyncio

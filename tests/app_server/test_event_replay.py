@@ -200,25 +200,35 @@ def test_replay_buffer_filtering_ordering_and_pagination() -> None:
     assert unattached_err.value.code is ProtocolErrorCode.INVALID_PARAMS
 
 
+# Deep enough to reach this test's frame from any allocation under ``record``.
+_TRACED_FRAMES = 32
+
+
 def test_retained_events_stay_close_to_their_wire_size_in_memory() -> None:
     buf = EventReplayBuffer(max_events_per_session=512)
     buf.register_session("root-1", baseline_event_id=0)
     gc.collect()
-    tracemalloc.start()
+    # Count only allocations made from this test, in it or in the buffer it calls:
+    # threads left by other tests on the worker allocate too.
+    tracemalloc.start(_TRACED_FRAMES)
     try:
-        baseline = tracemalloc.get_traced_memory()[0]
         for event_id in range(1, 301):
             buf.record(
                 "session/updated",
                 _update_event("root-1", event_id, path="/title/" + "é" * 40),
             )
         gc.collect()
-        retained = tracemalloc.get_traced_memory()[0] - baseline
+        snapshot = tracemalloc.take_snapshot()
     finally:
         tracemalloc.stop()
+    from_this_test = snapshot.filter_traces([
+        tracemalloc.Filter(True, __file__, all_frames=True)
+    ])
+    retained = sum(stat.size for stat in from_this_test.statistics("filename"))
 
     assert buf.total_bytes > 0
-    assert retained <= 2 * buf.total_bytes
+    # The buffer holds the encoded bytes, so less means stacks were cut off.
+    assert buf.total_bytes <= retained <= 2 * buf.total_bytes
 
 
 def test_replayed_events_equal_the_notifications_that_were_recorded() -> None:

@@ -31,7 +31,7 @@ screen_contains = (
     "Mistral Vibe",
     "Type /help",
     "No transcript yet.",
-    "Viewing Explore 1 read-only",
+    "Viewing Explore 1",
 )
 
 
@@ -52,5 +52,5 @@ timeline: Timeline = [
     "\x1b[B",  # Down — the rail's first chip, its agents item
     "\r",  # Enter — open the subagent list on the Main row
     "\x1b[B",  # Down — highlight the child row
-    "\r",  # Enter — open the read-only view of the empty child
+    "\r",  # Enter — open the view of the empty child
 ]

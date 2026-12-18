@@ -7,23 +7,46 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use crate::server::{ApprovalEffect, FileEditEffectOutput};
+use crate::server::{ApprovalDetail, FileEditEffectOutput};
 use crate::ui::{highlight, markdown, theme};
-use window::{push_styled_wrapped, push_wrapped, Builder, Rows};
+pub(super) use window::Rows;
+use window::{push_header_verbatim_wrapped, push_styled_wrapped, push_wrapped, Builder};
 
 pub(super) const MAX_EAGER_DETAIL_BYTES: usize = 64 * 1024;
 const MAX_EAGER_DETAIL_LINES: usize = 2_048;
 
+pub(super) fn outside_header(detail: &ApprovalDetail, width: u16) -> Vec<Line<'static>> {
+    if !detail.is_outside_default_scope() {
+        return Vec::new();
+    }
+    let mut rows = Builder::unbounded();
+    push_wrapped(
+        &mut rows,
+        "Outside workspace (one-time approval only)",
+        width,
+        theme::text(theme::warning()),
+    );
+    if let Some(resolved_path) = detail.resolved_path() {
+        push_header_verbatim_wrapped(
+            &mut rows,
+            &format_resolved_path(resolved_path),
+            width,
+            theme::text(theme::warning()),
+        );
+    }
+    rows.finish().lines
+}
+
 pub(super) fn window(
-    effect: &ApprovalEffect,
+    detail: &ApprovalDetail,
     preview: Option<&FileEditEffectOutput>,
-    reason: Option<&str>,
     width: u16,
     start: usize,
     count: usize,
     known_total: Option<usize>,
 ) -> Rows {
     let mut rows = Builder::new(start, count, known_total);
+    let effect = &detail.effect;
     match effect.kind.as_str() {
         "shell" => {
             if let Some(command) = effect.input.get("command").and_then(Value::as_str) {
@@ -50,10 +73,50 @@ pub(super) fn window(
         "file_edit" => edit::push(&mut rows, &effect.input, preview, width),
         _ => push_generic_fields(&mut rows, &effect.input, width),
     }
-    if let Some(note) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(note) = detail
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         push_wrapped(&mut rows, note, width, theme::text(theme::warning()));
     }
     rows.finish()
+}
+
+fn is_unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+fn format_resolved_path(path: &str) -> String {
+    if path.trim() == path && !path.chars().any(is_unsafe_display_char) {
+        return format!("Resolved path: {path}");
+    }
+    let mut out = String::with_capacity(path.len() + 18);
+    out.push_str("Resolved path: \"");
+    for ch in path.chars() {
+        if ch.is_control() || ch == '"' || ch == '\\' {
+            out.extend(ch.escape_default());
+        } else if is_unsafe_display_char(ch) {
+            out.extend(ch.escape_unicode());
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn push_web_fetch(rows: &mut Builder, input: &Value, width: u16) {

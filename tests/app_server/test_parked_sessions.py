@@ -669,8 +669,9 @@ async def test_an_idle_session_still_stops_when_its_channel_closes(
 async def test_a_shared_server_stops_the_turn_of_a_client_that_disconnects(
     tmp_path: Path,
 ) -> None:
-    """ADR 0023: until background sessions exist, a client gone mid-turn has
-    its session stopped as ``session/stop`` would, never parked.
+    """ADR 0023: unless its connection's keep-running switch is on, a client
+    gone mid-turn has its session stopped as ``session/stop`` would, never
+    parked (``test_background_sessions``).
     """
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     services = ProcessServices.create()

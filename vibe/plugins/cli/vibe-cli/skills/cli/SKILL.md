@@ -76,6 +76,8 @@ popup, reverse-search matches and the queued prompts.
 | `Ctrl+G` | Edit the draft in `$VISUAL`, `$EDITOR` or `nano` |
 | `Ctrl+V`, `Alt+V`, `Ctrl+Alt+V` | Paste a clipboard image (on Windows and a local Linux desktop, `Ctrl+V` pastes the clipboard text when it holds text or no image; `Shift+Insert` too on Windows) |
 
+Typing `/` or `!` on an empty prompt or over a fully selected one opens command or shell mode; at the very first character of a written prompt it opens the mode and keeps the text, with the command popup filtered on the kept word as if typed in order, and anywhere else, after a whitespace included, it inserts the character literally. `Backspace` at the very start of a command or shell prompt leaves the mode, keeping the text.
+
 A paste longer than 1,000 characters or 10 lines collapses into a `[Pasted N characters]` placeholder; pasting the same text again before any other edit shows it in full. The model always receives the full text. A sent prompt keeps the placeholder in the conversation: clicking it shows that paste in full, leaving the prompt's other pastes collapsed, and clicking anywhere in the shown block collapses it back; hovering a placeholder or a shown block tints it. In navigation mode, `Space`/`Enter` on the prompt collapse all its pastes when one shows, else show them all. `Ctrl+O` leaves pastes as they are.
 
 Other keys in the main view:
@@ -343,7 +345,7 @@ In Normal mode `Esc` interrupts a running turn and `Esc Esc` on an empty prompt
 opens rewind; it never clears the draft. Normal mode supports
 `h l w b e 0 ^ $ gg G j k`, `f F t T` to a character on the line and `;`/`,` to
 repeat that search, `i a I A o O`, `x X r s S D C dd cc yy Y`, `d`/`c`/`y` with
-`w e b 0 ^ $ f F t T ; ,` or a text object (any unbound key cancels a pending
+`h l w e b 0 ^ $ f F t T ; ,` or a text object (any unbound key cancels a pending
 `d`/`c`/`y`/`g`/`r`/`f`), `y` copying to the kill buffer and clipboard, `p`/`P`
 to put the kill buffer after/before the caret (as whole lines after `dd`, `cc`,
 `yy`, `S` or a Visual Line command), `v`/`V` (Visual / Visual Line mode), `u` and
@@ -750,7 +752,10 @@ A text run whose agent finishes without an answer says so on stderr.
     rail and the windows it opens take the box's place until you leave them:
     `Esc` or `Ctrl+C` comes back to the box. A key navigation mode does not use
     answers a question; over an approval such a key only leaves the rail.
-    The windows list the scheduled loops (the `/loop` manager), the subagents (`Enter` views one), the running
+    The windows list the scheduled loops (the `/loop` manager), the subagents (`Enter` views one, `s` stops the highlighted one, `a`
+    stops all running or waiting ones, even when only one runs; in a subagent's view, `Ctrl+C` interrupts that subagent as it
+    does the main turn (an approval or question over the view goes first, and once the stop is sent it arms the quit), `s` stops
+    the highlighted one, `a` stops all of them and `Esc` returns to the main conversation without stopping anything), the running
     background commands (`s` stops one; `Enter`, or a click on the highlighted one, shows its live
     output with a draggable scrollbar, where `/` jumps to a search's latest match (`n`/`N` move between matches), `s` stops it
     and `Esc` goes back to the list; stdout and stderr arrive merged, as the task runs in a terminal),

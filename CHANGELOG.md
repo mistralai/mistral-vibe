@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.7] - 2026-12-18
+
+### Added
+
+- `s` in the subagents window or a subagent's view stops the highlighted subagent, and `a` stops all of them
+- The MCP and connector sign-in lists scroll with the mouse wheel and show a scrollbar
+- Vim `d`/`c`/`y` with `h`, `l` and Backspace (`dl`, `yl`, `cl`, `dh`, `d<BS>`...), with counts; Backspace reaches the line above, so `d<BS>` at a line start joins it to the previous one
+- Shell approvals show the agent’s short description above the command when available
+
+### Changed
+
+- On the experimental target runtime, a large tool result is saved to a file in the Session's folder and the model reads its start, its end and the file's path, as on the local runtime
+- In a subagent's view, `Ctrl+C` interrupts that subagent as it does the main turn
+- Typing `/` or `!` as the first character of a prompt opens command or shell mode and keeps the text, with the command popup filtered on it; typed anywhere else, they stay literal text
+- An error that ends the CLI now shows its underlying cause
+- Updating a uv install is faster: Vibe downloads a pending update in the background, so installing it takes about a second
+
+### Fixed
+
+- MCP servers now start in the right folder: `vibe-acp` runs stdio servers without a `cwd` in the session's folder, and a relative `cwd` resolves under the project that declares it
+- Two projects, or two folders of one project, whose MCP servers run the same command (`uv run server.py`) no longer share cached tools
+- A relative stdio MCP command that is not executable now reports that it cannot run, instead of a generic start error
+- Background cleanups and scans no longer fail when Vibe runs from a Nix-wrapped Python
+- vibe-acp: the first session on a fresh start now lists every model instead of only the default one
+- The MCP and connector sign-in box no longer crashes Vibe in a short terminal
+- Opening a subagent's conversation just after it finishes now shows its latest turn.
+
 ## [3.2.6] - 2026-12-18
 
 ### Added

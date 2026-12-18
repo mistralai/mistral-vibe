@@ -6,7 +6,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from mcp.types import CallToolResult
 from mistralai.vibe.harness.app_server.session import (
     McpHostSourceConfiguration as AgentMcpHostSource,
 )
@@ -78,6 +77,7 @@ class TargetSessionMCP(McpCapabilityHost):
             _MCP_DESCRIPTOR_REFRESH_AFTER_S,  # pyright: ignore[reportPrivateUsage]
             _harness_mcp_catalog,  # pyright: ignore[reportPrivateUsage]
             _HarnessMCPAuthorizationProviderAdapter,  # pyright: ignore[reportPrivateUsage]
+            _mcp_session_folder,  # pyright: ignore[reportPrivateUsage]
             _mcp_tool_filter,  # pyright: ignore[reportPrivateUsage]
         )
 
@@ -88,7 +88,9 @@ class TargetSessionMCP(McpCapabilityHost):
         authorization.update_plugin_server_names(context.mcp_catalog)
         stdio_pool = context.mcp_stdio_pool
         self._catalog = _harness_mcp_catalog(
-            context.mcp_catalog, _mcp_tool_filter(context.config_orchestrator.config)
+            context.mcp_catalog,
+            _mcp_tool_filter(context.config_orchestrator.config),
+            session_folder=_mcp_session_folder(context),
         )
         self.on_auth_required: (
             Callable[[MCPAuthorizationRequiredSignal], None] | None
@@ -493,6 +495,10 @@ def _server_name(source: McpSourceConfiguration) -> str:
 
 
 def to_mcp_tool_call_result(result: Any) -> McpToolCallResult:
+    # Imported here, not at module level: importing the target Session store
+    # must not load the MCP SDK (test_startup_imports).
+    from mcp.types import CallToolResult
+
     return build_mcp_tool_call_result(
         CallToolResult.model_validate({
             "content": list(result.content),

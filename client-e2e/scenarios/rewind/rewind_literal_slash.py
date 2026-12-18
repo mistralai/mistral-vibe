@@ -15,8 +15,9 @@ _MESSAGE = "/config"
 request_methods = {"workspace/prompt/prepare", "telemetry/record"}
 screen_contains = ("> /config",)
 
+# Type the slash behind a dummy character and delete it: at the very first character it would open command mode.
 timeline: Timeline = [
-    "config\x01/\r",
+    "x/config\x01\x1b[3~\r",
     turn_started(),
     user_msg(_MESSAGE),
     assistant_msg("That was a message."),

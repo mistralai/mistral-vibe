@@ -5,7 +5,7 @@ from collections.abc import Callable
 import contextlib
 import json
 from pathlib import Path
-import time
+import threading
 import tomllib
 from typing import Any
 
@@ -860,15 +860,19 @@ async def test_a_retry_answered_just_before_a_close_is_recorded_on_reopen(
     from vibe.app_server import _session_data_store
 
     write = _session_data_store.atomic_write_bytes
+    retried_write_started = threading.Event()
+    release_retried_write = threading.Event()
 
-    def slow_retried_turn_writes(path: Path, data: bytes) -> None:
-        # Long enough that a close not waiting for it would reopen first.
+    def held_retried_turn_write(path: Path, data: bytes) -> None:
+        # Held until the test releases it: a close that does not wait for the
+        # pending write would let the reopen read before it lands.
         if _carries_retried_turns(data):
-            time.sleep(1.0)
+            retried_write_started.set()
+            assert release_retried_write.wait(5)
         write(path, data)
 
     monkeypatch.setattr(
-        _session_data_store, "atomic_write_bytes", slow_retried_turn_writes
+        _session_data_store, "atomic_write_bytes", held_retried_turn_write
     )
     backend_contract_mistral_api.mock(
         side_effect=[
@@ -887,7 +891,15 @@ async def test_a_retry_answered_just_before_a_close_is_recorded_on_reopen(
         "turn/retry",
         TurnRetryParams(session_id=session_id, expected_turn_id=failed_turn.id),
     )
-    await session.close()
+    async with asyncio.timeout(5):
+        while not retried_write_started.is_set():
+            await asyncio.sleep(0.02)
+    closing = asyncio.create_task(session.close())
+    # While the write is held the close cannot finish: it waits for it.
+    await asyncio.sleep(0.05)
+    assert not closing.done(), "the close did not wait for the pending write"
+    release_retried_write.set()
+    await closing
     await backend_contract_persistent_connection.host.close()
     reopened = await connect_backend_contract_host(
         session_options=SessionOptions(),
@@ -1487,17 +1499,8 @@ async def test_steering_adds_a_public_user_message_to_an_active_turn(
         await backend_contract_session.inject_user_context(
             "follow up", as_message=True, client_message_id="steer-user"
         )
-        for _ in range(20):
-            if any(
-                entry.id == "steer-user" for entry in backend_contract_session.history
-            ):
-                break
-            await asyncio.sleep(0)
-
-        steered = next(
-            entry
-            for entry in backend_contract_session.history
-            if entry.id == "steer-user"
+        steered = await _await_entry(
+            backend_contract_session, lambda entry: entry.id == "steer-user"
         )
         assert isinstance(steered, PublicMessageEntry)
         assert steered.text == "follow up"

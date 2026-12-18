@@ -6,9 +6,11 @@ Each accepted connection from the same user opens with hello v1
 (``_shared_hello``), checked before and after the hello (``_shared_access``):
 ``status`` and ``stop`` are answered there, and a ``connect`` of this build
 becomes one channel of the process's ``ChannelHost``, served as its own task.
-A client that disconnects without ``session/stop`` has its session stopped as
-``session/stop`` would: the shared server never keeps a client's session
-running with no client (milestone 1).
+A client that disconnects without ``session/stop`` has its session handled by
+its connection's keep-running switch (``session/clientLoss/update``): by
+default it is stopped as ``session/stop`` would; switched on, a session whose
+turn runs is parked with no holder, a background session, until its turn ends
+or starts waiting for the user.
 An endpoint that is gone (the socket file, or the published pipe name) while
 the lock is still its own is restored, once its directory passes its checks
 again.
@@ -707,6 +709,7 @@ async def serve_shared(
                 services,
                 additional_builtin_plugin_roots=additional_builtin_plugin_roots,
                 transport_kind="local_socket",
+                # Each connection's keep-running switch starts off.
                 park_on_client_loss=False,
             ) as host:
                 sampling = asyncio.create_task(load.watch(services.open_sessions))

@@ -37,6 +37,26 @@ def test_session_start_modules_do_not_import_the_mcp_sdk() -> None:
 
 
 @pytest.mark.timeout(60)
+def test_importing_the_target_session_store_does_not_import_the_mcp_sdk() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import vibe.app_server._target_session_store; "
+            "loaded = sorted({m.partition('.')[0] for m in sys.modules} "
+            "& {'mcp', 'sse_starlette', 'starlette', 'uvicorn'}); "
+            "assert not loaded, f'imported with the target runtime: {loaded}'",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, (
+        f"{result.stderr}\nIf harness sources changed, run `uv sync` to restage them."
+    )
+
+
+@pytest.mark.timeout(60)
 def test_session_start_modules_do_not_import_the_session_api() -> None:
     imports = "; ".join(f"import {module}" for module in _SESSION_START_MODULES)
     result = subprocess.run(

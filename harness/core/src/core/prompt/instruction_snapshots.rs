@@ -28,24 +28,26 @@ use crate::core::wire::message::{
     AssistantPart, AssistantSemanticPart, Message, StoredMessage, ToolArguments, ToolOutcome,
 };
 
-const ENVIRONMENTS: [(&str, CommandEnvironment); 5] = [
-    ("disabled", CommandEnvironment::Disabled),
-    ("unix", CommandEnvironment::Unix),
-    ("git_bash", CommandEnvironment::GitBash),
-    ("powershell", CommandEnvironment::PowerShell),
-    ("in_memory_bash", CommandEnvironment::InMemoryBash),
-];
+fn environments() -> [(&'static str, CommandEnvironment); 5] {
+    [
+        ("disabled", CommandEnvironment::Disabled),
+        ("unix", CommandEnvironment::Unix),
+        ("git_bash", CommandEnvironment::GitBash),
+        ("powershell", CommandEnvironment::PowerShell),
+        ("in_memory_bash", CommandEnvironment::in_memory_bash()),
+    ]
+}
 
 fn all_features(environment: CommandEnvironment) -> HarnessConfig {
     let mut config = config();
     config.system_instructions = String::new();
     config.settings.prompts.guidance = GuidanceSettings::Stock;
-    config.settings.tools.command_environment = environment;
     config.settings.tools.background_processes = if environment.is_enabled() {
         BackgroundProcessMode::ENABLED
     } else {
         BackgroundProcessMode::Disabled
     };
+    config.settings.tools.command_environment = environment;
     config.settings.tools.subagents = SubagentMode::enabled();
     config.settings.tools.model_wait = ModelWaitMode::Enabled {
         external_input: true,
@@ -91,7 +93,7 @@ fn system_message_with_each_optional_section() {
     default_guidance.settings.prompts.guidance = PromptSettings::default().guidance;
 
     let mut by_profile = serde_json::Map::new();
-    for (name, environment) in ENVIRONMENTS {
+    for (name, environment) in environments() {
         by_profile.insert(
             name.to_string(),
             reviewable(json!(system_prompt(&all_features(environment)))),
@@ -201,7 +203,7 @@ fn compaction_requests() {
 
 #[test]
 fn built_in_tool_catalog_by_command_environment() {
-    for (name, environment) in ENVIRONMENTS {
+    for (name, environment) in environments() {
         let config = all_features(environment);
         let tools = ResolvedTools::compile(&config).expect("snapshot configuration is valid");
         let snapshot = json!({

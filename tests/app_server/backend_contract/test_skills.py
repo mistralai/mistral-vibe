@@ -870,10 +870,7 @@ async def test_a_session_import_loads_without_registry_skills_on(
     assert skills["ask-data"].scope == "session"
     assert not response.runtime.config.experimental_enable_registry_skills
     assert not (config_dir / "skills.toml").exists()
-    for _ in range(50):
-        if ("cid", 2) in _leases.held_versions():
-            break
-        await asyncio.sleep(0.02)
+    await _restored()
     assert ("cid", 2) in _leases.held_versions()
 
 

@@ -97,6 +97,7 @@ async def _target_path(
     derivation = context.derive(_settings())
     telemetry = _RecordingTelemetry()
     session = _RecordingSession()
+    session._workspace = derivation.adapter_config.workspace
     adapter = UnifiedHarnessBackendAdapter(
         cast(Any, session),
         context,

@@ -782,9 +782,15 @@ async def test_a_resume_that_fails_after_its_turn_started_is_read_and_stopped(
     turns.resume_once(
         OWNER, lambda: _listed("a"), starts_then_hangs, sessions, lender=_durable
     )
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        while True:
+            read = await turns.read(OWNER)
+            if [(turn.session_id, turn.state) for turn in read.turns] == [
+                ("a", "running")
+            ]:
+                break
+            await asyncio.sleep(0.02)
 
-    read = await turns.read(OWNER)
     stopped = (await turns.interrupt(OWNER)).turns
 
     assert [(turn.session_id, turn.state) for turn in read.turns] == [("a", "running")]
@@ -1557,7 +1563,9 @@ async def test_a_listing_that_hangs_lets_the_claim_go_once_its_time_is_up(
         return []
 
     turns.resume_once(OWNER, hangs, resumes, sessions, lender=_durable, claim=claim)
-    await asyncio.sleep(0.2)
+    async with asyncio.timeout(5):
+        while (await turns.read(OWNER)).status != "listing_failed":
+            await asyncio.sleep(0.02)
 
     assert claim.released
     assert (await turns.read(OWNER)).status == "listing_failed"

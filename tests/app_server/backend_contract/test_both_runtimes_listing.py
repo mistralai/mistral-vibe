@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+import contextvars
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -48,12 +49,14 @@ from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime_host_port import sessions_dir
 from vibe.app_server._target_runtime import TargetRuntimeHost
 from vibe.app_server._target_session_store import TargetSessionStore
+from vibe.app_server._time import iso_from_time_ms
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.models import PublicMessageEntry, TextContentBlock
 from vibe.app_server.protocol import (
     AgentConfig,
     ClientCapabilities,
     ModelConfigWriteParams,
+    Notification,
     ProtocolErrorCode,
     SessionArchiveParams,
     SessionArchiveResponse,
@@ -64,6 +67,7 @@ from vibe.app_server.protocol import (
     SessionListParams,
     SessionListResponse,
     SessionMarkAsSeenParams,
+    SessionMarkAsUnseenParams,
     SessionOptions,
     SessionPeerArchiveParams,
     SessionPeerListParams,
@@ -81,7 +85,10 @@ from vibe.app_server.protocol import (
     SessionStartParams,
     SessionStartResponse,
     SessionTitleUpdateParams,
+    TurnCompletedParams,
+    TurnInterruptParams,
     TurnStartParams,
+    TurnStartResponse,
 )
 from vibe.core.trusted_folders import trusted_folders_manager
 
@@ -301,30 +308,33 @@ async def test_an_untitled_session_shows_its_first_prompt_as_its_preview(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_backfill_lookup_does_not_clear_a_recorded_first_prompt(
+async def test_a_failed_lookup_in_the_turn_end_save_does_not_clear_a_recorded_first_prompt(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
     cwd: Path,
     tmp_path: Path,
+    opened_backends: list[Any],
 ) -> None:
     """*Prepare*: A target Session whose first prompt is not read while its
-        first Turn runs, so the end of that Turn schedules a backfill; the
-        backfill runs late, and its lookup fails.
-    *Do*: Let the Turn end, and save the Session (a rename) before the backfill
-        runs.
-    *Assert*: The first prompt that save recorded stays in the metadata and on
+        first Turn runs, so the save made at the end of that Turn looks it up;
+        that lookup waits, then fails.
+    *Do*: Let the Turn end, and save the Session (a rename) while the lookup
+        waits.
+    *Assert*: The first prompt the rename recorded stays in the metadata and on
         the row.
     """
     # Prepare
     monkeypatch.setenv(_OPT_IN, "true")
     read_first_prompt = target_session.TargetRuntimeSession.first_prompt_preview
-    recorded = False
+    in_turn_end_save = contextvars.ContextVar("in_turn_end_save", default=False)
+    looking_up, renamed = asyncio.Event(), asyncio.Event()
 
     async def first_prompt_preview(
         self: target_session.TargetRuntimeSession,
     ) -> str | None:
-        nonlocal recorded
-        if recorded:
+        if in_turn_end_save.get():
+            looking_up.set()
+            await renamed.wait()
             raise RuntimeError("history is down")
         turns = await self._transport.request(
             "app_server/session/turns/list",
@@ -335,15 +345,13 @@ async def test_a_failed_backfill_lookup_does_not_clear_a_recorded_first_prompt(
         )
         if any(turn.status == "running" for turn in turns.page.items):
             return None
-        preview = await read_first_prompt(self)
-        recorded = preview is not None
-        return preview
+        return await read_first_prompt(self)
 
-    refresh = adapter._UnifiedSessionMetadataAdapter._refresh_first_prompt_preview
+    save = adapter._UnifiedSessionMetadataAdapter._save_metadata_to_the_end
 
-    async def late_refresh(self: Any, **kwargs: Any) -> None:
-        await asyncio.sleep(1)
-        await refresh(self, **kwargs)
+    async def marked_save(self: Any) -> None:
+        in_turn_end_save.set(True)
+        await save(self)
 
     monkeypatch.setattr(
         target_session.TargetRuntimeSession,
@@ -351,20 +359,20 @@ async def test_a_failed_backfill_lookup_does_not_clear_a_recorded_first_prompt(
         first_prompt_preview,
     )
     monkeypatch.setattr(
-        adapter._UnifiedSessionMetadataAdapter,
-        "_refresh_first_prompt_preview",
-        late_refresh,
+        adapter._UnifiedSessionMetadataAdapter, "_save_metadata_to_the_end", marked_save
     )
     async with _client(process_services) as client:
         session_id = (await _started(client, cwd, "titled")).state.session.id
 
         # Do
         await _run_turn(client, session_id, "persist me")
+        await asyncio.wait_for(looking_up.wait(), timeout=5)
         await client.request(
             "session/rename",
             SessionTitleUpdateParams(session_id=session_id, title="Renamed"),
         )
-        await asyncio.sleep(2)
+        renamed.set()
+        await _background_work_done(opened_backends)
 
         # Assert
         assert _meta(tmp_path, session_id)["first_prompt_preview"] == "persist me"
@@ -1472,6 +1480,291 @@ async def test_saved_listing_keeps_the_actual_model_and_measured_usage(
         assert second.context_usage is not None
         assert listed.context_usage.total_tokens == second.context_usage.total_tokens
         assert again.context_usage == listed.context_usage
+
+
+async def _turn_start(client: AppServerClient, session_id: str, text: str) -> str:
+    started = TurnStartResponse.model_validate(
+        await client.request(
+            "turn/start",
+            TurnStartParams(
+                session_id=session_id, message=[TextContentBlock(text=text)]
+            ),
+        )
+    )
+    return started.turn.id
+
+
+async def _turn_completed(events: AsyncIterator[object], turn_id: str) -> None:
+    """Wait for ``turn_id``'s ``turn/completed``; ``events`` also replays the
+    notifications received before it was opened.
+    """
+    async with asyncio.timeout(10):
+        async for message in events:
+            if (
+                isinstance(message, Notification)
+                and message.method == "turn/completed"
+                and TurnCompletedParams.model_validate(message.params).turn.id
+                == turn_id
+            ):
+                return
+    pytest.fail(f"The notifications ended before turn {turn_id} completed")
+
+
+async def _background_work_done(backends: list[Any]) -> None:
+    """Wait for what the open Sessions run in the background, such as the save
+    a Turn's end starts: it is scheduled before ``turn/completed`` is sent.
+    """
+    async with asyncio.timeout(10):
+        for backend in backends:
+            await asyncio.gather(
+                *backend._background_announcements, return_exceptions=True
+            )
+
+
+async def _run_turn_to_its_end(
+    client: AppServerClient, backends: list[Any], session_id: str, text: str
+) -> None:
+    """Run a Turn, then wait for the work its end started in the background."""
+    events = client.incoming()
+    try:
+        turn_id = await _turn_start(client, session_id, text)
+        await _turn_completed(events, turn_id)
+    finally:
+        await events.aclose()
+    await _background_work_done(backends)
+
+
+# The target tests run on the Session API path only: a target Session always
+# has Session API commands, whatever the local runtime's switch says.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", ["cancelled", "completed"])
+async def test_an_open_target_session_saves_the_usage_of_the_turn_that_ended(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    cwd: Path,
+    opened_backends: list[Any],
+    target_model: respx.Route,
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    earlier: str,
+) -> None:
+    """*Prepare*: An open target Session whose first Turn was cancelled, or
+        completed.
+    *Do*: Complete a second Turn, then read ``meta.json`` before the Session
+        closes or starts another Turn.
+    *Assert*: It holds the second Turn's usage, context size and end time, as
+        the close then saves them, and marks the Session unseen.
+    """
+    # Prepare
+    monkeypatch.setenv(_OPT_IN, "true")
+    started, release = asyncio.Event(), asyncio.Event()
+    replies = iter(
+        [
+            backend_contract_gated_mistral_response(
+                "held", started=started, release=release
+            )
+        ]
+        if earlier == "cancelled"
+        else []
+    )
+    target_model.mock(
+        side_effect=lambda _request: (
+            next(replies, None) or backend_contract_mistral_response("Done")
+        )
+    )
+    async with _client(process_services) as client:
+        session_id = (await _started(client, cwd, "Usage")).state.session.id
+        first = await _turn_start(client, session_id, "first")
+        if earlier == "cancelled":
+            await asyncio.wait_for(started.wait(), timeout=10)
+            await client.request(
+                "turn/interrupt",
+                TurnInterruptParams(session_id=session_id, expected_turn_id=first),
+            )
+        await until_idle(client, session_id)
+        first_turns = (await read_session(client, session_id)).state.turns or []
+
+        # Do
+        await _run_turn_to_its_end(client, opened_backends, session_id, "second")
+        saved = _meta(tmp_path, session_id)
+        read = await read_session(client, session_id)
+        await stop_session(client, session_id)
+    closed = _meta(tmp_path, session_id)
+
+    # Assert
+    session = read.state.session
+    assert session.token_usage is not None
+    assert session.context_usage is not None
+    assert first_turns[-1].status.value == (
+        "interrupted" if earlier == "cancelled" else "completed"
+    )
+    assert (read.state.turns or [])[-1].status.value == "completed"
+    usage = session.token_usage.model_dump(by_alias=False)
+    assert {name: saved["token_usage"].get(name) for name in usage} == usage
+    assert saved["context_tokens"] == session.context_usage.total_tokens
+    assert saved["context_tokens_position"] is not None
+    assert saved["context_tokens_position"] == closed["context_tokens_position"]
+    assert saved["end_time"] == iso_from_time_ms(session.updated_at)
+    assert saved.get("unseen_at") is not None
+
+
+@pytest.mark.asyncio
+async def test_an_open_target_session_saves_the_end_of_a_failed_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    cwd: Path,
+    opened_backends: list[Any],
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: An open target Session whose first Turn completed.
+    *Do*: Start a second Turn the provider refuses, then read ``meta.json``
+        before the Session closes or starts another Turn.
+    *Assert*: It holds the end time and usage of the failed Turn, and marks the
+        Session unseen.
+    """
+    # Prepare
+    monkeypatch.setenv(_OPT_IN, "true")
+    replies = iter([backend_contract_mistral_response("Done")])
+    target_model.mock(
+        side_effect=lambda _request: (
+            next(replies, None)
+            or httpx.Response(400, json={"message": "provider rejected it"})
+        )
+    )
+    async with _client(process_services) as client:
+        session_id = (await _started(client, cwd, "Failed")).state.session.id
+        await _run_turn(client, session_id, "first")
+
+        # Do
+        await _run_turn_to_its_end(client, opened_backends, session_id, "second")
+        saved = _meta(tmp_path, session_id)
+        read = await read_session(client, session_id)
+        await stop_session(client, session_id)
+
+    # Assert
+    session = read.state.session
+    assert (read.state.turns or [])[-1].status.value == "failed"
+    assert session.token_usage is not None
+    usage = session.token_usage.model_dump(by_alias=False)
+    assert {name: saved["token_usage"].get(name) for name in usage} == usage
+    # The refused request adds no usage: only the end time tells the save after
+    # the failed Turn from the one made as it started.
+    assert saved["end_time"] == iso_from_time_ms(session.updated_at)
+    assert saved.get("unseen_at") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seen", [True, False], ids=["seen", "unseen"])
+async def test_marking_an_open_target_session_keeps_the_usage_its_turn_saved(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    cwd: Path,
+    opened_backends: list[Any],
+    seen: bool,
+) -> None:
+    """*Prepare*: An open target Session whose second Turn ended and was saved.
+    *Do*: Mark it seen, or unseen.
+    *Assert*: ``meta.json`` keeps that Turn's usage, context size and end time.
+    """
+    # Prepare
+    monkeypatch.setenv(_OPT_IN, "true")
+    async with _client(process_services) as client:
+        session_id = (await _started(client, cwd, "Marked")).state.session.id
+        await _run_turn(client, session_id, "first")
+        await _run_turn_to_its_end(client, opened_backends, session_id, "second")
+        token_usage = (await read_session(client, session_id)).state.session.token_usage
+        saved = _meta(tmp_path, session_id)
+
+        # Do
+        if seen:
+            await client.request(
+                "session/markAsSeen", SessionMarkAsSeenParams(session_id=session_id)
+            )
+        else:
+            await client.request(
+                "session/markAsUnseen", SessionMarkAsUnseenParams(session_id=session_id)
+            )
+        marked = _meta(tmp_path, session_id)
+        await stop_session(client, session_id)
+
+    # Assert
+    assert token_usage is not None
+    usage = token_usage.model_dump(by_alias=False)
+    assert {name: saved["token_usage"].get(name) for name in usage} == usage
+    for name in ("token_usage", "context_tokens", "context_tokens_position"):
+        assert marked[name] == saved[name]
+    assert marked["end_time"] == saved["end_time"]
+    changed = "seen_at" if seen else "unseen_at"
+    assert marked.get(changed) != saved.get(changed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.both_paths
+async def test_an_open_local_session_does_not_take_the_target_turn_end_save(
+    process_services: ProcessServices,
+    tmp_path: Path,
+    cwd: Path,
+    opened_backends: list[Any],
+    target_model: respx.Route,
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: An open local Session whose second Turn waits for the model.
+    *Do*: Let the Turn complete, wait for the work its end started, and list
+        the Session from another app server.
+    *Assert*: The target save did not run: ``meta.json`` changed only in the
+        time the Session was marked unseen. The listing still shows the Turn's
+        usage, which it reads from the local runtime, not from ``meta.json``.
+    """
+    # Prepare
+    started, release = asyncio.Event(), asyncio.Event()
+    replies = iter([
+        backend_contract_mistral_response("Done"),
+        backend_contract_gated_mistral_response(
+            "held", started=started, release=release
+        ),
+    ])
+    target_model.mock(
+        side_effect=lambda _request: (
+            next(replies, None) or backend_contract_mistral_response("Done")
+        )
+    )
+    async with _client(process_services) as client:
+        session_id = (await _started(client, cwd, "Local")).state.session.id
+        await _run_turn(client, session_id, "first")
+        events = client.incoming()
+        try:
+            second = await _turn_start(client, session_id, "second")
+            await asyncio.wait_for(started.wait(), timeout=10)
+            at_start = _meta(tmp_path, session_id)
+
+            # Do
+            release.set()
+            await _turn_completed(events, second)
+        finally:
+            await events.aclose()
+        await _background_work_done(opened_backends)
+        ended = _meta(tmp_path, session_id)
+        token_usage = (await read_session(client, session_id)).state.session.token_usage
+        async with _client(process_services) as other:
+            (listed,) = (await _listing(other)).items
+        await stop_session(client, session_id)
+
+    # Assert
+    assert at_start["runtime"] == "local"
+    assert token_usage is not None
+    assert at_start["token_usage"]["total_tokens"] < token_usage.total_tokens
+    changed = {
+        name
+        for name in at_start.keys() | ended.keys()
+        if at_start.get(name) != ended.get(name)
+    }
+    assert changed == {"unseen_at"}
+    assert listed.token_usage == token_usage
 
 
 @pytest.mark.asyncio

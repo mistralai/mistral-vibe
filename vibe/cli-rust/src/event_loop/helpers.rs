@@ -68,6 +68,9 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
             harness.as_deref(),
         ),
         CommandEvent::Error(text) => local::add_command_error(&mut app.view.transcript, &id, &text),
+        CommandEvent::SubagentStopFailed { turns, message } => {
+            crate::subagents::stop::failed(app, &turns, &id, &message)
+        }
         CommandEvent::Runtime(runtime, text) => {
             event_handler::apply_runtime_value(app, &runtime);
             local::add_status(&mut app.view.transcript, &id, &text);

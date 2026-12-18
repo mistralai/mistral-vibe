@@ -42,6 +42,12 @@ pub enum CommandEvent {
         harness: Option<String>,
     },
     Error(String),
+    /// A subagent stop the server refused: its turns can be stopped again, and the message says why.
+    SubagentStopFailed {
+        /// `(child id, turn id)` of each refused stop.
+        turns: Vec<(String, String)>,
+        message: String,
+    },
     Runtime(Value, String),
     VoiceSettings {
         runtime: Value,

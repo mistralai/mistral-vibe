@@ -20,6 +20,10 @@ mod app_server_crash;
 mod approval_keys;
 #[path = "units/approval_options.rs"]
 mod approval_options;
+#[path = "units/approval_outside_scope.rs"]
+mod approval_outside_scope;
+#[path = "units/approval_outside_scope_resize.rs"]
+mod approval_outside_scope_resize;
 #[path = "units/approval_resolved.rs"]
 mod approval_resolved;
 #[path = "units/argument_hint.rs"]
@@ -34,6 +38,8 @@ mod artifacts_dismissed;
 mod artifacts_guards;
 #[path = "units/artifacts_modal.rs"]
 mod artifacts_modal;
+#[path = "units/auth_app_small_terminal.rs"]
+mod auth_app_small_terminal;
 #[path = "units/banner.rs"]
 mod banner;
 #[path = "units/bash_file_completion.rs"]
@@ -821,6 +827,8 @@ mod subagent_click;
 mod subagent_list;
 #[path = "units/subagent_sessions.rs"]
 mod subagent_sessions;
+#[path = "units/subagent_stop.rs"]
+mod subagent_stop;
 #[path = "units/subagent_transcript.rs"]
 mod subagent_transcript;
 #[path = "units/subagent_view_keys.rs"]
@@ -956,6 +964,8 @@ mod vim_find;
 mod vim_object;
 #[path = "units/vim_operator.rs"]
 mod vim_operator;
+#[path = "units/vim_parity.rs"]
+mod vim_parity;
 #[path = "units/vim_put.rs"]
 mod vim_put;
 #[path = "units/vim_render.rs"]

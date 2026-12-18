@@ -4,9 +4,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::count;
 use super::find::{self, Find};
-use super::motion::{self, first_non_blank, left, repeat, right};
+use super::motion::{self, first_non_blank, left_on_line, right, right_on_line};
 use super::object::{self, Object};
-use super::operator::{char_command, found, lines, operator, Pending};
+use super::operator::{char_command, found, lines, operator, Pending, BACKSPACE};
 use super::plan::Land;
 use super::register::put;
 use super::{insert, Mode, Plan, Vim, VisualKind};
@@ -40,11 +40,16 @@ pub(super) fn normal(vim: &mut Vim, chat: &ChatInput, key: KeyEvent) -> Plan {
     }
     vim.repeat.record(key);
     let redo = key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('r');
+    // After an operator, Backspace crosses to the line above as in Vim; elsewhere it is `h`.
+    let backspace = match vim.pending {
+        Some(Pending::Operator('d' | 'c' | 'y')) => BACKSPACE,
+        _ => 'h',
+    };
     let c = match (key.code, plain) {
         (KeyCode::Char(c), true) => c,
         // Backspace (Ctrl+H on some terminals) moves left like `h` instead of deleting.
-        (KeyCode::Backspace, true) => 'h',
-        (KeyCode::Char('h'), _) if key.modifiers == KeyModifiers::CONTROL => 'h',
+        (KeyCode::Backspace, true) => backspace,
+        (KeyCode::Char('h'), _) if key.modifiers == KeyModifiers::CONTROL => backspace,
         _ if redo && matches!(vim.pending, None | Some(Pending::Count)) => {
             vim.pending = None;
             return Plan::restore(Action::Redo, count::take(vim).unwrap_or(1));
@@ -109,16 +114,7 @@ fn literal(
 /// A Normal-mode command other than a motion, run `count` times where it takes one.
 fn command(vim: &mut Vim, chat: &ChatInput, key: KeyEvent, c: char, count: Option<usize>) -> Plan {
     let (input, cursor) = (chat.input.as_str(), chat.cursor);
-    let (start, end) = line_bounds(input, cursor);
     let n = count.unwrap_or(1);
-    let forward = |at| match at < end {
-        true => right(input, at),
-        false => at,
-    };
-    let back = |at| match at > start {
-        true => left(input, at),
-        false => at,
-    };
     match c {
         'd' | 'c' | 'y' | 'r' => {
             vim.pending = Some(match c {
@@ -143,11 +139,11 @@ fn command(vim: &mut Vim, chat: &ChatInput, key: KeyEvent, c: char, count: Optio
         'x' | 'X' => {
             vim.repeat.ran();
             match c {
-                'x' => Plan::delete(cursor, repeat(n, cursor, forward)),
-                _ => Plan::delete(cursor, repeat(n, cursor, back)),
+                'x' => Plan::delete(cursor, right_on_line(input, cursor, n)),
+                _ => Plan::delete(cursor, left_on_line(input, cursor, n)),
             }
         }
-        's' => insert(vim, Plan::delete(cursor, repeat(n, cursor, forward))),
+        's' => insert(vim, Plan::delete(cursor, right_on_line(input, cursor, n))),
         'S' => lines(vim, 'c', chat, n),
         'Y' => lines(vim, 'y', chat, n),
         'D' => operator(vim, 'd', '$', chat, count),

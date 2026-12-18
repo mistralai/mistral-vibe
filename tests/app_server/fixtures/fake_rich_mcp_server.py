@@ -34,6 +34,12 @@ def echo(text: str) -> str:
     return f"echo: {text}"
 
 
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+def pid() -> str:
+    """Report this server process's id."""
+    return str(os.getpid())
+
+
 @server.tool(annotations=ToolAnnotations(destructive_hint=True))
 def fail(reason: str) -> CallToolResult:
     """Report an error."""

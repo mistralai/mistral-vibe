@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use serde_json::json;
@@ -98,6 +99,33 @@ fn hello_answers_map_to_errors_and_reasons() {
     );
 }
 
+/// Spin until a probe file's birth and last write are strictly newer than `path`'s, so a file
+/// created next gets strictly newer times. The newest-log lookup breaks timestamp ties by
+/// directory order, which is arbitrary, so fixture logs must not share a clock tick. Bounded:
+/// a file system with a coarse or frozen clock gives up instead of hanging the test.
+fn tick_past(probe_dir: &Path, path: &Path) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    let born = metadata.created().or_else(|_| metadata.modified()).ok();
+    let written = metadata.modified().ok();
+    let probe = probe_dir.join("tick-probe");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        std::fs::write(&probe, b"tick").unwrap();
+        let newer = std::fs::metadata(&probe).is_ok_and(|m| {
+            let probe_born = m.created().or_else(|_| m.modified()).ok();
+            born.is_none_or(|b| probe_born.is_some_and(|p| p > b))
+                && written.is_none_or(|w| m.modified().ok().is_some_and(|p| p > w))
+        });
+        let _ = std::fs::remove_file(&probe);
+        if newer || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+}
+
 #[test]
 fn refusal_reason_reads_the_spawned_pid_log_else_the_newest_since_the_start() {
     let home = tempfile::tempdir().unwrap();
@@ -106,15 +134,29 @@ fn refusal_reason_reads_the_spawned_pid_log_else_the_newest_since_the_start() {
     let build = "3.2.0+dev.ab/c";
     assert_eq!(spawn::safe_build(build), "3.2.0+dev.ab_c");
     assert_eq!(spawn::safe_build("1.0+é"), "1.0+_");
-    // An older server's log, still written to (a draining server appends to it).
+    // The start is in the past: every file written below is newer by far, and
+    // the stale file's times are pinned older by hand instead of sleeping.
+    let start = SystemTime::now() - Duration::from_secs(1);
+    // An older server's log, untouched since the start (a draining server).
     let older = logs.join("3.2.0+dev.ab_c-41.stderr.log");
     std::fs::write(&older, "Error: older\n").unwrap();
+    let stale = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&older)
+        .unwrap();
+    stale
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(start - Duration::from_secs(10))
+                .set_modified(start - Duration::from_secs(10)),
+        )
+        .unwrap();
+    drop(stale);
+    // Each fixture log must be strictly newer than the previous one (see tick_past).
+    tick_past(home.path(), &older);
     // A reused pid's log: the child appends to the older file of that pid.
     let reused = logs.join("3.2.0+dev.ab_c-44.stderr.log");
     std::fs::write(&reused, "Error: before\n").unwrap();
-    std::thread::sleep(Duration::from_millis(50));
-    let start = SystemTime::now();
-    std::thread::sleep(Duration::from_millis(50));
     let mut appended = std::fs::OpenOptions::new()
         .append(true)
         .open(&reused)
@@ -125,7 +167,7 @@ fn refusal_reason_reads_the_spawned_pid_log_else_the_newest_since_the_start() {
     )
     .unwrap();
     drop(appended);
-    std::thread::sleep(Duration::from_millis(50));
+    tick_past(home.path(), &reused);
     std::fs::write(
         logs.join("3.2.0+dev.ab_c-42.stderr.log"),
         "boot\nError: Run directory refused: /x has mode 755, not 700\n\n",
@@ -163,12 +205,10 @@ fn a_launchers_server_that_reused_a_pid_still_gives_its_reason() {
     let home = tempfile::tempdir().unwrap();
     let logs = home.path().join("logs/app-server");
     std::fs::create_dir_all(&logs).unwrap();
+    let start = SystemTime::now() - Duration::from_secs(1);
     // The server's pid was reused: its log is an older file it appends to.
     let reused = logs.join("b-77.stderr.log");
     std::fs::write(&reused, "Error: before\n").unwrap();
-    std::thread::sleep(Duration::from_millis(50));
-    let start = SystemTime::now();
-    std::thread::sleep(Duration::from_millis(50));
     let mut appended = std::fs::OpenOptions::new()
         .append(true)
         .open(&reused)

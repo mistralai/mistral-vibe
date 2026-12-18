@@ -662,6 +662,18 @@ class ApiSessionState:
                             if shown is not None and shown.gate is not None
                             else details.get("gate")
                         ),
+                        **(
+                            {
+                                "outsideDefaultScope": True,
+                                **(
+                                    {"resolvedPath": callback.resolved_path}
+                                    if callback.resolved_path is not None
+                                    else {}
+                                ),
+                            }
+                            if callback.outside_default_scope is True
+                            else {}
+                        ),
                     },
                 }
             case ClientToolCallback() if self._asks_user(callback):

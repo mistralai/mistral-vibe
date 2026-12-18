@@ -44,7 +44,6 @@ from mistralai_vibe_local_harness.session_protocol import (
     TurnQueueReadResponse,
 )
 from mistralai_vibe_local_harness.vibe import (
-    ConnectorRouteSnapshot,
     HarnessConfigurationRejectedError,
     HarnessSessionError,
     HarnessTurnConflictError,
@@ -62,6 +61,7 @@ from vibe.app_server._session_api_projection import ApiHistoryProjection
 from vibe.app_server._session_api_session import ApiSessionState
 from vibe.app_server._session_commands import CommandResult
 from vibe.app_server._session_message import SessionMessageInjectParams
+from vibe.app_server._session_projection import display_roots_for
 from vibe.app_server._target_display_content import (
     hidden_target_context_message,
     with_block_meta,
@@ -77,10 +77,13 @@ from vibe.observability.logging import logger
 from vibe.user_content import UserDisplayContent
 
 if TYPE_CHECKING:
+    from mistralai.vibe.harness.app_server.session import (
+        MistralConnectorConfiguration as AgentConnectorConfig,
+    )
+
     from mistralai_vibe_local_harness.protocol import RustHarnessConfig
     from mistralai_vibe_local_harness.session_api.app_server.session.models import (
         McpSourceConfiguration as ApiMcpSource,
-        MistralConnectorConfiguration as ApiConnectorConfig,
         NoticeEvent,
     )
     from mistralai_vibe_local_harness.session_protocol import (
@@ -92,8 +95,6 @@ if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import (
         HarnessSessionSubscription,
         LocalRuntimeAdapterConfig,
-        ResolvedConnectorCatalog,
-        ResolvedConnectorSelection,
         ResolvedMCPCatalog,
         SessionConfig,
     )
@@ -103,7 +104,14 @@ if TYPE_CHECKING:
         MCPReadAdmit,
         MCPToolDescriptor,
     )
-    from vibe.app_server._target_connectors import TargetSessionConnectors
+    from vibe.app_server._session_backend_port import (
+        ResolvedConnectorCatalog,
+        ResolvedConnectorSelection,
+    )
+    from vibe.app_server._target_connectors import (
+        TargetConnectorRouteSnapshot,
+        TargetSessionConnectors,
+    )
     from vibe.app_server._target_mcp import TargetSessionMCP
     from vibe.app_server._target_observations import TargetObservationQueue
     from vibe.app_server._target_session_pins import TargetSessionPins
@@ -144,11 +152,12 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     ) -> None:
         self._transport = transport
         self._attachments_root = attachments_root
-        self._workspace_roots = workspace_roots
         self._hook_env = hook_env
         self._widened_roots: tuple[Path, ...] = ()
         self.mcp = mcp
         self.connectors = connectors
+        if connectors is not None:
+            connectors.on_quarantine = lambda: self._mark_dirty("_connectors_dirty")
         self._on_release_plugins = on_release_plugins
         self._observations = observations
         self._pins = pins
@@ -171,7 +180,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self._mcps_dirty = False
         self._mcp_pins_dirty = False
         self.write_connectors: (
-            Callable[[ApiConnectorConfig | None], Awaitable[None]] | None
+            Callable[[AgentConnectorConfig | None], Awaitable[None]] | None
         ) = None
         self._connectors_dirty = False
         self._sync_locks: dict[
@@ -189,7 +198,9 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         set by the adapter that hosts this Session."""
         self.reopen_notices: tuple[NoticeEvent, ...] = ()
         self._on_shutdown = on_shutdown
-        self._workspace = SessionWorkspace(cwd=Path(cwd))
+        self._workspace = SessionWorkspace(
+            cwd=Path(cwd), roots=(Path(cwd), *workspace_roots)
+        )
         self._start_folder: tuple[Path, str] | None = None
         self._start_waits_for: Callable[[], Awaitable[object]] | None = None
         self._ephemeral = ephemeral
@@ -263,6 +274,10 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
                 self.session_id,
                 self._workspace.cwd,
                 params.history_limit,
+                display_roots=display_roots_for(
+                    str(self._workspace.cwd),
+                    (self._workspace.cwd, *self._workspace.roots),
+                ),
             )
         )
 
@@ -489,8 +504,10 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         where it opened, from them, and moves here at its first message
         (``TargetSessionStore._start``).
         """
-        self._workspace = SessionWorkspace(cwd=Path(cwd))
-        self._workspace_roots = derivation.adapter_config.workspace.roots
+        self._workspace = SessionWorkspace(
+            cwd=Path(cwd), roots=(Path(cwd), *derivation.adapter_config.workspace.roots)
+        )
+        self._widened_roots = ()
         self._context = context
         self._derived = derivation.session_config
 
@@ -504,15 +521,17 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         keeps, so the checkout it left is no root anymore, as on a local
         Session. Returns what undoes it.
         """
-        before = (self._workspace, self._workspace_roots, self._widened_roots)
-        self._workspace = workspace
-        self._workspace_roots = workspace.roots
-        self._widened_roots = tuple(
-            root for root in self._widened_roots if keep_widened(root)
+        before = (self._workspace, self._widened_roots)
+        kept = tuple(root for root in self._widened_roots if keep_widened(root))
+        self._workspace = SessionWorkspace(
+            cwd=workspace.cwd,
+            roots=(*workspace.roots, *kept),
+            path_space=workspace.path_space,
         )
+        self._widened_roots = kept
 
         def undo() -> None:
-            (self._workspace, self._workspace_roots, self._widened_roots) = before
+            self._workspace, self._widened_roots = before
 
         return undo
 
@@ -537,7 +556,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             )
         before = (
             self._workspace,
-            self._workspace_roots,
+            self._widened_roots,
             self._context,
             self._derived,
             self._start_folder,
@@ -548,7 +567,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         def undo() -> None:
             (
                 self._workspace,
-                self._workspace_roots,
+                self._widened_roots,
                 self._context,
                 self._derived,
                 self._start_folder,
@@ -590,30 +609,35 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         return None
 
     async def widen_workspace(self, roots: tuple[Path, ...]) -> bool:
-        # The target runtime keeps the workspace it was started with, so the
-        # folders a client names beside its cwd stay out of its reach, but an
-        # image file there is read, as on the local runtime.
-        self._widened_roots = tuple(dict.fromkeys((*self._widened_roots, *roots)))
-        return False
+        if not roots:
+            return False
+        canonical = SessionWorkspace(
+            cwd=self._workspace.cwd, roots=roots, path_space=self._workspace.path_space
+        ).roots
+        added = tuple(r for r in canonical if r not in self._workspace.roots)
+        if not added:
+            return False
+        self._widened_roots = tuple(dict.fromkeys((*self._widened_roots, *added)))
+        self._workspace = SessionWorkspace(
+            cwd=self._workspace.cwd,
+            roots=(*self._workspace.roots, *added),
+            path_space=self._workspace.path_space,
+        )
+        return True
 
     @property
     def image_source_roots(self) -> tuple[Path, ...]:
-        """Where an image file may be read from: the workspace roots, the folders
-        a client widened the Session with, and the Session's attachments folder.
+        """Where an image file may be read from: the workspace roots and the
+        Session's attachments folder.
         """
         attachments = (
             () if self._attachments_root is None else (self._attachments_root,)
         )
-        return (
-            *self._workspace.roots,
-            *self._workspace_roots,
-            *self._widened_roots,
-            *attachments,
-        )
+        return (*self._workspace.roots, *attachments)
 
     @property
     def widened_roots(self) -> tuple[Path, ...]:
-        return ()
+        return tuple(r for r in self._widened_roots if r in self._workspace.roots)
 
     def pin(self, pin: SessionPin) -> str | None:
         return self._pins.get(pin)
@@ -895,7 +919,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         await self._sync_mcps()
         return snapshot
 
-    async def read_connectors(self) -> ConnectorRouteSnapshot:
+    async def read_connectors(self) -> TargetConnectorRouteSnapshot:
         return await self.connectors.read()
 
     async def reconfigure_connectors(
@@ -904,7 +928,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         selection: ResolvedConnectorSelection,
         *,
         push_to_core: bool = True,
-    ) -> ConnectorRouteSnapshot:
+    ) -> TargetConnectorRouteSnapshot:
         snapshot = await self.connectors.reconfigure(
             catalog, selection, push_to_core=push_to_core
         )
@@ -926,7 +950,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
         async def _write() -> None:
             await self.connectors.read()
-            await write(self.connectors.api_configuration())
+            await write(self.connectors.agent_configuration())
 
         await self._try_sync("_connectors_dirty", _write)
 
@@ -937,7 +961,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
     async def suspend_connectors(
         self, *, alias: str, tool_name: str | None
-    ) -> ConnectorRouteSnapshot:
+    ) -> TargetConnectorRouteSnapshot:
         snapshot = await self.connectors.suspend(alias=alias, tool_name=tool_name)
         await self._sync_connectors()
         return snapshot
@@ -1227,7 +1251,12 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
 
 async def read_snapshot(
-    transport: TargetSessionApiTransport, session_id: str, cwd: Path, limit: int
+    transport: TargetSessionApiTransport,
+    session_id: str,
+    cwd: Path,
+    limit: int,
+    *,
+    display_roots: Sequence[Path] | None = None,
 ) -> SessionSnapshot:
     """A target Session's state with its last ``limit`` history entries, as the
     local runtime would report it.
@@ -1239,7 +1268,8 @@ async def read_snapshot(
             turns=PageRequest(limit=1),
         )
     )
-    state = ApiSessionState(session_id, [cwd], inputs_from_history=True)
+    roots: Sequence[Path] = [cwd] if display_roots is None else display_roots
+    state = ApiSessionState(session_id, roots, inputs_from_history=True)
     await asyncio.to_thread(state.reset, read, extensions)
     # Raw entries that show nothing can leave the page without a public entry to
     # anchor the cursor of the older history on: go on, with pages twice as long

@@ -39,10 +39,10 @@ timeline: Timeline = [
     "\x1b[B",  # Down — the rail's first chip, its agents item
     "\r",  # Enter — open the subagent list on the Main row
     "\x1b[B",  # Down — highlight the kept child row
-    "\r",  # Enter — open its read-only view
+    "\r",  # Enter — open its view
 ]
 
-screen_contains = ("Viewing Explore 1 read-only", _CHILD_RESULT)
+screen_contains = ("Viewing Explore 1", _CHILD_RESULT)
 screen_excludes = (
     "Explore 2",
     "Failed to resume session",

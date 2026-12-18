@@ -22,7 +22,7 @@ from functools import partial
 from pathlib import Path
 import shutil
 import sys
-from typing import TYPE_CHECKING, Any, Never, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Never, cast
 
 from mistralai.vibe.harness import sandbox_helpers
 from mistralai.vibe.harness.app_server.session import (
@@ -135,6 +135,7 @@ from mistralai.vibe.harness.runtime.process_transport import (
 from mistralai.vibe.harness.runtime.session.definition import SessionDefinition
 from mistralai.vibe.harness.runtime.session.processes import BackgroundProcessSupervisor
 from mistralai.vibe.harness.runtime.session.state import RuntimeSessionState
+from mistralai.vibe.harness.runtime.tools.handler import BuiltinToolHandler
 from mistralai.vibe.harness.runtime.tools.models import (
     ToolExecutionResult,
     ToolExecutionResultAdapter,
@@ -144,6 +145,7 @@ from mistralai.vibe.harness.runtime.tools.processes import (
     build_background_process_tool_handlers,
 )
 from mistralai.vibe.harness.runtime.tools.sandbox import (
+    SandboxToolHandler,
     SandboxToolRequest,
     StopOutcome,
     build_sandbox_tool_handlers,
@@ -767,6 +769,7 @@ class TargetSessionStore:
             session_id,
             # Its model calls send the same: ``completion_metadata`` in ``_bind``.
             lambda: self._completion_metadata(session_id),
+            http_transport_pool=self._http_transport_pool,
         )
         try:
             pins, saved_mcps, restore_mcp = await self._prepare_resumed_mcp(
@@ -783,6 +786,11 @@ class TargetSessionStore:
                 derived=derived,
                 # The context of the folder it runs in now: a move replaces it.
                 context=lambda: request.context if opened is None else opened.context,
+                workspace_roots=lambda: (
+                    request.derivation.adapter_config.workspace.roots
+                    if opened is None
+                    else opened.workspace.roots
+                ),
                 prior_runtime=prior_runtime,
                 mcp=mcp if restore_mcp is None else None,
                 connectors=connectors,
@@ -968,7 +976,7 @@ class TargetSessionStore:
                         write_mcps=commands.write_mcps,
                     )
                     await connectors.read()
-                    await commands.write_connectors(connectors.api_configuration())
+                    await commands.write_connectors(connectors.agent_configuration())
                 else:
                     session.mark_capabilities_dirty()
             except BaseException:
@@ -2287,6 +2295,7 @@ class TargetSessionStore:
         prior_runtime: _RuntimeState | None,
         mcp: TargetSessionMCP | None,
         connectors: TargetSessionConnectors,
+        workspace_roots: Callable[[], tuple[Path, ...]] | None = None,
         restore_mcp: Callable[[AgentConfig | None], None] | None = None,
     ) -> LocalManagerAttachment:
         prior_genai = self._genai_spans.snapshot(session_id)
@@ -2324,6 +2333,7 @@ class TargetSessionStore:
                 mcp=mcp,
                 connectors=connectors,
                 derived=derived,
+                workspace_roots=workspace_roots,
             )
             record = _OpenRecord(
                 observations=observations,
@@ -2920,14 +2930,6 @@ class TargetSessionStore:
         )
         command_environment_mode = _command_environment_mode(open_state, root)
         session_dir = self._sessions / session_id
-        executor = _HostTools(
-            workspace,
-            read_roots=(saved_outputs_dir(session_dir),),
-            windows_shell=(
-                None if command_environment_mode == "unix" else command_environment_mode
-            ),
-            bash_env=partial(self._bash_env, owner),
-        )
         # Reported to clients, which list, follow and stop them.
         processes = BackgroundProcessToolHandler(
             TransportBackgroundProcessGateway(
@@ -2965,7 +2967,9 @@ class TargetSessionStore:
             definition=definition,
             registrations=registrations,
             runtime_builtin_tools={
-                **build_sandbox_tool_handlers(executor),
+                **self._sandbox_tool_handlers(
+                    owner, session_dir, workspace, command_environment_mode
+                ),
                 **build_background_process_tool_handlers(processes),
             },
             command_environment=_command_environment(command_environment_mode),
@@ -2978,6 +2982,50 @@ class TargetSessionStore:
             completion_budget=_SessionBudget(self._runtime, owner),
             mcp_host=_SessionMCPHost(self._runtime, owner),
             connector_host=_SessionConnectorHost(self._runtime, owner),
+        )
+
+    def _sandbox_tool_handlers(
+        self,
+        owner: str,
+        session_dir: Path,
+        workspace: Path,
+        command_environment_mode: CommandEnvironmentMode,
+    ) -> dict[core_protocol.RuntimeBuiltinToolName, BuiltinToolHandler]:
+        extra_roots = partial(
+            self._extra_roots, owner, workspace, workspace.expanduser().resolve()
+        )
+        bash_env = partial(self._bash_env, owner)
+        executor = _HostTools(
+            workspace,
+            extra_roots=extra_roots,
+            windows_shell=(
+                None if command_environment_mode == "unix" else command_environment_mode
+            ),
+            bash_env=bash_env,
+        )
+        return {
+            **build_sandbox_tool_handlers(executor),
+            "file_system.read_file": SandboxToolHandler(
+                "file_system.read_file",
+                _HostTools(
+                    workspace,
+                    extra_roots=extra_roots,
+                    read_roots=(saved_outputs_dir(session_dir),),
+                    bash_env=bash_env,
+                ),
+            ),
+        }
+
+    def _extra_roots(
+        self, owner: str, workspace: Path, primary: Path
+    ) -> tuple[Path, ...]:
+        runtime_state = self._runtime.get(owner)
+        if runtime_state is None or runtime_state.workspace_roots is None:
+            return ()
+        return tuple(
+            root
+            for root in runtime_state.workspace_roots()
+            if root.is_absolute() and root not in {workspace, primary}
         )
 
     async def _bash_env(self, owner: str) -> dict[str, str]:
@@ -4812,6 +4860,9 @@ def _command_environment(
             return core_protocol.PowerShellCommandEnvironment()
 
 
+_FILE_TOOL_OPERATIONS = frozenset({"read_file", "write_file", "edit"})
+
+
 def _merge_env(base: Mapping[str, str], overlay: Mapping[str, str]) -> dict[str, str]:
     merged = dict(base)
     if not overlay:
@@ -4828,23 +4879,74 @@ def _merge_env(base: Mapping[str, str], overlay: Mapping[str, str]) -> dict[str,
 class _HostTools:
     """Run built-in file tools and ``bash`` in one folder, as on local Sessions."""
 
+    supports_outside_default_scope: ClassVar[bool] = True
+
     def __init__(
         self,
         workspace: Path,
         *,
         bash_env: Callable[[], Awaitable[Mapping[str, str]]],
-        windows_shell: str | None = None,
+        extra_roots: Callable[[], Sequence[Path]] | None = None,
         read_roots: Sequence[Path] = (),
+        windows_shell: str | None = None,
     ) -> None:
         self._workspace = workspace
-        self._read_roots = [str(root) for root in read_roots]
+        self._extra_roots = extra_roots
+        self._read_roots = tuple(read_roots)
         self._windows_shell = windows_shell
         self._bash_env = bash_env
 
+    def _scope_extra_roots(self, *, include_read_roots: bool) -> tuple[Path, ...]:
+        roots: list[Path] = []
+        if self._extra_roots is not None:
+            roots.extend(self._extra_roots())
+        if include_read_roots:
+            roots.extend(self._read_roots)
+        return tuple(
+            dict.fromkeys(
+                root for root in roots if root.is_absolute() and root != self._workspace
+            )
+        )
+
+    def _operation_extra_roots(self, operation: str) -> list[str]:
+        if operation not in _FILE_TOOL_OPERATIONS:
+            return []
+        return [
+            str(root)
+            for root in self._scope_extra_roots(
+                include_read_roots=operation == "read_file"
+            )
+        ]
+
+    def resolve_outside_default_scope_path(self, requested: str) -> Path:
+        return sandbox_helpers.path_policy.resolve_outside_default_scope_path(
+            self._workspace, requested
+        ).path
+
+    def is_outside_default_scope_path(self, requested: str, resolved: Path) -> bool:
+        try:
+            default_resolved = sandbox_helpers.path_policy.resolve_file_tool_path(
+                self._workspace,
+                requested,
+                extra_roots=self._scope_extra_roots(include_read_roots=True),
+            ).path
+            default_canonical = (
+                sandbox_helpers.path_policy.resolve_outside_default_scope_path(
+                    self._workspace, str(default_resolved)
+                ).path
+            )
+        except (sandbox_helpers.SandboxToolError, OSError, ValueError):
+            return True
+        return default_canonical != resolved
+
     async def execute(self, request: SandboxToolRequest) -> ToolExecutionResult:
-        payload = {**request.arguments, "workspace": str(self._workspace)}
-        if request.operation == "read_file" and self._read_roots:
-            payload["extra_roots"] = self._read_roots
+        payload: dict[str, Any] = {
+            **request.arguments,
+            "workspace": str(self._workspace),
+        }
+        payload.pop("extra_roots", None)
+        payload.pop("allow_outside_default_scope", None)
+        payload.pop("authorized_path", None)
         if request.operation == "bash":
             if self._windows_shell is not None:
                 payload["command_environment"] = self._windows_shell
@@ -4866,6 +4968,13 @@ class _HostTools:
             else:
                 response = await _target_bash_runner.run_target_bash(payload, env=env)
         else:
+            extra = self._operation_extra_roots(request.operation)
+            if extra:
+                payload["extra_roots"] = extra
+            if request.allow_outside_default_scope:
+                payload["allow_outside_default_scope"] = True
+                if request.authorized_path is not None:
+                    payload["authorized_path"] = request.authorized_path
             response = await asyncio.to_thread(
                 sandbox_helpers.execute,
                 request.operation,
@@ -5116,6 +5225,7 @@ class _RuntimeState:
     mcp: TargetSessionMCP | None = None
     connectors: TargetSessionConnectors | None = None
     derived: Callable[[], LocalRuntimeAdapterConfig] | None = None
+    workspace_roots: Callable[[], tuple[Path, ...]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -34,6 +34,7 @@ fn parses_the_child_session_wire_shape() {
         "updatedAt": 6,
     }));
     assert_eq!(session.status, SessionStatus::Running);
+    assert_eq!(session.active_turn_id.as_deref(), Some("turn-1"));
     assert_eq!(session.context_tokens(), 100);
 }
 
@@ -82,6 +83,7 @@ fn only_a_failed_status_carries_its_error() {
     assert_eq!(failed.failure.as_deref(), Some("ReadError"));
     let idle = with_status(serde_json::json!({"type": "idle", "message": "stray"}));
     assert_eq!(idle.failure, None);
+    assert_eq!(idle.active_turn_id, None);
 }
 
 #[test]

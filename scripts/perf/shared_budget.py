@@ -162,6 +162,17 @@ HEADER = """\
 # reopen peak keeps 75, the 96-turn one 272.
 # `[target/empty] peak_open_fds` was raised for the background worker's stderr pipe (VIBE-7476):
 # one file descriptor while a worker runs, measured 23 on dashboard-prs build 500179.
+# Lowered with Harness 0.1.49 (#105665: shared HTTP pool, MCP loaded lazily) and HAR-1784 (#105360):
+# `shared_budget lower` over three builds of one head (dashboard-prs 499417, 499781, 501368; 9
+# target_memory repeats). Down: target `total_http_clients` (empty 1, history 0 and subagents 1,
+# as measured in every report), subagents `peak_open_fds`, the 12-turn reopen `json_dump_kib`
+# row and the 96-turn attach `json_dump_kib` row. Kept: the 12-turn and 96-turn attach and
+# reopen `store_read_mib` rows and the 12-turn attach and 96-turn reopen `json_dump_kib` rows
+# (the builds differ by up to 25 %, more than their headroom; the 12-turn reopen read 41 MiB on
+# dashboard-prs 505795, over the 39.1 that `lower` gave), the
+# 12-turn close, reopen and reopen_close held rows (single repeats reach 105 MiB when no
+# collection has run yet), and the attach held rows (above). The six rows `lower` would add for
+# the target `resident` scenario are left out.
 """
 
 

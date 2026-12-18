@@ -3,7 +3,7 @@
 mod detail;
 
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -20,10 +20,12 @@ const MAX_HEIGHT_RATIO: (u16, u16) = (7, 10);
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let max_height = (area.height * MAX_HEIGHT_RATIO.0 / MAX_HEIGHT_RATIO.1).max(2);
+    let can_draw_box = area.height >= 3 && max_height >= 3;
     let rows = rows(
         app,
         area.width.saturating_sub(4),
         max_height.saturating_sub(2),
+        can_draw_box,
     );
     let box_height = (rows.lines.len() as u16 + 2).min(max_height);
     super::bottom_app::draw(
@@ -48,6 +50,7 @@ struct ApprovalRows {
 
 fn draw_box(app: &mut App, f: &mut Frame, area: Rect, rows: ApprovalRows) {
     if area.height < 3 {
+        app.approval.list.layout_rows(0, Rect::default());
         return;
     }
     popup_box::frame(f, area, on_bg::border());
@@ -72,7 +75,7 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, rows: ApprovalRows) {
     scrollbar::column(app, f, target, x, detail, total, scroll);
 }
 
-fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
+fn rows(app: &mut App, width: u16, max_rows: u16, can_draw_box: bool) -> ApprovalRows {
     let Some(callback) = app.approval.active.as_ref() else {
         return ApprovalRows {
             lines: Vec::new(),
@@ -84,7 +87,7 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
             option_count: 0,
         };
     };
-    let options = crate::approval::options(&callback.detail);
+    let mut options = crate::approval::options(&callback.detail);
     let labels = callback
         .detail
         .required_permissions
@@ -111,14 +114,46 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
     let help = super::hint_line::lines(nav.as_deref().unwrap_or(HELP), width);
     let reserved = options.len() + 2 + help.len();
     let title_limit = (max_rows as usize).saturating_sub(reserved);
-    let title =
-        crate::utils::text::ellipsize(&title, usize::from(width).saturating_mul(title_limit));
-    let mut title_rows = wrap_hard(&title, width as usize)
-        .into_iter()
-        .map(|text| Line::from(Span::styled(text, title_style)))
-        .collect::<Vec<_>>();
-    title_rows.truncate(title_limit);
-    let detail_capacity = (max_rows as usize).saturating_sub(title_rows.len() + reserved);
+    let mut title_rows = styled_title_rows(&title, width, title_limit, title_style);
+    let mut available_below_title = (max_rows as usize).saturating_sub(title_rows.len() + reserved);
+    let outside = callback.detail.is_outside_default_scope();
+    let outside_header = detail::outside_header(&callback.detail, width);
+    let effect = &callback.detail.effect;
+    if effect.kind == "shell" && available_below_title > outside_header.len() + 1 {
+        let description = effect
+            .input
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let summary = crate::utils::text::single_line(description);
+        if !summary.is_empty() {
+            available_below_title -= 1;
+            title_rows.push(Line::styled(
+                crate::utils::text::ellipsize(&summary, width.into()),
+                theme::muted_style(),
+            ));
+        }
+    }
+    let has_resolved_path = callback.detail.resolved_path().is_some();
+    let outside_blocked = outside
+        && (!can_draw_box
+            || !has_resolved_path
+            || outside_header.is_empty()
+            || available_below_title < outside_header.len());
+    let outside_notice_visible = !outside_blocked;
+    let prev_notice_visible = app.approval.outside_scope_notice_visible;
+    app.approval.outside_scope_notice_visible = Some(outside_notice_visible);
+    if outside
+        && prev_notice_visible.is_some()
+        && prev_notice_visible != Some(outside_notice_visible)
+    {
+        app.approval.list.cancel();
+    }
+    let detail_capacity = if outside_notice_visible {
+        available_below_title.saturating_sub(outside_header.len())
+    } else {
+        0
+    };
     let same_detail = app.approval.detail_callback_id.as_deref()
         == Some(callback.address.callback_id.as_str())
         && app.approval.detail_width == width;
@@ -132,22 +167,24 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
     let max_scroll = known_total.unwrap_or(0).saturating_sub(detail_capacity);
     let mut detail_scroll = app.approval.detail_scroll.min(max_scroll);
     let detail_width = width.saturating_sub(u16::from(previous_scrollbar));
-    let mut detail_rows = detail::window(
-        &callback.detail.effect,
-        app.approval.detail_preview.as_ref(),
-        callback.detail.reason.as_deref(),
-        detail_width,
-        detail_scroll,
-        detail_capacity,
-        known_total,
-    );
+    let mut detail_rows = if outside_notice_visible {
+        detail::window(
+            &callback.detail,
+            app.approval.detail_preview.as_ref(),
+            detail_width,
+            detail_scroll,
+            detail_capacity,
+            known_total,
+        )
+    } else {
+        detail::Rows::default()
+    };
     let scrollbar = detail_capacity > 0 && detail_rows.total > detail_capacity;
-    if scrollbar != previous_scrollbar {
+    if outside_notice_visible && scrollbar != previous_scrollbar {
         detail_scroll = 0;
         detail_rows = detail::window(
-            &callback.detail.effect,
+            &callback.detail,
             app.approval.detail_preview.as_ref(),
-            callback.detail.reason.as_deref(),
             width.saturating_sub(u16::from(scrollbar)),
             detail_scroll,
             detail_capacity,
@@ -158,14 +195,42 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
     app.approval.detail_scroll = detail_scroll;
     app.approval.detail_rows = detail_rows.total;
     app.approval.detail_viewport = detail_viewport;
-    app.approval.detail_callback_id = Some(callback.address.callback_id.clone());
+    app.approval.detail_callback_id =
+        outside_notice_visible.then(|| callback.address.callback_id.clone());
     app.approval.detail_width = width;
+    if outside_notice_visible {
+        title_rows.extend(outside_header);
+    } else {
+        options.retain(|option| option.decision != ApprovalDecisionType::Approve);
+        let short_reserved = options.len() + 2 + help.len();
+        let short_title_limit = (max_rows as usize).saturating_sub(short_reserved);
+        let notice_text = if has_resolved_path {
+            "Outside workspace — enlarge terminal to review path, or Deny"
+        } else {
+            "Outside workspace — resolved path missing; Deny only"
+        };
+        title_rows = styled_title_rows(notice_text, width, short_title_limit, title_style);
+    }
     let detail_start = title_rows.len() as u16;
     title_rows.extend(detail_rows.lines);
     title_rows.push(Line::default());
     let options_start = title_rows.len() as u16;
     let option_count = options.len();
-    title_rows.extend(option_rows(options, app.approval.list.selected(), width));
+    let selected = if outside && outside_notice_visible && prev_notice_visible != Some(true) {
+        options
+            .iter()
+            .position(|option| option.decision == ApprovalDecisionType::Deny)
+            .unwrap_or_else(|| option_count.saturating_sub(1))
+    } else {
+        app.approval
+            .list
+            .selected()
+            .min(option_count.saturating_sub(1))
+    };
+    if app.approval.list.selected() != selected {
+        app.approval.list.highlight(selected);
+    }
+    title_rows.extend(option_rows(options, selected, width));
     title_rows.push(Line::default());
     title_rows.extend(help);
     ApprovalRows {
@@ -177,6 +242,15 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
         options_start,
         option_count,
     }
+}
+
+fn styled_title_rows(text: &str, width: u16, limit: usize, style: Style) -> Vec<Line<'static>> {
+    let text = crate::utils::text::ellipsize(text, usize::from(width).saturating_mul(limit));
+    wrap_hard(&text, width as usize)
+        .into_iter()
+        .take(limit)
+        .map(|row| Line::from(Span::styled(row, style)))
+        .collect()
 }
 
 fn option_rows(

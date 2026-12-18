@@ -45,8 +45,8 @@ request_methods = frozenset({"session/read"})
 
 
 screen_contains = (
-    "Viewing Explore 1 read-only",
-    "This subagent is ready for a new instruction. Return to Main conversation and ask the main agent to give it a new",
+    "Viewing Explore 1",
+    "This subagent is ready for a new instruction. Return to Main conversation to give it a new goal.",
     _CHILD_RESULT,
 )
 screen_excludes = ("Waiting for input",)

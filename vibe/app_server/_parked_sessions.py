@@ -38,7 +38,9 @@ from vibe.app_server._session_backend_port import (
     SessionBackendScheduledWork,
     SessionBackendTreeTurnWork,
     SessionBackendTurnEndActions,
+    SessionBackendTurnFacts,
     SessionBackendTurnWork,
+    waits_for_user,
 )
 from vibe.app_server.models import BlockedSessionStatus, RunningSessionStatus
 from vibe.app_server.protocol import (
@@ -65,6 +67,10 @@ class ParkedChannel:
     scheduled loops and its subagents' turns keep it running too. A client that
     closes its channel wants the session closed once its own turn ends (Desktop
     closes one to delete or archive it).
+    ``stops_waiting_for_user``: a turn that waits for an approval or a
+    question stops it, as ``session/stop`` would, the turn saved as running:
+    on the shared server no connection may answer a session no client holds.
+    So does a session that cannot tell without a read whether it waits.
     """
 
     def __init__(
@@ -73,16 +79,20 @@ class ParkedChannel:
         *,
         server_resumed: bool,
         loop_handoff: LoopHandoffProbe | Callable[[], bool] | bool = False,
+        stops_waiting_for_user: bool = False,
     ) -> None:
         self.server = server
         self.server_resumed = server_resumed
         self._loop_handoff = loop_handoff
+        self._stops_waiting_for_user = stops_waiting_for_user
         # With ``server_resumed``, once the turn it was parked for ended, turns its
         # loops start are the loops' work, not that turn carrying on.
         self._turn_over = not _has_turn_work(server._root)
 
     def keeps_running(self) -> bool:
         root = self.server._root
+        if self._stops_waiting_for_user and _may_wait_for_user(root):
+            return False
         handoff = (
             self._loop_handoff.available_now
             if isinstance(self._loop_handoff, LoopHandoffProbe)
@@ -139,6 +149,16 @@ class ParkedChannel:
         owner: tuple[str, str, str, str] | None = None,
     ) -> dict[str, Any] | None:
         return await self.server.answer_held(session_id, method, params, owner=owner)
+
+
+def _may_wait_for_user(root: SessionBackend | None) -> bool:
+    """From the session's memory, with no read. A backend that tells its turn
+    only by a read may wait unseen, so it counts as waiting: a target runtime
+    session, which a resume opens with its saved runtime, is not kept running
+    in the background.
+    """
+    facts = root.turn_facts() if isinstance(root, SessionBackendTurnFacts) else None
+    return facts is None or waits_for_user(facts)
 
 
 def _compacting(root: SessionBackend | None) -> bool:
@@ -206,6 +226,7 @@ def park_running_session(
         server,
         server_resumed=server._left_turn_session == root.session_id,
         loop_handoff=loop_handoff,
+        stops_waiting_for_user=open_sessions.enforces_ownership,
     )
     if not parked.keeps_running():
         return False
