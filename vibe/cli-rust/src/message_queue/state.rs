@@ -1,23 +1,37 @@
-//! Desired and in-flight state for merged queue replacements.
+//! Desired and in-flight state for queue item replacements.
 
 use super::QueueController;
 
 impl QueueController {
-    /// Hand a group whose head left to its oldest remaining prompt, returning the new server id.
-    pub(super) fn rekey_group(&mut self, server_message_id: &str) -> String {
-        let mut members = self
-            .items
-            .iter_mut()
-            .filter(|item| item.server_message_id == server_message_id);
-        let Some(head) = members.next() else {
-            return server_message_id.to_owned();
-        };
-        let new_id = head.message_id.clone();
-        head.server_message_id.clone_from(&new_id);
-        for item in members {
-            item.server_message_id.clone_from(&new_id);
+    /// Uncapped: every removed prompt's answer is still owed, however many overlap.
+    pub(super) fn remember_removed(&mut self, message_id: String) {
+        self.removed_unanswered.push(message_id);
+    }
+
+    /// Forget a removed prompt the server refused: nothing of it is left to remove.
+    pub(super) fn forget_removed(&mut self, message_id: &str) -> bool {
+        super::take_id(&mut self.removed_unanswered, message_id)
+    }
+
+    /// A removed prompt the server accepted: it waits for its `queue/remove`, so queue updates still skip it.
+    pub(super) fn accept_removed(&mut self, message_id: &str) -> bool {
+        if !super::take_id(&mut self.removed_unanswered, message_id) {
+            return false;
         }
-        new_id
+        self.removed_accepted.push(message_id.to_owned());
+        true
+    }
+
+    /// Forget accepted removals a queue update no longer lists: the server dropped their items.
+    pub(super) fn forget_unlisted_removals(&mut self, listed: &[&str]) {
+        self.removed_accepted
+            .retain(|message_id| listed.contains(&message_id.as_str()));
+    }
+
+    pub(super) fn was_removed(&self, message_id: &str) -> bool {
+        (self.removed_unanswered.iter())
+            .chain(&self.removed_accepted)
+            .any(|known| known == message_id)
     }
 
     pub(super) fn revise_group(&mut self, server_message_id: &str) -> u64 {

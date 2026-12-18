@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage the pinned gh and glab release binaries for one build target into
+# Stage the pinned gh and glab release binaries (gh only on windows-aarch64) for one build target into
 # .native-build/cli-binaries/. vibe-app-server.spec collects them from there
 # into _internal/vibe/bin/, where the session artifact detector looks them up
 # (approach C: system PATH first, bundled binary second).
@@ -138,7 +138,7 @@ case "${os}-${arch}" in
     ;;
   windows-aarch64)
     gh_archive="gh_${gh_version}_windows_arm64.zip"
-    # glab 1.62.0 has no Windows arm64 build: the artifact detector uses a glab on PATH instead.
+    # glab 1.62.0 has no Windows arm64 build: GitLab MR detection there needs a glab on PATH.
     glab_archive=""
     ;;
   *)

@@ -79,10 +79,17 @@ def _catalogs(responses: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _drain_queue_on_turn_start(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Follow each started turn with the queue update that retires its item."""
+    """Follow each started turn with the queue update that retires its item.
+
+    A scenario that lists the queue right after the start keeps its own update:
+    an empty one would drop the prompts still queued behind the started one.
+    """
     drained: list[dict[str, Any]] = []
-    for event in batch:
+    for index, event in enumerate(batch):
         drained.append(event)
+        following = batch[index + 1] if index + 1 < len(batch) else {}
+        if following.get("method") == "turn/queueUpdated":
+            continue
         if event.get("method") == "turn/started":
             drain = turn_queue_updated()
             # The drain belongs to the turn's session, which a clear may replace.

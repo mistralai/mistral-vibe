@@ -12,7 +12,7 @@ from e2e.app_server.events import (
 )
 from e2e.app_server.scenario import Timeline
 
-held = [queued_turn(2, "second\n\nthird")]
+held = [queued_turn(2, "second"), queued_turn(3, "third")]
 on_request = {
     "turn/interrupt": [turn_interrupted(), turn_queue_updated(held, paused=True)]
 }

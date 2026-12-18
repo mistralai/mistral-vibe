@@ -119,6 +119,7 @@ pub fn dangerous_directory_text(reason: &str) -> String {
 /// cache. Failures are logged, never surfaced. Replay runs have no PyPI, so
 /// the check stays offline there like the other replay-gated subsystems.
 fn spawn_background_update_check(enabled: bool) {
+    use crate::update_notifier::gateway::UpdateGateway;
     if !enabled || crate::utils::is_replaying() {
         return;
     }
@@ -127,18 +128,27 @@ fn spawn_background_update_check(enabled: bool) {
         let gateway =
             crate::update_notifier::gateway::UpdateCheckGateway::for_project("mistral-vibe").await;
         let now = crate::utils::now_unix();
-        if let Err(error) = crate::update_notifier::update::get_update_if_available(
+        let current = env!("CARGO_PKG_VERSION");
+        let checked = crate::update_notifier::update::get_update_if_available(
             &gateway,
-            env!("CARGO_PKG_VERSION"),
+            current,
             &repository,
             now,
             false,
         )
-        .await
-        {
-            // A failed cache write never reaches here: it is logged inside.
-            tracing::warn!("Update check failed: {}", error.message)
+        .await;
+        // A failed cache write never reaches here: it is logged inside.
+        if let Err(error) = &checked {
+            tracing::warn!("Update check failed: {}", error.message);
         }
+        crate::update_notifier::uv_warm::warm_after_check(
+            &checked,
+            gateway.source(),
+            &repository,
+            current,
+            now,
+        )
+        .await;
     });
 }
 

@@ -60,9 +60,18 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPTransportFactory,
     ResolvedMCPServerConfig,
 )
+from mistralai_vibe_local_harness.vibe._mcp_stdio_reader import (
+    install_message_joining_reader,
+)
 from mistralai_vibe_local_harness.vibe._ssl import build_ssl_context
 
 logger = logging.getLogger(__name__)
+
+# Process-wide, on purpose: the SDK builds its stdout reader inside `stdio_client`,
+# so every stdio client of the process reads through the replacement; see
+# `_mcp_stdio_reader`.
+install_message_joining_reader()
+
 _JSON_VALUE = TypeAdapter(JsonValue)
 _JSON_SCHEMA = TypeAdapter(JsonSchema)
 _TRANSPORT_FAILURES = (

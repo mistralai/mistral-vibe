@@ -98,6 +98,10 @@ from vibe.app_server._host_hooks import (
 )
 from vibe.app_server._ignored_tool_settings import ignored_tool_settings
 from vibe.app_server._imports import build_local_imports_service
+from vibe.app_server._large_output_limits import (
+    LARGE_OUTPUT_MAX_TOKENS,
+    LARGE_OUTPUT_VISIBLE_TOKENS,
+)
 from vibe.app_server._launch_context import (
     client_launch_context,
     desktop_mcp_client_info,
@@ -279,12 +283,6 @@ from vibe.utils.session_environment import (
 )
 
 _SHORT_SESSION_ID_LENGTH = 8
-# A tool result past about 16,000 characters is saved to a file, and the model
-# gets its first and last 4,000 or so with the file's path. The Harness Core
-# counts about four characters a token. The gap between the two keeps a result
-# just over the threshold from being saved for little gain.
-_LARGE_OUTPUT_MAX_TOKENS = 4_000
-_LARGE_OUTPUT_VISIBLE_TOKENS = 2_000
 
 
 def _web_search_available(
@@ -3470,8 +3468,8 @@ class HarnessProcess:
                             file_system=FILE_SYSTEM,
                             command_environment=command_environment,
                             large_output=RustFilesystemLargeOutputPolicy(
-                                max_output_tokens=_LARGE_OUTPUT_MAX_TOKENS,
-                                model_visible_output_tokens=_LARGE_OUTPUT_VISIBLE_TOKENS,
+                                max_output_tokens=LARGE_OUTPUT_MAX_TOKENS,
+                                model_visible_output_tokens=LARGE_OUTPUT_VISIBLE_TOKENS,
                             ),
                             bash_timeout=bash_timeout,
                             bash=RustBashSettings(

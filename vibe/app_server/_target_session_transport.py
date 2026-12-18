@@ -61,6 +61,8 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     EventsReadParams,
     MessageSendParams,
     MessageSendResponse,
+    SessionCompactParams,
+    SessionCompactResponse,
     SessionHistoryListResponse,
     SessionReadParams,
     SessionReadResponse,
@@ -85,7 +87,6 @@ logger = logging.getLogger(__name__)
 
 _STREAM_ITEM: TypeAdapter[TransportStreamItem] = TypeAdapter(TransportStreamItem)
 _SMALLEST_PAGE = PageRequest(limit=1)
-
 type StartSession = Callable[[], Awaitable[str]]
 """Start the Session in the target runtime; returns the start's event ID."""
 
@@ -342,12 +343,14 @@ class TargetSessionApiTransport:
                 and self._process_updates == process_updates
             ):
                 self.processes_run = _any_running(result.state.background_processes)
-            if isinstance(params, SessionReadParams):
-                result = _without_unasked_pages(result, params)
             if self._start_event_id and result.last_event_id == self._start_event_id:
                 result = result.model_copy(update={"last_event_id": ""})
         elif isinstance(result, TurnStartResponse):
             self._record_turn_start(result.turn.id)
+        if isinstance(params, SessionReadParams | SessionCompactParams) and isinstance(
+            result, SessionReadResponse | SessionCompactResponse
+        ):
+            result = _without_unasked_pages(result, params)
         return result
 
     async def _send(
@@ -679,8 +682,12 @@ class TargetSessionApiTransport:
 
 
 def _paged(params: SessionModel) -> SessionModel:
-    """``params``, with a read's missing history and Turn pages as the smallest ones."""
-    if not isinstance(params, SessionReadParams):
+    """``params``, with the history and Turn pages a read or a compaction did not ask for as the
+    smallest ones: the app server reads the state it replies with itself. A runtime that does not
+    take them ignores them, as every Session model ignores a field it does not know, and answers
+    whole.
+    """
+    if not isinstance(params, SessionReadParams | SessionCompactParams):
         return params
     return params.model_copy(
         update={
@@ -690,10 +697,12 @@ def _paged(params: SessionModel) -> SessionModel:
     )
 
 
-def _without_unasked_pages[ReadT: SessionReadResponse](
-    read: ReadT, params: SessionReadParams
-) -> ReadT:
-    """``read`` without the pages ``params`` did not ask for (see ``_paged``)."""
+def _without_unasked_pages[ReplyT: SessionReadResponse | SessionCompactResponse](
+    read: ReplyT, params: SessionReadParams | SessionCompactParams
+) -> ReplyT:
+    """``read``, the reply to a read or a compaction, without the pages ``params`` did not ask
+    for (see ``_paged``).
+    """
     update: dict[str, Any] = {}
     if params.history is None:
         update["history"] = None

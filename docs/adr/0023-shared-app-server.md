@@ -38,13 +38,33 @@ with `CI` set. The wire contract is in the
 - **On the shared server, only a session's holder connection writes to it.**
   Every request about a session is a write unless it is on the reference's
   short list of reads and holder-routed metadata changes, so a new method is a
-  write by default. A write to a session open with no holder (parked, or
-  running a left turn), including a pending-approval answer, is refused until
-  take-over exists. Take-over will need a connection that passed the checks and
-  a user action in that CLI (VIBE-6438). Background sessions, which are what
-  creates sessions with no holder, are VIBE-6433 and VIBE-6437. `initialize`
-  reserves a `holdToken` so that a reconnecting client can later reclaim its
-  sessions without amending this record.
+  write by default. A write to a session open with no holder (a background
+  session), including a pending-approval answer, is refused, with one
+  exception: a `session/resume` of a background session from a connection that
+  passed the checks, of the same account, takes it back and becomes its
+  holder. The CLI sends it only
+  on a user action (`vibe --resume <id>`, or opening the session in the
+  Sessions page). Every other take-over, such as watching a background session
+  from a second CLI, will need a connection that passed the checks and a user
+  action in that CLI (VIBE-6438). `initialize` reserves a `holdToken` so that a
+  reconnecting client can later reclaim its sessions without amending this
+  record.
+- **A CLI session may keep running in the background** (VIBE-6433,
+  VIBE-6434). Its holder sets one switch on its connection,
+  `session/clientLoss/update`, whose default is to stop. When the connection
+  ends without `session/stop`, whether the CLI quit or was lost (crash, closed
+  terminal, SIGHUP, closed Windows console), the server reads the switch: keep
+  parks a session whose turn runs, with no holder (never one on the target
+  runtime, which is stopped as with the switch off); stop stops it as
+  `session/stop` does. Nothing has to run in the CLI as it goes, and the CLI
+  sends `session/stop` only when its session is to stop. A background turn
+  that waits for an approval or a question is stopped, since nobody can answer
+  it. With session logging enabled, `vibe --resume` continues the saved turn
+  with the approval or question still open. Queued prompts do not survive a stop.
+- **The server says why it closes.** Before it ends the connections of a
+  drain, it sends each client `server/closing` with its reason (today `stop`
+  or `signal`; values may be added), so that a CLI tells a stop from a crash
+  (VIBE-7268).
 - **One connection is one channel** of the multiplexed server, with
   per-channel state. A connection sends its environment. Every subprocess the
   server starts for a session (commands, hooks, MCP servers, background
@@ -57,9 +77,11 @@ with `CI` set. The wire contract is in the
   never from the server's process environment, from which the server removes
   keys and settings-layer `VIBE_*` variables at start. The
   server's own working directory is never a user folder.
-- **Lifetime follows the work, not a terminal.** The server stops once no
-  client is connected and no session runs a turn, after a short grace. A lost
-  client's session is handled by a per-connection policy.
+- **Lifetime follows the work, not a terminal.** The server stops once no client
+  is connected and no session runs a turn, after a short grace. A background
+  turn keeps it up: it stops about that grace after the last one ends with no
+  client connected. A lost client's session is handled by its connection's
+  switch above.
 - **The CLI starts the server itself, detached, on demand.** It is never bound
   to the starting CLI's lifetime (`kill_on_drop`, process-group kill,
   `PR_SET_PDEATHSIG`, the CLI's Job Object). It is never an OS service. A
@@ -72,8 +94,10 @@ with `CI` set. The wire contract is in the
   its install changed, stops taking connections, keeps serving the CLIs
   already connected and exits once they are gone and no turn runs. An old
   window that loses its connection after the update cannot connect again: its
-  user resumes the session with `vibe --resume` from the new `vibe`. Planned,
-  not yet in place (a sub-issue of VIBE-6432): once its endpoint is
+  user can reopen a saved session with `vibe --resume` from the new `vibe`.
+  A background session still running on the old server cannot be taken back
+  from the new `vibe` until its turn ends. Planned, not yet in place (a
+  sub-issue of VIBE-6432): once its endpoint is
   published, the server imports in the background the modules it would
   otherwise load on first use, without delaying its start, so that fewer
   imports read the new files later. Running each server from its own
@@ -88,9 +112,20 @@ compatible with each other. Only the hello must. Any process of the user can
 reach a local endpoint, including commands the agent runs, and the CLI has no
 OS sandbox for them. So the peer checks reject the simple cases, and session
 ownership protects a session the user holds even from a process that passed
-them. Sessions with no holder remain a known risk until a sandbox exists. A
-security review is required before the shared server is on by default
-(VIBE-6440).
+them. Sessions with no holder remain a known risk until a sandbox exists.
+Background sessions are what creates them: a background turn runs on with the
+environment and folder of the CLI that left it, and no connection may write to
+it until a user takes it back. A security review is required before the shared
+server is on by default (VIBE-6440).
+
+The keep-or-stop choice is read by the server when the connection ends, not
+sent by the CLI as it goes, because a crashed CLI, a closed terminal or a
+closed Windows console (about 5 s, with no handler in `vibe-rs`) cannot be
+relied on to send anything. Stopping a background turn that waits for the user
+keeps it from holding the server up for good on a question nobody can answer.
+Taking a session back with `vibe --resume` reuses the multiplexed server's
+attach of a parked session, and the explicit user action is the condition
+this record already set for a take-over.
 
 In-place updates already break long-lived processes, rarely, and they fail
 new sessions rather than crash the process. Over 90 days, Sentry shows lazy
@@ -122,6 +157,11 @@ installs will remove it.
   nothing. Otherwise it is a write.
 - Keep the endpoint, run directory and registry out of tool, hook and MCP
   environments.
+- Decide what happens to a lost client's session in the server, from the
+  switch its holder set, never from code that must run in the departing CLI.
+- Take a background session back only on its `session/resume`, and send that
+  resume from the CLI only for a user action. Never attach to a background
+  session, or answer its callbacks, on any other request.
 - Keep `vibe -p` and the other private paths on `Connect::Spawn`.
 
 ## Flag To User When
@@ -130,6 +170,8 @@ installs will remove it.
   session's own command reach a shared server.
 - A change lets a connection write to a session a CLI connection holds
   without a take-over.
+- A change keeps a CLI session running with no holder other than through its
+  holder's switch, or lets a background turn wait for the user.
 - A change ties the shared server's lifetime to one terminal, or makes a
   private path use the shared server.
 - A change installs an OS service for the shared server.

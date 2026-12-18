@@ -18,6 +18,16 @@
 # 0.2 s); no limit was raised (README, "A steady measurement").
 # `t12_reopen_store_read_mib` was raised once more for the input read-back of a window that
 # starts inside a Turn (#97535): dashboard-prs build 457493 measured 61.2; limit at that plus 1 %.
+# Target Sessions save a large tool result to a file (large-output handling turned on for the target
+# runtime). In the one `turn` phase (a turn with big tool outputs) the 12-turn session is saved 54 times,
+# not 50 (one more Core action per result, and its file's fsync). The 96-turn session sits just under the
+# 800,000-token compaction threshold (about 750,000 tokens of context): the three outputs, inline,
+# pushed it over, so the turn compacted it (15 more model calls, 83 saves, the Core checkpoint
+# `session.json` cut from 12.8 MiB to 0.4 MiB); as receipts they do not, so it saves 54 times and the
+# reopen rewrites the 12.8 MiB checkpoint three times (49 MiB, not 25.6). Measured in build 504036 and
+# its retry (identical counts) and in a local A/B of the one policy switch. `t12_turn_fsyncs`,
+# `_store_writes`, `_store_written_mib` and `t96_reopen_store_written_mib` are raised to those counts
+# plus the row's headroom; the `t96_turn` work rows are lowered with `shared_budget lower`.
 # `[target/subagents] peak_open_fds` was raised for the released-session collector (VIBE-6483):
 # its full collection after sessions close costs two file descriptors at the subagents peak,
 # measured 30.
@@ -44,6 +54,8 @@
 # more room. The two attach held rows sit above their peak rows (67 and 166) and so fail nothing
 # today: the peak rows guard attach until main reports of this meter can lower them. The 12-turn
 # reopen peak keeps 75, the 96-turn one 272.
+# `[target/empty] peak_open_fds` was raised for the background worker's stderr pipe (VIBE-7476):
+# one file descriptor while a worker runs, measured 23 on dashboard-prs build 500179.
 
 [why]
 total_http_clients = "Each httpx/httpx2 client builds its own connection pool and TLS context instead of reusing the process-shared transport."
@@ -163,7 +175,7 @@ total_http_clients = 1
 
 [runtimes.target.empty]
 counts = [1, 3]
-peak_open_fds = 22
+peak_open_fds = 23
 post_close_live_children = 2
 post_close_open_fds = 19
 steady_gc_objects_per_session = 6535
@@ -250,13 +262,13 @@ t12_reopen_store_written_mib = 16.2
 t12_reopen_worker_restores = 1
 t12_turn_core_restores = 0
 t12_turn_cpu_s = 2.0
-t12_turn_fsyncs = 57
+t12_turn_fsyncs = 63
 t12_turn_held_mib = 122
 t12_turn_json_dump_kib = 13739
 t12_turn_peak_mib = 122
 t12_turn_store_read_mib = 94.6
-t12_turn_store_writes = 51
-t12_turn_store_written_mib = 266.4
+t12_turn_store_writes = 55
+t12_turn_store_written_mib = 291.0
 t12_turn_worker_restores = 0
 t96_attach_core_restores = 2
 t96_attach_cpu_s = 1.4
@@ -306,15 +318,15 @@ t96_reopen_json_dump_kib = 42551
 t96_reopen_peak_mib = 272
 t96_reopen_store_read_mib = 175.8
 t96_reopen_store_writes = 3
-t96_reopen_store_written_mib = 25.7
+t96_reopen_store_written_mib = 49.5
 t96_reopen_worker_restores = 1
 t96_turn_core_restores = 0
 t96_turn_cpu_s = 5.8
-t96_turn_fsyncs = 93
+t96_turn_fsyncs = 63
 t96_turn_held_mib = 242
-t96_turn_json_dump_kib = 28749
+t96_turn_json_dump_kib = 25933
 t96_turn_peak_mib = 471
-t96_turn_store_read_mib = 1133.5
-t96_turn_store_writes = 85
-t96_turn_store_written_mib = 1531.9
+t96_turn_store_read_mib = 712.1
+t96_turn_store_writes = 55
+t96_turn_store_written_mib = 1081.6
 t96_turn_worker_restores = 0

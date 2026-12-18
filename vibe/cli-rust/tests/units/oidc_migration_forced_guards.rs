@@ -28,6 +28,7 @@ fn dummy_queue_item() -> QueueItem {
         ever_sent: false,
         revision: 0,
         replacing: false,
+        behind_compact: false,
     }
 }
 

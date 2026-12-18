@@ -253,6 +253,7 @@ async fn accepted_other_group_still_folds_while_editing() {
         ever_sent: true,
         revision: 0,
         replacing: false,
+        behind_compact: false,
     });
     wired.app.queue.items.push(QueueItem {
         message_id: "m3".into(),
@@ -264,6 +265,7 @@ async fn accepted_other_group_still_folds_while_editing() {
         ever_sent: false,
         revision: 1,
         replacing: false,
+        behind_compact: false,
     });
 
     mq::apply_event(

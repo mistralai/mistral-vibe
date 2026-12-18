@@ -99,6 +99,7 @@ const CATALOG: &[Entry] = &[
     tip("paste-image", Gate::Images, PASTE_IMAGE_TIP),
     tip("btw", Gate::Always, "Ask `/btw <question>` for a side answer while the agent works, kept out of the chat.").unless_ran(&["/btw"]),
     tip("context", Gate::Always, "Run `/context` (or click the `ctx` gauge) to inspect what fills your context window.").unless_ran(&["/context"]),
+    tip("scratchpad", Gate::Always, "Run `/scratchpad` to read the notes the agent keeps, without asking the model.").unless_ran(&["/scratchpad"]),
     tip("usage", Gate::Always, "Run `/usage` (or click the `usage` gauge) to see your Vibe plan usage and when it resets.").unless_ran(&["/usage"]),
     tip("goal", Gate::Always, "Run `/goal <objective>` to let Vibe keep working autonomously until the task is done.").unless_ran(&["/goal"]),
     tip("loop", Gate::Always, "Run `/loop` to schedule recurring prompts or manage active loops.").unless_ran(&["/loop"]),

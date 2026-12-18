@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field as dataclass_field
 from enum import Enum
 import math
@@ -547,11 +548,23 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         task.add_done_callback(self._pending_tasks.discard)
 
     async def aclose(self) -> None:
-        if self._pending_tasks:
-            await asyncio.gather(*self._pending_tasks, return_exceptions=True)
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        try:
+            if self._pending_tasks:
+                await asyncio.gather(*self._pending_tasks, return_exceptions=True)
+        except BaseException:
+            pending = [t for t in list(self._pending_tasks) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                with suppress(BaseException):
+                    await asyncio.gather(*pending, return_exceptions=True)
+            raise
+        finally:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                with suppress(Exception):
+                    await client.aclose()
 
     def send_auto_compact_triggered(
         self,
@@ -939,3 +952,24 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         if error_type is not None:
             payload["error_type"] = error_type
         self.send_telemetry_event("vibe.command.done", payload)
+
+    def send_oidc_token_store_fallback(
+        self,
+        *,
+        token_store: str,
+        fallback_reason: str | None = None,
+        trigger: Literal["refresh"] = "refresh",
+    ) -> None:
+        """Record an OIDC token refresh falling back to a non-keyring store.
+
+        Carries closed-vocabulary dimensions only: never tokens, file paths,
+        or raw backend error messages.
+        """
+        payload: dict[str, Any] = {
+            "token_store": token_store,
+            "trigger": trigger,
+            "metadata": {},
+        }
+        if fallback_reason is not None:
+            payload["fallback_reason"] = fallback_reason
+        self.send_telemetry_event("vibe.oidc_token_store.fallback", payload)

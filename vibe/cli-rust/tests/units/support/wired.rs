@@ -48,6 +48,12 @@ impl Wired {
         Self::with_client(client, frames, status)
     }
 
+    /// A generating session whose server answers only `methods` and leaves the others pending.
+    pub fn answering_only(methods: &'static [&'static str]) -> Self {
+        let (client, frames) = Client::stub_answering_only(methods);
+        Self::with_client(client, frames, generating())
+    }
+
     /// An idle session whose server refuses every request; `frames` stays empty.
     pub fn refusing() -> Self {
         let (_, frames) = mpsc::unbounded_channel();

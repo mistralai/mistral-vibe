@@ -33,6 +33,10 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
             let (generation, event) = *event;
             crate::context_app::apply_event(app, generation, event)
         }
+        CommandEvent::Scratchpad(event) => {
+            let (generation, event) = *event;
+            crate::scratchpad::apply_event(app, generation, event)
+        }
         CommandEvent::SideQuestion(request, answer) => {
             crate::side_question::apply(app, request, answer)
         }

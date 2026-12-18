@@ -931,6 +931,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         additional_directories: list[str] | None,
     ) -> LoadSessionResponse:
         _require_session_id(session_id)
+        await self._wait_until_opened(session_id)
         # An editor reloads a thread it already has open: reuse that session,
         # and any turn it runs, instead of opening it a second time.
         session = self.sessions.get(session_id)
@@ -952,6 +953,11 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             config_options=self._config_options(session),
             field_meta=await self._trust_meta(session, cwd),
         )
+
+    async def _wait_until_opened(self, session_id: str) -> None:
+        # A session this process is still opening is listed before it is ready.
+        if (resuming := self._resuming.get(session_id)) is not None:
+            await resuming.wait()
 
     async def _create_session(
         self,
@@ -1051,16 +1057,32 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             commands=commands,
         )
         self.sessions[session.id] = session
+        # The forwarder keeps the app server's queue drained during the wait.
+        session.spawn(self._forward_unsolicited_events(session))
+        # Before the config subscription and the commands, so neither sends a
+        # picker update for a session the client has no id for yet.
+        await self._wait_for_model_catalog(session)
         # A session also loads an org config or model catalog while idle:
         # sending its config options on every config change updates the
         # client's model and mode pickers before the next message.
         app_server.resources.config.subscribe(
             lambda _config: self._spawn_config_options(session)
         )
-        session.spawn(self._forward_unsolicited_events(session))
         session.spawn(self._warm_up(session))
         session.spawn(self._send_initial_commands(session))
         return session
+
+    @staticmethod
+    async def _wait_for_model_catalog(session: AcpSession) -> None:
+        # The response lists the catalog's models: ready/wait holds for the
+        # session's catalog fetch within its cap (at once when the process
+        # holds it), then `wait_until_ready` re-reads the config (runtime/read).
+        try:
+            await session.app_server.resources.runtime.wait_until_ready(
+                model_catalog=True
+            )
+        except Exception:
+            logger.warning("Answering before the model catalog loaded", exc_info=True)
 
     @staticmethod
     async def _load_complete_history(session: AcpSession) -> None:
@@ -1792,8 +1814,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None,
         kwargs: dict[str, Any],
     ) -> ForkSessionResponse:
-        if (resuming := self._resuming.get(session_id)) is not None:
-            await resuming.wait()
+        await self._wait_until_opened(session_id)
         source = self._find_live_session(session_id)
         try:
             params = ForkSessionParams.model_validate(kwargs)
@@ -1852,6 +1873,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None,
     ) -> ResumeSessionResponse:
         _require_session_id(session_id)
+        await self._wait_until_opened(session_id)
         if session_id not in self.sessions:
             session = await self._create_session(
                 Path(cwd),

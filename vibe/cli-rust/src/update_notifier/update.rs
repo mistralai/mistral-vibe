@@ -17,8 +17,19 @@ use crate::utils::tls::apply_uv_tls_trust;
 /// How long a stored check stays fresh.
 pub const UPDATE_CACHE_TTL_SECONDS: i64 = 24 * 60 * 60;
 
+/// One list of uv arguments for both the shell command and the cache warm's argv.
+macro_rules! uv_upgrade {
+    ($($arg:literal)+) => {
+        /// The uv upgrade, run through a shell by `do_update`.
+        pub(super) const UV_UPGRADE_COMMAND: &str = concat!("uv" $(, " ", $arg)+);
+        /// The same upgrade's arguments after `uv`, pre-run by the cache warm.
+        pub(super) const UV_UPGRADE_ARGS: &[&str] = &[$($arg),+];
+    };
+}
+uv_upgrade!("tool" "upgrade" "mistral-vibe");
+
 /// The upgrade commands, run in order by `do_update`.
-const UPDATE_COMMANDS: [&str; 2] = ["uv tool upgrade mistral-vibe", "brew upgrade mistral-vibe"];
+const UPDATE_COMMANDS: [&str; 2] = [UV_UPGRADE_COMMAND, "brew upgrade mistral-vibe"];
 
 /// The package the evidence words must name, so another line of the captured
 /// output cannot pose as an upgrade.

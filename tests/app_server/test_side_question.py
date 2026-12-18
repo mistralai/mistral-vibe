@@ -148,6 +148,21 @@ async def test_answer_sees_the_live_turn_and_returns_the_model_reply(
 
 
 @pytest.mark.asyncio
+async def test_a_side_question_samples_as_the_session_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Greedy sampling sends top_p 1, which Claude refuses.
+    completion = FakeUtilityCompletion("ok").install(monkeypatch)
+    model = build_test_vibe_config().get_active_model()
+
+    await _answerer().answer([], "what is it doing?", from_session_start=True)
+
+    [request] = completion.requests
+    assert request.route.temperature == model.temperature
+    assert request.route.top_p == model.top_p
+
+
+@pytest.mark.asyncio
 async def test_long_transcript_keeps_the_task_and_the_latest_messages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

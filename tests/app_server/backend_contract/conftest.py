@@ -127,6 +127,7 @@ async def connect_backend_contract_client(
     session_options: SessionOptions,
     capabilities: ClientCapabilities,
     process_services: ProcessServices,
+    process: HarnessProcess | None = None,
     client_info: ClientInfo | None = None,
     environment: ConnectionEnvironment | None = None,
 ) -> AppServerClient:
@@ -134,7 +135,7 @@ async def connect_backend_contract_client(
     harness = await create_harness_server(
         server_transport,
         transport_kind="in_process",
-        process=HarnessProcess(services=process_services),
+        process=process or HarnessProcess(services=process_services),
     )
     client = AppServerClient(client_transport, run_peer=harness.serve)
     try:
@@ -186,9 +187,11 @@ async def stop_session(client: AppServerClient, session_id: str) -> None:
     await client.request("session/stop", SessionStopParams(session_id=session_id))
 
 
-async def until_idle(client: AppServerClient, session_id: str) -> None:
+async def until_idle(
+    client: AppServerClient, session_id: str, timeout: float = 10
+) -> None:
     """Wait until the Session's last Turn has ended."""
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(timeout):
         while True:
             turns = (await read_session(client, session_id)).state.turns or []
             if turns and turns[-1].status.value != "in_progress":

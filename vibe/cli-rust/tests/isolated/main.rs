@@ -121,6 +121,7 @@ mod update_pypi_gateway;
 mod update_use_case;
 mod update_uv_oracle_fallback;
 mod update_uv_system_certs;
+mod update_uv_warm;
 mod voice_settings_cache;
 mod voice_settings_draft;
 mod whats_new_cache;

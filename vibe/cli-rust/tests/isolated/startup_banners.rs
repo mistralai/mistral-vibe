@@ -169,6 +169,7 @@ async fn a_submission_waiting_at_startup_defers_what_s_new_to_a_fresh_session() 
         ever_sent: false,
         revision: 0,
         replacing: false,
+        behind_compact: false,
     });
     let mut with_command = App::default();
     with_command

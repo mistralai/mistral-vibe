@@ -1,4 +1,4 @@
-//! Pure scroll arithmetic: clamp the scroll-up offset and resolve the viewport top.
+//! Pure scroll arithmetic: clamp the scroll-up offset, resolve the viewport top, and scroll a pane.
 
 /// Resolved view: clamped `scroll`, the top line to render from, and whether content overflows.
 pub struct ScrollView {
@@ -137,5 +137,42 @@ pub fn scroll_view(total: u16, viewport: u16, scroll: u16) -> ScrollView {
         scroll,
         position: max_scroll - scroll,
         overflow: true,
+    }
+}
+
+/// A pane's scroll over the lines it last rendered, from its top line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollPane {
+    pub scroll: usize,
+    /// The content's lines and how many of them fit, as last rendered.
+    pub lines: usize,
+    pub visible: usize,
+}
+
+impl ScrollPane {
+    /// Record what the pane rendered, keeping the scroll within it.
+    pub fn fit(&mut self, lines: usize, visible: usize) {
+        self.lines = lines;
+        self.visible = visible;
+        self.scroll_to(self.scroll);
+    }
+
+    /// Scroll by `amount` lines, stopping at either end.
+    pub fn scroll_by(&mut self, down: bool, amount: usize) {
+        let target = match down {
+            true => self.scroll.saturating_add(amount),
+            false => self.scroll.saturating_sub(amount),
+        };
+        self.scroll_to(target);
+    }
+
+    /// Put line `line` at the top, as far as the content reaches.
+    pub fn scroll_to(&mut self, line: usize) {
+        self.scroll = line.min(self.lines.saturating_sub(self.visible));
+    }
+
+    /// Scroll by the lines the pane shows, stopping at either end.
+    pub fn page(&mut self, down: bool) {
+        self.scroll_by(down, self.visible.max(1));
     }
 }

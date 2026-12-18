@@ -3446,3 +3446,74 @@ async def test_poll_does_not_snapshot_replacement_session_when_attempt_captured_
     assert reloaded is not None
     assert reloaded.subject == "sub-2"
     assert reloaded.tenant is None
+
+
+@pytest.mark.asyncio
+async def test_migration_legacy_api_key_cleanup_ignores_skip_keyring_sign_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """OIDC migration's legacy-key cleanup must never honor
+    ``VIBE_SKIP_KEYRING_SIGN_OUT=1``:
+    - With a working keyring, it deletes the legacy key and reports ``"removed"``
+      (never ``"skipped"``).
+    - With a broken keyring, it fails with ``"failed"`` instead of silently
+      swallowing the keyring error.
+    """
+    import keyring
+    from keyring.errors import KeyringError, PasswordDeleteError
+
+    from vibe.app_server._setup_oidc_migration import cleanup_migrated_api_key
+    from vibe.utils.keyring import (
+        SKIP_KEYRING_SIGN_OUT_ENV_VAR,
+        get_api_key_from_keyring,
+        set_api_key_in_keyring,
+    )
+
+    _clean_account_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.setattr("vibe.utils.keyring._should_use_macos_security", lambda: False)
+    monkeypatch.setenv(SKIP_KEYRING_SIGN_OUT_ENV_VAR, "1")
+
+    stored: dict[tuple[str, str], str] = {}
+
+    def _get(service: str, username: str) -> str | None:
+        return stored.get((service, username))
+
+    def _set(service: str, username: str, password: str) -> None:
+        stored[(service, username)] = password
+
+    def _delete(service: str, username: str) -> None:
+        if (service, username) not in stored:
+            raise PasswordDeleteError("missing")
+        del stored[(service, username)]
+
+    monkeypatch.setattr(keyring, "get_password", _get)
+    monkeypatch.setattr(keyring, "set_password", _set)
+    monkeypatch.setattr(keyring, "delete_password", _delete)
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    set_api_key_in_keyring("MISTRAL_API_KEY", "sk-legacy-keyring")
+
+    removal, shell_preserved = await cleanup_migrated_api_key(
+        bound=AuthMechanism.OIDC,
+        expected_customer_id="cust-1",
+        fetch_oidc_customer_id=_oidc_customer("cust-1"),
+        on_api_key_migrated=None,
+    )
+    assert removal == "removed"
+    assert shell_preserved is False
+    assert get_api_key_from_keyring("MISTRAL_API_KEY") is None
+    assert stored == {}
+
+    # Broken keyring: migration cleanup must report "failed", NOT honor skip flag.
+    def _broken_delete(_service: str, _username: str) -> None:
+        raise KeyringError("Secret Service unavailable")
+
+    monkeypatch.setattr(keyring, "delete_password", _broken_delete)
+    removal_failed, _ = await cleanup_migrated_api_key(
+        bound=AuthMechanism.OIDC,
+        expected_customer_id="cust-1",
+        fetch_oidc_customer_id=_oidc_customer("cust-1"),
+        on_api_key_migrated=None,
+    )
+    assert removal_failed == "failed"

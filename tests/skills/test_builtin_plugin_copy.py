@@ -54,3 +54,14 @@ class TestTheVibeCopyBody:
         assert '{"output": "..."}' not in body
         assert "success | failure | cancelled" not in body
         assert 'match = "task"' not in body
+
+    def test_documents_skip_keyring_sign_out_caveat_and_manual_removal(self) -> None:
+        body = str(_plugin_skill("vibe")["body"])
+        assert "VIBE_SKIP_KEYRING_SIGN_OUT" in body
+        assert "**not** removed or revoked" in body
+        assert "will sign you back in once the keyring works again" in body
+        assert "Keychain Access" in body
+        assert "Credential Manager" in body
+        assert "Seahorse" in body
+        assert "secret-tool clear service ai.mistral.vibe.oidc" in body
+        assert "secret-tool clear service ai.mistral.vibe" in body

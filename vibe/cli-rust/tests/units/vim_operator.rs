@@ -31,6 +31,13 @@ fn undo_and_redo_leave_the_caret_where_vim_does() {
     assert_edit("abc", 2, "Xu", ("abc", 1));
     assert_edit("ab\ncd", 1, "oX⎋u", ("ab\ncd", 1));
     assert_edit("one\n  two\nthree", 7, "ddu", ("one\n  two\nthree", 6));
+    // Undoing a change of several lines lands on the second line, at the caret's column.
+    assert_edit(
+        "x\n\n  ab\n  cd\n  ef",
+        6,
+        "2ccZ⎋u",
+        ("x\n\n  ab\n  cd\n  ef", 11),
+    );
     let mut redo = app(Mode::Normal, "one,two;three", 4);
     type_keys(&mut redo, "cwZ⎋u");
     send_key(&mut redo, ctrl('r'));

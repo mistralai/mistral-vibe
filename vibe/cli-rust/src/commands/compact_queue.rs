@@ -34,6 +34,10 @@ pub fn queue(app: &mut App, value: &str) -> bool {
     ) {
         return false;
     }
+    // Every prompt already queued was typed before this `/compact`, whatever an earlier barrier left on it.
+    for item in &mut app.queue.items {
+        item.behind_compact = false;
+    }
     local::add_pending_prompt(&mut app.view.transcript, QUEUED_ROW, value);
     true
 }
@@ -90,12 +94,21 @@ pub fn run_now(app: &mut App, client: &Arc<Client>) -> bool {
     true
 }
 
-/// Whether `item` waits behind the barrier: never sent and not merged into an accepted prompt.
+/// Whether `item` was typed after the queued `/compact` and still waits for it.
 pub fn is_held(app: &App, item: &QueueItem) -> bool {
-    !item.ever_sent && item.queue_item_id.is_none() && holds_prompts(app)
+    item.behind_compact && !item.ever_sent && holds_prompts(app)
 }
 
-/// Whether the queued `/compact` can start: no turn runs or is about to start on either side, nothing the server accepted waits,
+/// Once nothing holds prompts, the ones typed after the barrier no longer wait.
+fn end_barrier(app: &mut App) {
+    if !holds_prompts(app) {
+        for item in &mut app.queue.items {
+            item.behind_compact = false;
+        }
+    }
+}
+
+/// Whether the queued `/compact` can start: no turn runs or is about to start on either side, no prompt typed before it waits,
 /// and no interrupted turn it was kept through is still to end.
 pub(super) fn can_start(app: &App) -> bool {
     matches!(app.session.status, Status::Ready)
@@ -105,7 +118,11 @@ pub(super) fn can_start(app: &App) -> bool {
         && !app.queue.paused
         && app.queue.cancelled.is_none()
         && !kept_through_interrupt(app)
-        && !app.queue.items.iter().any(|item| item.ever_sent)
+        && app
+            .queue
+            .items
+            .iter()
+            .all(|item| item.behind_compact && !item.ever_sent)
 }
 
 /// Start the queued `/compact` the waiting list took; a goal running by then drops it.
@@ -121,6 +138,7 @@ pub(super) fn start(app: &mut App, client: &Arc<Client>, value: &str) {
 /// Send the prompts that waited for the barrier, once nothing holds them.
 pub fn release(app: &mut App, client: &Arc<Client>) {
     if !holds_prompts(app) {
+        end_barrier(app);
         message_queue::flush_pending(app, client);
     }
 }
@@ -151,6 +169,7 @@ pub fn cancel_queued(app: &mut App) -> bool {
     if newer || !waiting::take_compact(app) {
         return false;
     }
+    end_barrier(app);
     app.view.transcript.remove(QUEUED_ROW);
     true
 }

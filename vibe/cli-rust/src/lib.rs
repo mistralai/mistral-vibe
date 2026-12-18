@@ -113,6 +113,7 @@ pub mod reverse_search;
 pub mod rewind;
 pub mod run_export;
 pub mod run_server;
+pub mod scratchpad;
 pub mod search_field;
 pub mod selection;
 pub mod server;

@@ -44,7 +44,7 @@ pub(super) fn dispatch(
         MouseTarget::Hooks => crate::hooks::mouse(app, event),
         MouseTarget::HooksForm => bottom_app_event(app, event, crate::hooks::mouse),
         MouseTarget::Skills => crate::skills_browser::mouse(app, client, event),
-        MouseTarget::SkillsBody | MouseTarget::LoopsDetails => {
+        MouseTarget::SkillsBody | MouseTarget::LoopsDetails | MouseTarget::ScratchpadNote => {
             bottom_app_event(app, event, |_, _| {})
         }
         MouseTarget::ReleaseNotes => crate::release_notes::mouse(app, event),
@@ -117,6 +117,12 @@ pub(super) fn dispatch(
         MouseTarget::Loops => {
             if confirmed(app, event, |app| &mut app.loops.list) {
                 crate::loops::edit(app);
+            }
+        }
+        // A click highlights a note and a click on the highlight shows it.
+        MouseTarget::Scratchpad => {
+            if confirmed(app, event, |app| &mut app.scratchpad.list) {
+                crate::scratchpad::show(app);
             }
         }
         MouseTarget::GoalConfirm => {
@@ -233,6 +239,7 @@ pub(crate) fn option_list(app: &mut App, target: MouseTarget) -> Option<&mut dyn
         MouseTarget::LogLevelPicker => &mut app.log_level_picker.list,
         MouseTarget::ArtifactsModal => &mut app.artifacts_modal.list,
         MouseTarget::Loops => &mut app.loops.list,
+        MouseTarget::Scratchpad => &mut app.scratchpad.list,
         MouseTarget::GoalConfirm => &mut app.goal.list,
         MouseTarget::SessionsPage => crate::sessions_page::mouse::list(app),
         MouseTarget::Mcp => &mut app.mcp.list,

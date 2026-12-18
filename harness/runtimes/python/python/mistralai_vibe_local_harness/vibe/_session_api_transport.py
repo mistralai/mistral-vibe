@@ -172,6 +172,7 @@ from mistralai_vibe_local_harness.vibe._session_api_state import (
     SessionApiStateError,
     SessionApiView,
     active_callbacks,
+    check_page_request,
     page,
     session_from_public,
 )
@@ -966,6 +967,8 @@ class LocalSessionApiTransport:
         return CallbackResultResponse(last_event_id=self._log.last_event_id)
 
     async def _compact(self, params: SessionCompactParams) -> SessionCompactResponse:
+        check_page_request(params.history)
+        check_page_request(params.turns)
         try:
             result = cast(
                 Any,
@@ -985,7 +988,9 @@ class LocalSessionApiTransport:
         await self._wait_for_runtime_events()
         state, last_event_id = await self._settled_state()
         return SessionCompactResponse(
-            state=self.view.session_state(state),
+            state=self.view.session_state(
+                state, history=params.history, turns=params.turns
+            ),
             last_event_id=last_event_id,
             summary=result.response["summary"],
         )

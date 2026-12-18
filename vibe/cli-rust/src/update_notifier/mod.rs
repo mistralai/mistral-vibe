@@ -9,4 +9,5 @@ pub mod progress;
 pub mod update;
 pub mod uv_oracle;
 pub mod uv_pin;
+pub mod uv_warm;
 pub mod version;

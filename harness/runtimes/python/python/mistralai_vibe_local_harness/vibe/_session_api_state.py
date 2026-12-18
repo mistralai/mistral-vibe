@@ -17,6 +17,7 @@ Two pieces of memory carry what one state cannot tell:
 ``_session_api_entries`` converts each public entry.
 """
 
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -667,8 +668,11 @@ class SessionApiView:
     def history_page(
         self, rows: Sequence[HistoryRow], request: PageRequest
     ) -> Page[HistoryEntry]:
-        """One page of ``rows``, reading only the stored chunks it reaches."""
-        selected = page(rows, request)
+        """One page of ``rows``, reading only the stored chunks it reaches.
+
+        Its cursors name entry positions, which a rewind leaves gaps between.
+        """
+        selected = page(rows, request, position=_position)
         return Page(
             items=self.resolved(selected.items),
             next_cursor=selected.next_cursor,
@@ -1128,29 +1132,53 @@ def session_callback(
     return None
 
 
-def page[ItemT: Any](items: Sequence[ItemT], request: PageRequest) -> Page[ItemT]:
+def page[ItemT: Any](
+    items: Sequence[ItemT],
+    request: PageRequest,
+    *,
+    position: Callable[[ItemT], int] | None = None,
+) -> Page[ItemT]:
     """One page of ``items``, which are ordered oldest first.
 
     A cursor names the position just past the page edge, so it stays valid
-    while new items are appended.
+    while new items are appended. It holds an offset into ``items``, or, when
+    ``position`` is given, an item's own position: ascending, possibly with
+    gaps, and a cursor in a gap names the item after it. New entries take
+    positions past every one handed out, so a cursor past the end still names
+    where they start; only a summary reuses a position, after a cut that makes
+    readers read again (``HistoryIndex``).
     """
+
+    def offset_of(cursor: str) -> int:
+        value = _cursor_value(cursor)
+        if position is None:
+            return min(value, len(items))
+        return bisect_left(items, value, key=position)
+
+    def cursor_at(offset: int) -> str:
+        if position is None:
+            return _cursor(offset)
+        if offset < len(items):
+            return _cursor(position(items[offset]))
+        return _cursor(position(items[-1]) + 1)
+
     offset = len(items) if request.direction == "backward" else 0
     if request.cursor is not None:
-        offset = _cursor_offset(request.cursor, len(items))
+        offset = offset_of(request.cursor)
     if request.direction == "backward":
         start = max(0, offset - request.limit)
         selected = list(reversed(items[start:offset]))
         return Page(
             items=selected,
-            next_cursor=_cursor(start) if start > 0 else None,
-            previous_cursor=_cursor(offset) if offset < len(items) else None,
+            next_cursor=cursor_at(start) if start > 0 else None,
+            previous_cursor=cursor_at(offset) if offset < len(items) else None,
         )
     selected = list(items[offset : offset + request.limit])
     end = offset + len(selected)
     return Page(
         items=selected,
-        next_cursor=_cursor(end) if end < len(items) else None,
-        previous_cursor=_cursor(offset) if offset > 0 else None,
+        next_cursor=cursor_at(end) if end < len(items) else None,
+        previous_cursor=cursor_at(offset) if offset > 0 else None,
     )
 
 
@@ -1221,11 +1249,17 @@ def _cursor(offset: int) -> str:
     return f"{_PAGE_CURSOR_PREFIX}{offset}"
 
 
-def _cursor_offset(cursor: str, length: int) -> int:
+def check_page_request(request: PageRequest | None) -> None:
+    """Raise ``SessionApiStateError`` when ``request`` has a malformed cursor."""
+    if request is not None and request.cursor is not None:
+        _cursor_value(request.cursor)
+
+
+def _cursor_value(cursor: str) -> int:
     raw = cursor.removeprefix(_PAGE_CURSOR_PREFIX)
     if raw == cursor or not raw.isascii() or not raw.isdecimal():
         raise SessionApiStateError(f"Invalid page cursor: {cursor!r}")
-    return min(int(raw), length)
+    return int(raw)
 
 
 def _optional_int(value: object) -> int | None:

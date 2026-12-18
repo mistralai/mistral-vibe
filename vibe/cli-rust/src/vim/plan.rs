@@ -43,7 +43,8 @@ pub struct Plan {
     /// `Action::Undo` or `Action::Redo`, and how many times.
     pub restore: Option<(Action, usize)>,
     pub keys: Vec<KeyEvent>,
-    /// `keys` came with a count (`3j`, even `1j`), so they stop at the draft's edge instead of recalling history.
+    /// `keys` came with a count (`3j`, even `1j`) or from Visual mode, so they stop at the draft's edge instead of
+    /// recalling history.
     pub counted: bool,
     /// The caret after `keys`.
     pub after: Option<usize>,

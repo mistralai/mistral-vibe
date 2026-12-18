@@ -35,6 +35,7 @@ pub enum Kind {
     Hooks,
     Skills,
     Context,
+    Scratchpad,
     Usage,
     McpOAuth,
     ConnectorAuth,

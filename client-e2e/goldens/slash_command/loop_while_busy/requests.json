@@ -78,7 +78,7 @@
  {
   "method": "workspace/prompt/prepare",
   "params": {
-   "message": "/loop list",
+   "message": "/loop cancel",
    "sessionId": "00000000-0000-4000-8000-000000000001",
    "titleContent": null
   }
@@ -97,22 +97,14 @@
   }
  },
  {
-  "method": "workspace/prompt/prepare",
-  "params": {
-   "message": "/loop cancel",
-   "sessionId": "00000000-0000-4000-8000-000000000001",
-   "titleContent": null
-  }
- },
- {
-  "method": "session/turn/queue/replace",
+  "method": "session/turn/enqueue",
   "params": {
    "entries": [
     {
      "annotations": {},
      "content": [
       {
-       "text": "/loop list\n\n/loop cancel",
+       "text": "/loop cancel",
        "type": "text"
       }
      ],
@@ -120,38 +112,8 @@
      "role": "user"
     }
    ],
-   "idempotencyKey": "<replacement-idempotency-key-1>",
-   "queueItemId": "00000000-0000-4000-8000-000000000003-2",
+   "idempotencyKey": "<client-message-id>",
    "sessionId": "00000000-0000-4000-8000-000000000001"
-  }
- },
- {
-  "method": "workspace/prompt/prepare",
-  "params": {
-   "message": "/loop list",
-   "sessionId": "00000000-0000-4000-8000-000000000001",
-   "titleContent": null
-  }
- },
- {
-  "method": "telemetry/record",
-  "params": {
-   "correlateLastRequest": false,
-   "name": "vibe.slash_command_used",
-   "properties": {
-    "command": "loop",
-    "command_type": "builtin",
-    "has_args": true
-   },
-   "sessionId": "00000000-0000-4000-8000-000000000001"
-  }
- },
- {
-  "method": "workspace/prompt/prepare",
-  "params": {
-   "message": "/loop cancel",
-   "sessionId": "00000000-0000-4000-8000-000000000001",
-   "titleContent": null
   }
  },
  {
@@ -163,14 +125,27 @@
   }
  },
  {
-  "method": "session/turn/queue/replace",
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.slash_command_used",
+   "properties": {
+    "command": "loop",
+    "command_type": "builtin",
+    "has_args": true
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "session/turn/enqueue",
   "params": {
    "entries": [
     {
      "annotations": {},
      "content": [
       {
-       "text": "/loop list\n\n/loop cancel\n\n/loop 90s check build status",
+       "text": "/loop 90s check build status",
        "type": "text"
       }
      ],
@@ -178,8 +153,7 @@
      "role": "user"
     }
    ],
-   "idempotencyKey": "<replacement-idempotency-key-2>",
-   "queueItemId": "00000000-0000-4000-8000-000000000003-2",
+   "idempotencyKey": "<client-message-id>",
    "sessionId": "00000000-0000-4000-8000-000000000001"
   }
  }

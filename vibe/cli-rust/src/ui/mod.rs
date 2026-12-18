@@ -75,6 +75,7 @@ pub mod reverse_search;
 pub mod rewind;
 pub mod rng;
 mod runs;
+pub mod scratchpad;
 pub mod scrollbar;
 pub(crate) mod search_field;
 pub mod selection;
@@ -192,6 +193,7 @@ fn draw_session_screen(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect
         Focus::Hooks => hooks::draw(app, f, area),
         Focus::Skills => skills_browser::draw(app, f, area),
         Focus::ContextApp => context_app::draw(app, f, area),
+        Focus::Scratchpad => scratchpad::draw(app, f, area),
         Focus::UsageApp => usage_app::draw(app, f, area),
         Focus::McpOAuth => mcp_oauth::draw(app, f, area),
         Focus::ConnectorAuth => connector_auth::draw(app, f, area),

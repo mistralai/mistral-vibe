@@ -1,13 +1,89 @@
-//! Word text objects (`iw`, `aw`, `iW`, `aW`) after `d` or `c`, and in Visual mode, ported from Vim's
-//! `current_word`.
+//! Text objects after `d`, `c` or `y`, and in Visual mode: words (`iw`, `aw`, `iW`, `aW`), ported from Vim's
+//! `current_word`, and brackets, quotes and paragraphs.
 
+mod block;
+mod paragraph;
+mod quote;
 mod walk;
 
 use super::motion::right;
-use super::operator::range;
+use super::operator::{range, whole_lines};
 use super::{Mode, Plan, Vim, VisualKind};
 use crate::app::ChatInput;
 use walk::{Step, Walk};
+
+/// A text object, named by the key after `i` or `a`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Object {
+    Word {
+        big: bool,
+    },
+    /// The text between an opening and a closing bracket.
+    Block(char, char),
+    Quote(char),
+    Paragraph,
+}
+
+impl Object {
+    /// The object `c` names after `i` or `a`, as in Vim's `nv_object`.
+    pub(super) fn named(c: char) -> Option<Self> {
+        Some(match c {
+            'w' | 'W' => Self::Word { big: c == 'W' },
+            '(' | ')' | 'b' => Self::Block('(', ')'),
+            '{' | '}' | 'B' => Self::Block('{', '}'),
+            '[' | ']' => Self::Block('[', ']'),
+            '<' | '>' => Self::Block('<', '>'),
+            '"' | '\'' | '`' => Self::Quote(c),
+            'p' => Self::Paragraph,
+            _ => return None,
+        })
+    }
+}
+
+/// What an object covers: its start (an operator's start, or the new Visual anchor), where the caret goes,
+/// whether an operator takes the caret's character, and the Visual kind it sets (`None` keeps the selection's;
+/// `Line` makes an operator take whole lines).
+pub(super) struct Found {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) inclusive: bool,
+    pub(super) kind: Option<VisualKind>,
+}
+
+/// Where a failing object leaves the Visual anchor and the caret.
+#[derive(Clone, Copy)]
+pub(super) struct Failed {
+    pub(super) anchor: usize,
+    pub(super) caret: usize,
+}
+
+/// What `count` `object`s cover from the caret, with their surroundings when `around`. In Visual mode `visual`
+/// holds the selection's kind and anchor, and the object grows the selection.
+fn locate(
+    object: Object,
+    input: &str,
+    cursor: usize,
+    visual: Option<(VisualKind, usize)>,
+    around: bool,
+    count: usize,
+) -> Result<Found, Failed> {
+    let anchor = visual.map(|(_, anchor)| anchor);
+    match object {
+        Object::Word { big } => current_word(input, cursor, anchor, (around, big), count)
+            .map(|(start, end, inclusive)| Found {
+                start,
+                end,
+                inclusive,
+                kind: Some(VisualKind::Char),
+            })
+            .map_err(|(anchor, caret)| Failed { anchor, caret }),
+        Object::Block(open, close) => {
+            block::current(input, cursor, anchor, around, (open, close), count)
+        }
+        Object::Quote(quote) => quote::current(input, cursor, anchor, around, quote, count),
+        Object::Paragraph => paragraph::current(input, cursor, visual, around, count),
+    }
+}
 
 /// Vim's `current_word`: the object's start, its last position and whether that is inclusive. From a
 /// single character it takes `count` objects; a wider Visual selection (`anchor`) grows by `count`.
@@ -92,20 +168,31 @@ fn current_word(
     Ok((start, walk.at, inclusive))
 }
 
-/// `d`, `c` or `y` with `count` word objects: `around` for `a`, `big` for `W`.
+/// `d`, `c` or `y` with `count` `object`s, with their surroundings when `around`.
 pub(super) fn operate(
     vim: &mut Vim,
     op: char,
     around: bool,
-    big: bool,
+    object: Object,
     chat: &ChatInput,
     count: Option<usize>,
 ) -> Plan {
     let input = chat.input.as_str();
     let n = count.unwrap_or(1);
-    match current_word(input, chat.cursor, None, (around, big), n) {
+    match locate(object, input, chat.cursor, None, around, n) {
+        Ok(Found {
+            start,
+            end,
+            kind: Some(VisualKind::Line),
+            ..
+        }) => whole_lines(vim, op, input, start, end),
         // The end can fall before the start, from an empty last line; Vim then swaps them.
-        Ok((start, end, inclusive)) => {
+        Ok(Found {
+            start,
+            end,
+            inclusive,
+            ..
+        }) => {
             let (from, last) = (start.min(end), start.max(end));
             // An inclusive end on a line end takes nothing there: only a span across lines joins them.
             let to = match inclusive && !input[last..].starts_with('\n') {
@@ -115,35 +202,45 @@ pub(super) fn operate(
             let (from, to) = chat.mentions.widen(from, to);
             range(vim, op, from, to, !inclusive, input)
         }
-        Err((_, at)) => Plan::caret(at),
+        Err(Failed { caret, .. }) => Plan::caret(caret),
     }
 }
 
-/// A word object in Visual mode: selects it from a single character, else grows the selection; a linewise
-/// selection becomes characterwise.
+/// `count` `object`s in Visual mode: selects them from a single character, else grows the selection, and sets
+/// the selection's kind as Vim does.
 pub(super) fn select(
     vim: &mut Vim,
-    anchor: usize,
     around: bool,
-    big: bool,
+    object: Object,
     chat: &ChatInput,
     count: Option<usize>,
 ) -> Plan {
-    let (cursor, n) = (chat.cursor, count.unwrap_or(1));
-    match current_word(&chat.input, cursor, Some(anchor), (around, big), n) {
-        Ok((anchor, at, _)) => {
+    let Mode::Visual { kind, anchor } = vim.mode else {
+        return Plan::default();
+    };
+    let visual = Some((kind, anchor));
+    match locate(
+        object,
+        &chat.input,
+        chat.cursor,
+        visual,
+        around,
+        count.unwrap_or(1),
+    ) {
+        Ok(found) => {
             vim.mode = Mode::Visual {
-                kind: VisualKind::Char,
-                anchor,
+                kind: found.kind.unwrap_or(kind),
+                anchor: found.start,
             };
-            Plan::caret(at)
+            Plan::caret(found.end)
         }
-        // A failing object still moved the anchor, as Vim does, but keeps the selection's kind.
-        Err((start, at)) => {
-            if let Mode::Visual { anchor, .. } = &mut vim.mode {
-                *anchor = start;
-            }
-            Plan::caret(at)
+        // A failing object may still move the anchor and the caret, as Vim does, but keeps the selection's kind.
+        Err(failed) => {
+            vim.mode = Mode::Visual {
+                kind,
+                anchor: failed.anchor,
+            };
+            Plan::caret(failed.caret)
         }
     }
 }

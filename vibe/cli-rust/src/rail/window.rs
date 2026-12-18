@@ -235,6 +235,7 @@ fn picker_close(focus: Focus) -> Option<fn(&mut App, &Arc<Client>)> {
         Focus::Plugins => |app, _| crate::plugins::close(app),
         Focus::Skills => |app, _| crate::skills_browser::close(app),
         Focus::ContextApp => |app, _| crate::context_app::close(app),
+        Focus::Scratchpad => |app, _| crate::scratchpad::close(app),
         Focus::UsageApp => |app, _| crate::usage_app::close(app),
         Focus::Rewind => |app, _| crate::rewind::quit(app),
         _ => return None,

@@ -47,28 +47,7 @@
   }
  },
  {
-  "method": "session/turn/queue/replace",
-  "params": {
-   "entries": [
-    {
-     "annotations": {},
-     "content": [
-      {
-       "text": "hi\n\nhi",
-       "type": "text"
-      }
-     ],
-     "entryId": "<client-message-id>",
-     "role": "user"
-    }
-   ],
-   "idempotencyKey": "<replacement-idempotency-key-1>",
-   "queueItemId": "00000000-0000-4000-8000-000000000003-2",
-   "sessionId": "00000000-0000-4000-8000-000000000001"
-  }
- },
- {
-  "method": "session/turn/queue/replace",
+  "method": "session/turn/enqueue",
   "params": {
    "entries": [
     {
@@ -83,8 +62,14 @@
      "role": "user"
     }
    ],
-   "idempotencyKey": "<replacement-idempotency-key-2>",
-   "queueItemId": "00000000-0000-4000-8000-000000000003-2",
+   "idempotencyKey": "<client-message-id>",
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "session/turn/queue/remove",
+  "params": {
+   "queueItemId": "00000000-0000-4000-8000-000000000003-3",
    "sessionId": "00000000-0000-4000-8000-000000000001"
   }
  }

@@ -4,8 +4,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::count;
 use super::edit::caret;
+use super::find::{self, Find};
 use super::motion::{self, first_non_blank_caret, line_start, right};
-use super::object;
+use super::object::{self, Object};
 use super::operator::{change_lines, delete_lines};
 use super::plan::Land;
 use super::register::put_over;
@@ -83,8 +84,13 @@ pub(super) fn visual(
     key: KeyEvent,
 ) -> Plan {
     if key.code == KeyCode::Esc {
-        vim.pending = None;
-        vim.mode = Mode::Normal;
+        // Esc cancels a command waiting for its character or object, as in Vim, and otherwise ends Visual mode.
+        if !matches!(
+            vim.pending.take(),
+            Some(Pending::Char(_) | Pending::Find(..) | Pending::Object(..) | Pending::Operator(_))
+        ) {
+            vim.mode = Mode::Normal;
+        }
         return Plan::default();
     }
     let (input, cursor) = (chat.input.as_str(), chat.cursor);
@@ -93,21 +99,38 @@ pub(super) fn visual(
         (vim.count, vim.op_count) = (None, None);
     }
     match (vim.pending, key.code, plain) {
-        (Some(Pending::Char('r')), KeyCode::Char(c), true) => {
+        (Some(Pending::Char('r')), _, _) => {
             vim.pending = None;
+            // Any key that types no character is swallowed.
+            let Some(c) = find::typed(key) else {
+                return Plan::default();
+            };
             vim.mode = Mode::Normal;
             return replace_each(input, span(chat, kind, anchor, cursor), c);
         }
-        (Some(Pending::Object(_, around)), KeyCode::Char(c @ ('w' | 'W')), true) => {
+        (Some(Pending::Find(_, cmd)), _, _) => {
             vim.pending = None;
             let count = count::take(vim);
-            return object::select(vim, anchor, around, c == 'W', chat, count);
+            let Some(target) = find::typed(key) else {
+                return Plan::default();
+            };
+            let find = Find::new(cmd, target);
+            vim.find = Some(find);
+            return find::motion(chat, find, count.unwrap_or(1), false);
+        }
+        (Some(Pending::Object(_, around)), KeyCode::Char(c), true) => {
+            vim.pending = None;
+            let count = count::take(vim);
+            return match Object::named(c) {
+                Some(object) => object::select(vim, around, object, chat, count),
+                None => Plan::default(),
+            };
         }
         (None | Some(Pending::Count), KeyCode::Char(c), true) if count::digit(vim, c) => {
             vim.pending = Some(Pending::Count);
             return Plan::default();
         }
-        // Any other key after `r`, or an unsupported text object, is swallowed.
+        // An unsupported text object is swallowed.
         (Some(Pending::Char(_) | Pending::Object(..)), _, _) => {
             vim.pending = None;
             return Plan::default();
@@ -127,7 +150,14 @@ pub(super) fn visual(
                 vim.mode = Mode::Normal;
                 return Plan::restore(Action::Redo, 1);
             }
-            return Plan::keys(vec![key]);
+            // `Up` and `Down` (or `Ctrl+P` and `Ctrl+N`) stop at the draft's edges, like `k` and `j`.
+            let key = crate::keymap::line_alias(key);
+            let vertical =
+                matches!(key.code, KeyCode::Up | KeyCode::Down) && key.modifiers.is_empty();
+            return Plan {
+                counted: vertical,
+                ..Plan::keys(vec![key])
+            };
         }
     };
     let count = count::take(vim);
@@ -183,7 +213,7 @@ pub(super) fn visual(
                 false => Plan::delete(start, end),
             }
         }
-        'c' | 's' if lines => change_lines(vim, start, end),
+        'c' | 's' if lines => change_lines(vim, input, start, start, end),
         'c' | 's' => insert(
             vim,
             Plan {

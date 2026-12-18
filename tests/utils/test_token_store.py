@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import configparser
 import errno
 import json
 import logging
@@ -73,6 +74,80 @@ def test_resolve_token_store_auto_uses_keyring_when_present_and_falls_back_when_
 
         monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
         assert resolve_token_store() == (TokenStoreKind.KEYRING, False)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(
+            13, "Permission denied", "/home/user/.config/python_keyring/keyringrc.cfg"
+        ),
+        OSError("unreadable keyring config"),
+        configparser.ParsingError("keyringrc.cfg"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ],
+    ids=["permission_error", "os_error", "configparser_error", "unicode_error"],
+)
+def test_has_keyring_backend_degrades_cleanly_on_unreadable_keyring_config(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def _broken_keyring() -> object:
+        raise error
+
+    monkeypatch.setattr(keyring, "get_keyring", _broken_keyring)
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+
+    assert has_keyring_backend() is False
+    assert resolve_token_store() == (TokenStoreKind.FILE, True)
+
+    monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
+    assert resolve_token_store() == (TokenStoreKind.KEYRING, False)
+
+
+def test_has_keyring_backend_degrades_cleanly_on_secretstorage_and_dbus_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    class _FakeSecretStorageError(Exception):
+        pass
+
+    class _FakeDBusError(Exception):
+        pass
+
+    fake_ss = types.ModuleType("secretstorage.exceptions")
+    fake_ss.SecretStorageException = _FakeSecretStorageError  # type: ignore[attr-defined]
+    fake_jeepney = types.ModuleType("jeepney.wrappers")
+    fake_jeepney.DBusErrorResponse = _FakeDBusError  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "secretstorage.exceptions", fake_ss)
+    monkeypatch.setitem(sys.modules, "jeepney.wrappers", fake_jeepney)
+
+    for error in (
+        _FakeSecretStorageError("dbus_init failed"),
+        _FakeDBusError("ServiceUnknown"),
+    ):
+        monkeypatch.setattr(
+            keyring, "get_keyring", lambda err=error: (_ for _ in ()).throw(err)
+        )
+        assert has_keyring_backend() is False
+
+
+def test_token_store_does_not_eagerly_import_secretstorage_or_jeepney() -> None:
+    import subprocess
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, vibe.utils.token_store; "
+            "assert 'secretstorage' not in sys.modules; "
+            "assert 'jeepney' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_file_token_store_creates_and_tightens_permissions_and_deletes_when_empty(

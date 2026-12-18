@@ -21,6 +21,7 @@ fn busy_app(status: Status) -> App {
         ever_sent: true,
         revision: 0,
         replacing: false,
+        behind_compact: false,
     }];
     app.view.transcript.add(&json!({
         "entry": {

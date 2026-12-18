@@ -139,8 +139,9 @@ impl ImageOmission {
 ///   followed by its link text for an embedded image or a source image, so it
 ///   can still open the resource with a tool.
 /// - A source image stays as is for a model that reads images: the Runtime
-///   puts its bytes in.
-/// - A resource link stays a link for every model, a web image's included.
+///   puts its bytes in, or sends the link of a web image, whose source is an
+///   HTTP(S) URL no resolver reads (ADR 0045).
+/// - A resource link stays a link for every model.
 ///
 /// The result borrows `block` unless the rule replaces it.
 pub(crate) fn project_model_input_content(

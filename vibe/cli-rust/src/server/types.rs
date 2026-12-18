@@ -119,6 +119,8 @@ pub mod method {
     pub const SESSION_LOG_READ: &str = "session/log/read";
     /// The `/context` breakdown of what fills the context window.
     pub const SESSION_CONTEXT_READ: &str = "session/context/read";
+    /// The notes `/scratchpad` shows, read without a model call.
+    pub const SESSION_SCRATCHPAD_READ: &str = "session/scratchpad/read";
     /// A `/btw` side question answered from the conversation.
     pub const SESSION_SIDE_QUESTION: &str = "session/sideQuestion";
     /// Live session logs paged into the `/debug` console.

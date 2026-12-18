@@ -222,6 +222,7 @@ pub fn queued(id: &str, text: &str) -> QueueItem {
         ever_sent: true,
         revision: 0,
         replacing: false,
+        behind_compact: false,
     }
 }
 

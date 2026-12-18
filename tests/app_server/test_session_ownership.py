@@ -60,6 +60,7 @@ def test_every_request_naming_a_session_is_a_write_unless_listed() -> None:
     assert not is_write("events/read", {})
     assert not is_write("session/read", {})
     assert not is_write("session/turnsInFlight/read", {})
+    assert not is_write("session/scratchpad/read", {})
     assert not is_write("session/rename", {})
     assert not is_write("session/archive", {"requireIdle": True})
     assert is_write("session/archive", {})
@@ -477,6 +478,37 @@ async def test_another_connection_renames_but_cannot_write(tmp_path: Path) -> No
                 "session/stop", {"sessionId": session_id}
             )
             assert stopped == {"closed": True}
+        finally:
+            await holder.client.close()
+            await other.client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_model_config")
+async def test_another_connection_s_scratchpad_read_is_not_refused_as_a_write(
+    tmp_path: Path,
+) -> None:
+    """The ownership gate lets it through as it lets `session/context/read`: the
+    answer is the one a connection without the session gets, not a refusal
+    naming the holder.
+    """
+    async with _shared_host() as (_services, host):
+        holder = _Client(host, "1", os.getpid())
+        other = _Client(host, "2", os.getpid())
+        await holder.initialize()
+        await other.initialize()
+        session_id = await holder.start(cwd=str(tmp_path))
+        try:
+            errors = []
+            for method in ("session/context/read", "session/scratchpad/read"):
+                with pytest.raises(AppServerResponseError) as answered:
+                    await other.client.request(method, {"sessionId": session_id})
+                errors.append(answered.value.error)
+
+            context_error, scratchpad_error = errors
+            # An ownership refusal names its reason and the holder.
+            assert scratchpad_error.data is None
+            assert scratchpad_error == context_error
         finally:
             await holder.client.close()
             await other.client.close()

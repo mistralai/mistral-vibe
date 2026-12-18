@@ -81,6 +81,16 @@ fn allows_fallback_probe_only_on_macos_over_ssh() {
 }
 
 #[test]
+fn allows_auto_fallback_probe_on_linux_and_macos_over_ssh_only() {
+    assert!(allows_auto_fallback(true, false, false));
+    assert!(allows_auto_fallback(true, false, true));
+    assert!(allows_auto_fallback(false, true, true));
+    assert!(!allows_auto_fallback(false, true, false));
+    assert!(!allows_auto_fallback(false, false, true));
+    assert!(!allows_auto_fallback(false, false, false));
+}
+
+#[test]
 fn sign_out_pending_marker_suppresses_legacy_overflow_on_windows_only() {
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();

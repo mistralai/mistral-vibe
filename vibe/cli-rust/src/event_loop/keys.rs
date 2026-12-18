@@ -297,6 +297,7 @@ pub(crate) fn dispatch_key(
         Focus::Hooks => crate::hooks::handle_key(app, client, key),
         Focus::Skills => crate::skills_browser::handle_key(app, client, key),
         Focus::ContextApp => crate::context_app::handle_key(app, key),
+        Focus::Scratchpad => crate::scratchpad::handle_key(app, client, key),
         Focus::UsageApp => crate::usage_app::handle_key(app, key),
         Focus::McpOAuth => input::handle_mcp_oauth_key(app, client, key),
         Focus::ConnectorAuth => input::handle_connector_auth_key(app, client, key),

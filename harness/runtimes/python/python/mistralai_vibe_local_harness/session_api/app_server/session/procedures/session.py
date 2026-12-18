@@ -524,6 +524,24 @@ class SessionForkResponse(SessionModel):
 class SessionCompactParams(SessionModel):
     session_id: SessionId
     instructions: str | None = None
+    history: PageRequest | None = Field(
+        default=None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. "
+            "A page of the history in the response's state instead of all of it, as for "
+            "`app_server/session/read`."
+        ),
+    )
+    turns: PageRequest | None = Field(
+        default=None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. "
+            "A page of the Turns in the response's state instead of all of them, as for "
+            "`app_server/session/read`."
+        ),
+    )
 
 
 class SessionCompactResponse(SessionModel):

@@ -49,8 +49,9 @@ paused queue first. The target runtime must match this before injected starts
 move to the Session API.
 
 `/compact` typed behind a running turn waits in the list as a queued row and
-starts once the session is idle with no accepted prompt ahead of it. Prompts
-typed after it stay unsent client-side until that compaction ends. An interrupt, a failed turn or a running goal drops
+starts once the session is idle and every prompt typed before it was sent and
+has run. Prompts typed after it stay unsent client-side until that compaction
+ends. An interrupt, a failed turn or a running goal drops
 it and sends those prompts; the client says why unless the user pressed Esc.
 The interrupts the user sends to run something now keep it: an empty Enter,
 once it heads the queue, interrupts the turn to compact, and Tab interrupts it
@@ -62,7 +63,8 @@ outlives the turns. Neither key interrupts a turn not started yet, which may
 never end.
 Waiting actions never enter the prompt queue, so they and the prompts held
 behind a queued `/compact` exist only in that client: unlike accepted prompts, they are lost if the client
-quits and other clients of the session never see them.
+quits and other clients of the session never see them. The same holds for a
+prompt waiting for the previous enqueue answer before it is sent (ADR 0013).
 
 Shell commands also require an idle session. They are rejected while an agent
 turn, another shell command, or accepted queued prompt is active; one typed

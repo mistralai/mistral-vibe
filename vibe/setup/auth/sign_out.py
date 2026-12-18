@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+import sys
 from typing import TYPE_CHECKING
 
 from keyring.errors import KeyringError
@@ -32,6 +33,13 @@ from vibe.setup.auth._oidc_credentials import (
 )
 from vibe.setup.auth.api_key_persistence import remove_stored_api_key
 from vibe.setup.auth.whoami import clear_all_cached_whoami
+from vibe.utils.keyring import (
+    API_KEY_KEYRING_SERVICE,
+    LEGACY_API_KEY_KEYRING_SERVICES,
+    SKIP_KEYRING_SIGN_OUT_ENV_VAR,
+    format_keyring_manual_delete_hint,
+)
+from vibe.utils.platform import is_windows
 
 if TYPE_CHECKING:
     from vibe.setup.auth._oidc_service import OidcService
@@ -146,9 +154,28 @@ async def sign_out_cli(
         try:
             # Never touches the process environment: a shell export stays
             # and is named below so the user can unset it.
-            removed = await asyncio.to_thread(remove_stored_api_key, env_var)
+            removed = await asyncio.to_thread(
+                remove_stored_api_key, env_var, ignore_keyring_errors_on_skip_flag=True
+            )
             cleared_api_key = cleared_api_key or removed
-        except (KeyringError, OSError, ValueError):
+        except KeyringError:
+            if any(SKIP_KEYRING_SIGN_OUT_ENV_VAR in err for err in errors):
+                errors.append(f"Could not remove stored {env_var} credentials")
+            else:
+                delete_hint = format_keyring_manual_delete_hint(
+                    API_KEY_KEYRING_SERVICE,
+                    legacy_services=LEGACY_API_KEY_KEYRING_SERVICES,
+                    platform=sys.platform,
+                    windows=is_windows(),
+                )
+                errors.append(
+                    f"Could not remove stored {env_var} credentials from OS keyring "
+                    f"(run once with {SKIP_KEYRING_SIGN_OUT_ENV_VAR}=1 to clear local "
+                    "files when the keyring remains inaccessible; the keyring copy "
+                    "will not be removed and will sign you back in once the keyring "
+                    f"works again unless deleted in {delete_hint})"
+                )
+        except (OSError, ValueError):
             errors.append(f"Could not remove stored {env_var} credentials")
 
     await asyncio.to_thread(clear_persisted_auth_mechanism)

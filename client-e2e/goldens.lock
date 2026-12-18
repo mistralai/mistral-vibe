@@ -85,7 +85,7 @@ btw/nav_enter_row_types cf53fdd59434
 
 btw/nav_enter_types_in_box 6d4c3b0e9c04
 
-btw/reopen_in_place e9a2dd060348
+btw/reopen_in_place af6ca0d36d44
 
 btw/scroll_long_answer 6e9a4753f7cf
 
@@ -841,6 +841,8 @@ input/typed_prompt_interrupt_hint c774d4977819
 
 input/vim_count_repeat 3f97bb092655
 
+input/vim_find_objects e89b7234ef23
+
 input/vim_interrupt_hint 3529078eea9c
 
 input/vim_mode f017ea2887ed
@@ -1589,13 +1591,13 @@ queue/compact_now_interrupts_turn 769778a07a3a
 
 queue/compact_queued_during_turn 901a602ce85c
 
-queue/consumed_queue_edit e39c8c79842f
+queue/consumed_queue_edit f3e08be80409
 
-queue/consumed_queue_edit_warning 586c985d8a9e
+queue/consumed_queue_edit_warning 5a3895950430
 
-queue/ctrl_c_before_turn_starts ceffac19788a
+queue/ctrl_c_before_turn_starts 0bbda836c24d
 
-queue/ctrl_c_removes_selected_prompt f559bc291611
+queue/ctrl_c_removes_selected_prompt 7dbc97875fa3
 
 queue/ctrl_enter_steers 134d23156f51
 
@@ -1623,9 +1625,9 @@ queue/first_prompt_hint 3529078eea9c
 
 queue/hints_on_header cecbaa44c378
 
-queue/loader_runs_between_queued_turns cecbaa44c378
+queue/interrupt_holds_separate_prompts d0f656aec16e
 
-queue/merged_prompts_promoted d24ea27771a8
+queue/loader_runs_between_queued_turns cecbaa44c378
 
 queue/paused_queue 5898ec249949
 
@@ -1639,11 +1641,13 @@ queue/queue_selection_steady_caret caa4ff8ec9ed
 
 queue/queued_prompt bb3672ff2f0a
 
+queue/queued_prompts_promoted 37f15d8d0f32
+
 queue/queued_turn_promoted e8e47cae9b0e
 
-queue/remove_from_paused_queue 7ff328811c41
+queue/remove_from_paused_queue 028ee78a51c5
 
-queue/remove_selected_prompt 3c180899ba72
+queue/remove_selected_prompt 85d051118e1e
 
 queue/removed_by_the_server cecbaa44c378
 
@@ -1651,11 +1655,13 @@ queue/reply_lands_above_queue dcae4eacde4c
 
 queue/retry_with_paused_queue 199567cde5e8
 
-queue/select_queued_prompt 4459bdec6aa5
+queue/select_queued_prompt 760dc623c63e
 
 queue/server_steers_into_waiting_turn 496dc84da663
 
 queue/steer_keeps_output_order 134d23156f51
+
+queue/steer_oldest_queued_prompt ec8123a11fa7
 
 queue/steer_queued_prompt 68298153212e
 
@@ -1665,7 +1671,7 @@ queue/super_enter_steers 134d23156f51
 
 queue/tab_runs_waiting_command_keeps_compact 08d92291264d
 
-queue/two_queued_prompts 3bbb67006a29
+queue/two_queued_prompts 50f3cce039e1
 
 rail/agents_list c774d4977819
 
@@ -1884,6 +1890,20 @@ rewind/rewind_summarize_stop_processes_cancel 2d9cd6973348
 rewind/rewind_summarize_up_to f9da440d4365
 
 rewind/rewind_wrapped_prompt c774d4977819
+
+scratchpad/scratchpad_empty 023469754dbf
+
+scratchpad/scratchpad_failed 023469754dbf
+
+scratchpad/scratchpad_list 19308a3d3aa7
+
+scratchpad/scratchpad_open_in_editor 023469754dbf
+
+scratchpad/scratchpad_read_and_back 854aa83e98cd
+
+scratchpad/scratchpad_short_terminal 6b668d340ba3
+
+scratchpad/scratchpad_while_busy 18e11cab17cd
 
 scroll/home_loads_history e2710b74b24d
 
@@ -2249,7 +2269,7 @@ slash_command/loop_errors db5d681c3af5
 
 slash_command/loop_management d1cf115d93a0
 
-slash_command/loop_while_busy aec9ad69ba0c
+slash_command/loop_while_busy 2a80b85110c1
 
 slash_command/mcp_argument_hint f017ea2887ed
 
@@ -2317,13 +2337,13 @@ slash_command/retry_second_failure 29b01649f7b2
 
 slash_command/skill_invocation f184b5e7d3c7
 
-slash_command/skill_queued_while_busy 071400a1d3a5
+slash_command/skill_queued_while_busy 0576f6c9e3a2
 
-slash_command/slash_command_caret_filter b935bf49019a
+slash_command/slash_command_caret_filter 6bc7c78b9b92
 
 slash_command/slash_command_click f017ea2887ed
 
-slash_command/slash_command_menu b78d60aadf2d
+slash_command/slash_command_menu dbea19d919b5
 
 slash_command/slash_command_menu_closes_after_command f017ea2887ed
 
@@ -2337,9 +2357,9 @@ slash_command/slash_command_rank 1f8c6ef30287
 
 slash_command/slash_command_retry_retro e5286ae166bc
 
-slash_command/slash_command_scroll 1069ac5240d6
+slash_command/slash_command_scroll 67fd487be60d
 
-slash_command/slash_command_wheel 828ec6b02b5f
+slash_command/slash_command_wheel 39045a324fdc
 
 slash_command/slash_command_while_busy 6b0187bf87a6
 
@@ -2521,7 +2541,7 @@ storage/details_worktrees 77a17b4f9ed5
 
 storage/first_scan 5745ec91836e
 
-storage/flag_off 39d1d0c37cf2
+storage/flag_off 11a09b44cbc4
 
 storage/flag_off_low_disk e6a5d903e732
 
@@ -3001,7 +3021,7 @@ user_hints/select_copy_with_rail c774d4977819
 
 user_hints/select_reply_past_tip 79f77fe0b4e2
 
-user_hints/sporadic_working_tips 28bb4b8c47a6
+user_hints/sporadic_working_tips 6671ccdebaf2
 
 user_hints/working_tip ab47d199a47f
 

@@ -908,14 +908,7 @@ _TARGET_PAGES_BY_POSITION = (
                 ),
             ],
         ),
-        pytest.param(
-            False,
-            id="local",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="the local runtime reads a position cursor as a row offset until #104014 lands",
-            ),
-        ),
+        pytest.param(False, id="local"),
     ]
 )
 def target_across_a_gap(request: pytest.FixtureRequest) -> bool:

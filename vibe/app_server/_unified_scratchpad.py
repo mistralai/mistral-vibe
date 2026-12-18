@@ -7,6 +7,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
 
+from vibe.app_server._effect_output_cap import EFFECT_OUTPUT_TEXT_MAX_CHARS
+from vibe.app_server.protocol import ScratchpadFile, SessionScratchpadReadResponse
+
 _SCRATCHPAD_DIRNAME = "scratchpad"
 
 
@@ -101,6 +104,51 @@ def run_scratchpad(args: ScratchpadArgs, *, directory: Path) -> ScratchpadResult
     return ScratchpadResult(verb="Wrote", path=args.path)
 
 
+def read_scratchpad(
+    directory: Path, *, max_chars: int = EFFECT_OUTPUT_TEXT_MAX_CHARS
+) -> SessionScratchpadReadResponse:
+    """Every note the scratchpad holds, for a client to show without a model call.
+
+    It reads the files the tool's `list` and `read` actions reach, and writes
+    nothing: a scratchpad that was never written stays absent. Past
+    ``max_chars`` characters of paths and contents, one frame's worth as for a
+    tool output, the note reached is cut and the rest are left out.
+    """
+    # `scratchpad_dir` resolves the storage root, so a scratchpad that resolves
+    # elsewhere sits behind a symlink below it; the tool refuses every path in it.
+    if directory.resolve() != directory:
+        return SessionScratchpadReadResponse(files=[])
+    names = _list_files(directory)
+    files: list[ScratchpadFile] = []
+    budget = max_chars
+    for index, name in enumerate(names):
+        budget -= len(name)
+        if budget <= 0:
+            return SessionScratchpadReadResponse(
+                files=files, omitted_files=len(names) - index
+            )
+        note = _read_note(directory, name, limit=budget)
+        if note is None:
+            continue
+        files.append(note)
+        budget -= len(note.content)
+    return SessionScratchpadReadResponse(files=files)
+
+
+def _read_note(directory: Path, name: str, *, limit: int) -> ScratchpadFile | None:
+    """The note's first ``limit`` characters; None once it is gone or unsafe to read."""
+    try:
+        target = _resolve_within(directory, name)
+        _reject_hard_link(target, name)
+        with target.open(encoding="utf-8", errors="replace") as file:
+            content = file.read(limit + 1)
+    except (ScratchpadError, OSError):
+        return None
+    return ScratchpadFile(
+        path=name, content=content[:limit], truncated=len(content) > limit
+    )
+
+
 def _list_files(directory: Path) -> list[str]:
     """Every regular file the scratchpad genuinely contains, as relative names.
 
@@ -163,6 +211,7 @@ __all__ = [
     "ScratchpadArgs",
     "ScratchpadError",
     "ScratchpadResult",
+    "read_scratchpad",
     "run_scratchpad",
     "scratchpad_dir",
 ]

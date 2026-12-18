@@ -360,8 +360,6 @@ mod message_queue;
 mod message_queue_delivery;
 #[path = "units/message_queue_replacement.rs"]
 mod message_queue_replacement;
-#[path = "units/message_queue_serialization.rs"]
-mod message_queue_serialization;
 #[path = "units/misc_state.rs"]
 mod misc_state;
 #[path = "units/mode_indicator.rs"]
@@ -524,6 +522,8 @@ mod queue_feedback_session;
 mod queue_hints;
 #[path = "units/queue_images.rs"]
 mod queue_images;
+#[path = "units/queue_one_by_one.rs"]
+mod queue_one_by_one;
 #[path = "units/queue_paused_after_interrupt.rs"]
 mod queue_paused_after_interrupt;
 #[path = "units/queue_promotion_settles.rs"]
@@ -584,8 +584,12 @@ mod run_export_subagents;
 mod runtime_refresh;
 #[path = "units/scheduled_loop_fired.rs"]
 mod scheduled_loop_fired;
+#[path = "units/scratchpad_app.rs"]
+mod scratchpad_app;
 #[path = "units/scroll_anchor.rs"]
 mod scroll_anchor;
+#[path = "units/scroll_pane.rs"]
+mod scroll_pane;
 #[path = "units/scroll_top_pin.rs"]
 mod scroll_top_pin;
 #[path = "units/scrollbar_drag.rs"]
@@ -926,6 +930,8 @@ mod terminal_lifecycle;
 mod text_case;
 #[path = "units/update_uv_oracle.rs"]
 mod update_uv_oracle;
+#[path = "units/update_uv_warm_receipt.rs"]
+mod update_uv_warm_receipt;
 #[path = "units/update_version.rs"]
 mod update_version;
 #[path = "units/usage_app.rs"]
@@ -944,6 +950,8 @@ mod vim;
 mod vim_count;
 #[path = "units/vim_edit.rs"]
 mod vim_edit;
+#[path = "units/vim_find.rs"]
+mod vim_find;
 #[path = "units/vim_object.rs"]
 mod vim_object;
 #[path = "units/vim_operator.rs"]

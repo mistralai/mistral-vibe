@@ -144,7 +144,6 @@ from mistralai.vibe.harness.runtime.tools.processes import (
     build_background_process_tool_handlers,
 )
 from mistralai.vibe.harness.runtime.tools.sandbox import (
-    SandboxFilesystemHandler,
     SandboxToolRequest,
     StopOutcome,
     build_sandbox_tool_handlers,
@@ -223,6 +222,11 @@ from vibe.app_server._target_runtime_session import (
     TargetRuntimeSession,
     model_change_refusal,
     read_snapshot,
+)
+from vibe.app_server._target_saved_outputs import (
+    SessionSavedOutputs,
+    saved_outputs_dir,
+    target_large_output_policy,
 )
 from vibe.app_server._target_session_errors import (
     approval_transport,
@@ -2915,8 +2919,10 @@ class TargetSessionStore:
             definition.agent_config.model_copy(update={"max_iterations": turn_limit})
         )
         command_environment_mode = _command_environment_mode(open_state, root)
+        session_dir = self._sessions / session_id
         executor = _HostTools(
             workspace,
+            read_roots=(saved_outputs_dir(session_dir),),
             windows_shell=(
                 None if command_environment_mode == "unix" else command_environment_mode
             ),
@@ -2963,7 +2969,8 @@ class TargetSessionStore:
                 **build_background_process_tool_handlers(processes),
             },
             command_environment=_command_environment(command_environment_mode),
-            filesystem=SandboxFilesystemHandler(executor),
+            large_output=target_large_output_policy(),
+            filesystem=SessionSavedOutputs(session_dir),
             skill_host=_HostSkills(workspace),
             background_process_handler=processes,
             provider_credentials=credentials,
@@ -4827,13 +4834,17 @@ class _HostTools:
         *,
         bash_env: Callable[[], Awaitable[Mapping[str, str]]],
         windows_shell: str | None = None,
+        read_roots: Sequence[Path] = (),
     ) -> None:
         self._workspace = workspace
+        self._read_roots = [str(root) for root in read_roots]
         self._windows_shell = windows_shell
         self._bash_env = bash_env
 
     async def execute(self, request: SandboxToolRequest) -> ToolExecutionResult:
         payload = {**request.arguments, "workspace": str(self._workspace)}
+        if request.operation == "read_file" and self._read_roots:
+            payload["extra_roots"] = self._read_roots
         if request.operation == "bash":
             if self._windows_shell is not None:
                 payload["command_environment"] = self._windows_shell

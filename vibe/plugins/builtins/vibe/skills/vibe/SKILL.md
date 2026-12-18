@@ -1651,11 +1651,32 @@ of matching user-invocable skills, with the same scope prefix.
   or `memory` (kept in the app server's memory, shared app server included, and
   discarded when it exits). When unset (default), Vibe
   uses the OS keyring when a usable backend is available and falls back to the
-  `file` store on headless hosts and on macOS over SSH when the macOS Keychain
-  is locked or unavailable for OIDC writes (local GUI macOS sessions and
-  explicit `VIBE_TOKEN_STORE=keyring` stay fail-closed). On Windows, the keyring
-  holds only a key for OIDC tokens; the tokens themselves are encrypted in
-  `$VIBE_HOME/oidc_tokens.sealed.json`, so each `VIBE_HOME` has its own sign-in.
+  `file` store on headless hosts, on Linux when Secret Service fails at runtime
+  during OIDC writes (a locked Linux keyring still fails closed until unlocked
+  or overridden with `VIBE_TOKEN_STORE=file` / `memory`), and on macOS over SSH
+  when the macOS Keychain is locked or unavailable for OIDC writes (local GUI
+  macOS sessions and explicit `VIBE_TOKEN_STORE=keyring` stay fail-closed). On
+  Windows, the keyring holds only a key for OIDC tokens; the tokens themselves
+  are encrypted in `$VIBE_HOME/oidc_tokens.sealed.json`, so each `VIBE_HOME`
+  has its own sign-in.
+- `VIBE_SKIP_KEYRING_SIGN_OUT` - Set to `1` (or `true`, `yes`, `on`) as a
+  one-off command-line environment variable during sign-out to downgrade failed
+  OS keyring read/delete steps to warnings so local file/memory OIDC tokens,
+  `$VIBE_HOME/.env` API keys, and persisted auth state can still be cleared
+  when the OS keyring stays inaccessible. A working OS keyring is still read,
+  revoked, and cleared normally. When a keyring step is skipped on failure, any
+  credentials still stored in the OS keyring are **not** removed or revoked and
+  will sign you back in once the keyring works again; delete them manually once
+  the keyring is accessible:
+  - **macOS**: delete `ai.mistral.vibe.oidc` (OIDC tokens) and `ai.mistral.vibe`
+    / legacy `vibe` (API keys) in **Keychain Access**.
+  - **Windows**: delete `ai.mistral.vibe.oidc` and `ai.mistral.vibe` / legacy
+    `vibe` in **Credential Manager**.
+  - **Linux**: delete those entries in **Seahorse**, or run
+    `secret-tool clear service ai.mistral.vibe.oidc` (and
+    `secret-tool clear service ai.mistral.vibe` /
+    `secret-tool clear service vibe` for API keys).
+  Do **not** persist `VIBE_SKIP_KEYRING_SIGN_OUT` in `$VIBE_HOME/.env`.
 - `MISTRAL_API_KEY` - API key for Mistral provider
 - `VIBE_ACTIVE_MODEL` - Override active model
 - `VIBE_*` - Any config field can be overridden with the `VIBE_` prefix

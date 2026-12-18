@@ -35,7 +35,7 @@ pub enum QueueEvent {
         server_message_id: String,
         revision: u64,
         covered: Vec<(String, String, Vec<ImageAttachment>, Option<Value>)>,
-        /// Transcript identities delivered by this request, in merged order.
+        /// Transcript identities delivered by this request, in queue order.
         delivered: Vec<String>,
         outcome: ReplacementOutcome,
     },
@@ -60,6 +60,18 @@ pub enum QueueEvent {
 /// Returns the session for a deferred feedback check when a late enqueue answer
 /// settles a prompt that was promoted before the answer arrived.
 pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Option<String> {
+    let answered = matches!(
+        event,
+        QueueEvent::Accepted { .. } | QueueEvent::Rejected { .. }
+    );
+    let session = apply(app, client, event);
+    if answered {
+        requests::flush_pending(app, client);
+    }
+    session
+}
+
+fn apply(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Option<String> {
     match event {
         QueueEvent::Accepted {
             message_id,
@@ -68,7 +80,12 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             images,
             mentions,
         } => {
-            let index = app.queue.position(&message_id)?;
+            let Some(index) = app.queue.position(&message_id) else {
+                if app.queue.accept_removed(&message_id) {
+                    requests::remove_request(app, client, queue_item_id);
+                }
+                return None;
+            };
             let server_message_id = app.queue.items[index].server_message_id.clone();
             for item in &mut app.queue.items {
                 if item.server_message_id == server_message_id {
@@ -115,7 +132,9 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                 let item = drop_item(app, index);
                 app.view.transcript.remove(&item.message_id);
             }
-            if let Some(error) = error {
+            // A prompt the user removed before this answer needs no error row.
+            let removed = app.queue.forget_removed(&message_id);
+            if let Some(error) = error.filter(|_| !removed) {
                 local::add_command_error(&mut app.view.transcript, &message_id, &error);
             }
             // The interrupted prompt will never start.
@@ -152,7 +171,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                         }
                     }
                     if app.queue.is_consumed(&server_message_id) {
-                        app.queue.steer_after_replace = false;
+                        super::steering::drop_deferred_steer(app, &server_message_id);
                         consume_group(app, client, &server_message_id, &delivered);
                     } else if app.queue.group_revision(&server_message_id) != Some(revision)
                         || app
@@ -165,11 +184,11 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                     }
                 }
                 ReplacementOutcome::Consumed => {
-                    app.queue.steer_after_replace = false;
+                    super::steering::drop_deferred_steer(app, &server_message_id);
                     consume_group(app, client, &server_message_id, &delivered);
                 }
                 ReplacementOutcome::Failed(reason) => {
-                    app.queue.steer_after_replace = false;
+                    super::steering::drop_deferred_steer(app, &server_message_id);
                     show_replacement_error(app, reason.as_deref());
                     if app.queue.is_consumed(&server_message_id) {
                         consume_group(app, client, &server_message_id, &delivered);
@@ -177,11 +196,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                 }
             }
             super::steering::flush_deferred(app, client);
-            if !app.queue.any_replacement_in_flight()
-                && std::mem::take(&mut app.queue.steer_after_replace)
-            {
-                super::steering::steer_pending(app, client);
-            }
+            super::steering::steer_deferred(app, client);
         }
         QueueEvent::SteerSettled {
             queue_item_id,

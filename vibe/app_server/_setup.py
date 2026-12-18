@@ -299,7 +299,9 @@ class SetupRequestHandler:
                 f"Sign out is not available for auth state: {state.kind.value}",
             )
         try:
-            await asyncio.to_thread(remove_api_key, provider)
+            await asyncio.to_thread(
+                remove_api_key, provider, ignore_keyring_errors_on_skip_flag=True
+            )
         except (OSError, ValueError, KeyringError) as exc:
             raise RequestFailure(
                 ProtocolErrorCode.INTERNAL_ERROR, f"Failed to sign out: {exc}"

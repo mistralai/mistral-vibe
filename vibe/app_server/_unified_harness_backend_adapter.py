@@ -833,6 +833,7 @@ from vibe.app_server._unified_scheduled_loops import (
     stored_loops_path,
     unified_session_dir,
 )
+from vibe.app_server._unified_scratchpad import read_scratchpad, scratchpad_dir
 from vibe.app_server._unified_subscriptions import (
     SubscriptionsAdapter,
     auto_fixable_keys,
@@ -1125,6 +1126,8 @@ from vibe.app_server.protocol import (
     SessionRewindResponse,
     SessionRewindSummarizeParams,
     SessionRewindSummarizeResponse,
+    SessionScratchpadReadParams,
+    SessionScratchpadReadResponse,
     SessionSettingsUpdateParams,
     SessionShellCommandParams,
     SessionShellCommandResponse,
@@ -10986,17 +10989,18 @@ class _ConnectorLoadError(Exception):
     """A background connector load that failed, with the reason to report."""
 
 
-def _ready_wait_integrations(raw_params: Mapping[str, Any]) -> bool:
-    """``SessionReadyWaitParams.integrations``, validated on its own.
+def _ready_wait_flag(raw_params: Mapping[str, Any], name: str) -> bool:
+    """A ``SessionReadyWaitParams`` flag, validated on its own.
 
     Dispatch carries the session id outside the params, so the full model
     would reject a request that only sets this.
     """
-    field = SessionReadyWaitParams.model_fields["integrations"]
-    value = raw_params.get("integrations", field.default)
+    field = SessionReadyWaitParams.model_fields[name]
+    wire_name = field.alias or name
+    value = raw_params.get(wire_name, field.default)
     if not isinstance(value, bool):
         raise SessionBackendError(
-            ProtocolErrorCode.INVALID_PARAMS, "integrations must be a boolean"
+            ProtocolErrorCode.INVALID_PARAMS, f"{wire_name} must be a boolean"
         )
     return value
 
@@ -15694,6 +15698,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 response = await self._stop_background_process(raw_params)
             case "session/suggestPrompt":
                 response = await self._suggest_prompt(raw_params)
+            case "session/scratchpad/read":
+                response = await self._read_scratchpad(raw_params)
             case "session/sideQuestion":
                 response = await self._answer_side_question(raw_params)
             case "session/mcpApp/readResource" | "session/mcpApp/callTool":
@@ -16460,6 +16466,15 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             )
         )
 
+    async def _read_scratchpad(
+        self, raw_params: dict[str, Any]
+    ) -> SessionScratchpadReadResponse:
+        params = validate_params(SessionScratchpadReadParams, raw_params)
+        self._require_session(params.session_id)
+        return await asyncio.to_thread(
+            read_scratchpad, scratchpad_dir(self._storage_root, params.session_id)
+        )
+
     def _utility_call_context(self) -> UtilityCallContext:
         return UtilityCallContext(
             config=self._context.config_orchestrator.config,
@@ -16683,7 +16698,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 # the first message until ready, and a message never waits on
                 # them. Their outcome reaches the client as runtime/updated and
                 # a warning.
-                if _ready_wait_integrations(raw_params):
+                wait_for_catalog = _ready_wait_flag(raw_params, "model_catalog")
+                if _ready_wait_flag(raw_params, "integrations"):
                     await self._wait_for_integration_loads()
                     await harness_call(self._session.wait_for_recovered_turn())
                 ready = not self._closed
@@ -16695,6 +16711,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 # And a held catalog fetch, so the model and the warnings the
                 # client reads next already reflect the catalog.
                 await self._wait_for_model_catalog()
+                if wait_for_catalog and (fetch := self._model_catalog_fetch):
+                    await fetch.wait()
                 # The measured session start -> ready duration, recorded once
                 # and shared with the ``vibe.ready`` event so both agree.
                 response = SessionReadyWaitResponse(
@@ -27291,7 +27309,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             state = self._project_read(
                 HarnessSessionSnapshot(
                     state=harness_state,
-                    history_limit=len(harness_state.history.entries),
+                    history_limit=self._direct_history_limit,
                     watermark=response["last_event_id"],
                 )
             ).state

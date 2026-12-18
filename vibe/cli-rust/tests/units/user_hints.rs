@@ -97,6 +97,17 @@ fn catalog_hides_tips_for_recently_ran_commands() {
         .any(|t| t.contains("`/sessions`")));
 }
 
+#[test]
+fn the_scratchpad_tip_shows_until_the_command_runs() {
+    let teaches = |tip: &&str| tip.contains("`/scratchpad`");
+    assert!(catalog::eligible(full_context()).iter().any(teaches));
+    let ran = TipContext {
+        recent_commands: catalog::recently_ran(["/scratchpad"]),
+        ..full_context()
+    };
+    assert!(!catalog::eligible(ran).iter().any(teaches));
+}
+
 const TIP: &str = "An occasional tip.";
 
 #[test]

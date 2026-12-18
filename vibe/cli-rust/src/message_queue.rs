@@ -43,8 +43,7 @@ pub struct QueueItem {
     /// Transcript entry id of the queued message; the UI's stable identity for
     /// this prompt.
     pub message_id: String,
-    /// User-entry id owned by the single merged server queue item. Later
-    /// busy-time prompts keep their own UI id but share this server id.
+    /// User-entry id of the server queue item carrying this prompt.
     pub server_message_id: String,
     /// Its text, images and plugins, marked on every send.
     pub prompt: Prompt,
@@ -54,10 +53,12 @@ pub struct QueueItem {
     pub sent: bool,
     /// Whether any revision was sent or is being sent under this message id.
     pub ever_sent: bool,
-    /// Desired group revision containing this prompt.
+    /// Desired revision of this prompt's server item.
     pub revision: u64,
-    /// Whether one replace request for this group is in flight.
+    /// Whether a replace request for this prompt's server item is in flight.
     pub replacing: bool,
+    /// Typed after a queued `/compact`: it waits for that compaction to end.
+    pub behind_compact: bool,
 }
 
 /// A prompt typed while a queue mutation was in flight, sent once it settles.
@@ -87,8 +88,8 @@ pub struct QueueController {
     pub items: Vec<QueueItem>,
     /// Queue item currently being atomically transferred into the active turn.
     pub(crate) steering: Option<String>,
-    /// Retry the requested steer after the latest queue contents are accepted.
-    pub(crate) steer_after_replace: bool,
+    /// A steer waiting for this prompt's replace, by server id, and the turn it targets.
+    pub(crate) steer_after_replace: Option<(String, String)>,
     /// One prompt submitted while a queue mutation is in flight, and whether the queue was held then.
     pub(crate) deferred_prompt: Option<DeferredPrompt>,
     /// Whether the server holds the queue until the user resumes it.
@@ -111,9 +112,13 @@ pub struct QueueController {
     pub draft_snapshot: Option<crate::edit_history::Snapshot>,
     /// Queue ids whose turn started before their enqueue answer landed.
     started: Vec<String>,
-    /// Server ids of consumed queue items: new prompts never merge into them.
+    /// Server ids of promoted queue items: a replace landing after promotion copies the edit instead.
     consumed: Vec<String>,
-    /// Monotonic desired-state revision for merged queue items.
+    /// Message ids removed while their enqueue was in flight: never restored, and removed once accepted; dropped when rejected.
+    removed_unanswered: Vec<String>,
+    /// Removed prompts the server accepted, until a queue update no longer lists them.
+    removed_accepted: Vec<String>,
+    /// Monotonic desired-state revision for server queue items.
     next_revision: u64,
 }
 
@@ -153,7 +158,7 @@ impl QueueController {
         remember_id(&mut self.started, queue_item_id);
     }
 
-    /// Mark the whole server item consumed so later prompts cannot merge into it.
+    /// Mark a server item promoted, so a replace that lands later copies the edit instead.
     pub(super) fn remember_consumed(&mut self, server_message_id: String) {
         remember_id(&mut self.consumed, server_message_id);
     }
@@ -167,8 +172,10 @@ impl QueueController {
         self.items.clear();
         self.started.clear();
         self.consumed.clear();
+        self.removed_unanswered.clear();
+        self.removed_accepted.clear();
         self.steering = None;
-        self.steer_after_replace = false;
+        self.steer_after_replace = None;
         self.deferred_prompt = None;
         self.selected = None;
         self.editing = false;

@@ -142,6 +142,7 @@ fn should_offer_rejects_non_fresh_or_busy_or_non_tty_sessions() {
         ever_sent: false,
         revision: 0,
         replacing: false,
+        behind_compact: false,
     });
     assert!(!oidc_migration::should_offer(
         &app,
