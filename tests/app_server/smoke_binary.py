@@ -65,7 +65,8 @@ def shell_probe_command() -> str:
 
 
 async def smoke_binary(binary: Path) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
+    # On Windows a child of the binary can still hold files under the home after it stops.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         # VIBE_HOME alone leaves ~/.agents and other user folders visible, so
         # the binary read the developer's skills. Path.home() reads
         # USERPROFILE on Windows and HOME elsewhere.
