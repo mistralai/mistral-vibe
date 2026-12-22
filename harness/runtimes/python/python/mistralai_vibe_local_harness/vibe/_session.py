@@ -2899,9 +2899,10 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
     async def steer_queued_turn(self, params: TurnQueueSteerParams) -> object:
         self._require_session(params.session_id)
         command_id = f"queue-steer:{params.queue_item_id}"
-        # The Core refuses a steer while the turn's pre_agent hooks run: wait them
-        # out first, outside the lock, so an interrupt is not held behind a hook.
-        # A turn never runs its pre_agent hooks again once they are done.
+        # A steer waits until the turn's pre_agent hooks are done, so it follows the
+        # message they pass on and does not end with a turn they skip. It waits
+        # outside the lock, so an interrupt is not held behind a hook. A turn never
+        # runs its pre_agent hooks again once they are done.
         if (runtime := self._runtime) is not None:
             await runtime.wait_for_pre_agent_hooks(params.expected_turn_id)
         async with self._lifecycle_lock:
@@ -3089,8 +3090,8 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
             abandon_on_restart=not idempotency_key,
             image_source_roots=self._image_source_roots,
         )
-        # The Core refuses a steer while the turn's pre_agent hooks run: hold it
-        # until they are done, then steer the turn, or report the turn gone.
+        # Hold the steer until the turn's pre_agent hooks are done, so it does not
+        # end with a turn they skip; then steer the turn, or report the turn gone.
         await runtime.wait_for_pre_agent_hooks(expected_turn_id)
         if self.active_turn_id != expected_turn_id:
             raise HarnessStaleTurnError(self.active_turn_id)
@@ -3857,7 +3858,8 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         runtime = self._runtime_for_host()
         if self._restored_turn:
             await runtime.wait_for_restored_actions()
-        # The Core refuses a steer while the Turn's pre_agent hooks run.
+        # A message steered into the Turn while its pre_agent hooks run would end
+        # with the Turn if they skip it.
         if (turn_id := self.active_turn_id) is not None:
             await runtime.wait_for_pre_agent_hooks(turn_id)
 
@@ -6044,7 +6046,7 @@ def _validated_inline_image_data(data: str) -> str:
         raw = base64.b64decode(data, validate=True)
     except ValueError as exc:
         raise ValueError("Unified Harness image data is not valid base64") from exc
-    _check_image_size(len(raw))
+    _check_image_bytes(raw)
     return data
 
 
@@ -6075,13 +6077,19 @@ def _read_image_file_source(
         raw = source.read_bytes()
     except OSError as exc:
         raise ValueError(f"Failed to read image file {source}: {exc}") from exc
-    _check_image_size(len(raw))
+    _check_image_bytes(raw)
     return _EncodedImageFile(data=base64.b64encode(raw).decode("ascii"), size=len(raw))
 
 
 def _check_image_size(size: int) -> None:
     if size > _MAX_IMAGE_BYTES:
         raise ValueError(_sandbox_helper.image_too_large_message(size))
+
+
+def _check_image_bytes(raw: bytes) -> None:
+    _check_image_size(len(raw))
+    if _sandbox_helper.is_animated_gif(raw):
+        raise ValueError(_sandbox_helper.ANIMATED_GIF_MESSAGE)
 
 
 def _unique_callback_id(kind: str, call_id: str) -> str:

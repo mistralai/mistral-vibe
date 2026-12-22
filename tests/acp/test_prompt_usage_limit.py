@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from acp import RequestError
 from acp.schema import TextContentBlock
+from pydantic import JsonValue
 import pytest
 
 from tests.stubs.fake_client import FakeClient
@@ -91,6 +92,92 @@ async def test_usage_limit_prompt_error_carries_the_allowance_reset_date() -> No
         "reason": "usage_limit",
         "resetAt": "2026-06-01T00:00:00+00:00",
     }
+
+
+def _budget_denial(reason: JsonValue, message: str) -> PublicError:
+    """A 402 as the runtime reports it: the gateway's error type and sentence."""
+    return PublicError(
+        code=TurnErrorCode.USAGE_LIMIT,
+        message=message,
+        details={
+            "provider": "mistral",
+            "model": "devstral",
+            "reason": reason,
+            "message": message,
+        },
+    )
+
+
+_WEEK_SPENT = (
+    "Your weekly Vibe budget of 100 USD is used up. It resets at 2026-12-14 09:00 UTC."
+)
+
+
+@pytest.mark.asyncio
+async def test_a_spent_budget_window_shows_billings_sentence() -> None:
+    account_read = AsyncMock()
+    agent, session = _agent_failing_with(
+        _budget_denial("billing_vibe_budget_exhausted", _WEEK_SPENT), account_read
+    )
+
+    error = await _prompt_error(agent, session)
+
+    assert error.code == RATE_LIMITED
+    assert str(error) == _WEEK_SPENT
+    # The month's reset date is not the week's.
+    assert error.data == {
+        "provider": "mistral",
+        "model": "devstral",
+        "reason": "usage_limit",
+    }
+    account_read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_admins_spending_limit_shows_billings_sentence() -> None:
+    """Not the month's reset: an admin can raise the limit now."""
+    sentence = "User spending limit of 40 EUR reached. Ask an admin to raise it."
+    account_read = AsyncMock()
+    agent, session = _agent_failing_with(
+        _budget_denial("billing_spend_limit_user", sentence), account_read
+    )
+
+    error = await _prompt_error(agent, session)
+
+    assert error.code == RATE_LIMITED
+    assert str(error) == sentence
+    account_read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "denial",
+    [
+        # Billing before budget denials named their window.
+        _budget_denial("billing_vibe_budget_exhausted", "Vibe budget exhausted."),
+        # A refusal that is not Billing's.
+        _budget_denial("http_payment_required", "Payment required"),
+        # A reason that is not a string is not a budget's.
+        _budget_denial(["billing_vibe_budget_exhausted"], _WEEK_SPENT),
+        _USAGE_LIMIT,
+    ],
+)
+async def test_other_usage_limits_keep_the_allowance_reset_date(
+    denial: PublicError,
+) -> None:
+    account = AccountView(
+        status=AccountStatus.READY,
+        budget=AccountBudgetView(
+            usage_percentage=100.0, reset_at="2026-06-01T00:00:00Z"
+        ),
+    )
+    agent, session = _agent_failing_with(denial, AsyncMock(return_value=account))
+
+    error = await _prompt_error(agent, session)
+
+    assert str(error) == "You're out of Vibe allowance. It resets on June 1, 2026."
+    assert error.data is not None
+    assert error.data["resetAt"] == "2026-06-01T00:00:00+00:00"
 
 
 @pytest.mark.asyncio

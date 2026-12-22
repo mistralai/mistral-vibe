@@ -21,23 +21,6 @@ fn config_with_direct_tool_hooks() -> HarnessConfig {
     config
 }
 
-fn tool_call_completion(action_id: &str, call_id: &str) -> Value {
-    json!({
-        "type": "completion_succeeded",
-        "action_id": action_id,
-        "result": {
-            "parts": [{
-                "type": "tool_call",
-                "id": call_id,
-                "name": "read_file",
-                "arguments_json": "{\"path\":\"original.txt\"}",
-            }],
-            "finish_reason": "tool_call",
-            "usage": {"input_tokens": 0, "output_tokens": 20, "total_tokens": 20, "cached_input_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0},
-        },
-    })
-}
-
 fn tool_succeeded(action_id: &str, call_id: &str, text: &str) -> Value {
     json!({
         "type": "tool_succeeded",
@@ -74,7 +57,12 @@ fn pending_direct_pre_hook(
     let completion_action_id = dispatched_action_id(&started).to_string();
     let pending = accepted_value(session.apply(input(
         2,
-        tool_call_completion(&completion_action_id, call_id),
+        single_tool_call_completion(
+            &completion_action_id,
+            call_id,
+            "read_file",
+            json!({"path": "original.txt"}),
+        ),
     )));
     (session, dispatched_action_id(&pending).to_string())
 }
@@ -305,7 +293,12 @@ fn direct_tool_hooks_commit_only_the_transformed_result() {
     let completion_action_id = dispatched_action_id(&started).to_string();
     let pre_hook_pending = accepted_value(session.apply(input(
         2,
-        tool_call_completion(&completion_action_id, "call-hooks"),
+        single_tool_call_completion(
+            &completion_action_id,
+            "call-hooks",
+            "read_file",
+            json!({"path": "original.txt"}),
+        ),
     )));
     let pre_hook_action = &pre_hook_pending["transition"]["next"]["directives"][0]["action"];
     let pre_hook_action_id = pre_hook_action["action_id"]
@@ -865,7 +858,12 @@ fn interruption_abandons_a_pending_direct_tool_and_rejects_its_stale_result() {
     let completion_action_id = dispatched_action_id(&started).to_string();
     let tool_pending = accepted_value(session.apply(input(
         2,
-        tool_call_completion(&completion_action_id, "call-interrupt"),
+        single_tool_call_completion(
+            &completion_action_id,
+            "call-interrupt",
+            "read_file",
+            json!({"path": "original.txt"}),
+        ),
     )));
     let tool_action = &tool_pending["transition"]["next"]["directives"][0]["action"];
     let tool_action_id = tool_action["action_id"]

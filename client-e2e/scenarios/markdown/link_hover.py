@@ -1,4 +1,4 @@
-"""Scenario: hovering an assistant markdown link uses Textual's link style."""
+"""Scenario: a hovered assistant markdown link keeps its color, bold and underlined over a faint tint."""
 
 from __future__ import annotations
 

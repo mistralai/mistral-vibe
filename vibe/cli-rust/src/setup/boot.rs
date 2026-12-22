@@ -11,6 +11,33 @@ use tokio::sync::mpsc;
 use crate::server::Client;
 use crate::startup::{HandshakeParams, StartupEvent};
 
+/// Start the handshake only once the loop owns the live transport.
+pub(crate) fn start(
+    app: &mut crate::app::App,
+    client: &Arc<Client>,
+    ready_tx: &mpsc::Sender<StartupEvent>,
+    show_unready_config: bool,
+    pre_initialized: Option<String>,
+) {
+    let (trust_tx, trust_rx) = mpsc::channel(1);
+    app.trust.tx = Some(trust_tx);
+    crate::work::spawn_daemon(background_boot(
+        client.clone(),
+        ready_tx.clone(),
+        trust_rx,
+        HandshakeParams {
+            cwd: app.session.cwd.clone(),
+            show_unready_config,
+            resume: app.session.startup_resume.clone(),
+            agent_config: app.session.agent_config.clone(),
+            start_model: app.session.start_model.clone(),
+            notifications: None,
+            pre_initialized,
+            trust_already_resolved: false,
+        },
+    ));
+}
+
 /// Boot the child behind the painted unready frame: `initialize`, then the
 /// session handshake on the same child — one task owning the ready channel
 /// end to end. The probe (env then keyring)

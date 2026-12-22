@@ -9,7 +9,6 @@ use vibe_rs::server::{CliAuthMechanism, Client};
 #[test]
 fn a_non_empty_env_value_resolves() {
     let _guard = locked_and_keyring_disabled();
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     std::env::set_var("MISTRAL_API_KEY", "sk-mock-key");
     // Env wins over the keyring (trivially: the keyring is disabled here).
     assert_eq!(
@@ -22,7 +21,6 @@ fn a_non_empty_env_value_resolves() {
 #[test]
 fn an_absent_env_value_reads_keyless() {
     let _guard = locked_and_keyring_disabled();
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     std::env::remove_var("MISTRAL_API_KEY");
     assert_eq!(resolve_api_key("MISTRAL_API_KEY"), None);
 }
@@ -30,7 +28,6 @@ fn an_absent_env_value_reads_keyless() {
 #[test]
 fn an_empty_env_value_reads_absent() {
     let _guard = locked_and_keyring_disabled();
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     // An empty value falls through, here to a disabled
     // keyring, so the read is keyless.
     std::env::set_var("MISTRAL_API_KEY", "");
@@ -45,7 +42,6 @@ fn an_empty_env_value_reads_absent() {
 fn a_non_utf8_env_value_resolves_lossily() {
     use std::os::unix::ffi::OsStringExt;
     let _guard = locked_and_keyring_disabled();
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     std::env::set_var(
         "MISTRAL_API_KEY",
         std::ffi::OsString::from_vec(vec![0xff, b'k']),
@@ -58,49 +54,8 @@ fn a_non_utf8_env_value_resolves_lossily() {
 }
 
 #[test]
-fn env_flag_enabled_from_defaults_enabled_and_honors_rollback_values() {
-    assert!(oidc::env_flag_enabled_from(None));
-    for enabled in ["", "  ", "1", "true", "TRUE", "yes", "on", "maybe"] {
-        assert!(
-            oidc::env_flag_enabled_from(Some(enabled)),
-            "expected enabled for {enabled:?}"
-        );
-    }
-    for disabled in [
-        "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF",
-    ] {
-        assert!(
-            !oidc::env_flag_enabled_from(Some(disabled)),
-            "expected disabled for {disabled:?}"
-        );
-    }
-}
-
-#[test]
-fn env_flag_defaults_enabled_and_honors_rollback_values() {
+fn bound_oidc_mechanism_uses_oidc_for_mistral_only() {
     let _guard = locked_and_keyring_disabled();
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
-    assert!(oidc::env_flag_enabled());
-    for enabled in ["", "  ", "1", "true", "TRUE", "yes", "on", "maybe"] {
-        std::env::set_var("VIBE_CLI_OIDC_ENABLED", enabled);
-        assert!(oidc::env_flag_enabled(), "expected enabled for {enabled:?}");
-    }
-    for disabled in [
-        "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF",
-    ] {
-        std::env::set_var("VIBE_CLI_OIDC_ENABLED", disabled);
-        assert!(
-            !oidc::env_flag_enabled(),
-            "expected disabled for {disabled:?}"
-        );
-    }
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
-}
-
-#[test]
-fn bound_oidc_mechanism_overrides_disabled_rollout_flag() {
-    let _guard = locked_and_keyring_disabled();
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "0");
     std::env::set_var("MISTRAL_API_KEY", "ambient-api-key");
     let client = Client::stub();
     client.set_cli_auth_mechanism(CliAuthMechanism::Oidc);
@@ -114,15 +69,13 @@ fn bound_oidc_mechanism_overrides_disabled_rollout_flag() {
         resolve_request_credential("CUSTOM_API_KEY", Some(&client)),
         Some(RequestCredential::ApiKey("custom-key".into()))
     );
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     std::env::remove_var("MISTRAL_API_KEY");
     std::env::remove_var("CUSTOM_API_KEY");
 }
 
 #[test]
-fn bound_api_key_mechanism_overrides_enabled_rollout_flag() {
+fn bound_api_key_mechanism_uses_api_key_and_unbound_defaults_to_oidc() {
     let _guard = locked_and_keyring_disabled();
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     std::env::set_var("MISTRAL_API_KEY", "persisted-api-key");
     let client = Client::stub();
     client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
@@ -130,12 +83,13 @@ fn bound_api_key_mechanism_overrides_enabled_rollout_flag() {
         resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
         Some(RequestCredential::ApiKey("persisted-api-key".into()))
     );
-    // Legacy server (no cliAuthMechanism set) falls back to env flag (default on).
+    // Unbound client (pre-initialize or legacy server) defaults to OIDC.
     let legacy = Client::stub();
     assert_eq!(
         resolve_request_credential("MISTRAL_API_KEY", Some(&legacy)),
         Some(RequestCredential::Oidc)
     );
+    assert!(oidc::uses_oidc_for_client(None));
     std::env::remove_var("MISTRAL_API_KEY");
 }
 

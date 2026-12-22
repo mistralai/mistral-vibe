@@ -44,9 +44,10 @@ pub(super) fn dispatch(
         MouseTarget::Hooks => crate::hooks::mouse(app, event),
         MouseTarget::HooksForm => bottom_app_event(app, event, crate::hooks::mouse),
         MouseTarget::Skills => crate::skills_browser::mouse(app, client, event),
-        MouseTarget::SkillsBody | MouseTarget::LoopsDetails | MouseTarget::ScratchpadNote => {
-            bottom_app_event(app, event, |_, _| {})
-        }
+        MouseTarget::SkillsBody
+        | MouseTarget::LoopsDetails
+        | MouseTarget::HooksDetails
+        | MouseTarget::ScratchpadNote => bottom_app_event(app, event, |_, _| {}),
         MouseTarget::ReleaseNotes => crate::release_notes::mouse(app, event),
         MouseTarget::McpOAuth => {
             if picked(app, event, |app| &mut app.mcp_oauth.list) {

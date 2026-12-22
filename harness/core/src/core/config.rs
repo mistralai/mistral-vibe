@@ -81,6 +81,11 @@ pub(crate) struct ToolGroupDefinition {
     pub icon_url: Option<String>,
     #[serde(default)]
     pub tools: Vec<ProvidedToolDefinition>,
+    /// The group's skills. `## Skill catalog` does not list them:
+    /// `search_tool_functions` lists them with the group's connector entry, while the group has
+    /// tools the model can call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<skills::SkillDefinition>,
 }
 
 impl ToolGroupDefinition {
@@ -239,6 +244,15 @@ pub(crate) enum InputModality {
 }
 
 impl ModelFacts {
+    /// These facts without the image limit: the facts a request's size and a model
+    /// switch depend on.
+    pub(crate) fn without_image_limit(&self) -> Self {
+        Self {
+            max_images: None,
+            ..self.clone()
+        }
+    }
+
     fn validate(&self) -> Result<(), CoreError> {
         validate_input_modalities(
             "settings.context.model_facts.input_modalities",
@@ -935,6 +949,7 @@ mod tests {
                 description: String::new(),
                 metadata: None,
                 icon_url: None,
+                skills: Vec::new(),
                 tools: vec![direct_tool("choose")],
             },
             ToolGroupDefinition {
@@ -942,6 +957,7 @@ mod tests {
                 description: String::new(),
                 metadata: None,
                 icon_url: None,
+                skills: Vec::new(),
                 tools: vec![direct_tool("choose")],
             },
         ];
@@ -956,6 +972,7 @@ mod tests {
             description: String::new(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![direct_tool("bash")],
         }];
         assert_eq!(
@@ -971,6 +988,7 @@ mod tests {
                 description: String::new(),
                 metadata: None,
                 icon_url: None,
+                skills: Vec::new(),
                 tools: vec![direct_tool("skill")],
             }];
             skill_config

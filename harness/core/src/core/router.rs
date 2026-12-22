@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use crate::core::error::CoreError;
+use crate::core::features::notifications::held_agent_input;
 use crate::core::state::HarnessState;
 use crate::core::step_protocol::Action;
 use crate::core::step_protocol::Outcome;
@@ -9,12 +10,15 @@ use crate::core::step_protocol::{DeterminismContext, HarnessCommand};
 use crate::core::turn::{ReportedToolResult, TurnEvent, dispatch};
 use crate::core::wire::content::validate_image_sources;
 use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult};
+use crate::core::wire::user_message::UserMessageMode;
 
 /// Classifies one Step Protocol command and delegates turn lifecycle events.
 ///
 /// `HarnessSession` handles input ordering and transport-only resynchronization.
 /// This router retains generic action correlation and reconfiguration admission;
 /// the turn coordinator owns state-dependent lifecycle legality and ordering.
+/// Exception: another agent's steer during the pre_agent_turn hook is classified
+/// here, because dispatching it as a user message drops its `message_id`.
 pub(crate) fn reduce(
     state: &mut HarnessState,
     command: HarnessCommand,
@@ -49,7 +53,24 @@ pub(crate) fn reduce(
         HarnessCommand::AgentMessage {
             turn_id,
             message,
+            mode: UserMessageMode::Steer,
+            message_id,
+        } if state.active().is_some_and(|active| {
+            active.turn_id == turn_id && active.is_awaiting_pre_agent_hook()
+        }) =>
+        {
+            let Some(message_id) = message_id else {
+                return Err(CoreError::invalid_command(
+                    "agent steering during the pre_agent_turn hook requires message_id",
+                ));
+            };
+            state.receive_notification(held_agent_input(message_id, message)?)
+        }
+        HarnessCommand::AgentMessage {
+            turn_id,
+            message,
             mode,
+            ..
         } => dispatch(
             state,
             TurnEvent::UserMessage {

@@ -11,7 +11,7 @@ from e2e.app_server.events import (
     turn_started,
     user_msg,
 )
-from e2e.app_server.scenario import Timeline
+from e2e.app_server.scenario import Timeline, take_snapshot
 
 _turn = [
     user_msg("plan it"),
@@ -24,7 +24,14 @@ _turn = [
 
 handshake = {"session/history/clear": {"state": cleared_state(*_turn)}}
 
-timeline: Timeline = ["plan it\r", turn_started(), *_turn, turn_completed(), "/clear\r"]
+timeline: Timeline = [
+    "plan it\r",
+    turn_started(),
+    *_turn,
+    turn_completed(),
+    "/clear\r",
+    take_snapshot(),
+]
 
 screen_contains = ("New conversation started.",)
 screen_excludes = ("plan it", "Planned.", "File the follow-ups", "≡ 1/2")

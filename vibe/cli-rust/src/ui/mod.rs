@@ -124,6 +124,7 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     if typing {
         crate::side_question::swap_drafts(app);
     }
+    crate::usage_limit::set_vibe_plan(crate::usage_gauge::vibe_key(app));
     app.chat_input.sync_mentions();
     app.view.loading_selection_folds.rows.clear();
     code_preview::reset(app);

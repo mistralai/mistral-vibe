@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from typing import Never
 
 from mistralai.vibe.harness.app_server.session.local_record import (
     LocalSessionEventCursorError,
@@ -37,6 +38,10 @@ from mistralai.vibe.harness.runtime.agents.control_plane import (
     SESSION_IN_USE,
     SessionControlPlaneError,
 )
+from mistralai.vibe.harness.runtime.session.background_processes import (
+    ProcessControlError,
+)
+from mistralai.vibe.harness.runtime.session.rewind import RewindRefusedError
 
 from mistralai_vibe_local_harness.session_api.app_server.session import (
     transport as api_transport,
@@ -55,7 +60,10 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessTurnConflictError,
     HarnessTurnQueueIdempotencyConflictError,
 )
-from vibe.app_server._harness_errors import _EXPLAINED_HARNESS_CODES
+from vibe.app_server._harness_errors import (
+    _EXPLAINED_HARNESS_CODES,
+    raise_session_backend_error,
+)
 from vibe.app_server._session_api_commands import SessionEventGapError
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server.approvals.session_api import (
@@ -108,18 +116,13 @@ async def target_refusals(
             details=exc.error.details,
         ) from exc
     except SessionRewindRejectedError as exc:
-        code = (
-            ProtocolErrorCode.NOT_FOUND
-            if exc.code == "unknown_entry"
-            else ProtocolErrorCode.CONFLICT
-        )
-        raise SessionBackendError(
-            code, str(exc), {"harnessCode": "rewind_rejected", "reason": exc.code}
-        ) from exc
+        raise_rewind_rejected(exc)
     except SessionRewindPendingError as exc:
         raise SessionBackendError(
             ProtocolErrorCode.CONFLICT, str(exc), {"harnessCode": "rewind_pending"}
         ) from exc
+    except SessionBackgroundProcessError as exc:
+        raise _background_process_refusal(exc) from exc
     except SessionControlPlaneError as exc:
         raise _session_refusal(exc, session_id) from exc
     except LocalSessionProcedureError as exc:
@@ -135,6 +138,34 @@ def _is_unknown_callback_error(exc: LocalSessionProcedureError) -> bool:
     ))
 
 
+def _background_process_refusal(
+    exc: SessionBackgroundProcessError | ProcessControlError,
+) -> HarnessSessionError:
+    code = "unknown_process" if exc.code == "process_not_found" else exc.code
+    return HarnessSessionError(code, str(exc), details={"process_id": exc.process_id})
+
+
+@contextmanager
+def process_control_refusals() -> Iterator[None]:
+    try:
+        yield
+    except ProcessControlError as exc:
+        raise_session_backend_error(_background_process_refusal(exc))
+
+
+def raise_rewind_rejected(
+    exc: SessionRewindRejectedError | RewindRefusedError,
+) -> Never:
+    code = (
+        ProtocolErrorCode.NOT_FOUND
+        if exc.code == "unknown_entry"
+        else ProtocolErrorCode.CONFLICT
+    )
+    raise SessionBackendError(
+        code, str(exc), {"harnessCode": "rewind_rejected", "reason": exc.code}
+    ) from exc
+
+
 @contextmanager
 def process_refusals(process_id: str) -> Iterator[None]:
     """Raise a target Session's background process refusals as the local
@@ -147,10 +178,7 @@ def process_refusals(process_id: str) -> Iterator[None]:
     try:
         yield
     except SessionBackgroundProcessError as exc:
-        code = "unknown_process" if exc.code == "process_not_found" else exc.code
-        raise HarnessSessionError(
-            code, str(exc), details={"process_id": exc.process_id}
-        ) from exc
+        raise _background_process_refusal(exc) from exc
     except SessionTerminatedError as exc:
         raise HarnessSessionError(
             "process_unavailable",
@@ -276,7 +304,9 @@ async def target_stream_gaps() -> AsyncIterator[None]:
 __all__ = [
     "approval_transport",
     "fork_refusals",
+    "process_control_refusals",
     "process_refusals",
+    "raise_rewind_rejected",
     "session_refusals",
     "target_refusals",
     "target_stream_gaps",

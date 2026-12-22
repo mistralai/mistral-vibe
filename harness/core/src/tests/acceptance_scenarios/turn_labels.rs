@@ -144,15 +144,17 @@ fn a_turn_that_commits_no_message_has_no_group() {
     let hook = runtime
         .apply(
             user_message("turn-a", "first request", "queue"),
-            running("turn-a").dispatch(pre_agent("first request")),
+            running("turn-a")
+                .dispatch(pre_agent("first request"))
+                .observe(turn_started("turn-a", "first request")),
         )
         .only_action();
     let first = runtime
         .apply(
             hook_completed(&hook, "pre_agent_turn", continue_with("first request")),
             running("turn-a")
-                .dispatch(llm_call(0))
-                .observe(turn_started("turn-a", "first request")),
+                .observe(turn_input_settled_committed("turn-a", "first request"))
+                .dispatch(llm_call(0)),
         )
         .only_action();
     runtime.finish_turn_with_text("turn-a", &first, "first answer");
@@ -161,7 +163,9 @@ fn a_turn_that_commits_no_message_has_no_group() {
     let hook = runtime
         .apply(
             user_message("turn-b", "skipped request", "queue"),
-            running("turn-b").dispatch(pre_agent("skipped request")),
+            running("turn-b")
+                .dispatch(pre_agent("skipped request"))
+                .observe(turn_started("turn-b", "skipped request")),
         )
         .only_action();
     let reason = vec![json!({"type": "text", "text": "disabled"})];
@@ -172,22 +176,24 @@ fn a_turn_that_commits_no_message_has_no_group() {
             json!({"type": "skip", "reason": reason.clone()}),
         ),
         completed("turn-b", reason.clone())
-            .observe(turn_started("turn-b", "skipped request"))
+            .observe(turn_input_discarded("turn-b", "skipped", "skipped request"))
             .observe(turn_completed_skipped("turn-b", reason)),
     );
     let after_skip = export_all(&runtime);
     let hook = runtime
         .apply(
             user_message("turn-c", "third request", "queue"),
-            running("turn-c").dispatch(pre_agent("third request")),
+            running("turn-c")
+                .dispatch(pre_agent("third request"))
+                .observe(turn_started("turn-c", "third request")),
         )
         .only_action();
     let third = runtime
         .apply(
             hook_completed(&hook, "pre_agent_turn", continue_with("third request")),
             running("turn-c")
-                .dispatch(llm_call(0))
-                .observe(turn_started("turn-c", "third request")),
+                .observe(turn_input_settled_committed("turn-c", "third request"))
+                .dispatch(llm_call(0)),
         )
         .only_action();
     runtime.finish_turn_with_text("turn-c", &third, "third answer");

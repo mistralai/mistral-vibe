@@ -19,9 +19,8 @@ from vibe.core.types import (
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
-    from mistralai_vibe_local_harness.protocol import RustTokenUsage
-    from mistralai_vibe_local_harness.vibe import UtilityReply
     from vibe.core.config import ModelConfig
+    from vibe.core.llm.completion import UtilityReply, UtilityTokenUsage
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +62,7 @@ class FailedDescription:
 
     @property
     def reason(self) -> str:
-        from mistralai_vibe_local_harness.vibe import UtilityCompletionError
+        from vibe.core.llm.completion import UtilityCompletionError
 
         # The status line and URL say a request failed; the provider's own
         # message says what to fix.
@@ -122,7 +121,7 @@ class ImageDescriber:
         steered = _normalize(instruction)
         limit = asyncio.Semaphore(MAX_CONCURRENT_DESCRIPTIONS)
 
-        async def described(att: ImageAttachment) -> tuple[str, RustTokenUsage]:
+        async def described(att: ImageAttachment) -> tuple[str, UtilityTokenUsage]:
             async with limit:
                 return await self._describe(att, model=model, instruction=steered)
 
@@ -154,7 +153,7 @@ class ImageDescriber:
 
     async def _describe(
         self, att: ImageAttachment, *, model: ModelConfig, instruction: str
-    ) -> tuple[str, RustTokenUsage]:
+    ) -> tuple[str, UtilityTokenUsage]:
         reply = await self._complete(
             model=model, messages=_build_messages(att, instruction)
         )

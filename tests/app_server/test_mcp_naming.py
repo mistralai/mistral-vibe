@@ -29,7 +29,7 @@ def _local(
 
 
 def test_naming_version_and_tool_config_name_parity():
-    pairs = [("github", "list_issues"), ("my-srv", "search.docs"), ("a_b", "c-d")]
+    pairs = [("my-docs", "del-p"), ("1x", "a.b"), ("docs", "créer"), ("", "")]
     assert vibe_naming.NAMING_VERSION == local_naming.NAMING_VERSION
     assert [vibe_naming.mcp_tool_config_name(s, t) for s, t in pairs] == [
         local_naming.mcp_tool_config_name(s, t) for s, t in pairs
@@ -50,8 +50,8 @@ def test_naming_version_and_tool_config_name_parity():
 def test_group_names_parity(names, claimed):
     servers = [_local(name) for name in names]
     expected = local_naming._group_names(servers, set(claimed))
-    assert vibe_naming._group_names(servers, set(claimed)) == expected
-    assert vibe_naming._group_names(list(reversed(servers)), set(claimed)) == expected
+    assert vibe_naming.group_names(servers, set(claimed)) == expected
+    assert vibe_naming.group_names(list(reversed(servers)), set(claimed)) == expected
 
 
 def test_http_app_fingerprint_parity_and_non_http_rejection():

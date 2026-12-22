@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from vibe.app_server._session_api_commands import RequestTransport
     from vibe.config_values import ThinkingLevel
     from vibe.core.config import ModelConfig, ProviderConfig, VibeConfigSchema
+    from vibe.core.llm.completion import UtilityCompletionBackend
     from vibe.core.llm.utility_credentials import UtilityCredentials
     from vibe.core.telemetry.send import TelemetryClient
     from vibe.core.telemetry.types import LaunchContext
@@ -82,6 +83,7 @@ def title_completion(
     telemetry: TelemetryClient | None,
     launch_context: Callable[[], LaunchContext | None],
     http_transport_pool: object | None = None,
+    completion_backend: UtilityCompletionBackend | None = None,
 ) -> TitleCompletion:
     """The title call of one Session, through ``run_utility_completion``.
 
@@ -112,6 +114,7 @@ def title_completion(
             use_model_temperature=True,
             thinking=thinking,
             http_transport_pool=http_transport_pool,
+            completion_backend=completion_backend,
         )
 
     return complete

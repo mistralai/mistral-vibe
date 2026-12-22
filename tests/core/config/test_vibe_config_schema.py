@@ -1413,6 +1413,36 @@ def test_only_the_users_or_the_orgs_config_or_growthbook_sets_a_user_only_key(
     assert [data for _, data in layers] == [expected]
 
 
+@pytest.mark.parametrize(
+    ("layer", "kept"),
+    [
+        ("default", True),
+        ("growthbook", True),
+        ("user-fragments-toml", True),
+        ("user-toml", True),
+        ("user-supplied", True),
+        ("environment", True),
+        ("overrides", True),
+        ("managed-toml", True),
+        ("admin", True),
+        ("project-toml", False),
+        ("agent-profile", False),
+        ("approval-policy", False),
+    ],
+)
+def test_target_runtime_is_dropped_only_from_project_and_agent_layers(
+    layer: str, kept: bool
+) -> None:
+    layers = VibeConfigSchema.prepare_layers([
+        (layer, {"experimental_target_runtime": True, "theme": "ansi-dark"})
+    ])
+
+    expected: dict[str, object] = {"theme": "ansi-dark"}
+    if kept:
+        expected["experimental_target_runtime"] = True
+    assert [data for _, data in layers] == [expected]
+
+
 def test_a_vibebot_local_tools_entry_asks_by_default_and_caps_its_result_size() -> None:
     config = build_test_vibe_config(
         vibe_bot_local_tools=[{"server": "grafana", "tools": ["query_prometheus"]}]
@@ -1428,60 +1458,32 @@ def test_a_vibebot_local_tools_entry_asks_by_default_and_caps_its_result_size() 
 _GATEWAY = "https://internal-ai-gateway.mistralai.com"
 
 
-def test_tool_result_images_is_off_by_default() -> None:
-    # The OpenAI Chat Completions spec allows only text in a tool message
-    # (ChatCompletionRequestToolMessage, openai/openai-openapi), so an
-    # OpenAI-compatible endpoint gets images there only when it opts in.
-    provider = ProviderConfig(name="llamacpp", api_base="http://127.0.0.1:8080/v1")
-
-    assert provider.sends_tool_result_images is False
-
-
-@pytest.mark.parametrize("api_base", [_GATEWAY, f"{_GATEWAY}/v1", f"{_GATEWAY}./v1"])
-def test_tool_result_images_is_on_for_the_internal_ai_gateway(api_base: str) -> None:
-    provider = ProviderConfig(
-        name="gateway", api_base=api_base, backend=Backend.GENERIC
-    )
+@pytest.mark.parametrize(
+    "api_base", ["http://127.0.0.1:8080/v1", "https://vllm.example/v1", _GATEWAY]
+)
+def test_tool_result_images_is_on_by_default_for_any_provider(api_base: str) -> None:
+    # The harness gives a model without image input `[Image]` whatever this
+    # says, and the local runtime falls back to `[Image]` for an endpoint that
+    # refuses an image in a tool message.
+    provider = ProviderConfig(name="p", api_base=api_base, backend=Backend.GENERIC)
 
     assert provider.sends_tool_result_images is True
     assert provider.tool_result_images is None
 
 
-def test_an_explicit_false_wins_on_the_internal_ai_gateway() -> None:
-    provider = ProviderConfig(
-        name="gateway", api_base=_GATEWAY, tool_result_images=False
-    )
+@pytest.mark.parametrize("api_base", ["http://127.0.0.1:8080/v1", _GATEWAY])
+@pytest.mark.parametrize("setting", [True, False])
+def test_an_explicit_tool_result_images_wins(api_base: str, setting: bool) -> None:
+    provider = ProviderConfig(name="p", api_base=api_base, tool_result_images=setting)
 
-    assert provider.sends_tool_result_images is False
-
-
-def test_a_lookalike_gateway_host_keeps_tool_result_images_off() -> None:
-    provider = ProviderConfig(name="gw", api_base=f"{_GATEWAY}.example.org")
-
-    assert provider.sends_tool_result_images is False
-
-
-@pytest.mark.parametrize(
-    ("api_base", "expected"), [(_GATEWAY, True), ("https://vllm.example/v1", False)]
-)
-def test_tool_result_images_follows_a_copy_onto_another_api_base(
-    api_base: str, expected: bool
-) -> None:
-    # The setup wizard merges its api_base with model_copy, which runs no
-    # validator: the value is derived on read, so it cannot go stale.
-    provider = ProviderConfig(name="p", api_base="https://other.example/v1")
-
-    assert (
-        provider.model_copy(update={"api_base": api_base}).sends_tool_result_images
-        is expected
-    )
+    assert provider.sends_tool_result_images is setting
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("line", "expected"), [("", True), ("tool_result_images = false", False)]
 )
-async def test_tool_result_images_resolves_from_a_gateway_toml(
+async def test_tool_result_images_resolves_from_a_toml(
     tmp_path: Path, line: str, expected: bool
 ) -> None:
     toml_path = tmp_path / "config.toml"
@@ -1506,7 +1508,7 @@ async def test_tool_result_images_resolves_from_a_gateway_toml(
     providers = {p.name: p for p in orchestrator.config.providers}
 
     assert providers["gateway"].sends_tool_result_images is expected
-    assert providers["llamacpp"].sends_tool_result_images is False
+    assert providers["llamacpp"].sends_tool_result_images is True
 
 
 def test_without_client_cert_no_client_certificate_is_presented() -> None:

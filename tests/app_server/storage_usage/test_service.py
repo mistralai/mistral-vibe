@@ -1991,22 +1991,29 @@ async def test_cancel_during_real_freshness_chunk_interrupts_walk_and_serializes
     item_a = "repo-0123456789ab/.chunk-a"
     item_b = "repo-0123456789ab/.chunk-b"
 
-    chunk_a_calls = 0
-    chunk_paths: list[str] = []
+    chunk_a_walk_id: str | None = None
+    started_paths: list[str] = []
+    closed_walk_ids: list[str] = []
     chunk2_entered = threading.Event()
     release_chunk2 = threading.Event()
     b_waiting_on_prev = threading.Event()
 
     def gated_freshness_chunk(args: dict[str, Any]) -> dict[str, Any]:
-        nonlocal chunk_a_calls
-        path = str(args["path"])
-        chunk_paths.append(path)
-        if path == str(folder_a):
-            chunk_a_calls += 1
-            if chunk_a_calls == 2:
-                chunk2_entered.set()
-                assert release_chunk2.wait(timeout=5.0)
-                raise RuntimeError("cancelled chunk failed on worker")
+        nonlocal chunk_a_walk_id
+        action = args.get("action")
+        if action == "start":
+            path = str(args["path"])
+            started_paths.append(path)
+            res = cleanup.freshness_chunk(args)
+            if path == str(folder_a) and isinstance(res.get("walkId"), str):
+                chunk_a_walk_id = res["walkId"]
+            return res
+        if action == "next" and args.get("walkId") == chunk_a_walk_id:
+            chunk2_entered.set()
+            assert release_chunk2.wait(timeout=5.0)
+            raise RuntimeError("cancelled chunk failed on worker")
+        if action == "close" and isinstance(args.get("walkId"), str):
+            closed_walk_ids.append(args["walkId"])
         return cleanup.freshness_chunk(args)
 
     gate = _Gate()
@@ -2081,16 +2088,227 @@ async def test_cancel_during_real_freshness_chunk_interrupts_walk_and_serializes
             )
         )
         assert await asyncio.to_thread(b_waiting_on_prev.wait, 5.0)
-        assert str(folder_b) not in chunk_paths
+        assert str(folder_b) not in started_paths
 
         release_chunk2.set()
         response_b = await asyncio.wait_for(task_b, timeout=5.0)
         assert response_b.cancelled is False
         assert response_b.removed == [item_b]
         assert not folder_b.exists()
-        assert str(folder_b) in chunk_paths
+        assert str(folder_b) in started_paths
+        assert chunk_a_walk_id is not None
+        assert chunk_a_walk_id in closed_walk_ids
+        assert not cleanup._WALK_STATES
+        assert not cleanup._WALK_ACTIVE
     finally:
         release_chunk2.set()
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_first_freshness_chunk_closes_handle_once_chunk_finishes(
+    tree: Tree, clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An old unknown folder whose very first ``start`` chunk pauses
+    on a gate before returning ``status: "more"`` with a newly created
+    ``walkId``, plus a second small folder.
+    *Do*: Start cleaning folder A, cancel while chunk 1 is still in flight,
+    release chunk 1 so it returns its new ``walkId``, then clean folder B.
+    *Assert*: Folder A cancels immediately without waiting, once chunk 1
+    completes the service closes the newly allocated ``walkId`` on the worker,
+    and folder B cleans cleanly with no leaked walk handles.
+    """
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    monkeypatch.setattr(cleanup, "FRESHNESS_CHUNK_ENTRIES", 5)
+
+    folder_a = tree.worktrees_root / "repo-0123456789ab" / ".first-chunk-a"
+    folder_b = tree.worktrees_root / "repo-0123456789ab" / ".first-chunk-b"
+    for i in range(25):
+        write(folder_a / f"f{i:02d}.txt", 10)
+    write(folder_b / "b.txt", 10)
+    _age_tree(folder_a, 3600)
+    _age_tree(folder_b, 3600)
+    item_a = "repo-0123456789ab/.first-chunk-a"
+    item_b = "repo-0123456789ab/.first-chunk-b"
+
+    chunk1_entered = threading.Event()
+    release_chunk1 = threading.Event()
+    allocated_walk_id: str | None = None
+    closed_walk_ids: list[str] = []
+
+    def gated_start(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal allocated_walk_id
+        if args.get("action") == "start" and args.get("path") == str(folder_a):
+            chunk1_entered.set()
+            assert release_chunk1.wait(timeout=5.0)
+            res = cleanup.freshness_chunk(args)
+            if isinstance(res.get("walkId"), str):
+                allocated_walk_id = res["walkId"]
+            return res
+        if args.get("action") == "close" and isinstance(args.get("walkId"), str):
+            closed_walk_ids.append(args["walkId"])
+        return cleanup.freshness_chunk(args)
+
+    gate = _Gate()
+    worker = FakeBackgroundWorker(**{
+        _JOBS: {SCAN_JOB: Job(gate.job), cleanup.FRESHNESS_CHUNK_JOB: Job(gated_start)}
+    })
+    service = StorageUsageService(
+        worker,
+        home=lambda: tree.home,
+        worktrees_root=lambda: tree.worktrees_root,
+        default_session_root=lambda: tree.sessions_root,
+        clock_ms=clock,
+        lock_wait_s=30.0,
+        removal_wait_s=30.0,
+    )
+    owner = object()
+    try:
+        task_a = asyncio.create_task(
+            service.clean_leftovers(
+                StorageLeftoversCleanParams(
+                    operation_id="op-first-a", folder_ids=[item_a]
+                ),
+                notify=_noop_notify,
+                owner=owner,
+            )
+        )
+        assert await asyncio.to_thread(chunk1_entered.wait, 5.0)
+        assert (
+            service.cancel_clean_leftovers(
+                StorageLeftoversCleanCancelParams(operation_id="op-first-a"),
+                owner=owner,
+            ).cancelled
+            is True
+        )
+
+        response_a = await asyncio.wait_for(task_a, timeout=5.0)
+        assert response_a.cancelled is True
+        assert folder_a.is_dir()
+
+        release_chunk1.set()
+        response_b = await asyncio.wait_for(
+            service.clean_leftovers(
+                StorageLeftoversCleanParams(
+                    operation_id="op-first-b", folder_ids=[item_b]
+                ),
+                notify=_noop_notify,
+                owner=owner,
+            ),
+            timeout=5.0,
+        )
+        assert response_b.cancelled is False
+        assert response_b.removed == [item_b]
+        assert allocated_walk_id is not None
+        assert allocated_walk_id in closed_walk_ids
+        assert not cleanup._WALK_STATES
+        assert not cleanup._WALK_ACTIVE
+    finally:
+        release_chunk1.set()
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_death_mid_walk_fails_closed_without_submitting_close(
+    tree: Tree, clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An old unknown folder needing multiple chunks and a worker
+    whose second chunk fails with ``BackgroundWorkerDiedError`` (both on an
+    active walk and on a walk cancelled mid-chunk).
+    *Do*: Run cleanups hitting ``BackgroundWorkerDiedError`` on chunk 2.
+    *Assert*: The active walk fails closed (kept as ``in_use``), the cancelled
+    walk returns ``cancelled=True``, and neither path submits a ``close`` job
+    that would respawn the dead worker process.
+    """
+    from concurrent.futures import Future
+
+    from vibe.app_server._background_worker import BackgroundWorkerDiedError
+
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    monkeypatch.setattr(cleanup, "FRESHNESS_CHUNK_ENTRIES", 5)
+
+    folder = tree.worktrees_root / "repo-0123456789ab" / ".worker-died"
+    for i in range(25):
+        write(folder / f"f{i:02d}.txt", 10)
+    _age_tree(folder, 3600)
+    item = "repo-0123456789ab/.worker-died"
+
+    submitted_actions: list[str] = []
+    chunk2_future: Future[dict[str, Any]] | None = None
+    chunk2_entered = threading.Event()
+    mode = "immediate_death"
+
+    class _DyingWorker(FakeBackgroundWorker):
+        def submit(self, job: str, args: Any = None) -> Future[Any]:
+            if job == cleanup.FRESHNESS_CHUNK_JOB and isinstance(args, dict):
+                action = str(args.get("action"))
+                submitted_actions.append(action)
+                if action == "next":
+                    if mode == "immediate_death":
+                        fut: Future[dict[str, Any]] = Future()
+                        fut.set_exception(BackgroundWorkerDiedError(1))
+                        return fut
+                    nonlocal chunk2_future
+                    chunk2_future = Future()
+                    chunk2_entered.set()
+                    return chunk2_future
+            return super().submit(job, args)
+
+    gate = _Gate()
+    worker = _DyingWorker(**{
+        _JOBS: {
+            SCAN_JOB: Job(gate.job),
+            cleanup.FRESHNESS_CHUNK_JOB: Job(cleanup.freshness_chunk),
+        }
+    })
+    service = StorageUsageService(
+        worker,
+        home=lambda: tree.home,
+        worktrees_root=lambda: tree.worktrees_root,
+        default_session_root=lambda: tree.sessions_root,
+        clock_ms=clock,
+        lock_wait_s=30.0,
+        removal_wait_s=30.0,
+    )
+    owner = object()
+    try:
+        # 1. Worker dies synchronously on chunk 2: fail closed, no close submitted.
+        res1 = await service.clean_leftovers(
+            StorageLeftoversCleanParams(operation_id="op-die-1", folder_ids=[item]),
+            notify=_noop_notify,
+            owner=owner,
+        )
+        assert res1.removed == []
+        assert [k.reason for k in res1.kept] == ["in_use"]
+        assert "close" not in submitted_actions
+
+        # Clean up the simulated worker's in-process table before case 2.
+        cleanup._WALK_STATES.clear()
+        submitted_actions.clear()
+        mode = "death_after_cancel"
+
+        # 2. Walk cancelled while chunk 2 is in flight, then worker dies: no close submitted.
+        task2 = asyncio.create_task(
+            service.clean_leftovers(
+                StorageLeftoversCleanParams(operation_id="op-die-2", folder_ids=[item]),
+                notify=_noop_notify,
+                owner=owner,
+            )
+        )
+        assert await asyncio.to_thread(chunk2_entered.wait, 5.0)
+        assert (
+            service.cancel_clean_leftovers(
+                StorageLeftoversCleanCancelParams(operation_id="op-die-2"), owner=owner
+            ).cancelled
+            is True
+        )
+        res2 = await asyncio.wait_for(task2, timeout=5.0)
+        assert res2.cancelled is True
+        assert chunk2_future is not None
+        chunk2_future.set_exception(BackgroundWorkerDiedError(1))
+        assert "close" not in submitted_actions
+    finally:
+        cleanup._WALK_STATES.clear()
         await service.close()
 
 

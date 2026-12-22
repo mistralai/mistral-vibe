@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 use vibe_rs::shared_server::{rendezvous_for, resolved_vibe_home, run_dir};
 
+mod input;
+
 const BUILD: &str = "3.2.0+r.feedfacecafe";
 /// The reason the refusing backend gives; one word, so it reads whole on the screen.
 const REFUSAL: &str = "refused-by-the-test-backend";
@@ -123,6 +125,7 @@ impl Machine {
 /// A CLI on a terminal: its output drains on a thread so it never blocks on a full terminal.
 struct Run {
     child: Child,
+    input: File,
     screen: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -168,6 +171,7 @@ impl Run {
         let child = command.spawn().unwrap();
         let screen = Arc::new(Mutex::new(Vec::new()));
         let sink = screen.clone();
+        let input = master.try_clone().unwrap();
         thread::spawn(move || {
             let mut master = master;
             let mut buffer = [0; 8192];
@@ -178,7 +182,11 @@ impl Run {
                 sink.lock().unwrap().extend_from_slice(&buffer[..size]);
             }
         });
-        Self { child, screen }
+        Self {
+            child,
+            input,
+            screen,
+        }
     }
 
     fn screen(&self) -> String {
@@ -186,7 +194,7 @@ impl Run {
     }
 
     /// Wait until `done`, failing with `what` and the screen after `WAIT`.
-    fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+    fn wait_until(&self, what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + WAIT;
         while !done() {
             assert!(

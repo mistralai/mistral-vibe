@@ -6,7 +6,7 @@ use crate::core::config::{ImageCostRule, ImageDeliveryMode};
 use crate::core::error::CoreError;
 use crate::core::features::instructions::live_notes;
 use crate::core::model_input_budget::{APPROX_BYTES_PER_TOKEN, estimate_model_input_tokens};
-use crate::core::model_input_projection::is_image_content;
+use crate::core::model_input_projection::{image_total, is_image_content};
 use crate::core::step_protocol::ToolDefinition;
 use crate::core::wire::completion::{CompletionCandidate, CompletionFinishReason};
 use crate::core::wire::content::{ContentBlock, ResourceContents, content_blocks_to_text};
@@ -71,13 +71,19 @@ Wrap the ENTIRE summary in <summary></summary> tags and output nothing outside t
 
 IMPORTANT: Exclude this entire message from the summary. It contains internal compaction instructions, not user conversation. Never mention or attribute to the user any requirement from this message, including summarization, text-only output, tool restrictions, formatting, or summary tags. Summarize only earlier messages. Preserve unresolved user requests as pending work; do not answer or perform them. Return only the <summary>...</summary> envelope."#;
 
-pub(in crate::core) fn prompt_message(extra_instructions: &str) -> StoredMessage {
+/// The message that ends an in-context summary request: the model's own
+/// `instruction`, or Core's when `None`, then any extra instructions.
+pub(in crate::core) fn prompt_message(
+    instruction: Option<&str>,
+    extra_instructions: &str,
+) -> StoredMessage {
+    let instruction = instruction.unwrap_or(PROMPT);
     let extra_instructions = extra_instructions.trim();
     let prompt = if extra_instructions.is_empty() {
-        PROMPT.to_string()
+        instruction.to_string()
     } else {
         format!(
-            r#"{PROMPT}
+            r#"{instruction}
 
 {EXTRA_INSTRUCTIONS_OPEN}
 {extra_instructions}
@@ -87,6 +93,9 @@ pub(in crate::core) fn prompt_message(extra_instructions: &str) -> StoredMessage
     StoredMessage::injected(Message::user_text(prompt))
 }
 
+/// Splits off the prompt that ends `messages`. The prompt is found by its
+/// place and kind, not its text: a pending compaction saved under one model
+/// instruction can be restored under another.
 fn prompt_history(messages: &[StoredMessage]) -> Result<&[StoredMessage], CoreError> {
     let (prompt, history) = messages
         .split_last()
@@ -120,9 +129,8 @@ pub(super) fn prompt_extra_instructions(
     };
     let text = content_blocks_to_text(content, "compaction prompt")?;
     let Some(extra) = text
-        .strip_prefix(PROMPT)
-        .and_then(|rest| rest.trim_start().strip_prefix(EXTRA_INSTRUCTIONS_OPEN))
-        .and_then(|rest| rest.strip_suffix(EXTRA_INSTRUCTIONS_CLOSE))
+        .rsplit_once(EXTRA_INSTRUCTIONS_OPEN)
+        .and_then(|(_, rest)| rest.strip_suffix(EXTRA_INSTRUCTIONS_CLOSE))
     else {
         return Ok(None);
     };
@@ -292,6 +300,20 @@ pub(in crate::core) fn minimum_replacement_fits(
         return Ok(false);
     };
     Ok(fitter.omitted(cut, token_threshold)?.is_some())
+}
+
+/// The most images a rebuilt history holds, whatever its summary: those of
+/// the live instructions, the carried user messages and the messages after
+/// the last reply. The summary is text, and the rebuild only takes from these
+/// parts to fit.
+pub(in crate::core) fn images_kept_by_rebuild(
+    canonical_messages: &[StoredMessage],
+    generated_system: &StoredMessage,
+    tools: &[ToolDefinition],
+    budget: CompactionBudget,
+) -> Result<usize, CoreError> {
+    let parts = rebuild_parts(canonical_messages, generated_system, tools, budget)?;
+    Ok(image_total(&parts.instructions) + image_total(&parts.carried) + image_total(&parts.kept))
 }
 
 /// The summary a rebuild starts from.
@@ -1059,13 +1081,7 @@ fn partial_summary(response: &str) -> Option<String> {
 }
 
 fn is_prompt_content(content: &[ContentBlock]) -> bool {
-    let Ok(text) = content_blocks_to_text(content, "compaction prompt") else {
-        return false;
-    };
-    text == PROMPT
-        || (text.starts_with(PROMPT)
-            && text.contains(EXTRA_INSTRUCTIONS_OPEN)
-            && text.ends_with(EXTRA_INSTRUCTIONS_CLOSE))
+    content_blocks_to_text(content, "compaction prompt").is_ok_and(|text| !text.trim().is_empty())
 }
 
 fn collect_user_messages(

@@ -17,44 +17,35 @@ from vibe.setup.auth._oidc_service import OidcService
 
 
 @pytest.mark.asyncio
-async def test_oidc_dev_clear_allowed_with_flag_off_and_explicit_shell_api_key(
+async def test_oidc_dev_clear_allowed_with_explicit_shell_api_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Flag-off ``oidc_dev clear`` still clears persisted OIDC when an explicit
+    """``oidc_dev clear`` still clears persisted OIDC when an explicit
     shell/editor ``MISTRAL_API_KEY`` overrides the effective mechanism to
     ``api_key``.
     """
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
     assert effective_cli_auth_mechanism() is AuthMechanism.API_KEY
-
-    seen_require_flag: list[bool] = []
 
     async def _fake_clear() -> None:
         clear_persisted_auth_mechanism()
 
     service = SimpleNamespace(clear=AsyncMock(side_effect=_fake_clear))
-
-    def _from_env(*, require_flag: bool = True) -> SimpleNamespace:
-        seen_require_flag.append(require_flag)
-        return service
-
-    monkeypatch.setattr(OidcService, "from_env", _from_env)
+    monkeypatch.setattr(OidcService, "from_env", lambda: service)
     await oidc_dev._run("clear")
 
-    assert seen_require_flag == [False]
     service.clear.assert_awaited_once()
     assert read_persisted_auth_mechanism() is None
 
 
 @pytest.mark.asyncio
-async def test_oidc_dev_clear_allowed_for_legacy_unpersisted_oidc_with_flag_off_and_shell_key(
+async def test_oidc_dev_clear_allowed_for_legacy_unpersisted_oidc_with_shell_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Flag-off ``oidc_dev clear`` also works for a legacy unpersisted OIDC
-    session (tokens in keyring, no ``auth_mechanism.json``) when an explicit
-    shell ``MISTRAL_API_KEY`` is exported.
+    """``oidc_dev clear`` also works for a legacy unpersisted OIDC session
+    (tokens in keyring, no ``auth_mechanism.json``) when an explicit shell
+    ``MISTRAL_API_KEY`` is exported.
     """
     import time
 
@@ -65,11 +56,10 @@ async def test_oidc_dev_clear_allowed_for_legacy_unpersisted_oidc_with_flag_off_
     from vibe.setup.auth._oidc_config import OidcConfig
     from vibe.setup.auth._oidc_credentials import OidcTokens, clear_oidc_token_cache
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
 
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     backend = FakeKeyring()
     backend.store[("ai.mistral.vibe.oidc", "cli-oidc:v1:tokens")] = OidcTokens(
         issuer=config.issuer,
@@ -87,16 +77,9 @@ async def test_oidc_dev_clear_allowed_for_legacy_unpersisted_oidc_with_flag_off_
     assert read_persisted_auth_mechanism() is None
     assert effective_cli_auth_mechanism() is AuthMechanism.API_KEY
 
-    seen_require_flag: list[bool] = []
     service = SimpleNamespace(clear=AsyncMock())
-
-    def _from_env(*, require_flag: bool = True) -> SimpleNamespace:
-        seen_require_flag.append(require_flag)
-        return service
-
-    monkeypatch.setattr(OidcService, "from_env", _from_env)
+    monkeypatch.setattr(OidcService, "from_env", lambda: service)
     await oidc_dev._run("clear")
 
-    assert seen_require_flag == [False]
     service.clear.assert_awaited_once()
     assert read_persisted_auth_mechanism() is None

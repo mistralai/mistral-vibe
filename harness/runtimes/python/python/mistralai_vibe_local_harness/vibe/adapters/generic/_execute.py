@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from html import escape
 import json
@@ -69,6 +69,7 @@ from mistralai_vibe_local_harness.vibe.adapters._provider_failure import (
     IncompleteProviderStream,
     ProviderRefusal,
     is_read_timeout,
+    read_provider_failure,
     until_connection_lost,
 )
 from mistralai_vibe_local_harness.vibe.adapters._reply_usage import (
@@ -88,6 +89,9 @@ from mistralai_vibe_local_harness.vibe.adapters._tool_call_finish import (
     CompletionSource,
     MalformedToolCalls,
     align_finish_reason,
+)
+from mistralai_vibe_local_harness.vibe.adapters._tool_message_images import (
+    refuses_tool_message_images,
 )
 from mistralai_vibe_local_harness.vibe.adapters.generic._base import (
     MODEL_HTTP_KEEPALIVE_EXPIRY_SECONDS,
@@ -112,6 +116,7 @@ from mistralai_vibe_local_harness.vibe.adapters.generic._openai_chat import (
 from mistralai_vibe_local_harness.vibe.adapters.generic._provider import ProviderView
 from mistralai_vibe_local_harness.vibe.adapters.generic._sse import iter_sse_lines
 from mistralai_vibe_local_harness.vibe.completion_profile import (
+    PROCESS_CATALOGUE_CACHE,
     StreamGuard,
     WireFormat,
     finish_reason as map_finish_reason,
@@ -135,6 +140,9 @@ _ABORTED_FINISH_REASON = "error"
 # The stop reason the Anthropic Messages API reports, with HTTP 200, when the
 # model declines a request.
 _REFUSAL_STOP_REASON = "refusal"
+
+# The statuses an endpoint refuses images in a tool message with.
+_TOOL_MESSAGE_IMAGES_REFUSED_STATUSES = frozenset({400, 422})
 
 # A completion is only interpretable next to the request knobs that decided it:
 # which model answered, what reasoning effort it was given, and how many tools it
@@ -221,6 +229,10 @@ async def execute_generic_completion(
     provider = _provider_view(config)
     adapter = _get_adapter(provider.api_style)
     wire = generic_wire(provider.api_style)
+    if PROCESS_CATALOGUE_CACHE.refuses_tool_message_images(
+        provider.api_base, route.model
+    ):
+        provider = replace(provider, tool_result_images=False)
     notices = RetryNotices(on_retry)
     current_attempt: ProviderAttempt | None = None
 
@@ -285,11 +297,12 @@ async def execute_generic_completion(
             reasoning_support=route.reasoning,
         )
 
-    request = (
-        await asyncio.to_thread(prepare)
-        if costly_to_build(sent_messages, sent_tools)
-        else prepare()
-    )
+    async def build_request() -> PreparedRequest:
+        if costly_to_build(sent_messages, sent_tools):
+            return await asyncio.to_thread(prepare)
+        return prepare()
+
+    request = await build_request()
 
     headers = dict(request.headers)
     headers.update(config.request_headers())
@@ -319,19 +332,68 @@ async def execute_generic_completion(
     async with _generic_http_client(
         config, credential, response_hooks=(correlation_hook(config), observe_response)
     ) as client:
-        result = await call_with_retries(
-            complete_attempt,
-            max_elapsed_time_s=config.retry_max_elapsed_time_s,
-            max_time_with_sleep_s=config.retry_max_time_with_sleep_s,
-            notices=notices,
-            completion_budget=config.completion_budget,
-            pricing=route.pricing,
-        )
+
+        async def send() -> RustCompletionResult:
+            return await call_with_retries(
+                complete_attempt,
+                max_elapsed_time_s=config.retry_max_elapsed_time_s,
+                max_time_with_sleep_s=config.retry_max_time_with_sleep_s,
+                notices=notices,
+                completion_budget=config.completion_budget,
+                pricing=route.pricing,
+            )
+
+        try:
+            result = await send()
+        except Exception as error:
+            if not (
+                wire is WireFormat.OPENAI_CHAT
+                and provider.tool_result_images
+                and _has_tool_result_images(sent_messages)
+                and _refuses_tool_message_images(error)
+            ):
+                raise
+            logger.warning(
+                "%s (%s) takes no image in a tool message; sending [Image] in "
+                "its place from now on: %s",
+                provider.name,
+                route.model,
+                error,
+            )
+            PROCESS_CATALOGUE_CACHE.record_tool_message_images_refused(
+                provider.api_base, route.model
+            )
+            provider = replace(provider, tool_result_images=False)
+            request = await build_request()
+            result = await send()
 
     _warn_on_workless_completion(
         result, provider=provider, route=route, tools_offered=len(tools)
     )
     return result
+
+
+def _has_tool_result_images(messages: Sequence[RustMessage]) -> bool:
+    return any(
+        isinstance(message, RustToolMessage) and _blocks_images(message.content)
+        for message in messages
+    )
+
+
+def _refuses_tool_message_images(error: BaseException) -> bool:
+    """Whether the provider takes no image in a tool message, by its known texts.
+
+    A context overflow is never one, even when it names images: a request
+    without them could fit and hide the overflow.
+    """
+    failure = read_provider_failure(error)
+    if failure.response is None or failure.context_overflow:
+        return False
+    if failure.response.status not in _TOOL_MESSAGE_IMAGES_REFUSED_STATUSES:
+        return False
+    return failure.explanation is not None and refuses_tool_message_images(
+        failure.explanation
+    )
 
 
 class _StreamingHttpClient(Protocol):

@@ -208,10 +208,20 @@ pub fn configured_custom_domain(provider: &ProviderView) -> Option<String> {
         .browser_auth_base_url
         .as_deref()
         .unwrap_or_default();
-    if base.is_empty() || base == DEFAULT_MISTRAL_BROWSER_AUTH_URL {
+    if base.is_empty() || is_default_mistral_console_url(base) {
         return None;
     }
     Some(base.to_owned())
+}
+
+fn is_default_mistral_console_url(value: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(&normalize_origin(value)) else {
+        return false;
+    };
+    origin_key(value) == origin_key(DEFAULT_MISTRAL_BROWSER_AUTH_URL)
+        && matches!(parsed.path(), "" | "/")
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
 }
 
 /// The configured split-horizon API base to seed the input with: only a

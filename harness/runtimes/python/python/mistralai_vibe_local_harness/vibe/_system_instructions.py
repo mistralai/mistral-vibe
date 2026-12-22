@@ -19,6 +19,14 @@ FOREGROUND_SHELL_GUIDANCE: Final = (
 """Opens the **Shell** guidance; replaced by the Harness Core's
 ``process_tools_shell_guidance`` where background processes are enabled."""
 
+IMAGE_GUIDANCE: Final = (
+    "For visual work, take screenshots and look at them with `read_file`, which"
+    " shows you image files, to check your work; if something looks wrong, fix"
+    " it and check again."
+)
+"""Asks the model to look at its screenshots; removed by ``with_image_guidance``
+for a model that cannot see images."""
+
 
 _CLI_SYSTEM_INSTRUCTIONS_TEMPLATE: Final = """\
 You are Mistral Vibe, a coding agent built by Mistral AI.
@@ -308,6 +316,8 @@ You are Mistral Vibe, a coding agent built by Mistral AI.
 
 IMPORTANT: keep your reasoning short. NEVER draft your answer in your reasoning; write it directly in your reply.
 
+For visual work, take screenshots and look at them with `read_file`, which shows you image files, to check your work; if something looks wrong, fix it and check again.
+
 ## Instruction hierarchy
 
 When instructions conflict, resolve in this order (lowest number wins):
@@ -443,6 +453,15 @@ def with_shell_guidance(
             )
         return instructions
     return instructions.replace(FOREGROUND_SHELL_GUIDANCE, guidance)
+
+
+def with_image_guidance(instructions: str, *, shows_images: bool) -> str:
+    """Remove ``IMAGE_GUIDANCE`` from ``instructions`` when the model cannot see
+    images: its ``read_file`` then returns a placeholder in place of an image.
+    """
+    if shows_images:
+        return instructions
+    return instructions.replace(f"{IMAGE_GUIDANCE}\n\n", "")
 
 
 def build_vibe_code_system_instructions(*, variant: str) -> str:

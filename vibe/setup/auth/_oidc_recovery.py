@@ -238,7 +238,7 @@ def _has_non_mistral_provider_reusing_mistral_api_key(
 
 def _has_valid_public_oidc_config(*, environ: Mapping[str, str] | None = None) -> bool:
     try:
-        oidc_config = OidcConfig.from_env(require_flag=False)
+        oidc_config = OidcConfig.from_env()
         resolve_oidc_flow(environ=environ)
     except OidcError:
         return False
@@ -268,6 +268,100 @@ def _is_eligible_stored_api_key_metadata(
     )
 
 
+def _explicit_recovery_disabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether ``VIBE_CLI_OIDC_RECOVERY_ENABLED`` explicitly disables recovery."""
+    import os
+
+    env = os.environ if environ is None else environ
+    raw = env.get(OIDC_RECOVERY_ENV_VAR)
+    if raw is None or not raw.strip():
+        return False
+    return raw.strip().lower() not in {"1", "true", "yes", "on"}
+
+
+def _passes_common_recovery_gates(
+    *,
+    client_entrypoint: str | None,
+    config: VibeConfigSchema,
+    provider: ProviderConfig,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    return (
+        client_entrypoint == "cli"
+        and oidc_enabled(environ=environ)
+        and not is_ci_env(environ)
+        and env_auth_mechanism_override(environ) is not AuthMechanism.API_KEY
+        and _is_public_mistral_saas_provider(
+            config,
+            provider,
+            pinned_console_url=pinned_console_url_from_env(environ=environ),
+        )
+        and not _has_non_mistral_provider_reusing_mistral_api_key(config, provider)
+        and _has_valid_public_oidc_config(environ=environ)
+        and _has_persistent_token_store()
+    )
+
+
+def evaluate_expired_cli_oidc_recovery_eligibility(
+    *,
+    client_entrypoint: str | None,
+    config: VibeConfigSchema,
+    provider: ProviderConfig,
+    environ: Mapping[str, str] | None = None,
+) -> OidcRecoveryKind | None:
+    """Return ``EXPIRED_SIGN_IN`` when an interactive CLI session has an
+    expired CLI OIDC sign-in (tokens cleared after ``invalid_grant``).
+
+    Unlike ``evaluate_oidc_recovery_eligibility`` (which gates stored API-key
+    401 recovery behind the ``vibe_cli_oidc_recovery`` GrowthBook flag), this
+    applies when the user is already in CLI OIDC mode with no stored tokens
+    — where GrowthBook cannot fetch remote variants without a credential.
+    An explicit ``VIBE_CLI_OIDC_RECOVERY_ENABLED=0`` still disables it, and
+    every surface/provider/CI/store safety gate still applies.
+    """
+    if _explicit_recovery_disabled(environ) or not _passes_common_recovery_gates(
+        client_entrypoint=client_entrypoint,
+        config=config,
+        provider=provider,
+        environ=environ,
+    ):
+        return None
+    return OidcRecoveryKind.EXPIRED_SIGN_IN
+
+
+def cli_login_unavailable_reason(
+    *, config: VibeConfigSchema | None, environ: Mapping[str, str] | None = None
+) -> str | None:
+    """Return a user-facing explanation if interactive ``/login`` cannot run,
+    or ``None`` when in-app OIDC sign-in is available.
+    """
+    if not oidc_enabled(environ=environ):
+        return (
+            "In-app `/login` requires Mistral account sign-in (OIDC), which is "
+            "unavailable for the configured issuer (set `VIBE_CLI_OIDC_CLIENT_ID` "
+            "or unset `VIBE_CLI_OIDC_ISSUER`). Run `vibe --setup` to configure "
+            "authentication."
+        )
+    if env_auth_mechanism_override(environ) is AuthMechanism.API_KEY:
+        return (
+            "In-app `/login` is unavailable while `VIBE_AUTH_MECHANISM=api_key` "
+            "is set. Unset `VIBE_AUTH_MECHANISM` or run `vibe --setup`."
+        )
+    if config is not None:
+        provider = config.get_mistral_provider()
+        if provider is None or not _is_public_mistral_saas_provider(
+            config,
+            provider,
+            pinned_console_url=pinned_console_url_from_env(environ=environ),
+        ):
+            return (
+                "In-app `/login` is only available for public Mistral accounts; "
+                "your configuration uses a custom or self-hosted provider. "
+                "Run `vibe --setup` to configure authentication."
+            )
+    return None
+
+
 def _passes_sync_recovery_gates(
     *,
     client_entrypoint: str | None,
@@ -277,20 +371,13 @@ def _passes_sync_recovery_gates(
     growthbook_variants: Mapping[str, object] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    return (
-        client_entrypoint == "cli"
-        and oidc_enabled(environ=environ)
-        and oidc_recovery_rollout_enabled(
-            orchestrator, variants=growthbook_variants, environ=environ
-        )
-        and not is_ci_env(environ)
-        and env_auth_mechanism_override(environ) is not AuthMechanism.API_KEY
-        and _is_public_mistral_saas_provider(
-            config, provider, pinned_console_url=pinned_console_url_from_env()
-        )
-        and not _has_non_mistral_provider_reusing_mistral_api_key(config, provider)
-        and _has_valid_public_oidc_config(environ=environ)
-        and _has_persistent_token_store()
+    return oidc_recovery_rollout_enabled(
+        orchestrator, variants=growthbook_variants, environ=environ
+    ) and _passes_common_recovery_gates(
+        client_entrypoint=client_entrypoint,
+        config=config,
+        provider=provider,
+        environ=environ,
     )
 
 
@@ -567,7 +654,9 @@ __all__ = [
     "OIDC_RECOVERY_ENV_VAR",
     "AuthTurnEnrichmentContext",
     "EnrichedAuthTurnError",
+    "cli_login_unavailable_reason",
     "enrich_auth_turn_state",
+    "evaluate_expired_cli_oidc_recovery_eligibility",
     "evaluate_oidc_recovery_eligibility",
     "is_unauthorized_turn_error",
     "oidc_recovery_rollout_enabled",

@@ -13,12 +13,25 @@ use crate::setup::auth::sign_in_flow::{SignInEvent, SignInStatus};
 use crate::telemetry;
 use crate::transcript::local;
 
-use super::{close, Event, Phase, SignInView};
+use super::{close, Event, Phase, RecoveryReason, SignInView};
 
 const COMPLETED_NOTICE_SECS: u64 = 4;
 
 /// Start the OIDC sign-in recovery flow inside the bottom app.
 pub(super) fn start_sign_in(app: &mut App, client: &Arc<Client>) {
+    begin_sign_in(app, client, false);
+}
+
+/// Start an interactive `/login` OIDC sign-in flow directly in the bottom app.
+pub fn start_manual_login(app: &mut App, client: &Arc<Client>) {
+    app.oidc_recovery.open = true;
+    app.oidc_recovery.reason = RecoveryReason::ManualLogin;
+    app.oidc_recovery.opened_at = None;
+    app.oidc_recovery.opened_from_account = false;
+    begin_sign_in(app, client, true);
+}
+
+fn begin_sign_in(app: &mut App, client: &Arc<Client>, manual_login: bool) {
     let Some(tx) = app.events.clone() else {
         close(app);
         return;
@@ -29,7 +42,34 @@ pub(super) fn start_sign_in(app: &mut App, client: &Arc<Client>) {
         status: "Starting sign-in...".to_owned(),
         ..Default::default()
     });
-    app.oidc_recovery.cancel = Some(oidc::spawn_recovery(client.clone(), tx, generation));
+    let trigger = if manual_login { "login" } else { "recovery" };
+    app.oidc_recovery.cancel = Some(oidc::spawn_recovery(
+        client.clone(),
+        tx,
+        generation,
+        trigger,
+    ));
+}
+
+/// Dismiss the prompt without touching local credentials.
+pub fn dismiss(app: &mut App) {
+    let expired = app.oidc_recovery.reason == RecoveryReason::ExpiredSignIn;
+    record_outcome(app, "dismissed", None, None);
+    close(app);
+    if expired {
+        crate::ui::notice::show(
+            app,
+            Severity::Information,
+            "Dismissed — run /login anytime to sign in",
+            COMPLETED_NOTICE_SECS,
+        );
+    }
+}
+
+pub(super) fn enter_api_key(app: &mut App) {
+    record_outcome(app, "entered_api_key", None, None);
+    close(app);
+    crate::provider_key::ask_for_mistral(app);
 }
 
 /// Cancel an in-flight sign-in cleanly, leaving any local key untouched.
@@ -56,20 +96,24 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
         ..
     } = event.event
     {
+        let manual_login = app.oidc_recovery.reason.is_manual_login();
+        let from_account = app.oidc_recovery.opened_from_account;
         app.oidc_recovery.generation = app.oidc_recovery.generation.wrapping_add(1);
         client.set_cli_auth_mechanism(cli_auth_mechanism.unwrap_or(CliAuthMechanism::Oidc));
         app.oidc_recovery.offered_from_account = false;
+        app.oidc_recovery.opened_from_account = false;
         app.oidc_migration.pending_forced = false;
         record_outcome(app, "completed", None, None);
         close(app);
         app.whoami.clear();
         crate::post_ready::fetch(app, client);
         let id = format!("rs-oidc-recovery-{}", app.view.transcript.revision());
-        local::add_command_status(
-            &mut app.view.transcript,
-            &id,
-            "Signed in with your Mistral account. Send your message again.",
-        );
+        let status_msg = if manual_login || from_account {
+            "Signed in with your Mistral account."
+        } else {
+            "Signed in with your Mistral account. Send your message again."
+        };
+        local::add_command_status(&mut app.view.transcript, &id, status_msg);
         if let Some(notice) = storage_notice {
             local::add_warning(&mut app.view.transcript, &format!("{id}-storage"), &notice);
         }
@@ -123,6 +167,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
             error_type,
             error_reason,
         } => {
+            let manual_login = app.oidc_recovery.reason.is_manual_login();
             record_outcome(
                 app,
                 "failed",
@@ -131,13 +176,14 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
             );
             close(app);
             let id = format!("rs-oidc-recovery-{}", app.view.transcript.revision());
-            local::add_warning(
-                &mut app.view.transcript,
-                &id,
-                &format!(
+            let warning = if manual_login && message.contains("vibe --setup") {
+                message
+            } else {
+                format!(
                     "Sign-in did not complete ({message}). Your existing credentials were left untouched."
-                ),
-            );
+                )
+            };
+            local::add_warning(&mut app.view.transcript, &id, &warning);
         }
         SignInEvent::OidcCompleted { .. }
         | SignInEvent::Completed { .. }
@@ -194,6 +240,9 @@ pub(super) fn record_outcome(
     error_type: Option<&str>,
     error_reason: Option<&str>,
 ) {
+    if app.oidc_recovery.reason.is_manual_login() {
+        return;
+    }
     let mut props = json!({
         "reason": app.oidc_recovery.reason.as_wire(),
         "outcome": outcome,

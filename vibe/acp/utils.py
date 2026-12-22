@@ -16,6 +16,7 @@ from acp.schema import (
     ToolCallStart,
 )
 
+from vibe.app_server._approval_permissions import escaped_subject
 from vibe.app_server._grant_scope_text import grant_scope_text
 from vibe.app_server.config import ConfigView, ProxySettingsView
 from vibe.app_server.models import (
@@ -31,6 +32,7 @@ from vibe.utils.tool_presentation import path_scope_label
 
 class ToolOption(StrEnum):
     ALLOW_ONCE = "allow_once"
+    ALLOW_ONCE_OUTSIDE_WORKSPACE = "allow_once_outside_workspace"
     ALLOW_ALWAYS = "allow_always"
     ALLOW_ALWAYS_PERMANENT = "allow_always_permanent"
     REJECT_ONCE = "reject_once"
@@ -46,6 +48,7 @@ _KIND_REJECT_ONCE: PermissionOptionKind = "reject_once"
 
 _ANSWERS = {
     ToolOption.ALLOW_ONCE: ApprovalDecisionType.APPROVE,
+    ToolOption.ALLOW_ONCE_OUTSIDE_WORKSPACE: ApprovalDecisionType.APPROVE,
     ToolOption.ALLOW_ALWAYS: ApprovalDecisionType.APPROVE_FOR_SESSION,
     ToolOption.ALLOW_SESSION_EXACT: ApprovalDecisionType.APPROVE_FOR_SESSION,
     ToolOption.ALLOW_SESSION_DIRECTORY_RECURSIVE: ApprovalDecisionType.APPROVE_FOR_SESSION,
@@ -57,10 +60,41 @@ _ANSWERS = {
 
 
 def build_permission_options(detail: ApprovalCallbackDetail) -> list[PermissionOption]:
+    if detail.outside_default_scope is True:
+        return _outside_default_scope_options(detail)
     return [
         option
         for option in _permission_options(detail)
         if _ANSWERS[ToolOption(option.option_id)] in detail.choices
+    ]
+
+
+def _outside_allow_once_path(detail: ApprovalCallbackDetail) -> str | None:
+    if (
+        detail.resolved_path is None
+        or not detail.resolved_path.strip()
+        or ApprovalDecisionType.APPROVE not in detail.choices
+    ):
+        return None
+    return detail.resolved_path
+
+
+def _outside_default_scope_options(
+    detail: ApprovalCallbackDetail,
+) -> list[PermissionOption]:
+    deny = PermissionOption(
+        option_id=ToolOption.REJECT_ONCE, name="Deny", kind=_KIND_REJECT_ONCE
+    )
+    path = _outside_allow_once_path(detail)
+    if path is None:
+        return [deny]
+    return [
+        PermissionOption(
+            option_id=ToolOption.ALLOW_ONCE_OUTSIDE_WORKSPACE,
+            name=f"Allow once (outside the workspace: {escaped_subject(path)})",
+            kind=_KIND_ALLOW_ONCE,
+        ),
+        deny,
     ]
 
 

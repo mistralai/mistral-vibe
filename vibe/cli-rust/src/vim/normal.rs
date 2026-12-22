@@ -6,7 +6,7 @@ use super::count;
 use super::find::{self, Find};
 use super::motion::{self, first_non_blank, left_on_line, right, right_on_line};
 use super::object::{self, Object};
-use super::operator::{char_command, found, lines, operator, Pending, BACKSPACE};
+use super::operator::{char_command, found, lines, operator, vertical, Pending, BACKSPACE};
 use super::plan::Land;
 use super::register::put;
 use super::{insert, Mode, Plan, Vim, VisualKind};
@@ -71,6 +71,13 @@ pub(super) fn normal(vim: &mut Vim, chat: &ChatInput, key: KeyEvent) -> Plan {
             return Plan::default();
         }
         Some(Pending::Operator(op)) => return operator(vim, op, c, chat, count),
+        // Anything but the second `g` of `dgg` cancels the operator without running.
+        Some(Pending::Prefix(op)) => {
+            return match c {
+                'g' => vertical(vim, op, 'g', chat, count),
+                _ => Plan::default(),
+            }
+        }
         Some(Pending::Object(op, around)) => {
             return match Object::named(c) {
                 Some(object) => object::operate(vim, op, around, object, chat, count),

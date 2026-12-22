@@ -6,6 +6,7 @@ from typing import Protocol
 
 from vibe.app_server.models import IdentityEntityView, IdentityView
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config._self_hosted import skips_console_reads
 from vibe.core.identity import (
     HttpIdentityGateway,
     IdentityGateway,
@@ -105,8 +106,12 @@ class IdentityController:
             credentials, base_url=provider.api_base
         )
         account_context: WhoAmIResult | None = None
-        if not include_tenant and await _is_oidc_credential(
-            credentials, base_url=provider.api_base
+        # The tenant's names come from the console's account read, which a
+        # self-hosted server does not serve to a token.
+        if (
+            not include_tenant
+            and not skips_console_reads(self._agent_loop.config, credentials)
+            and await _is_oidc_credential(credentials, base_url=provider.api_base)
         ):
             account_context = await self._read_oidc_account_context(credentials)
         return _to_view(

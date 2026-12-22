@@ -13,7 +13,7 @@ and, for a main session (a root session or a fork), the ``main`` alias.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from fnmatch import fnmatch
 import re
 
@@ -120,3 +120,12 @@ def selects_agent(match: str | None, name: str | None, *, main: bool) -> bool:
     return any(
         predicate(candidate) for candidate in _agent_candidate_names(name, main=main)
     )
+
+
+def count_scoped_post_agent_matches(matches: Iterable[str | None]) -> tuple[int, int]:
+    """Count scoped ``post_agent`` hook patterns (``match`` other than ``*``)
+    and those selecting the ``main`` session alias.
+    """
+    scoped = [match for match in matches if not _is_unscoped(match)]
+    targeting_main = sum(1 for match in scoped if selects_agent(match, None, main=True))
+    return len(scoped), targeting_main

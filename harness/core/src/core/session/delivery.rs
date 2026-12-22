@@ -6,8 +6,7 @@ use crate::core::model_input_projection::project_model_input_request;
 use crate::core::step_protocol::DeterminismContext;
 use crate::core::step_protocol::Transition;
 use crate::core::step_protocol::{
-    Action, CompletionPurpose, ModelInputUpdate, ModelMessageUpdate, ModelToolCatalogUpdate,
-    ToolDefinition,
+    Action, CompletionPurpose, ModelMessageUpdate, ModelToolCatalogUpdate, ToolDefinition,
 };
 use crate::core::step_protocol::{
     HarnessActionDirective, HarnessCommand, HarnessCommandRejection, HarnessInput,
@@ -167,18 +166,12 @@ impl StepDelivery {
         turn: Turn,
         source: ModelInputSource<'_>,
     ) -> Result<SessionTransition, HarnessCommandRejection> {
-        let Action::Completion {
-            effect_id,
-            kind,
-            model_input,
-            ..
-        } = &mut action
-        else {
+        let Action::Completion { .. } = &mut action else {
             unreachable!("completion action pattern was matched")
         };
-        let action_id = effect_id.clone();
-        let purpose = kind.purpose();
-        self.replace_model_input(&action_id, purpose, model_input, source)
+        self.model_context_cursor = None;
+        self.tool_catalog_revision = None;
+        self.synchronize_model_input(std::slice::from_mut(&mut action), source)
             .map_err(invalid_command)?;
         let transition = SessionTransition {
             protocol_version: STEP_PROTOCOL_VERSION,
@@ -267,46 +260,6 @@ impl StepDelivery {
                 (!used_compaction_projection).then(|| source.context.cursor());
             self.tool_catalog_revision = Some(source.tool_catalog_revision);
         }
-        Ok(())
-    }
-
-    fn replace_model_input(
-        &mut self,
-        action_id: &str,
-        purpose: CompletionPurpose,
-        model_input: &mut ModelInputUpdate,
-        source: ModelInputSource<'_>,
-    ) -> Result<(), String> {
-        let messages = match purpose {
-            CompletionPurpose::Agent => source.context.replace_all(source.image_delivery.agent),
-            CompletionPurpose::Compaction => {
-                let projection = source.compaction.ok_or_else(|| {
-                    "pending compaction action has no model-input projection".to_string()
-                })?;
-                if projection.action_id != action_id {
-                    return Err(
-                        "pending compaction projection does not match its action ID".to_string()
-                    );
-                }
-                ModelMessageUpdate::Replace {
-                    revision: source.context.revision(),
-                    messages: project_model_input_request(
-                        projection.messages,
-                        source.image_delivery.compaction,
-                    ),
-                }
-            }
-        };
-        *model_input = ModelInputUpdate {
-            messages,
-            tool_catalog: ModelToolCatalogUpdate::Replace {
-                revision: source.tool_catalog_revision,
-                tools: source.tools.to_vec(),
-            },
-        };
-        self.model_context_cursor =
-            matches!(purpose, CompletionPurpose::Agent).then(|| source.context.cursor());
-        self.tool_catalog_revision = Some(source.tool_catalog_revision);
         Ok(())
     }
 }

@@ -21,6 +21,7 @@ from vibe.app_server._plugin_owners import (
 )
 from vibe.app_server._session_data_store import SessionDataStore
 from vibe.app_server._session_projection import StoredToolCalls
+from vibe.app_server.events import unchanged_prefix
 from vibe.app_server.models import (
     EffectCallDisplay,
     GenericEffectDetail,
@@ -282,6 +283,28 @@ def test_a_call_keeps_the_plugin_it_was_shown_with() -> None:
     # Assert
     assert (first, second, again) == ("productivity", "toolkit", "productivity")
     assert after_removal == "toolkit"
+
+
+def test_an_unchanged_entry_keeps_its_shown_object_across_updates() -> None:
+    """*Prepare*: A session showing a plugin's call and a running call.
+    *Do*: Show the history again with only the running call replaced.
+    *Assert*: The plugin's call is the same object as before, so the update
+      costs only what changed; the replaced call is shown afresh.
+    """
+    # Prepare
+    snapshot = _routes("records")
+    name = _route_name(snapshot, "records")
+    owners = _owners()
+    owners.update_mcp_routes(snapshot, {"records": "productivity"}.get)
+    owned = _tool_call("call-1", name)
+    before = owners.apply([owned, _tool_call("call-2", name)])
+
+    # Do
+    after = owners.apply([owned, _tool_call("call-2", name)])
+
+    # Assert
+    assert unchanged_prefix(before, after) == 1
+    assert after[1] is not before[1]
 
 
 def test_a_route_a_config_server_takes_names_no_plugin() -> None:

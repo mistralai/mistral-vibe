@@ -10,10 +10,11 @@ Three edges are pinned:
   pretty-printed result. Both runtimes turn on large-output handling: above the limit the
   result is saved to a file and the model reads a receipt.
 - 8 MiB: the serialized result a program gets from a nested call. A larger one becomes
-  ``tool_result_too_large``. Up to 8 MiB Core lets the result through, but the program's 16 MiB
-  memory holds a result of 4 MiB and not one of 5 MiB (``MemoryLimitError``). The serialized size
-  is the text plus a fixed wrapper, which differs per runtime and per tool, so each edge below is
-  the largest text that fits.
+  ``tool_result_too_large`` (on the local runtime the message also names the file the result
+  was saved to and shows an excerpt; a direct call gets a receipt for that file). Up to 8 MiB
+  Core lets the result through, but the program's 16 MiB memory holds a result of 4 MiB and not
+  one of 5 MiB (``MemoryLimitError``). The serialized size is the text plus a fixed wrapper, which
+  differs per runtime and per tool, so each edge below is the largest text that fits.
 - 64,000 bytes: the output a target ``bash`` call keeps.
 """
 
@@ -267,10 +268,63 @@ def assert_program_saw(message: str, result: str | dict[str, str]) -> None:
     assert json.loads(message) == seen_by_program(result)
 
 
-def assert_too_large(message: str) -> None:
+def _saved_results(saved: Path) -> list[Path]:
+    return sorted(saved.rglob("tool-results/*.json"))
+
+
+def assert_too_large(
+    message: str, *, runtime: str, saved: Path, text: str | None = None
+) -> None:
+    """What a program gets for a result above 8 MiB: the same error code and message as before.
+
+    The local runtime saves the result as it received it and adds, to the message, where it is
+    and the start and the end of it. The target runtime says no more.
+    """
     error, _ = _error_of(message)
     assert error["name"] == "ToolError"
-    assert error["message"] == TOO_LARGE_MESSAGE
+    if runtime == "target":
+        assert error["message"] == TOO_LARGE_MESSAGE
+        return
+    [file] = _saved_results(saved)
+    raw = file.read_text(encoding="utf-8")
+    assert json.loads(raw)["type"] == "success"
+    assert text is None or text in raw
+    assert error["message"].startswith(TOO_LARGE_MESSAGE + "\n")
+    assert (
+        f"The full result ({len(raw)} characters) was saved to {file}."
+        in error["message"]
+    )
+    # The excerpt is half of a direct call's: the failure holds it twice and stays under the
+    # 16,000 characters above which Core saves a result.
+    assert raw[:2_000] in error["message"]
+    assert raw[-2_000:] in error["message"]
+    assert f"[... {len(raw) - 4_000} characters omitted ...]" in error["message"]
+    assert len(error["message"]) < len(TOO_LARGE_MESSAGE) + 4_700
+    assert error["message"].endswith("</truncated-output>")
+    if sys.platform != "win32":
+        assert (file.stat().st_mode & 0o777) == 0o600
+
+
+def assert_saved_receipt(ran: Ran, text: str) -> None:
+    """What a direct call above 8 MiB got on the local runtime: the Turn completes, the result is
+    in a file as the runtime received it, and the model reads where, how long it is and its ends.
+    """
+    assert ran.status == "completed", ran.error
+    [file] = _saved_results(ran.saved)
+    raw = file.read_text(encoding="utf-8")
+    assert json.loads(raw)["type"] == "success"
+    assert text in raw
+    assert ran.message is not None
+    assert ran.message.startswith(
+        f"<system>The tool output is large. To preserve your context window, it was saved to "
+        f"the file system under {file}.\nOutput size: {len(raw)} characters\n"
+    )
+    assert (
+        f"<truncated-output>\n{raw[:4_000]}\n[... {len(raw) - 8_000} characters omitted ...]\n"
+        f"{raw[-4_000:]}\n</truncated-output>"
+    ) in ran.message
+    assert f"<system>Remember: The full content was saved to {file}." in ran.message
+    assert len(ran.message) < 8_700 + len(str(file)) * 2
 
 
 def assert_out_of_memory(message: str, call: str) -> None:
@@ -369,17 +423,6 @@ def assert_receipt(
     assert len(excerpt) < 8_100
 
 
-def assert_journal_full(ran: Ran) -> None:
-    """The local runtime journals the result several times and fails the Turn when it cannot."""
-    assert ran.status == "failed"
-    assert ran.error == {
-        "message": "recovery journal is at capacity",
-        "code": "HarnessStoreCapacityError",
-        "details": None,
-    }
-    assert ran.message is None
-
-
 # A string serializes as its text and two quotes.
 INLINE_TEXT_LIMIT = 16_000 - 2
 
@@ -464,7 +507,7 @@ async def test_a_larger_direct_result_is_saved_and_the_model_reads_a_receipt(
 @pytest.mark.parametrize(
     "size", [8 * MIB - 3, 8 * MIB - 2, 8 * MIB - 1], ids=["8MiB-1", "8MiB", "8MiB+1"]
 )
-async def test_a_direct_result_of_8_mib_fails_the_turn_on_the_local_runtime(
+async def test_a_direct_result_above_8_mib_is_saved_on_the_local_runtime(
     runtime: str,
     size: int,
     process_services: ProcessServices,
@@ -475,10 +518,10 @@ async def test_a_direct_result_of_8_mib_fails_the_turn_on_the_local_runtime(
 ) -> None:
     """*Prepare*: A direct client tool answering 8 MiB less one, exactly and plus one, once serialized.
     *Do*: Have the model call it.
-    *Assert*: The local runtime journals the result more than eight times, which overflows its
-    64 MiB journal: the Turn fails and the model never reads the result. The target runtime
-    saves it and gives the model a receipt, as for 1 MiB. Core's 8 MiB limit is for a program's
-    nested calls, not for this call.
+    *Assert*: The local runtime writes the result, which is above 8 MiB, to a file as it received
+    it and gives the model a receipt with the start and the end; the Turn completes. The target
+    runtime saves it and gives the model a receipt, as for 1 MiB. Core's 8 MiB limit is for a
+    program's nested calls, not for this call.
     """
     async with _open(
         process_services,
@@ -490,7 +533,7 @@ async def test_a_direct_result_of_8_mib_fails_the_turn_on_the_local_runtime(
         ran = await harness.run("lookup", {})
 
     if runtime == "local":
-        assert_journal_full(ran)
+        assert_saved_receipt(ran, sized_text(size))
     else:
         assert_receipt(
             ran,
@@ -566,7 +609,9 @@ async def test_a_program_gets_a_client_tool_result_up_to_8_mib_serialized_and_a_
     if offset <= 0:
         assert_program_saw(message, sized_text(size))
     else:
-        assert_too_large(message)
+        assert_too_large(
+            message, runtime=runtime, saved=harness.saved, text=sized_text(size)
+        )
 
 
 # --- An MCP server's tool ---------------------------------------------------------------
@@ -765,7 +810,9 @@ async def test_a_program_cannot_hold_an_mcp_text_result_above_4_mib_and_gets_too
     if offset is None or offset <= 0:
         assert_out_of_memory(message, "tools.mcp_sized.plain")
     else:
-        assert_too_large(message)
+        assert_too_large(
+            message, runtime=runtime, saved=harness.saved, text=sized_text(size)
+        )
 
 
 @pytest.mark.asyncio
@@ -979,15 +1026,6 @@ async def test_a_target_bash_keeps_64000_bytes_of_output(
 @pytest.mark.asyncio
 @pytest.mark.xdist_group("huge_tool_result")
 @pytest.mark.timeout(120)
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "The local runtime journals a 120 MiB result as one record, which exceeds the 64 MiB "
-        "journal page: the Turn fails with JournalRecordExceedsPageError and the program never "
-        "gets its tool_result_too_large error"
-    ),
-)
 async def test_a_program_gets_a_too_large_error_for_a_120_mib_result_on_the_local_runtime(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
@@ -998,7 +1036,8 @@ async def test_a_program_gets_a_too_large_error_for_a_120_mib_result_on_the_loca
 ) -> None:
     """*Prepare*: A client tool answering 120 MiB, on the local runtime.
     *Do*: Run a program that calls it.
-    *Assert*: The Turn completes and the program gets ``tool_result_too_large``, as for a result of 9 MiB.
+    *Assert*: The Turn completes and the program gets ``tool_result_too_large``, as for a result of
+    9 MiB, with where the result was saved.
     """
     monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "false")
     async with _open(
@@ -1012,18 +1051,12 @@ async def test_a_program_gets_a_too_large_error_for_a_120_mib_result_on_the_loca
             "run_typescript", {"code": _program("tools.client.lookup({})")}, timeout=60
         )
 
-    # Any other failure is a different problem: fail the test instead of expecting it.
-    if ran.error is not None and ran.error["code"] != "JournalRecordExceedsPageError":
-        pytest.fail(
-            f"The Turn failed for another reason than the journal page: {ran.error}"
-        )
     assert ran.error is None, ran.error
-    try:
-        assert ran.status == "completed"
-        assert ran.message is not None
-        assert_too_large(ran.message)
-    except AssertionError as exc:
-        pytest.fail(f"The Turn completed, but not as the program expects: {exc}")
+    assert ran.status == "completed"
+    assert ran.message is not None
+    assert_too_large(
+        ran.message, runtime="local", saved=harness.saved, text=sized_text(120 * MIB)
+    )
 
 
 @pytest.mark.parametrize(

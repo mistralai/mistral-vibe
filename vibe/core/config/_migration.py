@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence, Set as AbstractSet
-from typing import Any
+from typing import Any, TypeGuard
 
 from vibe.core.agents.models import ApprovalPolicyName
 from vibe.core.config._defaults import SHELL_TOOLS
@@ -315,11 +315,25 @@ def _resolved_alias(key: str | None, model: dict[str, Any]) -> str | None:
     return key or model.get("alias")
 
 
+def _shell_section(data: dict[str, Any], name: str) -> dict[str, Any]:
+    """The ``[tools.<name>]`` table, or an empty dict when it is not a table.
+
+    A misshapen section is left for the config merge to report.
+    """
+    tools = data.get("tools")
+    section = tools.get(name) if isinstance(tools, dict) else None
+    return section if isinstance(section, dict) else {}
+
+
+def _is_str_list(value: Any) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
 def _migrate_bash_allowlist(data: dict[str, Any]) -> bool:
     """Add 'find' to the bash allowlist and strip any trailing wildcards."""
-    bash_tools = data.get("tools", {}).get("bash", {})
+    bash_tools = _shell_section(data, "bash")
     allowlist = bash_tools.get("allowlist")
-    if allowlist is None:
+    if not _is_str_list(allowlist):
         return False
 
     changed = False
@@ -338,13 +352,13 @@ def _migrate_bash_allowlist(data: dict[str, Any]) -> bool:
 
 def _migrate_bash_read_only(data: dict[str, Any]) -> bool:
     """Add the default read-only commands to the bash allowlist once."""
-    bash_tools = data.get("tools", {}).get("bash", {})
+    bash_tools = _shell_section(data, "bash")
     allowlist = bash_tools.get("allowlist")
-    if allowlist is None:
+    if not _is_str_list(allowlist):
         return False
 
     applied: list[str] = data.get("applied_migrations", [])
-    if BASH_READ_ONLY_MIGRATION in applied:
+    if not isinstance(applied, list) or BASH_READ_ONLY_MIGRATION in applied:
         return False
 
     from vibe.core.tools.builtins.bash import default_read_only_commands
@@ -363,12 +377,11 @@ def _migrate_frozen_shell_allowlists(data: dict[str, Any]) -> bool:
     rather than kept as additions. Safe to repeat, since an older build may
     freeze a list again.
     """
-    tools = data.get("tools", {})
     changed = False
     for name, current in _current_shell_default_allowlists().items():
-        section = tools.get(name)
-        if not isinstance(section, dict) or not isinstance(
-            section.get("allowlist"), list
+        section = _shell_section(data, name)
+        if not _is_str_list(section.get("allowlist")) or not _is_str_list(
+            section.get("allowlist_extra", [])
         ):
             continue
         listed = set(section["allowlist"])

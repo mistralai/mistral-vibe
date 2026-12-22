@@ -146,6 +146,25 @@ fn inline_br_breaks_the_line_and_other_inline_tags_drop() {
 }
 
 #[test]
+fn inline_underlines_nest_without_leaking_into_other_blocks_or_cells() {
+    use ratatui::style::Modifier;
+
+    let source = "<u>one <U>two</U> three</u> four </u> `literal <u>`\n\n<u>open\n\nplain\n\n| <u>left | right |\n|---|---|\n\n<u class=\"x\">styled</u> <u-note>note</u-note> <ul>list <u title=https://x.io/>slash</u> <U\nclass=\"y\">split</u>";
+    let lines = render(source, 80);
+    let underlined: Vec<_> = lines
+        .iter()
+        .flat_map(|line| &line.spans)
+        .filter(|span| span.style.add_modifier.contains(Modifier::UNDERLINED))
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(
+        underlined,
+        ["one two three", "open", "left", "styled", "slash", "split"]
+    );
+    assert!(plain(source).contains("literal <u>"));
+}
+
+#[test]
 fn quoted_blocks_inside_an_item_hang_under_its_text() {
     let rows = rows("1. one\n\n   > > deep\n\n   > - quoted item");
     let column = |needle: &str| {

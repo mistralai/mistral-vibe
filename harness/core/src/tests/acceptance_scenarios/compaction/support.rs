@@ -49,6 +49,21 @@ pub(super) fn completion_failed(action: &Value, code: &str, message: &str) -> Va
     })
 }
 
+pub(super) fn apply_agent_completion_failure(
+    runtime: &mut SynchronousRuntime,
+    rejected: &Value,
+    rejection: Value,
+    turn_id: &str,
+    error: Value,
+) {
+    runtime.apply(
+        rejection,
+        failed(turn_id, error.clone())
+            .observe(failed_candidate(turn_id, rejected, error.clone()))
+            .observe(turn_failed(turn_id, error)),
+    );
+}
+
 pub(super) fn summary_completion(action: &Value, summary: &str) -> Value {
     text_completion(action, &format!("<summary>{summary}</summary>"))
 }
@@ -131,6 +146,13 @@ pub(super) fn context_compacted(turn_id: &str, action: &Value, summary: &str) ->
         "summary": summary,
         "usage": {"input_tokens": 0, "output_tokens": 20, "total_tokens": 20, "cached_input_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0},
     })
+}
+
+pub(super) fn manual_compaction_completed(action: &Value, summary: &str) -> Value {
+    let mut compacted = context_compacted("", action, summary);
+    compacted["turn_id"] = Value::Null;
+    compacted["trigger"] = json!("manual");
+    compacted
 }
 
 pub(super) fn context_compaction_failed(turn_id: &str, action: &Value, error: Value) -> Value {
@@ -297,17 +319,24 @@ pub(super) fn runtime_needing_compaction(request: &str) -> SynchronousRuntime {
     )
 }
 
-/// Queues the turn "continue" and returns the in-context compaction Action
-/// that the check sends before it.
-pub(super) fn start_continued_turn(runtime: &mut SynchronousRuntime, turn_id: &str) -> Value {
-    let compaction = runtime
+pub(super) fn start_preflight_compaction(
+    runtime: &mut SynchronousRuntime,
+    turn_id: &str,
+    request: &str,
+) -> Value {
+    runtime
         .apply(
-            user_message(turn_id, "continue", "queue"),
+            user_message(turn_id, request, "queue"),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, "continue")),
+                .observe(turn_started(turn_id, request)),
         )
-        .only_action();
+        .only_action()
+}
+
+/// Continued-turn scenarios require an in-context request without a standalone fallback.
+pub(super) fn start_continued_turn(runtime: &mut SynchronousRuntime, turn_id: &str) -> Value {
+    let compaction = start_preflight_compaction(runtime, turn_id, "continue");
     assert!(compaction.get("request").is_none(), "{compaction}");
     compaction
 }

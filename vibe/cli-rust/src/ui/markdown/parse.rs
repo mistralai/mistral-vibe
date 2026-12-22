@@ -28,8 +28,12 @@ pub fn parse(text: &str) -> Vec<Block> {
 }
 
 /// Drive the `pulldown-cmark` event stream into styled blocks and links.
-/// `math_width` is the room for formulas, `None` to leave TeX as written.
-pub(super) fn parse_with_links(text: &str, profile: Profile, math_width: Option<usize>) -> Parsed {
+/// `answer_width` enables answer styling and sets the room for formulas.
+pub(super) fn parse_with_links(
+    text: &str,
+    profile: Profile,
+    answer_width: Option<usize>,
+) -> Parsed {
     let base = Style::default().fg(theme::foreground());
     let mut b = Builder {
         blocks: Vec::new(),
@@ -46,11 +50,17 @@ pub(super) fn parse_with_links(text: &str, profile: Profile, math_width: Option<
         lang: String::new(),
         table: None,
         html: HtmlBlock::default(),
+        answer: answer_width.is_some(),
+        underline_depth: 0,
+        heading: false,
         profile,
         display_break: false,
     };
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
-    let math = MathMarkdown::new(text, options, math_width);
+    let mut options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
+    if b.answer {
+        options |= Options::ENABLE_TASKLISTS;
+    }
+    let math = MathMarkdown::new(text, options, answer_width);
     for (event, range) in Parser::new_ext(&math.markdown, options).into_offset_iter() {
         match event {
             Event::Text(_) if math.holds_math(&range) => math.pieces(range, |piece| b.piece(piece)),
@@ -85,6 +95,10 @@ struct Builder {
     lang: String,
     table: Option<TableB>,
     html: HtmlBlock,
+    answer: bool,
+    underline_depth: usize,
+    /// Inside a heading or table header: emphasis keeps the header's color.
+    heading: bool,
     profile: Profile,
     /// A display formula just ended: the next soft break starts a new line.
     display_break: bool,
@@ -93,6 +107,11 @@ struct Builder {
 impl Builder {
     fn style(&self) -> Style {
         *self.styles.last().unwrap()
+    }
+
+    /// Whether emphasis takes its answer color: not in a link, which keeps the link color, nor in a heading.
+    fn colors_emphasis(&self) -> bool {
+        self.answer && self.link.is_none() && !self.heading
     }
 
     /// The inline buffer to append text to: the innermost open item's lead, else the scratch (tables, later item paragraphs).
@@ -125,12 +144,21 @@ impl Builder {
     }
 
     fn push_chars(&mut self, s: &str, style: Style, link: Option<usize>) {
+        let style = if self.underline_depth > 0 {
+            style.add_modifier(Modifier::UNDERLINED)
+        } else {
+            style
+        };
         self.inline_mut()
             .extend(s.chars().map(|c| (c, style, link)));
     }
 
     fn push_str(&mut self, s: &str) {
-        self.push_chars(s, self.style(), self.link);
+        let mut style = self.style();
+        if self.underline_depth > 0 && self.colors_emphasis() {
+            style = theme::md_emphasis(style);
+        }
+        self.push_chars(s, style, self.link);
     }
 
     /// Append body text, styling bare URLs and emails as links (markdown-it linkify).
@@ -179,6 +207,7 @@ impl Builder {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
+            Event::TaskListMarker(checked) => self.lists.task(checked),
             Event::Text(t) => {
                 if let Some(code) = &mut self.code {
                     code.push_str(&t);
@@ -203,7 +232,14 @@ impl Builder {
             }
             // Outside an HTML block, `Html` is an inline tag split across lines.
             Event::Html(t) | Event::InlineHtml(t) => {
-                if !self.html.push(&t) && parse_html::is_line_break(&t) {
+                if self.html.push(&t) {
+                    return;
+                }
+                if self.answer && parse_html::is_underline_open(&t) {
+                    self.underline_depth += 1;
+                } else if self.answer && parse_html::is_underline_close(&t) {
+                    self.underline_depth = self.underline_depth.saturating_sub(1);
+                } else if parse_html::is_line_break(&t) {
                     // A table cell keeps one line: a `<br>` there reads as a space.
                     self.push_str(if self.table.is_some() { " " } else { "\n" });
                 }

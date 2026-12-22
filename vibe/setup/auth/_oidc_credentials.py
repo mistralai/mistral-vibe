@@ -23,7 +23,11 @@ from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError, field_se
 
 from vibe.core.paths import OIDC_SEALED_TOKENS_FILE, OIDC_TOKENS_FILE
 from vibe.observability.logging import logger
-from vibe.setup.auth._oidc_config import OidcConfig, is_ssh_session
+from vibe.setup.auth._oidc_config import (
+    OidcConfig,
+    has_graphical_display,
+    is_ssh_session,
+)
 from vibe.setup.auth._oidc_key import (
     KEYRING_SERVICE as _KEYRING_SERVICE,
     forget_cached_encryption_key,
@@ -92,8 +96,8 @@ _OIDC_LOCAL_STORE = LocalTokenStore(
     "oidc", lambda: OIDC_TOKENS_FILE.path, recover_corrupt_on_write=True
 )
 _legacy_keyring_drop_warned = False
-_ssh_fallback_warn_lock = RLock()
-_ssh_fallback_warned = False
+_auto_fallback_warn_lock = RLock()
+_auto_fallback_warned: set[str] = set()
 _SEALED_STORE = FileTokenStore(lambda: OIDC_SEALED_TOKENS_FILE.path, single_entry=True)
 # One credential slot is shared by service instances and worker event loops.
 _slot_lock = RLock()
@@ -210,7 +214,7 @@ def _slot_file(kind: TokenStoreKind) -> FileTokenStore | None:
 
 
 def _linux_file_fallback_is_live(kind: TokenStoreKind) -> bool:
-    if not sys.platform.startswith("linux"):
+    if is_windows() or not sys.platform.startswith("linux"):
         return False
     try:
         return kind is TokenStoreKind.KEYRING and configured_token_store() is None
@@ -218,8 +222,16 @@ def _linux_file_fallback_is_live(kind: TokenStoreKind) -> bool:
         raise OidcStorageError(str(exc)) from None
 
 
+def _linux_headless_locked_file_fallback_is_live(kind: TokenStoreKind) -> bool:
+    if not _linux_file_fallback_is_live(kind):
+        return False
+    if is_ssh_session() or is_ssh_session(os.environ):
+        return True
+    return not has_graphical_display() and not has_graphical_display(os.environ)
+
+
 def _macos_ssh_file_fallback_is_live(kind: TokenStoreKind) -> bool:
-    if sys.platform != "darwin" or kind is not TokenStoreKind.KEYRING:
+    if is_windows() or sys.platform != "darwin" or kind is not TokenStoreKind.KEYRING:
         return False
     try:
         configured = configured_token_store()
@@ -240,35 +252,56 @@ def _display_path(path: Path) -> str:
     return f"~/{rel.as_posix()}"
 
 
-def _macos_ssh_fallback_notice(path: Path) -> str:
+@dataclass(frozen=True, slots=True)
+class _FallbackNoticeSpec:
+    key: str
+    notice_prefix: str
+    log_prefix: str
+    keyring_label: str
+
+
+_LINUX_LOCKED_FALLBACK_SPEC = _FallbackNoticeSpec(
+    key="linux_locked",
+    notice_prefix="Linux keyring is locked in this headless/SSH session",
+    log_prefix="Linux keyring is locked in this headless/SSH session",
+    keyring_label="the keyring",
+)
+_MACOS_SSH_FALLBACK_SPEC = _FallbackNoticeSpec(
+    key="macos_ssh",
+    notice_prefix="macOS Keychain is not available over SSH",
+    log_prefix="macOS Keychain is unavailable over SSH",
+    keyring_label="Keychain",
+)
+
+
+def _format_fallback_notice(path: Path, spec: _FallbackNoticeSpec) -> str:
     return (
-        "macOS Keychain is not available over SSH: tokens are stored in "
+        f"{spec.notice_prefix}: tokens are stored in "
         f"{_display_path(path)} (0600). Set {TOKEN_STORE_ENV_VAR}=keyring "
         "to refuse this, or memory to keep them in memory only."
     )
 
 
-def _warn_macos_ssh_file_fallback_once(path: Path) -> None:
-    global _ssh_fallback_warned
-    with _ssh_fallback_warn_lock:
-        if _ssh_fallback_warned:
+def _warn_auto_fallback_once(path: Path, spec: _FallbackNoticeSpec) -> None:
+    with _auto_fallback_warn_lock:
+        if spec.key in _auto_fallback_warned:
             return
-        _ssh_fallback_warned = True
+        _auto_fallback_warned.add(spec.key)
     logger.warning(
-        "macOS Keychain is unavailable over SSH; storing OIDC credentials in "
-        "%s (mode 0600). Set %s=keyring to require Keychain or %s=memory to "
-        "keep tokens in memory only.",
+        "%s; storing OIDC credentials in %s (mode 0600). Set %s=keyring "
+        "to require %s or %s=memory to keep tokens in memory only.",
+        spec.log_prefix,
         path,
         TOKEN_STORE_ENV_VAR,
+        spec.keyring_label,
         TOKEN_STORE_ENV_VAR,
     )
 
 
 def reset_oidc_ssh_fallback_warning() -> None:
-    """Reset the once-per-process macOS SSH file-fallback warning flag (for tests)."""
-    global _ssh_fallback_warned
-    with _ssh_fallback_warn_lock:
-        _ssh_fallback_warned = False
+    """Reset the once-per-process SSH/headless file-fallback warning flags (for tests)."""
+    with _auto_fallback_warn_lock:
+        _auto_fallback_warned.clear()
 
 
 def _oidc_keyring_delete_hint() -> str:
@@ -688,7 +721,7 @@ class _LeftoverReadResult(NamedTuple):
     overflow_present: bool = False
 
 
-class _MacosSshSlotState(NamedTuple):
+class _AutoFallbackSlotState(NamedTuple):
     current: OidcTokens | None
     keyring_tokens: OidcTokens | None
     keyring_error: OidcStorageError | None
@@ -751,6 +784,36 @@ class OidcCredentialStore:
         if cached_key == _cache_key(kind):
             return cast(OidcTokens | None, cached)
         return None
+
+    def active_token_store_outcome(self) -> OidcTokenStoreOutcome:
+        """Closed-vocabulary label for the backing store holding the active session."""
+        if not self._uses_backing_store():
+            return "memory"
+        try:
+            kind, _is_fallback = _active_store_backend()
+        except OidcStorageError:
+            return "keyring"
+        outcome: OidcTokenStoreOutcome
+        if _seals_bundle(kind):
+            outcome = "sealed_file"
+        elif kind is TokenStoreKind.MEMORY:
+            outcome = "memory"
+        elif kind is TokenStoreKind.FILE:
+            outcome = (
+                "linux_file_fallback"
+                if _slot_file_entry == _FALLBACK_ENTRY
+                and sys.platform.startswith("linux")
+                else "file"
+            )
+        elif _slot_file_entry == _FALLBACK_ENTRY:
+            outcome = (
+                "macos_ssh_file_fallback"
+                if sys.platform == "darwin"
+                else "linux_file_fallback"
+            )
+        else:
+            outcome = "keyring"
+        return outcome
 
     def has_any_stored_session(self) -> bool:
         """Whether any OIDC token bundle (matching or for other OIDC settings)
@@ -1232,12 +1295,12 @@ class OidcCredentialStore:
                 if self._uses_backing_store()
                 else TokenStoreKind.MEMORY
             )
-            macos_ssh_slot: _MacosSshSlotState | None = None
+            fallback_slot: _AutoFallbackSlotState | None = None
             file_entry: str | None = None
-            if _macos_ssh_file_fallback_is_live(kind):
+            if _auto_file_fallback_is_live(kind):
                 _set_cached(_UNLOADED)
-                macos_ssh_slot = self._read_macos_ssh_slots()
-                current = macos_ssh_slot.current
+                fallback_slot = self._read_auto_fallback_slots()
+                current = fallback_slot.current
                 _set_cached(current, _cache_key(kind))
             else:
                 current = self._reload()
@@ -1255,8 +1318,8 @@ class OidcCredentialStore:
                 ):
                     return False
             # Another session's released copies stay for sign-out to revoke.
-            if macos_ssh_slot is not None:
-                self._clear_matching_macos_ssh_slots(expected, macos_ssh_slot)
+            if fallback_slot is not None:
+                self._clear_matching_auto_fallback_slots(expected, fallback_slot)
                 _bump_session_generation_locked()
             else:
                 self._clear_and_bump_session_generation(
@@ -1264,10 +1327,10 @@ class OidcCredentialStore:
                 )
             return True
 
-    def _clear_matching_macos_ssh_slots(
-        self, expected: OidcTokens, slot_state: _MacosSshSlotState
+    def _clear_matching_auto_fallback_slots(
+        self, expected: OidcTokens, slot_state: _AutoFallbackSlotState
     ) -> None:
-        """Delete only the macOS SSH keyring/fallback slot(s) holding ``expected``'s session."""
+        """Delete only the auto-fallback keyring/file slot(s) holding ``expected``'s session."""
         _set_cached(_UNLOADED)
         delete_keyring = (
             slot_state.keyring_tokens is not None
@@ -1638,10 +1701,8 @@ class OidcCredentialStore:
         if _seals_bundle(kind):
             return self._read_sealed(), None
         if kind is TokenStoreKind.KEYRING:
-            if _linux_file_fallback_is_live(kind):
-                return self._read_keyring_with_linux_fallback(), None
-            if _macos_ssh_file_fallback_is_live(kind):
-                return self._read_keyring_with_macos_ssh_fallback(), None
+            if _auto_file_fallback_is_live(kind):
+                return self._read_keyring_with_auto_fallback(), None
             raw = self._read_keyring_slot()
             return (None if raw is None else _parse_tokens(raw)), None
         try:
@@ -1708,64 +1769,13 @@ class OidcCredentialStore:
             return plain_tokens, _KEYRING_ENTRY
         return fallback_tokens, _FALLBACK_ENTRY
 
-    def _read_keyring_with_linux_fallback(self) -> OidcTokens | None:
-        keyring_error = False
-        keyring_locked = False
-        raw: str | None = None
-        try:
-            raw = read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY)
-        except KeyringLocked:
-            keyring_error = True
-            keyring_locked = True
-        except (KeyringError, ImportError):
-            keyring_error = True
-        if raw is not None:
-            keyring_tokens = _parse_tokens(_decode_stored_json(raw))
-            file_tokens = self._read_linux_fallback_tokens_if_valid()
-            if file_tokens is not None and _fallback_supersedes_keyring(
-                file_tokens, keyring_tokens
-            ):
-                return file_tokens
-            return keyring_tokens
-        fallback_raw = self._read_fallback_entry()
-        if fallback_raw is not None:
-            return _parse_tokens(fallback_raw)
-        if keyring_error:
-            raise OidcStorageError(
-                _keyring_storage_error_message(
-                    "read",
-                    "from keyring",
-                    locked=keyring_locked,
-                    include_linux_remedy=True,
-                )
-            ) from None
-        return None
-
-    def _read_linux_fallback_tokens_if_valid(self) -> OidcTokens | None:
-        try:
-            raw = _OIDC_LOCAL_STORE.file.get(_FALLBACK_ENTRY)
-        except TokenStoreError:
-            logger.warning(
-                "Ignoring unreadable OIDC token store file %s while keyring is available",
-                _OIDC_LOCAL_STORE.file.path,
-            )
-            return None
-        if raw is None:
-            return None
-        try:
-            return OidcTokens.model_validate_json(raw)
-        except ValidationError:
-            logger.warning(
-                "Ignoring invalid OIDC token store file %s while keyring is available",
-                _OIDC_LOCAL_STORE.file.path,
-            )
-            return None
-
-    def _read_macos_ssh_slots(self) -> _MacosSshSlotState:
+    def _read_auto_fallback_slots(self) -> _AutoFallbackSlotState:
         keyring_tokens: OidcTokens | None = None
         keyring_error: OidcStorageError | None = None
         try:
-            raw = self._read_keyring_slot()
+            raw = self._read_keyring_slot(
+                include_linux_remedy=sys.platform.startswith("linux")
+            )
         except OidcStorageError as exc:
             keyring_error = exc
         else:
@@ -1792,7 +1802,7 @@ class OidcCredentialStore:
                 and _fallback_supersedes_keyring(fallback_tokens, keyring_tokens)
                 else keyring_tokens
             )
-            return _MacosSshSlotState(
+            return _AutoFallbackSlotState(
                 current=current,
                 keyring_tokens=keyring_tokens,
                 keyring_error=None,
@@ -1803,7 +1813,7 @@ class OidcCredentialStore:
         if fallback_error is not None:
             raise fallback_error
         if fallback_tokens is not None:
-            return _MacosSshSlotState(
+            return _AutoFallbackSlotState(
                 current=fallback_tokens,
                 keyring_tokens=None,
                 keyring_error=keyring_error,
@@ -1812,7 +1822,7 @@ class OidcCredentialStore:
             )
         if keyring_error is not None:
             raise keyring_error
-        return _MacosSshSlotState(
+        return _AutoFallbackSlotState(
             current=None,
             keyring_tokens=None,
             keyring_error=None,
@@ -1820,8 +1830,8 @@ class OidcCredentialStore:
             fallback_error=None,
         )
 
-    def _read_keyring_with_macos_ssh_fallback(self) -> OidcTokens | None:
-        slot_state = self._read_macos_ssh_slots()
+    def _read_keyring_with_auto_fallback(self) -> OidcTokens | None:
+        slot_state = self._read_auto_fallback_slots()
         if (
             slot_state.keyring_tokens is not None
             and slot_state.fallback_error is not None
@@ -1845,7 +1855,7 @@ class OidcCredentialStore:
                 "Could not read OIDC credentials from file store"
             ) from None
 
-    def _read_keyring_slot(self) -> str | None:
+    def _read_keyring_slot(self, *, include_linux_remedy: bool = False) -> str | None:
         try:
             raw = read_keyring_secret(_KEYRING_SERVICE, _KEYRING_ENTRY)
         except KeyringLocked:
@@ -1854,7 +1864,9 @@ class OidcCredentialStore:
             ) from None
         except (KeyringError, ImportError):
             raise OidcStorageError(
-                _keyring_storage_error_message("read", "from keyring")
+                _keyring_storage_error_message(
+                    "read", "from keyring", include_linux_remedy=include_linux_remedy
+                )
             ) from None
         return None if raw is None else _decode_stored_json(raw)
 
@@ -2079,8 +2091,19 @@ class OidcCredentialStore:
                 _KEYRING_SERVICE, _KEYRING_ENTRY, _encode_stored_json(tokens)
             )
         except KeyringLocked as exc:
+            if _linux_headless_locked_file_fallback_is_live(kind):
+                storage_notice = self._write_noticed_fallback_entry(
+                    tokens, _LINUX_LOCKED_FALLBACK_SPEC
+                )
+                return OidcSaveOutcome(
+                    token_store="linux_file_fallback",
+                    fallback_reason=classify_keyring_error(exc),
+                    storage_notice=storage_notice,
+                )
             if _macos_ssh_file_fallback_is_live(kind):
-                storage_notice = self._write_macos_ssh_fallback_entry(tokens)
+                storage_notice = self._write_noticed_fallback_entry(
+                    tokens, _MACOS_SSH_FALLBACK_SPEC
+                )
                 return OidcSaveOutcome(
                     token_store="macos_ssh_file_fallback",
                     fallback_reason=classify_keyring_error(exc),
@@ -2097,7 +2120,9 @@ class OidcCredentialStore:
                     fallback_reason=classify_keyring_error(exc),
                 )
             if _macos_ssh_file_fallback_is_live(kind):
-                storage_notice = self._write_macos_ssh_fallback_entry(tokens)
+                storage_notice = self._write_noticed_fallback_entry(
+                    tokens, _MACOS_SSH_FALLBACK_SPEC
+                )
                 return OidcSaveOutcome(
                     token_store="macos_ssh_file_fallback",
                     fallback_reason=classify_keyring_error(exc),
@@ -2162,7 +2187,7 @@ class OidcCredentialStore:
         _set_cached(tokens, _cache_key(kind), file_entry=cached_file_entry)
         return outcome
 
-    def _write_linux_fallback_entry(self, tokens: OidcTokens) -> None:
+    def _write_fallback_file(self, tokens: OidcTokens) -> Path:
         file = _OIDC_LOCAL_STORE.file
         try:
             file.set(_FALLBACK_ENTRY, tokens.model_dump_json())
@@ -2170,11 +2195,15 @@ class OidcCredentialStore:
             raise OidcStorageError(
                 "Could not save OIDC credentials to file store"
             ) from None
+        return file.path
+
+    def _write_linux_fallback_entry(self, tokens: OidcTokens) -> None:
+        path = self._write_fallback_file(tokens)
         logger.warning(
             "OS keyring failed while saving OIDC credentials on Linux; "
             "falling back to %s (mode 0600). Set %s=keyring to require the keyring "
             "or %s=memory to keep tokens in memory only.",
-            file.path,
+            path,
             TOKEN_STORE_ENV_VAR,
             TOKEN_STORE_ENV_VAR,
         )
@@ -2188,16 +2217,12 @@ class OidcCredentialStore:
                 "Linux file fallback"
             )
 
-    def _write_macos_ssh_fallback_entry(self, tokens: OidcTokens) -> str:
-        file = _OIDC_LOCAL_STORE.file
-        try:
-            file.set(_FALLBACK_ENTRY, tokens.model_dump_json())
-        except TokenStoreError:
-            raise OidcStorageError(
-                "Could not save OIDC credentials to file store"
-            ) from None
-        _warn_macos_ssh_file_fallback_once(file.path)
-        return _macos_ssh_fallback_notice(file.path)
+    def _write_noticed_fallback_entry(
+        self, tokens: OidcTokens, spec: _FallbackNoticeSpec
+    ) -> str:
+        path = self._write_fallback_file(tokens)
+        _warn_auto_fallback_once(path, spec)
+        return _format_fallback_notice(path, spec)
 
     def _delete_fallback_entry(self) -> None:
         # Delete only our fallback entry under the file lock, never an explicit file session.
@@ -2705,6 +2730,16 @@ def clear_oidc_token_cache() -> None:
     reset = getattr(service_mod, "reset_refresh_fallback_telemetry", None)
     if callable(reset):
         reset()
+    clear_rejected = getattr(
+        service_mod, "clear_deferred_refresh_rejected_events", None
+    )
+    if callable(clear_rejected):
+        clear_rejected()
+
+
+def jwt_issued_at(token: str) -> float | None:
+    """Read the numeric ``iat`` claim from an unverified JWT payload, if present."""
+    return _jwt_issued_at(token)
 
 
 __all__ = [
@@ -2720,6 +2755,7 @@ __all__ = [
     "bump_oidc_slot_generation",
     "clear_oidc_token_cache",
     "is_oidc_storage_disabled",
+    "jwt_issued_at",
     "oidc_session_generation",
     "oidc_slot_generation",
     "reset_oidc_ssh_fallback_warning",

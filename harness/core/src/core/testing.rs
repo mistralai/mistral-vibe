@@ -60,7 +60,7 @@ pub(crate) use crate::core::step_protocol::{
 };
 pub(crate) use crate::core::step_protocol::{
     CommandState, HarnessCommand, HarnessConfigurationChange, PendingActionInspection,
-    PendingCompletionPurpose, SessionStatus, Turn,
+    SessionStatus, Turn,
 };
 pub(crate) use crate::core::tools::command_environment::CommandEnvironment;
 pub(crate) use crate::core::tools::context::ToolContext;

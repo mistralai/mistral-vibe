@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from functools import partial
 import os
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
+from mistralai.vibe.harness.runtime.capabilities import CapabilitySourceNotFoundError
 import pytest
 
-from vibe.app_server import _target_bash_runner, _target_tail_reads as _tail
+from mistralai_vibe_local_harness.session_api.app_server.session import models as api_m
+from tests.app_server import test_target_mcp as mcp_t, test_target_mcp_http as http_t
+from vibe.app_server import (
+    _session_backend_port as port,
+    _target_bash_runner,
+    _target_mcp,
+    _target_tail_reads as _tail,
+    _unified_harness_backend_adapter as _adapter,
+)
 from vibe.core.config.models import ProviderConfig
 from vibe.core.types import Backend
 from vibe.utils import platform as platform_utils
@@ -46,39 +58,17 @@ _MISTRAL = {
 }
 
 
-def _credentials(
-    completion: dict[str, Any],
-    root: dict[str, Any],
-    compaction: dict[str, Any] | None = None,
-    providers: list[ProviderConfig] = _PROVIDERS,
-) -> object:
-    asked: list[str] = []
-
-    def for_provider(name: str) -> object:
-        asked.append(name)
-        return SimpleNamespace(provider=name)
-
-    context = SimpleNamespace(
-        config_orchestrator=SimpleNamespace(
-            config=SimpleNamespace(providers=providers)
-        ),
-        provider_credentials=for_provider,
-    )
-    roots = SimpleNamespace(provider="root")
-    found = _store.TargetSessionStore._subagent_credentials(
-        {**completion, "model": "child-model"},
-        {} if compaction is None else {**compaction, "model": "compaction-model"},
-        {**root, "model": "root-model"},
-        cast(Any, context),
-        cast(Any, roots),
-    )
-    if found is roots:
-        return "root"
-    if found is None:
-        return None
-    return cast(Any, found)._owner.provider
-
-
+_ANTHROPIC_PROVIDER = ProviderConfig(
+    name="anthropic",
+    api_base="https://api.anthropic.com",
+    api_key_env_var="ANTHROPIC_API_KEY",
+    api_style="anthropic",
+)
+_ANTHROPIC = {
+    "type": "anthropic",
+    "base_url": "https://api.anthropic.com",
+    "api_key_env_var": "ANTHROPIC_API_KEY",
+}
 _OTHER_MISTRAL = {
     "type": "mistral",
     "base_url": "https://mistral.example.test",
@@ -86,43 +76,274 @@ _OTHER_MISTRAL = {
 }
 
 
+@dataclass
+class _FakeOwner:
+    token: str
+    revision: str = "rev-1"
+    rejected: list[tuple[str, str]] = field(default_factory=list)
+
+    async def resolve(self) -> Any:
+        return _store.target_credentials.ProviderCredentialSnapshot(
+            token=self.token, headers={}, revision=self.revision
+        )
+
+    async def reject(self, *, observed_revision: str, reason: str) -> None:
+        self.rejected.append((observed_revision, reason))
+
+
+class _FakeContext:
+    def __init__(
+        self, providers: list[ProviderConfig], owners: Callable[[str], _FakeOwner]
+    ) -> None:
+        self.providers = providers
+        self.provider_credentials = owners
+        self.config = self.config_orchestrator = self
+
+
+def _route_cfg(route: dict[str, Any]) -> Any:
+    return _store.parse_completion_config({**route, "model": "route-model"})
+
+
+async def _snapshot(delegate: Any) -> tuple[str, dict[str, str]]:
+    res = await delegate.resolve()
+    assert isinstance(res, _store.target_credentials.ProviderCredentialSnapshot)
+    return res.token, dict(res.headers)
+
+
+_BARE_MISTRAL = ProviderConfig(name="bare", api_base="", backend=Backend.MISTRAL)
+_REKEYED_MISTRAL = _PROVIDERS[1].model_copy(update={"api_key_env_var": "MOVED_KEY"})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("child", "root", "expected"),
+    ("route", "root", "providers", "bound_ep", "moved_ep", "expected"),
     [
-        pytest.param(_MISTRAL, _GATEWAY, "mistral", id="its own Mistral provider"),
-        pytest.param(_GATEWAY, _MISTRAL, "root", id="a provider reading its env key"),
-        pytest.param(_MISTRAL, _MISTRAL, "root", id="its root's provider"),
-        pytest.param(
-            _MISTRAL, _OTHER_MISTRAL, "mistral", id="another Mistral endpoint"
+        (_MISTRAL, "gateway", None, None, None, "mistral"),
+        (_ANTHROPIC, "gateway", None, None, None, "anthropic"),
+        (_MISTRAL, "gateway", [_BARE_MISTRAL, *_PROVIDERS], None, None, "mistral"),
+        (_MISTRAL, "removed-gw", _PROVIDERS, _MISTRAL, None, "removed-gw"),
+        (_MISTRAL, "mistral", [_REKEYED_MISTRAL], _MISTRAL, None, "mistral"),
+        (
+            _GATEWAY,
+            "mistral",
+            [_PROVIDERS[1]],
+            _GATEWAY,
+            _MISTRAL,
+            ("missing", "openai"),
+        ),
+        (
+            {**_ANTHROPIC, "base_url": "https://foreign.anthropic.test"},
+            "mistral",
+            None,
+            _MISTRAL,
+            None,
+            ("missing", "anthropic"),
+        ),
+        (
+            _OTHER_MISTRAL,
+            "removed-gw",
+            _PROVIDERS,
+            _MISTRAL,
+            None,
+            ("missing", "mistral"),
         ),
     ],
 )
-def test_a_subagent_on_a_mistral_provider_other_than_its_roots_gets_that_credential(
-    child: dict[str, Any], root: dict[str, Any], expected: str
+async def test_session_credentials_match_routes_and_fail_closed(
+    route: dict[str, Any],
+    root: str,
+    providers: list[ProviderConfig] | None,
+    bound_ep: dict[str, Any] | None,
+    moved_ep: dict[str, Any] | None,
+    expected: str | tuple[str, str],
 ) -> None:
-    """A subagent compacts on its own provider, so the one credential it calls
-    its models with is the one of the Mistral provider it runs on.
-    """
-    assert _credentials(child, root) == expected
+    resolved = [*_PROVIDERS, _ANTHROPIC_PROVIDER] if providers is None else providers
+    ctx = cast(Any, _FakeContext(resolved, lambda name: _FakeOwner(token=name)))
+    runtime = {
+        "root": _store._RuntimeState(
+            credentials=_store._target_credentials(ctx, root),
+            context=lambda: ctx,
+            endpoint=moved_ep,
+        )
+    }
+    delegate = _store.target_credentials.PerProviderCredentials(
+        for_completion=_store._SessionCredentials(
+            runtime, "root", None, bound_ep
+        ).for_completion
+    ).for_completion(_route_cfg(route))
+    if isinstance(expected, tuple):
+        res = await delegate.resolve()
+        assert isinstance(res, _store.target_credentials.ProviderAuthRequired)
+        assert (res.reason, res.provider) == expected
+        await delegate.reject(observed_revision="rev-1", reason="unauthorized")
+    else:
+        assert (await _snapshot(delegate))[0] == expected
 
 
-def test_a_subagent_compacting_where_its_root_ran_before_a_move_keeps_that_key() -> (
-    None
-):
-    """A subagent on another API style, spawned before its root moved to
-    another Mistral endpoint, compacts on the one it was given: it gets that
-    provider's credential, not its root's new one.
-    """
-    assert _credentials(_GATEWAY, _OTHER_MISTRAL, compaction=_MISTRAL) == "mistral"
+_MISTRAL_A = _PROVIDERS[1].model_copy(
+    update={"name": "mistral-a", "extra_headers": {"X-Tenant": "a"}}
+)
+_MISTRAL_B = _PROVIDERS[1].model_copy(
+    update={"name": "mistral-b", "extra_headers": {"X-Tenant": "b"}}
+)
+_MISTRAL_A_REKEYED = _MISTRAL_A.model_copy(update={"api_key_env_var": "MOVED_KEY_A"})
+_MISTRAL_B_REKEYED = _MISTRAL_B.model_copy(update={"api_key_env_var": "MOVED_KEY_B"})
 
 
-def test_a_subagent_gets_the_credential_of_the_mistral_provider_it_calls() -> None:
-    """A Mistral provider with no endpoint or key of its own, listed first, is
-    not the one a subagent on another Mistral endpoint calls.
-    """
-    bare = ProviderConfig(name="bare", api_base="", backend=Backend.MISTRAL)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("root", "pinned", "providers", "bound_ep", "moved_ep", "expected"),
+    [
+        # Root on mistral-a, mistral-a rekeyed live, mistral-b colliding -> mistral-a.
+        (
+            "mistral-a",
+            None,
+            [_MISTRAL_B, _MISTRAL_A_REKEYED],
+            _MISTRAL,
+            None,
+            ("mistral-a", {"X-Tenant": "a"}),
+        ),
+        # Subagent pinned to mistral-a, mistral-a rekeyed live, mistral-b colliding -> mistral-a.
+        (
+            "gateway",
+            "mistral-a",
+            [_MISTRAL_B, _MISTRAL_A_REKEYED],
+            _MISTRAL,
+            _GATEWAY,
+            ("mistral-a", {"X-Tenant": "a"}),
+        ),
+        # Subagent pinned to mistral-a, mistral-a removed, mistral-b colliding,
+        # root still on mistral-a -> returns state.credentials (mistral-a).
+        ("mistral-a", "mistral-a", [_MISTRAL_B], _MISTRAL, None, ("mistral-a", {})),
+        # Subagent pinned to mistral-a, mistral-a removed, mistral-b colliding,
+        # root moved to gateway -> fails closed (never leaks mistral-b).
+        (
+            "gateway",
+            "mistral-a",
+            [_PROVIDERS[0], _MISTRAL_B],
+            _MISTRAL,
+            _GATEWAY,
+            ("missing", "mistral"),
+        ),
+        # Root moved to mistral-b (state.endpoint set), mistral-b rekeyed while
+        # mistral-a claims the written endpoint -> mistral-b.
+        (
+            "mistral-b",
+            None,
+            [_MISTRAL_A, _MISTRAL_B_REKEYED],
+            _GATEWAY,
+            _MISTRAL,
+            ("mistral-b", {"X-Tenant": "b"}),
+        ),
+    ],
+)
+async def test_session_credentials_prefer_own_endpoint_over_colliding_provider(
+    root: str,
+    pinned: str | None,
+    providers: list[ProviderConfig],
+    bound_ep: dict[str, Any],
+    moved_ep: dict[str, Any] | None,
+    expected: tuple[str, dict[str, str]] | tuple[str, str],
+) -> None:
+    ctx = cast(Any, _FakeContext(providers, lambda name: _FakeOwner(token=name)))
+    runtime = {
+        "root": _store._RuntimeState(
+            credentials=_store._target_credentials(ctx, root),
+            context=lambda: ctx,
+            endpoint=moved_ep,
+        )
+    }
+    delegate = _store.target_credentials.PerProviderCredentials(
+        for_completion=_store._SessionCredentials(
+            runtime, "root", pinned, bound_ep
+        ).for_completion
+    ).for_completion(_route_cfg(_MISTRAL))
+    if isinstance(expected[1], str):
+        res = await delegate.resolve()
+        assert isinstance(res, _store.target_credentials.ProviderAuthRequired)
+        assert (res.reason, res.provider) == expected
+    else:
+        assert await _snapshot(delegate) == expected
 
-    assert _credentials(_MISTRAL, _GATEWAY, providers=[bare, *_PROVIDERS]) == "mistral"
+
+@pytest.mark.asyncio
+async def test_root_bind_seeds_endpoint_once_and_preserves_across_relocation(
+    tmp_path: Path,
+) -> None:
+    store = _store.TargetSessionStore(cast(Any, None), tmp_path / "s")
+    ctx = cast(
+        Any,
+        _FakeContext([_MISTRAL_A, _PROVIDERS[0]], lambda name: _FakeOwner(token=name)),
+    )
+    store._set_credentials("root", ctx, "mistral-a")
+    initial_def = _store.SessionDefinition(
+        session_id="root",
+        agent_config=_store.AgentConfig(
+            name="vibe",
+            workdir=str(tmp_path),
+            completion={**_MISTRAL, "model": "m-api"},
+        ),
+    )
+    await store._bind(initial_def, root=None)
+    assert store._runtime["root"].endpoint == initial_def.agent_config.completion
+
+    relocated_def = _store.SessionDefinition(
+        session_id="root",
+        agent_config=_store.AgentConfig(
+            name="vibe",
+            workdir=str(tmp_path),
+            completion={**_GATEWAY, "model": "gw-api"},
+        ),
+    )
+    await store._bind(relocated_def, root=None)
+    assert store._runtime["root"].endpoint == initial_def.agent_config.completion
+
+
+@pytest.mark.asyncio
+async def test_route_credentials_follow_live_provider_switch_and_client_swap(
+    tmp_path: Path,
+) -> None:
+    def make_ctx(tag: str) -> tuple[Any, dict[str, _FakeOwner]]:
+        providers = [
+            _PROVIDERS[1].model_copy(
+                update={
+                    "name": f"mistral-{t}",
+                    "extra_headers": {"X-Tenant": f"{tag}-{t}"},
+                }
+            )
+            for t in ("a", "b")
+        ]
+        owners = {p.name: _FakeOwner(f"{tag}-{p.name}") for p in providers}
+        return cast(Any, _FakeContext(providers, owners.__getitem__)), owners
+
+    ctx_1, owners_1 = make_ctx("c1")
+    ctx_2, owners_2 = make_ctx("c2")
+    store = _store.TargetSessionStore(cast(Any, None), tmp_path / "s")
+    store._set_credentials("root", ctx_1, "mistral-a")
+    delegate = _store._SessionCredentials(store._runtime, "root").for_completion(
+        _route_cfg(_MISTRAL)
+    )
+    assert await _snapshot(delegate) == ("c1-mistral-a", {"X-Tenant": "c1-a"})
+
+    store._set_credentials(
+        "root",
+        ctx_1,
+        "mistral-b",
+        endpoint=_store._written_endpoint(ctx_1, "mistral-b") or {},
+    )
+    assert await _snapshot(delegate) == ("c1-mistral-b", {"X-Tenant": "c1-b"})
+    await delegate.reject(observed_revision="rev-1", reason="unauthorized")
+    assert owners_1["mistral-a"].rejected == []
+    assert owners_1["mistral-b"].rejected == [("rev-1", "unauthorized")]
+
+    store._runtime["root"] = _store._RuntimeState(
+        credentials=_store._target_credentials(ctx_2, "mistral-b"),
+        context=lambda: ctx_2,
+    )
+    assert await _snapshot(delegate) == ("c2-mistral-b", {"X-Tenant": "c2-b"})
+    await delegate.reject(observed_revision="rev-2", reason="unauthorized")
+    assert owners_1["mistral-b"].rejected == [("rev-1", "unauthorized")]
+    assert owners_2["mistral-b"].rejected == [("rev-2", "unauthorized")]
 
 
 def test_a_subagent_on_the_configurations_active_provider_calls_that_provider() -> None:
@@ -891,36 +1112,22 @@ def test_a_summary_read_while_its_record_changed_is_not_cached() -> None:
     assert "session" not in store._snapshot_summaries
 
 
-def test_a_root_is_measured_against_the_endpoint_its_move_wrote() -> None:
-    """A provider setting edited after the move does not change the endpoint
-    the root calls, so it does not change which key its subagents get; a root
-    never moved keeps the completion its workspace was bound with.
-    """
-    saved = {**_MISTRAL, "model": "root-model"}
-
-    assert _store._running_endpoint(_OTHER_MISTRAL, saved) == _OTHER_MISTRAL
-    assert _store._running_endpoint(None, saved) == saved
-
-
-def test_a_generic_provider_with_env_headers_is_refused_even_when_they_are_unset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vibe.app_server._session_backend_port import SessionBackendError
-
-    monkeypatch.delenv("MISTRAL_PROJECT_ID", raising=False)
-    provider = ProviderConfig(
-        name="gateway",
-        api_base="https://gateway.example.com/v1",
-        api_key_env_var="MISTRAL_API_KEY",
-        env_http_headers={"x-project-id": "MISTRAL_PROJECT_ID"},
-    )
-    with pytest.raises(SessionBackendError, match="Extra headers"):
-        _store._endpoint(provider)
-
-
 @pytest.mark.asyncio
-async def test_mistral_target_credentials_carry_env_headers_of_the_owners_session(
+@pytest.mark.parametrize(
+    ("backend", "api_style", "expected_type"),
+    [
+        (Backend.MISTRAL, "openai", "mistral"),
+        (Backend.GENERIC, "openai", "openai"),
+        (Backend.GENERIC, "openai-responses", "openai_responses"),
+        (Backend.GENERIC, "anthropic", "anthropic"),
+    ],
+    ids=["mistral", "openai", "openai-responses", "anthropic"],
+)
+async def test_target_credentials_carry_env_headers_of_the_owners_session(
     monkeypatch: pytest.MonkeyPatch,
+    backend: Backend,
+    api_style: str,
+    expected_type: str,
 ) -> None:
     from mistralai.vibe.harness.runtime.completion import (
         credentials as target_credentials,
@@ -929,20 +1136,21 @@ async def test_mistral_target_credentials_carry_env_headers_of_the_owners_sessio
     from mistralai_vibe_local_harness.vibe import ProviderCredentialSnapshot
     from vibe.utils.session_environment import SessionEnvironment
 
-    monkeypatch.setenv("MISTRAL_PROJECT_ID", "ambient-process")
+    monkeypatch.setenv("CLIENT_PROJECT_ID", "ambient-process")
     provider = ProviderConfig(
-        name="mistral-gateway",
+        name="gateway",
         api_base="https://gateway.example.com/v1",
-        api_key_env_var="MISTRAL_API_KEY",
-        backend=Backend.MISTRAL,
+        api_key_env_var="GATEWAY_API_KEY",
+        backend=backend,
+        api_style=api_style,
         extra_headers={"X-Static": "keep", "X-Project-Id": "fallback"},
-        env_http_headers={"x-project-id": "MISTRAL_PROJECT_ID"},
+        env_http_headers={"x-project-id": "CLIENT_PROJECT_ID"},
     )
-    assert _store._endpoint(provider)["type"] == "mistral"
+    assert _store._endpoint(provider)["type"] == expected_type
 
     class _FakeOwner:
         session_environment = SessionEnvironment.from_client({
-            "MISTRAL_PROJECT_ID": "client-project"
+            "CLIENT_PROJECT_ID": "client-project"
         })
 
         async def resolve(self) -> ProviderCredentialSnapshot:
@@ -965,7 +1173,7 @@ async def test_mistral_target_credentials_carry_env_headers_of_the_owners_sessio
             environment=None,
         ),
     )
-    snapshot = await _store._target_credentials(context, "mistral-gateway").resolve()
+    snapshot = await _store._target_credentials(context, "gateway").resolve()
     assert isinstance(snapshot, target_credentials.ProviderCredentialSnapshot)
     assert snapshot.headers == {
         "X-Cred": "1",
@@ -1175,6 +1383,7 @@ def _bash_env_store(tmp_path: Path) -> tuple[Any, Any]:
         session_start_contexts=None,
         config_orchestrator=config_orchestrator,
         provider_credentials=lambda name: SimpleNamespace(provider=name),
+        completion_budget=SimpleNamespace(target=None),
     )
     return store, context
 
@@ -1189,13 +1398,7 @@ async def _bind_bash_tool(
 ) -> tuple[Any, Any]:
     observations = _store.TargetObservationQueue() if derived is not None else None
     if observations is not None:
-        request = SimpleNamespace(
-            context=context,
-            owner=None,
-            derivation=SimpleNamespace(
-                adapter_config=SimpleNamespace(completion_budget=None)
-            ),
-        )
+        request = SimpleNamespace(context=context, owner=None)
         await store._admit_open_record(
             session_id,
             request=request,
@@ -1485,3 +1688,312 @@ async def test_target_bash_env_wraps_base_env_error_in_failure_envelope(
     assert result.failure.code == "bash_env_unavailable"
     assert "env read failed" in result.failure.message
     assert result.output is None
+
+
+@pytest.mark.asyncio
+async def test_store_http_pool_and_relist_scenarios(tmp_path, monkeypatch):
+    pool, ns = cast(Any, object()), SimpleNamespace
+    st = _store.TargetSessionStore(cast(Any, ns()), tmp_path, http_transport_pool=pool)
+    spy = MagicMock(side_effect=RuntimeError("stop"))
+    monkeypatch.setattr(_store, "TargetSessionMCP", spy)
+    monkeypatch.setattr(st, "_prepare_open", AsyncMock(return_value=(None, None)))
+    c = ns(http_transport_pool=object(), plugin_provider=None, plugin_store=None)
+    dv = ns(adapter_config=ns(), core_config=ns(system_instructions=None))
+    req = ns(cwd=str(tmp_path), options=ns(max_turns=None), context=c, derivation=dv)
+    with pytest.raises(RuntimeError, match="stop"):
+        await st._open_locked("s-pool", cast(Any, req), create=True)
+    assert spy.call_args.kwargs["http_transport_pool"] is pool
+
+    calls, seq = [], []
+    rt = ns(_closing=False, _closed=False, _disposing=False)
+    sup, ok = ns(outcome="superseded"), ns(outcome="installed")
+    nf = CapabilitySourceNotFoundError(frozenset({"ghost"}), connectors=False)
+
+    async def relist(_rt, ids):
+        calls.append(frozenset(ids))
+        nxt = seq.pop(0)
+        if nxt == "close":
+            rt._closing = True
+            raise RuntimeError("closed")
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    host = ns(relist_capability_sources=relist)
+    rh, rr = (lambda: host), (lambda _: rt)
+    w = ns(
+        _host=host,
+        _runtime=rt,
+        _require_host=rh,
+        _require_runtime=rr,
+        closing=False,
+        closed=False,
+        record=ns(closed=False),
+    )
+    sess = ns(worker=lambda s: w if s == "s1" else None)
+    st._manager = cast(Any, ns(_sessions=sess))
+    W, G, WG = frozenset({"web"}), frozenset({"ghost"}), frozenset({"web", "ghost"})
+    for sid, ids, outs, closed, want, want_c in (
+        ("s1", WG, [nf, ok], False, True, [WG, W]),
+        ("s1", G, [nf], False, True, [G]),
+        ("missing", W, [], False, True, []),
+        ("s1", W, [sup, ok], False, True, [W, W]),
+        ("s1", W, [sup, sup, sup], False, False, [W, W, W]),
+        ("s1", W, [], True, True, []),
+        ("s1", W, ["close"], False, True, [W]),
+    ):
+        calls.clear()
+        seq[:] = outs
+        rt._closed = rt._closing = closed
+        assert await st._relist_mcps(sid, ids) is want and calls == want_c
+    rt._closed = rt._closing = False
+    seq[:] = [RuntimeError("Client connection closed")]
+    with pytest.raises(RuntimeError, match="Client connection closed"):
+        await st._relist_mcps("s1", W)
+
+
+@pytest.mark.asyncio
+async def test_target_http_wiring_and_selective_relist(tmp_path, monkeypatch):
+    ctor, ns = MagicMock(side_effect=AssertionError("MCPRuntime")), SimpleNamespace
+    monkeypatch.setattr(_target_mcp, "MCPRuntime", ctor)
+    auth = http_t._FakeAuth()
+    w0 = http_t._srv("web", "static", "plugin")
+    web = replace(w0, authorization=replace(w0.authorization, principal_scope="t1"))
+    docs = http_t._srv("docs", "none", url="https://docs.test/v1")
+    m, meth, ctx = mcp_t._http_mcp(tmp_path, web, docs, auth=auth, scope="t1")
+    sess = mcp_t._http_session(tmp_path, m, sid="s-relist")
+    relist = AsyncMock(side_effect=[True] * 5 + [RuntimeError("boom"), False, True])
+    sess.write_mcps, sess.relist_mcps = AsyncMock(), relist
+    U, fn = _adapter.UnifiedHarnessBackendAdapter, lambda *_: None
+    ad, rh = U.__new__(U), cast(Any, ns(runtime_type="target"))
+    ad.runtime_host, ad._session, ad._context = rh, sess, ctx
+    noop = cast(Any, ns(update_mcp_routes=fn, source=fn, plugin_name=fn))
+    ad._mcp_apps = ad._plugin_owners = ad._mcp_app_sources = noop
+    cat, H = port.ResolvedMCPCatalog, api_m.McpHttpSourceConfiguration
+    rc = lambda r, s, f=False: ad.reconfigure_mcp(cat(r, s), force_remote_discovery=f)
+    await rc("r1", (web, docs))
+    assert isinstance(sess.write_mcps.call_args.args[0]["web"], H)
+    a2 = replace(web.authorization, descriptor_revision="d2")
+    w2 = replace(web, authorization=a2)
+    wp = replace(w2, prompt="be brief")
+    await rc("r2", (w2, docs))
+    await rc("r2b", (wp, docs))
+    ctx.config_orchestrator.config.enabled_tools = ("web_*",)
+    await rc("r2c", (wp, docs))
+    st = m._http_states["web"]
+    m._http_states["web"] = replace(st, fetched_at=1.0, refresh_due=True)
+    await sess.discover_pending_mcp(refresh=True)
+    ex = http_t._srv("extra", "none", url="https://ex.test/v1")
+    await rc("r3", (wp, docs, ex), True)
+    got_sc = {(c.owner, c.principal_scope) for c in auth.resolve_calls}
+    assert "tools/list" in meth and ("plugin", "t1") in got_sc
+    with pytest.raises(RuntimeError, match="boom"):
+        await sess.authorization_changed(name="web", descriptor_revision="d3")
+    assert "web" in sess._pending_http_relist
+    await sess.push_mcp_capabilities()
+    assert "web" in sess._pending_http_relist and sess._mcps_dirty
+    await sess.push_mcp_capabilities()
+    W, WD = frozenset({"web"}), frozenset({"web", "docs"})
+    assert "web" not in sess._pending_http_relist
+    assert [c.args[0] for c in relist.call_args_list] == [W, W, WD, W, WD, W, W, W]
+    await m.aclose()
+    ctor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_note_core_mcps_clears_prestart_pending_relist(tmp_path):
+    live = http_t._srv("live", "none", url="https://live.test/mcp")
+    peer = http_t._srv("peer", "none", url="https://peer.test/mcp")
+    m, _, _ = mcp_t._http_mcp(tmp_path, live, peer)
+    sess = mcp_t._http_session(tmp_path, m, sid="s-prestart", started=False)
+    sess.write_mcps, sess.relist_mcps = AsyncMock(), AsyncMock(return_value=True)
+    await sess.discover_pending_mcp()
+    assert sess._pending_http_relist == {"live", "peer"}
+    cast(Any, sess._transport).started = True
+    sess.note_core_mcps({"live", "peer"})
+    assert not sess._pending_http_relist
+    assert set(sess._synced_http_fingerprints) == {"live", "peer"}
+    cat = port.ResolvedMCPCatalog("r2", (replace(live, prompt="v2"), peer))
+    await sess.reconfigure_mcp(
+        m._catalog, force_remote_discovery=False, port_catalog=cat
+    )
+    assert [c.args[0] for c in sess.relist_mcps.call_args_list] == [frozenset({"live"})]
+    await m.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resume_unreadable_pins_http_and_host_placeholders(tmp_path):
+    sdir, sid, u = tmp_path / "s", "s-res", "https://rem.test/mcp"
+    p = sdir / sid / "target" / "pins.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("{corrupt", encoding="utf-8")
+    store = _store.TargetSessionStore(cast(Any, SimpleNamespace()), sdir)
+    mcp, _, _ = mcp_t._http_mcp(tmp_path, http_t._srv("mem", "none", disabled=True))
+    cat = port.ResolvedMCPCatalog("r2", ())
+    await mcp.reconfigure(mcp._catalog, force_remote_discovery=False, port_catalog=cat)
+    obs, prep = cast(Any, object()), store._prepare_resumed_mcp
+    pins, saved, restore = await prep(sid, observations=obs, mcp=mcp, create=False)
+    assert pins.mcp_namespaces_unreadable and restore is not None
+    http, host = _store.McpHttpSourceConfiguration, _store.McpHostSourceConfiguration
+    mcps = {
+        "web": http(id="web", name="web", namespace="mcp_web_s", url=u),
+        "fb": http.model_construct(id="", name="fb", namespace="mcp_fb", url=u),
+        "skip": http.model_construct(id="x", name="x", namespace="", url=u),
+        "local": host(id="l", name="l", namespace="mcp_local_s", source_ref="local"),
+        "mem": host(id="m", name="m", namespace="mcp_mem_s", source_ref="mem"),
+    }
+    restore(cast(Any, SimpleNamespace(mcps=mcps)))
+    assert mcp.api_sources() == {}
+    sess = mcp_t._http_session(tmp_path, mcp, sid=sid, pins=pins, obs=obs)
+    wm, sync = AsyncMock(), _store._sync_resumed_mcps
+    await sync(sess, mcp=mcp, pins=pins, saved_mcps=saved, write_mcps=wm)
+    H, S = api_m.McpHttpSourceConfiguration, api_m.McpHostSourceConfiguration
+    val = lambda v: (type(v), getattr(v, "url", "") or v.source_ref, v.namespace)
+    assert {k: val(v) for k, v in wm.call_args.args[0].items()} == {
+        "web": (H, u, "mcp_web_s"),
+        "fb": (H, u, "mcp_fb"),
+        "mem": (H, http_t.URL, "mcp_mem_s"),
+        "local": (S, "local", "mcp_local_s"),
+    }
+    assert _store._mcp_namespaces_from_config(None) == {}
+    assert _store._mcp_http_urls_from_config(None) == {}
+    await mcp.aclose()
+
+
+@pytest.mark.asyncio
+async def test_session_credentials_switch_to_resuming_client_for_subagents() -> None:
+    from mistralai.vibe.harness.runtime.completion.credentials import (
+        ProviderAuthRequired,
+    )
+
+    other = _PROVIDERS[1].model_copy(
+        update={"name": "other", "api_base": "https://mistral.example.test/v1"}
+    )
+    renamed = _PROVIDERS[1].model_copy(update={"name": "mistral-renamed"})
+    owners: dict[tuple[str, str], _FakeOwner] = {}
+
+    def client_state(tag: str, providers: list[ProviderConfig]) -> Any:
+        tagged = [
+            p.model_copy(update={"extra_headers": {"x-client": tag}}) for p in providers
+        ]
+
+        def cred(name: str) -> _FakeOwner:
+            return owners.setdefault((tag, name), _FakeOwner(f"{name}-key-{tag}"))
+
+        ctx = cast(Any, _FakeContext(tagged, cred))
+        return _store._RuntimeState(
+            credentials=_store._target_credentials(ctx, "gateway"), context=lambda: ctx
+        )
+
+    runtime_store = {"s1": client_state("a", [*_PROVIDERS, other])}
+    subagent = _store._SessionCredentials(runtime_store, "s1", "mistral", _MISTRAL)
+    pinned = subagent.for_completion(_route_cfg(_MISTRAL))
+    compaction = subagent.for_completion(_route_cfg(_OTHER_MISTRAL))
+
+    for creds, tag, providers, expected in (
+        (pinned, "b", _PROVIDERS, "mistral"),
+        (compaction, "b", [*_PROVIDERS, other], "other"),
+    ):
+        runtime_store["s1"] = client_state(tag, providers)
+        assert await _snapshot(creds) == (f"{expected}-key-{tag}", {"x-client": tag})
+        await creds.reject(observed_revision=f"{tag}-rev", reason="unauthorized")
+        assert owners[(tag, expected)].rejected == [(f"{tag}-rev", "unauthorized")]
+    assert owners.get(("a", "mistral")) is None
+
+    for creds, providers in (
+        (pinned, [_PROVIDERS[0]]),
+        (pinned, [_PROVIDERS[0], renamed]),
+        (compaction, _PROVIDERS),
+    ):
+        runtime_store["s1"] = client_state("c", providers)
+        missing = await creds.resolve()
+        assert isinstance(missing, ProviderAuthRequired) and missing.reason == "missing"
+
+
+@pytest.mark.asyncio
+async def test_by_completion_preserves_vertex_google_token_and_per_provider_routes(
+    tmp_path: Path,
+) -> None:
+    from vibe.app_server._vertex_credentials import GOOGLE_TOKEN_CREDENTIAL
+
+    store = _store.TargetSessionStore(cast(Any, None), tmp_path / "s")
+    ctx = cast(
+        Any,
+        _FakeContext(
+            [*_PROVIDERS, _ANTHROPIC_PROVIDER], lambda name: _FakeOwner(token=name)
+        ),
+    )
+    store._set_credentials("root", ctx, "mistral")
+    definition = _store.SessionDefinition(
+        session_id="root",
+        agent_config=_store.AgentConfig(
+            name="vibe",
+            workdir=str(tmp_path),
+            completion={**_MISTRAL, "model": "m-api"},
+        ),
+    )
+    binding = await store._bind(definition, root=None)
+    assert isinstance(
+        binding.provider_credentials, _store.target_credentials.PerProviderCredentials
+    )
+    vertex_cfg = _route_cfg({
+        "type": "vertex_anthropic",
+        "project_id": "a-project",
+        "region": "us-east5",
+    })
+    assert (
+        binding.provider_credentials.for_completion(vertex_cfg)
+        is GOOGLE_TOKEN_CREDENTIAL
+    )
+    mistral_delegate = binding.provider_credentials.for_completion(_route_cfg(_MISTRAL))
+    anthropic_delegate = binding.provider_credentials.for_completion(
+        _route_cfg(_ANTHROPIC)
+    )
+    assert mistral_delegate is not None and anthropic_delegate is not None
+    assert (await _snapshot(mistral_delegate))[0] == "mistral"
+    assert (await _snapshot(anthropic_delegate))[0] == "anthropic"
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_target_process_base_env_subagent_and_closed(tmp_path: Path) -> None:
+    from mistralai.vibe.harness.runtime import processes as _p
+
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+
+    store, ctx = _bash_env_store(tmp_path)
+    base = _client_base_env(tmp_path, "A")
+    cfg, sd = _store.AgentConfig(workdir=str(tmp_path)), _store.SessionDefinition
+    adapter = LocalRuntimeAdapterConfig.at(cwd=tmp_path, base_env=base, env={"P": "v1"})
+    await _bind_bash_tool(store, ctx, tmp_path, "a", lambda: adapter)
+    root = SimpleNamespace(definition=sd(session_id="a", agent_config=cfg))
+    sub = await store._bind(sd(session_id="s", agent_config=cfg), cast(Any, root))
+    adapter = LocalRuntimeAdapterConfig.at(cwd=tmp_path, base_env=base, env={"P": "v2"})
+    cast(Any, store._manager)._sessions = SimpleNamespace(records={"a": 1})
+    store._clear_open_state("a")
+    assert sub.background_process_handler is not None
+    gw = sub.background_process_handler.gateway
+    req = partial(
+        _p.ProcessStartRequest,
+        action_id="a",
+        call_id="c",
+        command='test "$CLIENT_ID|$P" = "A|v2"',
+        command_environment="unix",
+    )
+    try:
+        pid = (await gw.start(req(session_id="s"))).process_id
+        o = _p.ProcessOutputRequest(session_id="s", process_id=pid, wait_ms=5000)
+        async with asyncio.timeout(10):
+            while (res := await gw.output(o)).status == "running":
+                o = o.model_copy(update={"cursor": res.next_cursor})
+        assert (res.status, res.exit_code) == ("completed", 0)
+        store._drop_bound_state("a", force=True)
+        closed = await store._bind(sd(session_id="c", agent_config=cfg), None)
+        assert closed.background_process_handler is not None
+        for g, sid in ((gw, "s"), (closed.background_process_handler.gateway, "c")):
+            with pytest.raises(_p.BackgroundProcessOperationError) as e:
+                await g.start(req(session_id=sid))
+            assert e.value.code == "tool_execution_unavailable"
+            assert not e.value.retryable
+    finally:
+        await gw.dispose_session(_p.ProcessDisposeRequest(session_id="s", targets={}))

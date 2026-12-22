@@ -23,6 +23,11 @@ fn each_markdown_shape_copies_as_its_plain_source() {
             "- a\n  - b\n- c",
         ),
         (
+            "tasks keep their state and nesting",
+            "- [x] **build**\n  - [ ] ship",
+            "- [x] build\n  - [ ] ship",
+        ),
+        (
             "a numbered list keeps its start",
             "3. three\n4. four",
             "3. three\n4. four",

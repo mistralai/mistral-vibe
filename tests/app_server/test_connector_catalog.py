@@ -61,6 +61,7 @@ from vibe.core.platform_auth import (
     PlatformCredentialTarget,
 )
 from vibe.core.platform_auth._api_key import api_key_principal
+from vibe.setup.auth._auth_mechanism import AuthMechanism
 from vibe.setup.auth.whoami import (
     HttpAccountGateway,
     SharedAccountGateway,
@@ -3379,3 +3380,91 @@ def test_v3_cached_builtin_web_search_strips_search_tools_on_read(
     assert hit is not None
     assert hit.catalog.connectors[0].is_builtin is True
     assert [tool.raw_name for tool in hit.catalog.connectors[0].tools] == ["open_url"]
+
+
+@pytest.mark.parametrize(
+    ("mechanism", "error"),
+    [(AuthMechanism.OIDC, True), (AuthMechanism.API_KEY, False), (None, False)],
+)
+@pytest.mark.asyncio
+async def test_resolving_without_a_credential_reports_only_an_expired_cli_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mechanism: AuthMechanism | None,
+    error: bool,
+) -> None:
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism as _AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    del _AuthMechanism
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    if mechanism is not None:
+        write_persisted_auth_mechanism(mechanism)
+    fetches = 0
+
+    async def fetch(
+        _base_url: str,
+        _credentials: PlatformCredentialProvider,
+        _builtins: tuple[str, ...] = (),
+    ) -> object:
+        nonlocal fetches
+        fetches += 1
+        return {"connectors": [_connector()]}
+
+    service = _service(cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch)
+
+    if error:
+        with pytest.raises(
+            ConnectorCatalogUnavailableError,
+            match=r"^Your Mistral sign-in has expired\..*/login.*vibe --setup.*\.$",
+        ):
+            await service.resolve_catalog(_orchestrator())
+    else:
+        assert await service.resolve_catalog(_orchestrator()) is None
+    assert fetches == 0
+
+
+@pytest.mark.asyncio
+async def test_resolving_with_unread_oidc_keyring_does_not_report_expired_sign_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibe.core.platform_auth import AuthTelemetry
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism as _AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    write_persisted_auth_mechanism(_AuthMechanism.OIDC)
+
+    class _UnreadOidcProvider:
+        def has_credential(self) -> bool:
+            return False
+
+        def cached_principal(self) -> str | None:
+            return None
+
+        def credential_presence(self) -> bool | None:
+            return None
+
+        def auth_telemetry(self) -> AuthTelemetry:
+            return AuthTelemetry(
+                auth_mechanism="oidc",
+                auth_mechanism_source="explicit",
+                credential_source="cli_oidc",
+            )
+
+    service = ConnectorCatalogService(
+        SharedConnectorCatalog(
+            identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
+            cache_path=tmp_path / "connectors.json",
+            fetch_bootstrap=AsyncMock(side_effect=AssertionError("must not fetch")),
+        ),
+        implicit_source_enabled=False,
+        credentials=lambda _env_var: _UnreadOidcProvider(),  # type: ignore[arg-type,return-value]
+    )
+    assert await service.resolve_catalog(_orchestrator()) is None

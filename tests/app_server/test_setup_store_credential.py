@@ -72,7 +72,6 @@ def _write_custom_provider_config(config_file: Path, *, api_key_env_var: str) ->
 async def test_store_credential_completed_writes_keyring_never_the_process_env(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "placeholder")
     written: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -80,7 +79,7 @@ async def test_store_credential_completed_writes_keyring_never_the_process_env(
     )
     clear_api_key_keyring_cache()
     client, client_transport, server_transport = await setup_client(
-        process_services=process_services
+        entrypoint="cli", process_services=process_services
     )
     try:
         response = await _store(client)
@@ -130,7 +129,6 @@ async def test_store_credential_empty_env_var_falls_back_to_mistral_var(
 ) -> None:
     # Python parity (resolve_api_key_provider): the default Mistral env var.
     _write_custom_provider_config(config_dir / "config.toml", api_key_env_var="")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "placeholder")
     written: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -138,7 +136,7 @@ async def test_store_credential_empty_env_var_falls_back_to_mistral_var(
     )
     clear_api_key_keyring_cache()
     client, client_transport, server_transport = await setup_client(
-        process_services=process_services
+        entrypoint="cli", process_services=process_services
     )
     try:
         response = await _store(client, provider="custom")
@@ -154,7 +152,6 @@ async def test_store_credential_empty_env_var_falls_back_to_mistral_var(
 async def test_store_credential_save_error_when_keyring_and_env_file_both_fail(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "placeholder")
 
     def _unavailable(service: str, username: str, password: str) -> None:
@@ -165,7 +162,7 @@ async def test_store_credential_save_error_when_keyring_and_env_file_both_fail(
     # A directory where the .env file belongs makes the write fail itself.
     GLOBAL_ENV_FILE.path.mkdir(parents=True, exist_ok=True)
     client, client_transport, server_transport = await setup_client(
-        process_services=process_services
+        entrypoint="cli", process_services=process_services
     )
     try:
         response = await _store(client)
@@ -187,7 +184,6 @@ async def test_store_credential_save_error_when_keyring_and_env_file_both_fail(
 async def test_store_credential_env_file_fallback_is_owner_only(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "placeholder")
 
     def _unavailable(service: str, username: str, password: str) -> None:
@@ -196,7 +192,7 @@ async def test_store_credential_env_file_fallback_is_owner_only(
     monkeypatch.setattr(keyring, "set_password", _unavailable)
     clear_api_key_keyring_cache()
     client, client_transport, server_transport = await setup_client(
-        process_services=process_services
+        entrypoint="cli", process_services=process_services
     )
     try:
         response = await _store(client)
@@ -219,7 +215,6 @@ async def test_store_credential_says_whether_the_shell_exports_the_stored_key(
     shell_key: str,
     same: bool,
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", shell_key)
 
     def _unavailable(service: str, username: str, password: str) -> None:
@@ -228,7 +223,7 @@ async def test_store_credential_says_whether_the_shell_exports_the_stored_key(
     monkeypatch.setattr(keyring, "set_password", _unavailable)
     clear_api_key_keyring_cache()
     client, client_transport, server_transport = await setup_client(
-        process_services=process_services
+        entrypoint="cli", process_services=process_services
     )
     try:
         raw = await client.request(
@@ -257,7 +252,6 @@ async def test_store_credential_save_error_omits_same_as_process_env(
         shell exports the stored key.
     """
     # Prepare
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "new-key")
 
     def _unavailable(service: str, username: str, password: str) -> None:
@@ -268,7 +262,7 @@ async def test_store_credential_save_error_omits_same_as_process_env(
     # A directory where the .env file belongs makes the write fail itself.
     GLOBAL_ENV_FILE.path.mkdir(parents=True, exist_ok=True)
     client, client_transport, server_transport = await setup_client(
-        process_services=process_services
+        entrypoint="cli", process_services=process_services
     )
 
     # Do
@@ -443,7 +437,6 @@ async def test_store_credential_persists_api_key_mechanism_only_for_mistral_prov
     _write_custom_provider_config(
         config_dir / "config.toml", api_key_env_var="CUSTOM_API_KEY"
     )
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
     clear_api_key_keyring_cache()
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
@@ -525,7 +518,6 @@ async def test_store_credential_save_error_does_not_rebind_oidc_connection(
     )
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
     def _unavailable(service: str, username: str, password: str) -> None:
@@ -586,7 +578,6 @@ async def test_store_credential_cancels_in_flight_oidc_only_when_mistral_api_key
     _write_custom_provider_config(
         config_dir / "config.toml", api_key_env_var="CUSTOM_API_KEY"
     )
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
     clear_api_key_keyring_cache()
@@ -651,7 +642,12 @@ async def test_store_credential_omits_cli_auth_mechanism_for_desktop_connection(
     """Desktop connections do not rebind a CLI auth mechanism, so
     ``setup/store-credential`` omits ``cliAuthMechanism`` on the wire.
     """
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.API_KEY)
     monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
     clear_api_key_keyring_cache()
     client, client_transport, server_transport = await setup_client(
@@ -694,7 +690,6 @@ async def test_store_credential_allows_fresh_cli_api_key_fallback_under_oidc(
         CliOidcPlatformCredentialProvider,
     )
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     written: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -767,7 +762,6 @@ async def test_store_credential_cli_switches_cleanly_from_existing_oidc_session_
     )
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     stored: dict[tuple[str, str], str] = {}
     monkeypatch.setattr(
@@ -834,7 +828,6 @@ async def test_store_credential_allows_cli_mistral_key_when_persisted_oidc_and_s
     )
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
     written: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -867,7 +860,6 @@ async def test_store_credential_rejects_non_cli_mistral_key_with_shell_key_under
     """
     from vibe.setup.auth._auth_mechanism import read_persisted_auth_mechanism
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
     written: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -903,7 +895,6 @@ async def test_store_credential_allows_custom_domain_and_pinned_console_under_oi
         read_persisted_auth_mechanism,
     )
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     written: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -935,7 +926,6 @@ async def test_store_credential_allows_custom_console_base_url_under_oidc(
     base = get_base_config()
     base["console_base_url"] = "https://console.acme.internal"
     (config_dir / "config.toml").write_text(tomli_w.dumps(base), encoding="utf-8")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     written: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -973,7 +963,6 @@ async def test_store_credential_rejects_desktop_connection_under_oidc(
         write_persisted_auth_mechanism,
     )
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     written: list[tuple[str, str, str]] = []
@@ -1018,7 +1007,6 @@ async def test_platform_credentials_connection_isolated_from_cli_oidc_setup(
         write_persisted_auth_mechanism,
     )
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     written: list[tuple[str, str, str]] = []
@@ -1083,7 +1071,6 @@ async def test_store_credential_unknown_entrypoint_skips_cli_mechanism_and_oidc_
         write_persisted_auth_mechanism,
     )
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     written: list[tuple[str, str, str]] = []
@@ -1142,7 +1129,6 @@ async def test_store_credential_falls_back_to_env_file_on_linux_secret_storage_e
     fake_ss.SecretStorageException = _FakeSecretStorageError  # type: ignore[attr-defined]
     fake_ss.ItemNotFoundException = _FakeItemNotFoundError  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "secretstorage", fake_ss)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
     def _secret_service_boom(service: str, username: str, password: str) -> None:

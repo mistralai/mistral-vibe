@@ -31,7 +31,10 @@ from vibe.core.git.worktree import (
     WorktreeProgressCallback,
     WorktreeRepository,
 )
-from vibe.core.git.worktree.naming_model import suggest_worktree_name
+from vibe.core.git.worktree.naming_model import (
+    CompletionBackendInput,
+    suggest_worktree_name,
+)
 from vibe.core.llm.utility_credentials import UtilityCredentialsFactory
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.trusted_folders import TrustedFoldersManager
@@ -179,6 +182,7 @@ class SessionWorktrees:
         *,
         trust_store: TrustedFoldersManager | None = None,
         copy_on_write: bool = False,
+        completion_backend: CompletionBackendInput = None,
     ) -> ResolvedWorktree:
         """Resolve off the event loop, cleaning up if the start is cancelled.
 
@@ -191,7 +195,14 @@ class SessionWorktrees:
         # Neither waits on the other: the name only decides the directory and
         # the branch, and the fetch only decides where that branch starts.
         (suggested_name, naming_ms), (base, base_ref_ms) = await asyncio.gather(
-            _timed(lambda: self._suggest_name(request, base_cwd, on_progress)),
+            _timed(
+                lambda: self._suggest_name(
+                    request,
+                    base_cwd,
+                    on_progress,
+                    completion_backend=completion_backend,
+                )
+            ),
             _timed(
                 lambda: self._refresh_base(
                     request, base_cwd, on_progress, trust_store=trust_store
@@ -328,6 +339,8 @@ class SessionWorktrees:
         request: WorktreeRequest,
         base_cwd: Path,
         on_progress: WorktreeProgressCallback | None = None,
+        *,
+        completion_backend: CompletionBackendInput = None,
     ) -> str | None:
         """Ask the model for a name, before the resolve that runs in a thread.
 
@@ -346,6 +359,7 @@ class SessionWorktrees:
             cwd=base_cwd,
             launch_context=self._launch_context(),
             credentials=self._naming_credentials,
+            completion_backend=completion_backend,
         )
 
     @staticmethod

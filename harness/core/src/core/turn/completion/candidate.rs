@@ -23,7 +23,7 @@ use crate::core::wire::message::{
 };
 use crate::core::wire::tool::ProtocolError;
 
-use super::{AgentCompletionPlan, agent_completion_after_pre_llm_hook};
+use super::AgentCompletionPlan;
 use crate::core::turn::lifecycle_hooks::{
     CompletionHookResolution, CompletionHookStage, PendingLifecycleHook,
 };
@@ -251,9 +251,9 @@ fn resolve_completion_hook(
             output,
         } => match output {
             PreLlmCallOutput::Continue => Ok(CompletionResolution::Wait(Box::new(
-                CompletionWait::Completion(agent_completion_after_pre_llm_hook(
-                    completion_action_id,
-                )),
+                CompletionWait::Completion(AgentCompletionPlan::AwaitCompletion {
+                    action_id: completion_action_id,
+                }),
             ))),
             PreLlmCallOutput::Skip { reason } => {
                 Ok(CompletionResolution::Finish(CompletionFinish::Skipped {

@@ -1838,9 +1838,8 @@ async def test_a_build_after_a_cold_start_is_keyed_by_the_signed_in_account(
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    oidc = OidcConfig.from_env(require_flag=False)
+    oidc = OidcConfig.from_env()
     tokens = OidcTokens(
         issuer=oidc.issuer,
         client_id=oidc.client_id,

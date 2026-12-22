@@ -8,8 +8,8 @@ use super::endpoint::ask_registered;
 use super::hello::{HelloAnswer, HelloFailure, HelloRequest, Intent, SharedSession};
 use super::registry::{lock_state, shared_servers, LockState, SharedServerEntry};
 use super::report::{
-    endpoint_closed, not_answering, not_taking_connections, refusal, resume_line, server_name,
-    session_line, too_busy, unreadable_line, FORCE_HINT,
+    check_failed, endpoint_closed, not_answering, not_taking_connections, refusal, resume_line,
+    server_name, session_line, too_busy, unreadable_line, FORCE_HINT,
 };
 use super::status::Scope;
 use super::terminate::{terminate, wait_until_free};
@@ -114,6 +114,15 @@ async fn stop_one(
             out,
             "{name} is too busy to check this CLI right now (too many connections waiting to be \
              checked), so it did not stop. Run `vibe stop` again in a moment."
+        )?;
+        return Ok(false);
+    }
+    if check_failed(&answer) {
+        // It answered: `--force` ends only a server that does not.
+        writeln!(
+            out,
+            "{name} failed while checking this CLI, a bug in the server (see vibe.log), so it \
+             did not stop."
         )?;
         return Ok(false);
     }

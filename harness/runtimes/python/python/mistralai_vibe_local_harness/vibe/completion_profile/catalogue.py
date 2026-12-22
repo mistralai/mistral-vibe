@@ -247,6 +247,12 @@ class CatalogueCache:
         self._failed: dict[tuple[str, str], CompletionWarning] = {}
         self._shown: set[CompletionWarning] = set()
         self._shown_lock = threading.Lock()
+        # The image limits refusals named, by endpoint and model (`record_refused_image_limit`).
+        self._refused: dict[tuple[str, str], int] = {}
+        # The endpoints and models that take no image in a tool message
+        # (`record_tool_message_images_refused`).
+        self._tool_message_images_refused: set[tuple[str, str]] = set()
+        self._refused_lock = threading.Lock()
 
     def peek(
         self, endpoint: str, model: str, credential: str = ""
@@ -279,10 +285,46 @@ class CatalogueCache:
                 kept.append(warning)
         return tuple(kept)
 
+    def refused_image_limit(self, endpoint: str, model: str) -> int | None:
+        """The lowest image limit a refusal named for the model at `endpoint`, if any."""
+        with self._refused_lock:
+            return self._refused.get((endpoint, model))
+
+    def record_refused_image_limit(self, endpoint: str, model: str, limit: int) -> None:
+        """Record `limit`, the image limit the route refused a request at.
+
+        A route's limit can drop after its card was cached, so later Sessions in this
+        process are held to the limit the route refused at. The table only goes down,
+        and it is apart from the cached answers: it holds whatever the card says, for
+        every credential, and after the endpoint failed.
+        """
+        key = (endpoint, model)
+        with self._refused_lock:
+            known = self._refused.get(key)
+            if known is None or limit < known:
+                self._refused[key] = limit
+
+    def refuses_tool_message_images(self, endpoint: str, model: str) -> bool:
+        """Whether the model at `endpoint` refused an image in a tool message."""
+        with self._refused_lock:
+            return (endpoint, model) in self._tool_message_images_refused
+
+    def record_tool_message_images_refused(self, endpoint: str, model: str) -> None:
+        """Record that the model at `endpoint` takes no image in a tool message.
+
+        Such a refusal is about the message, not one image, so later requests in this
+        process send that route's tool results without their images.
+        """
+        with self._refused_lock:
+            self._tool_message_images_refused.add((endpoint, model))
+
     def clear(self) -> None:
-        """Forget every answer and every shown warning."""
+        """Forget every answer, every image refusal and every shown warning."""
         self._entries.clear()
         self._failed.clear()
+        with self._refused_lock:
+            self._refused.clear()
+            self._tool_message_images_refused.clear()
         with self._shown_lock:
             self._shown.clear()
 

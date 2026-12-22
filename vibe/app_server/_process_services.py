@@ -195,6 +195,8 @@ class ProcessServices:
         self.left_turns.on_settled(self.session_states.tell_here)
         if self.target_runtimes._http_pool is None:
             self.target_runtimes._http_pool = self.http_pool
+        if self.target_runtimes._otel is None:
+            self.target_runtimes._otel = self.otel
         self.session_states.record_settled_to(
             self.settled_callbacks, self.session_hosts
         )
@@ -218,6 +220,7 @@ class ProcessServices:
         settled_callbacks = SettledCallbacksStore()
         session_hosts = vibe_bot_session_hosts(vibe_bot_sessions)
         http_pool = SharedHttpTransportPool()
+        otel = ProcessOtel()
         return cls(
             org_config=OrgConfigService(),
             connector_catalog=SharedConnectorCatalog(
@@ -247,7 +250,7 @@ class ProcessServices:
             platform_credential_lenders=PlatformCredentialLenders(),
             left_turns=left_turns,
             scheduled_loops=scheduled_loops,
-            target_runtimes=TargetRuntimeHosts(http_pool=http_pool),
+            target_runtimes=TargetRuntimeHosts(http_pool=http_pool, otel=otel),
             session_configs=SessionConfigCache(),
             resume_slots=slots,
             session_states=session_states,
@@ -270,6 +273,7 @@ class ProcessServices:
             identity=identity,
             skill_catalog=SharedSkillCatalog(),
             http_pool=http_pool,
+            otel=otel,
         )
 
     async def close(self) -> None:

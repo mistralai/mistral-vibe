@@ -36,8 +36,10 @@ from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.events import ServerWarning
 from vibe.app_server.models import (
     GenericEffectDetail,
+    HookNoticeDetail,
     McpServerAppReference,
     PublicEffectEntry,
+    PublicNoticeEntry,
     TextContentBlock,
 )
 from vibe.app_server.protocol import (
@@ -2783,15 +2785,21 @@ async def test_target_session_mcp_app_hooks_emit_no_turn_notices_while_turn_hook
             assert refusal_data == {"code": "mcp_app_tool_denied"}
             assert "Blocked show" in refusal_msg
 
-            # A normal turn on the same session pushes its turn-scoped hook
-            # notice through the same FIFO notice pump, acting as a delivery
-            # barrier for any earlier out-of-turn notices.
+            # A normal turn on the same session runs a hook that saves its
+            # notice in the turn's history.
             turn_events = [event async for event in running.session.act("Show chart")]
             for event in turn_events:
                 if isinstance(event, ServerWarning):
                     warnings.append(
                         event.params.warning.model_dump(mode="json", by_alias=True)
                     )
+            read = validate_wire(
+                SessionReadResponse,
+                await running.connection.client.request(
+                    "session/read",
+                    SessionReadParams(session_id=running.session.session_id),
+                ),
+            )
         finally:
             collector.cancel()
             with suppress(asyncio.CancelledError):
@@ -2804,12 +2812,17 @@ async def test_target_session_mcp_app_hooks_emit_no_turn_notices_while_turn_hook
         assert recorded == [{"name": "refresh", "arguments": {"series": [9, 8]}}]
 
         hook_notices = [
-            w["details"]
-            for w in warnings
-            if isinstance(w.get("details"), dict)
-            and w["details"].get("kind") == "hook_completed"
+            (entry.detail.hook_name, entry.detail.scope, entry.turn_id)
+            for entry in read.state.history or []
+            if isinstance(entry, PublicNoticeEntry)
+            and isinstance(entry.detail, HookNoticeDetail)
+            and entry.detail.kind == "hook_completed"
         ]
-        assert len(hook_notices) == 1
-        assert hook_notices[0]["hookName"] == "deny-show"
-        assert isinstance(hook_notices[0].get("turnId"), str)
-        assert hook_notices[0]["turnId"] != ""
+        [(hook_name, scope, turn_id)] = hook_notices
+        assert (hook_name, scope) == ("deny-show", "pre_tool")
+        assert turn_id
+        assert not [
+            w
+            for w in warnings
+            if isinstance(w.get("details"), dict) and "hookName" in w["details"]
+        ]

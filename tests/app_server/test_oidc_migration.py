@@ -44,7 +44,7 @@ from vibe.setup.auth._oidc_migration import (
     OIDC_MIGRATION_MODE_ENV_VAR,
     OidcMigrationEligibility,
 )
-from vibe.setup.auth.whoami import WhoAmIResult
+from vibe.setup.auth.whoami import NO_PLAN_DATA, WhoAmIResult
 
 
 class _FakeAccountHost:
@@ -90,6 +90,9 @@ class _FakeAccountHost:
     async def clear_account_whoami(self, *, principal: str | None) -> None:
         pass
 
+    async def mark_account_without_plan(self) -> None:
+        self.user_plan = NO_PLAN_DATA
+
 
 class _StubGateway:
     def __init__(self, result: WhoAmIResult | Exception) -> None:
@@ -115,7 +118,6 @@ class _NoBilling:
 
 
 def _clean_account_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     for var in (
         "CI",
         "GITHUB_ACTIONS",
@@ -274,7 +276,8 @@ async def test_each_client_on_a_shared_server_is_offered_the_migration_from_its_
 async def test_account_controller_omits_offer_oidc_migration_when_ineligible_or_offline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     config = build_test_vibe_config()
     controller = AccountController(
         _FakeAccountHost(config),
@@ -290,7 +293,6 @@ async def test_account_controller_omits_offer_oidc_migration_when_ineligible_or_
     assert "offerOidcMigration" not in view.model_dump(mode="json", by_alias=True)
 
     # Fail-closed when whoami is unavailable even with OIDC enabled.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     offline = AccountController(
         _FakeAccountHost(config),
         _StubGateway(AccountGatewayUnavailable("offline")),
@@ -376,7 +378,6 @@ def _cli_client(entrypoint: AgentEntrypoint = "cli") -> ClientInfo:
 async def test_oidc_migration_removes_stored_api_key_only_after_success(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     clear_auth_mechanism_cache()
     auth_file = tmp_path / "auth_mechanism.json"
@@ -534,7 +535,6 @@ async def test_oidc_migration_takes_the_old_keyring_key_from_children(
 async def test_oidc_migration_preserves_api_key_when_not_completed_or_not_cli(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     clear_auth_mechanism_cache()
     auth_file = tmp_path / "auth_mechanism.json"
     monkeypatch.setattr(
@@ -591,7 +591,6 @@ async def test_oidc_migration_preserves_api_key_when_not_completed_or_not_cli(
 async def test_oidc_migration_poll_still_succeeds_if_principal_or_cache_cleanup_raises(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     clear_auth_mechanism_cache()
     monkeypatch.setattr(
         "vibe.setup.auth._auth_mechanism.AUTH_MECHANISM_FILE",
@@ -645,7 +644,6 @@ async def test_oidc_migration_poll_still_succeeds_if_principal_or_cache_cleanup_
 async def test_oidc_cancel_after_background_completion_still_cleans_up_and_reports_rebind(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     clear_auth_mechanism_cache()
     monkeypatch.setattr(
@@ -703,7 +701,6 @@ async def test_oidc_cancel_after_background_completion_still_cleans_up_and_repor
 async def test_oidc_cancel_while_waiting_serializes_empty_and_keeps_api_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     clear_auth_mechanism_cache()
     monkeypatch.setattr(
         "vibe.setup.auth._auth_mechanism.AUTH_MECHANISM_FILE",
@@ -748,7 +745,6 @@ async def test_oidc_cancel_while_waiting_serializes_empty_and_keeps_api_key(
 async def test_oidc_migration_keeps_api_key_on_account_mismatch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, via: Literal["poll", "cancel"]
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     clear_auth_mechanism_cache()
     monkeypatch.setattr(
         "vibe.setup.auth._auth_mechanism.AUTH_MECHANISM_FILE",
@@ -829,7 +825,6 @@ async def test_oidc_migration_keeps_api_key_on_account_mismatch(
 async def test_oidc_migration_keeps_api_key_when_account_ownership_unverified(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     clear_auth_mechanism_cache()
     monkeypatch.setattr(
         "vibe.setup.auth._auth_mechanism.AUTH_MECHANISM_FILE",
@@ -884,7 +879,6 @@ async def test_oidc_migration_keeps_api_key_when_account_ownership_unverified(
 async def test_oidc_migration_reports_failed_when_local_key_removal_raises(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     clear_auth_mechanism_cache()
     monkeypatch.setattr(
         "vibe.setup.auth._auth_mechanism.AUTH_MECHANISM_FILE",
@@ -926,7 +920,6 @@ async def test_oidc_migration_reports_failed_when_local_key_removal_raises(
 async def test_oidc_start_ignores_remove_stored_api_key_when_server_ineligible(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, has_checker: bool
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     clear_auth_mechanism_cache()
     monkeypatch.setattr(
         "vibe.setup.auth._auth_mechanism.AUTH_MECHANISM_FILE",
@@ -974,7 +967,6 @@ async def test_oidc_start_ignores_remove_stored_api_key_when_server_ineligible(
 async def test_migration_onboarding_telemetry_tags_trigger_migration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     emitted: list[tuple[str, dict[str, Any]]] = []
 
     class _FakeTelemetry:

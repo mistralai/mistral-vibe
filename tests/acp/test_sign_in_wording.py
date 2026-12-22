@@ -326,7 +326,6 @@ async def test_explicit_shell_api_key_override_keeps_api_key_wording(
     # An explicit editor/shell MISTRAL_API_KEY overrides persisted OIDC
     # (VIBE-6326), so terminal-auth wording follows API-key mode too.
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-api-key")
 
     agent = _agent(_mistral_provider())

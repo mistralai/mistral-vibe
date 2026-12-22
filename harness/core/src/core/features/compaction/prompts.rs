@@ -7,6 +7,9 @@ use crate::core::error::CoreError;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Prompts {
+    /// Replaces the final instruction of the in-context request only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_context: Option<String>,
     /// The user message a cut-off retry adds after the standalone request.
     pub cut_off_retry: String,
     /// The result an in-context summary request sends for each tool call of
@@ -33,7 +36,12 @@ impl Prompts {
             &self.reduced_view_omitted,
             &self.summary_cut_note,
         ];
-        if texts.iter().any(|text| text.trim().is_empty()) {
+        if self
+            .in_context
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty())
+            || texts.iter().any(|text| text.trim().is_empty())
+        {
             return Err(CoreError::invalid_configuration(
                 "settings.prompts.compaction",
                 "compaction prompts must not be empty",

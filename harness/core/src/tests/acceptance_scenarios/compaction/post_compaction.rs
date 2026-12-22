@@ -1,5 +1,5 @@
 //! A successful compaction waits for its bindings before resuming.
-use super::usage::{manual_compaction_completed, run_text_turn};
+use super::usage::run_text_turn;
 use super::*;
 
 const BINDING: &str = "test-hook-0-PostCompaction";

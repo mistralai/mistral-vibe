@@ -155,6 +155,7 @@ class PromptSuggester:
             credentials=context.credentials,
             http_transport_pool=context.http_transport_pool,
             launch_context=context.launch_context,
+            completion_backend=context.completion_backend,
         )
         model, provider = select_utility_model(
             context.config,
@@ -185,6 +186,7 @@ class PromptSuggester:
                 thinking="off" if thinking_off else None,
                 temperature=temperature,
                 http_transport_pool=context.http_transport_pool,
+                completion_backend=context.completion_backend,
             )
 
         return await asyncio.gather(answer(None), answer(SECOND_ANSWER_TEMPERATURE))

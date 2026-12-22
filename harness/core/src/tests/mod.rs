@@ -77,6 +77,41 @@ fn completion(action_id: &str, parts: Value) -> Value {
     })
 }
 
+fn tool_call(id: &str, name: &str, arguments: Value) -> Value {
+    json!({
+        "type": "tool_call",
+        "id": id,
+        "name": name,
+        "arguments_json": arguments.to_string(),
+    })
+}
+
+fn tool_call_completion(action_id: &str, calls: Vec<Value>) -> Value {
+    let mut command = completion(action_id, Value::Array(calls));
+    command["result"]["finish_reason"] = json!("tool_call");
+    command
+}
+
+fn single_tool_call_completion(
+    action_id: &str,
+    call_id: &str,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    tool_call_completion(action_id, vec![tool_call(call_id, name, arguments)])
+}
+
+fn run_typescript_completion(action_id: &str, call_id: &str, source: &str) -> Value {
+    tool_call_completion(
+        action_id,
+        vec![tool_call(
+            call_id,
+            "run_typescript",
+            json!({"code": source}),
+        )],
+    )
+}
+
 fn notification(id: &str, message: &str) -> Value {
     json!({
         "type": "notification",

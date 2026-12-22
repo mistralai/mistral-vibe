@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack
 import json
+import os
 from pathlib import Path
 import re
 
@@ -14,6 +16,7 @@ import pytest
 import pytest_asyncio
 import respx
 
+from tests.app_server.backend_contract import _background_processes as bg
 from tests.app_server.backend_contract.conftest import (
     BackendContractConnection,
     connect_backend_contract_host,
@@ -34,10 +37,12 @@ from vibe.app_server.protocol import (
     BackgroundProcessStopParams,
     BackgroundProcessStopResponse,
     ClientCapabilities,
+    ConnectionEnvironment,
     ProtocolError,
     ProtocolErrorCode,
     SessionOptions,
 )
+from vibe.utils.platform import host_command_environment_mode
 
 pytestmark = [pytest.mark.both_paths, pytest.mark.asyncio]
 
@@ -341,3 +346,135 @@ async def test_a_stop_for_a_subagent_that_is_not_loaded_is_a_conflict(
     else:
         stopped = BackgroundProcessStopResponse.model_validate(answer)
         assert stopped.status == "stopped"
+
+
+@pytest.mark.one_path
+@pytest.mark.parametrize("runtime", ["local", "target"])
+async def test_a_background_process_defaults_to_the_session_workspace(
+    runtime: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A background process starts in the Session workspace, not the server cwd."""
+    server_cwd, workspace = tmp_path / "server", tmp_path / "workspace"
+    server_cwd.mkdir()
+    workspace.mkdir()
+    monkeypatch.chdir(server_cwd)
+    monkeypatch.setenv(
+        "VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true" if runtime == "target" else "false"
+    )
+    command = {
+        "unix": "pwd",
+        "git_bash": "pwd -W",
+        "powershell": "(Get-Location).Path",
+    }[host_command_environment_mode()]
+    target_model.mock(
+        side_effect=bg.process_starting_model(
+            backend_contract_mistral_response, {"where": command}
+        )
+    )
+    connection, session = await bg.open_auto_approved_session(
+        process_services, workspace
+    )
+    try:
+        await bg.act(session, "where", "m1")
+        async with asyncio.timeout(10):
+            while not (processes := await _processes(connection, session.session_id)):
+                await asyncio.sleep(0.05)
+        process_id = processes[0].process_id
+        output, cursor = b"", 0
+        async with asyncio.timeout(10):
+            while True:
+                page = BackgroundProcessOutputAvailableResponse.model_validate(
+                    await connection.client.request(
+                        "session/backgroundProcess/output",
+                        _output_params(session.session_id, process_id, cursor),
+                    )
+                )
+                output += base64.b64decode(page.output_base64)
+                cursor = page.next_cursor
+                if page.is_final and not page.has_more:
+                    break
+    finally:
+        await session.close()
+        await connection.host.close()
+
+    assert Path(output.decode().strip()).resolve() == workspace.resolve()
+
+
+@pytest.mark.one_path
+@pytest.mark.parametrize("runtime", ["local", "target"])
+async def test_a_background_process_uses_the_clients_environment(
+    runtime: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target, cwd = runtime == "target", str(tmp_path)
+    monkeypatch.delenv("VIBE_SESSION", raising=False)
+    monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", str(target).lower())
+    base = {k: v for k, v in os.environ.items() if k.upper() != "BG_SERVER_ONLY"}
+    monkeypatch.setenv("BG_SERVER_ONLY", "server")
+    probe = (
+        'Write-Output "[$env:BG_CLIENT]|[$env:BG_SERVER_ONLY]|[$env:VIBE_SESSION]"'
+        if host_command_environment_mode() == "powershell"
+        else 'printf "[%s]|[%s]|[%s]" "$BG_CLIENT" "$BG_SERVER_ONLY" "$VIBE_SESSION"'
+    )
+    cmds = {"a": probe, "b": probe}
+    target_model.mock(
+        side_effect=bg.process_starting_model(backend_contract_mistral_response, cmds)
+    )
+    seen: set[str] = set()
+
+    async def _probe(s: AsyncExitStack, mark: str, sid: str = "") -> str:
+        env = ConnectionEnvironment(vars={**base, "BG_CLIENT": mark}, cwd=cwd)
+        conn = await connect_backend_contract_host(
+            session_options=SessionOptions(cwd=cwd, auto_approve=True),
+            capabilities=ClientCapabilities(),
+            process_services=process_services,
+            environment=env,
+        )
+        host = conn.host
+        s.push_async_callback(host.close)
+        session = await (host.resume_session(sid) if sid else host.open_session())
+        s.push_async_callback(session.close)
+        await bg.act(session, mark, mark)
+        sid, out, cur = session.session_id, b"", 0
+        async with asyncio.timeout(10):
+            while not (
+                new := [
+                    p for p in await _processes(conn, sid) if p.process_id not in seen
+                ]
+            ):
+                await asyncio.sleep(0.05)
+            [proc] = new
+            seen.add(proc.process_id)
+            while True:
+                page = await _read_output((conn, sid, proc), cur)
+                out, cur = out + base64.b64decode(page.output_base64), page.next_cursor
+                if page.is_final and not page.has_more:
+                    assert out.decode().strip() == f"[{mark}]|[]|[1]"
+                    return sid
+
+    rt = process_services.target_runtimes
+    async with AsyncExitStack() as follow:
+        async with AsyncExitStack() as s1:
+            sid = await _probe(s1, "a")
+            store = rt.for_storage_root(str(tmp_path / "sessions"))._store
+            assert (store is not None and sid in store._open) is target
+            if store is None or not target:
+                return
+            rec = store._manager._sessions.records[sid]
+            [ep] = (store._sessions / sid).rglob("endpoint.json")
+            pid = json.loads(ep.read_text())["serverPid"]
+            await follow.enter_async_context(store._manager.following(sid))
+        await _probe(follow, "b", sid)
+        assert store._manager._sessions.records[sid] is rec
+        assert json.loads(ep.read_text())["serverPid"] == pid

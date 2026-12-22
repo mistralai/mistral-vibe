@@ -223,7 +223,7 @@ def _probe_stored_oidc_session() -> bool | None:
     from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcStorageError
 
     try:
-        config = OidcConfig.from_env(require_flag=False)
+        config = OidcConfig.from_env()
         tokens = OidcCredentialStore()._load()
     except (OidcError, OidcStorageError):
         return None
@@ -302,9 +302,7 @@ def _keyring_holds_mistral_api_key() -> bool | None:
     )
 
 
-def _infer_legacy_auth_mechanism(
-    *, ignore_process_env: bool = False
-) -> tuple[AuthMechanism | None, bool]:
+def _infer_legacy_auth_mechanism() -> tuple[AuthMechanism | None, bool]:
     """Infer the pre-upgrade mechanism when ``auth_mechanism.json`` is absent.
 
     Returns ``(mechanism, persist)`` where ``persist`` is ``True`` only when
@@ -314,14 +312,15 @@ def _infer_legacy_auth_mechanism(
     for different OIDC settings), so one-time migration writes
     ``auth_mechanism.json`` only on a clear yes or no.
 
-    Preserves existing setups across upgrades and rollout-flag flips:
-    - When ``VIBE_CLI_OIDC_ENABLED`` is on:
+    Preserves existing setups across upgrades:
+    - When CLI OIDC has a client registration for the configured issuer (always
+      true for built-in SaaS issuers):
       - If a durable ``MISTRAL_API_KEY`` exists (in ``$VIBE_HOME/.env`` or OS
         keyring):
         - If a matching OIDC session is stored, keep ``OIDC`` (and persist it).
         - If the OIDC slot is definitively empty, keep ``API_KEY`` (and persist
-          it) so enabling the rollout flag never silently switches a legacy
-          API-key user to OIDC.
+          it) so upgrading never silently switches an existing API-key user to
+          OIDC.
         - If the OIDC probe is indeterminate (locked keyring, unreadable slot,
           or session for different OIDC settings), keep ``API_KEY`` for this
           run without persisting so a transient read failure cannot permanently
@@ -329,35 +328,20 @@ def _infer_legacy_auth_mechanism(
       - If the keyring cannot tell yet whether it holds one (an app server's
         loop left its read to a thread), go on as if it did, without
         persisting: never taken for "no API key".
-    - When ``VIBE_CLI_OIDC_ENABLED`` is off:
-      - If a matching OIDC session is stored in the OIDC keyring slot (and
-        no ambient/``.env`` API key is set), keep ``OIDC`` (and persist it)
-        so rolling back the flag never silently drops an existing OIDC user.
+    - When a custom ``VIBE_CLI_OIDC_ISSUER`` has no client registration, returns
+      ``(None, False)`` so resolution falls back to ``API_KEY``.
     """
-    if oidc_enabled():
-        holds_api_key = (
-            True
-            if _env_file_holds_mistral_api_key()
-            else _keyring_holds_mistral_api_key()
-        )
-        if holds_api_key is not False:
-            oidc_probe = _probe_stored_oidc_session()
-            if oidc_probe is True:
-                return AuthMechanism.OIDC, holds_api_key is True
-            return AuthMechanism.API_KEY, holds_api_key is True and oidc_probe is False
+    if not oidc_enabled():
         return None, False
-    # A value loaded from ``$VIBE_HOME/.env`` at start stays in this process's
-    # environment after a sign-out removes it from the file: only a shell
-    # export counts here; the file as it is now is read just after.
-    if (
-        not ignore_process_env and has_explicit_shell_api_key()
-    ) or _env_file_holds_mistral_api_key():
-        return None, False
-    return (
-        (AuthMechanism.OIDC, True)
-        if _probe_stored_oidc_session() is True
-        else (None, False)
+    holds_api_key = (
+        True if _env_file_holds_mistral_api_key() else _keyring_holds_mistral_api_key()
     )
+    if holds_api_key is not False:
+        oidc_probe = _probe_stored_oidc_session()
+        if oidc_probe is True:
+            return AuthMechanism.OIDC, holds_api_key is True
+        return AuthMechanism.API_KEY, holds_api_key is True and oidc_probe is False
+    return None, False
 
 
 def _persist_inferred_auth_mechanism(
@@ -447,18 +431,13 @@ def is_shell_api_key_ignored(
 
 
 def _resolve_configured_cli_auth_mechanism(
-    path: Path | None = None,
-    *,
-    persist_inferred: bool = True,
-    ignore_process_env: bool = False,
+    path: Path | None = None, *, persist_inferred: bool = True
 ) -> ResolvedAuthMechanism:
     """Resolve the CLI's configured (non-ephemeral) auth mechanism."""
     persisted = read_persisted_auth_mechanism_with_source(path)
     if persisted is not None:
         return persisted
-    inferred, should_persist = _infer_legacy_auth_mechanism(
-        ignore_process_env=ignore_process_env
-    )
+    inferred, should_persist = _infer_legacy_auth_mechanism()
     if inferred is not None:
         if persist_inferred and should_persist:
             _persist_inferred_auth_mechanism(inferred, path=path)
@@ -487,15 +466,14 @@ def resolve_cli_auth_mechanism(
        keyring) overrides persisted OIDC ephemerally (``source="inferred"``),
        **except** in interactive sessions (not CI, not ``programmatic`` /
        ``vibe -p``) when ``auth_mechanism.json`` holds explicit OIDC with
-       ``ignore_shell_api_key=True`` and ``VIBE_CLI_OIDC_ENABLED`` is on.
-    3. Otherwise, a persisted setup selection always wins over the rollout flag
-       so enabling or disabling ``VIBE_CLI_OIDC_ENABLED`` never silently
-       switches an already configured CLI between API-key and OIDC mode. When
-       no choice has been persisted yet (legacy upgrade), existing stored
+       ``ignore_shell_api_key=True`` and CLI OIDC is configured.
+    3. Otherwise, a persisted setup selection always wins over the default.
+       When no choice has been persisted yet (legacy upgrade), existing stored
        credentials are inspected (and durable inferences are written once to
        ``auth_mechanism.json`` with ``source="inferred"`` so future calls skip
-       repeated ``.env``/keyring probes) before falling back to the rollout
-       flag (``source="default"``).
+       repeated ``.env``/keyring probes) before falling back to the default
+       (``OIDC`` when an OIDC client registration exists, else ``API_KEY``;
+       ``source="default"``).
     """
     if env_auth_mechanism_override(environ) is AuthMechanism.API_KEY:
         return ResolvedAuthMechanism(
@@ -551,7 +529,7 @@ def resolve_post_logout_auth_mechanism(
 
     Sign-out has already removed persisted credentials and ``auth_mechanism.json``,
     so the effective mechanism depends only on ``VIBE_AUTH_MECHANISM``, any
-    remaining shell ``MISTRAL_API_KEY``, and the CLI OIDC rollout flag.
+    remaining shell ``MISTRAL_API_KEY``, and whether CLI OIDC is configured.
     """
     if env_auth_mechanism_override(environ) is AuthMechanism.API_KEY:
         return ResolvedAuthMechanism(
@@ -572,9 +550,7 @@ def has_configured_cli_oidc(path: Path | None = None) -> bool:
     ``MISTRAL_API_KEY`` override and without persisting inferred state.
     """
     return (
-        _resolve_configured_cli_auth_mechanism(
-            path, persist_inferred=False, ignore_process_env=True
-        ).mechanism
+        _resolve_configured_cli_auth_mechanism(path, persist_inferred=False).mechanism
         is AuthMechanism.OIDC
     )
 

@@ -220,6 +220,7 @@ fn tool_catalog_revision_overflow_rejects_without_committing_candidate() {
         description: "Workspace tools".to_string(),
         metadata: None,
         icon_url: None,
+        skills: Vec::new(),
         tools: vec![ProvidedToolDefinition {
             name: "lookup".to_string(),
             description: "Lookup".to_string(),

@@ -7,6 +7,10 @@ use crate::app::App;
 use crate::selection;
 use crate::ui::scrollbar::{Side, State};
 
+mod position;
+
+use position::transcript_scroll;
+
 /// Auto-scroll ticks a held track click waits before repeating.
 const TRACK_REPEAT_DELAY: u8 = 6;
 
@@ -27,6 +31,8 @@ struct Track {
     at: (u16, u16),
     side: Side,
     delay: u8,
+    /// The latest page's position, for owners that read it (`drag_scroll`).
+    position: Option<usize>,
 }
 
 #[derive(Default)]
@@ -35,6 +41,7 @@ pub(super) struct Scrollbars {
     track: Option<Track>,
 }
 
+/// Register a painted scrollbar as its own region on top, so a press on any of its cells grabs it whatever its owner registered; its target thus owns one more region, the bar's.
 pub fn register_scrollbar(
     app: &mut App,
     target: MouseTarget,
@@ -45,21 +52,11 @@ pub fn register_scrollbar(
 ) {
     let mut state = State::default();
     state.update_large(area, virtual_size, window_size, position);
-    if let Some(region) = app
-        .view
-        .mouse_regions
-        .iter_mut()
-        .rev()
-        .find(|region| region.target == target)
-    {
-        region.scrollbar = Some(state);
-    } else {
-        app.view.mouse_regions.push(MouseRegion {
-            area,
-            target,
-            scrollbar: Some(state),
-        });
-    }
+    app.view.mouse_regions.push(MouseRegion {
+        area,
+        target,
+        scrollbar: Some(state),
+    });
 }
 
 /// The tracks of the scrollbars painted so far this frame that overlap `within`.
@@ -119,6 +116,7 @@ pub(super) fn begin_track(app: &mut App, at: (u16, u16)) -> bool {
         at,
         side,
         delay: TRACK_REPEAT_DELAY,
+        position: None,
     };
     page(app, &mut track);
     app.view.mouse.scrollbars.track = Some(track);
@@ -160,16 +158,17 @@ fn live_track(app: &App) -> Option<Track> {
         .mouse_regions
         .iter()
         .rev()
-        .find(|region| region.target == track.target)?
-        .scrollbar?;
+        .filter(|region| region.target == track.target)
+        .find_map(|region| region.scrollbar)?;
     track.state.follow(live);
     Some(track)
 }
 
-/// Rows the prompt pinned over `target`'s top covers, which a page leaves out.
+/// Rows pinned over `target`'s top (the transcript's prompt, a session group's header) cover, which a page leaves out.
 pub fn covered_rows(app: &App, target: MouseTarget) -> usize {
     match target {
         MouseTarget::Transcript => app.view.sticky_prompt.map_or(0, |(_, rows)| rows.into()),
+        MouseTarget::SessionsPage => usize::from(app.sessions_page.browse.pinned),
         _ => 0,
     }
 }
@@ -183,11 +182,12 @@ fn page(app: &mut App, track: &mut Track) {
     ) else {
         return;
     };
+    track.position = Some(position);
     if track.target == MouseTarget::Transcript {
         app.view.scroll_target = transcript_scroll(position, max);
         return;
     }
-    apply_position(app, track.target, position, max);
+    position::apply(app, track.target, position, max);
 }
 
 pub(super) fn drag(app: &mut App, row: f64) -> bool {
@@ -199,16 +199,19 @@ pub(super) fn drag(app: &mut App, row: f64) -> bool {
     };
     drag.position = Some(position);
     app.view.mouse.scrollbars.drag = Some(drag);
-    apply_position(app, drag.target, position, drag.max);
+    position::apply(app, drag.target, position, drag.max);
     true
 }
 
-/// The live position of a scrollbar drag for `target`, if one is in flight.
+/// The live position of a scrollbar drag or held track click for `target`, if one is in flight.
 /// Owners whose scroll state is not app-owned (the setup wizard's theme
-/// preview) read it while the drag runs and copy it into their own state.
+/// preview) read it while the gesture runs and copy it into their own state.
 pub fn drag_scroll(app: &App, target: MouseTarget) -> Option<usize> {
-    let drag = app.view.mouse.scrollbars.drag?;
-    (drag.target == target).then_some(drag.position).flatten()
+    let bars = &app.view.mouse.scrollbars;
+    let drag = bars.drag.filter(|drag| drag.target == target);
+    let track = bars.track.filter(|track| track.target == target);
+    drag.and_then(|drag| drag.position)
+        .or_else(|| track.and_then(|track| track.position))
 }
 
 pub(super) fn cancel(app: &mut App) {
@@ -230,64 +233,4 @@ fn press(app: &mut App) {
     selection::cancel_drag(app);
     app.selection.region = None;
     app.chat_input.anchor = None;
-}
-
-fn transcript_scroll(position: usize, max: usize) -> u16 {
-    u16::try_from(max - position.min(max)).unwrap_or(u16::MAX)
-}
-
-fn apply_position(app: &mut App, target: MouseTarget, position: usize, max: usize) {
-    let position = position.min(max);
-    if let Some(list) = super::option_list(app, target) {
-        list.detach_at(position);
-        return;
-    }
-    match target {
-        MouseTarget::Transcript => {
-            let scroll = transcript_scroll(position, max);
-            app.view.scroll = scroll;
-            app.view.scroll_target = scroll;
-        }
-        MouseTarget::Completion => {
-            app.completion.scroll = position;
-            app.completion.reveal = false;
-        }
-        MouseTarget::Approval => app.approval.detail_scroll = position,
-        MouseTarget::SkillsBody => crate::skills_browser::scroll_body_to(app, position),
-        MouseTarget::LoopsDetails => {
-            let details = &mut app.loops.details;
-            details.scroll = position.min(details.lines.saturating_sub(details.visible));
-        }
-        MouseTarget::ScratchpadNote => {
-            if let Some(reader) = app.scratchpad.reader.as_mut() {
-                reader.pane.scroll_to(position);
-            }
-        }
-        MouseTarget::Trust => app.trust.scroll = position,
-        MouseTarget::ConfigDetails => {
-            let details = &mut app.config_screen.details;
-            details.scroll = position.min(details.lines.saturating_sub(details.visible));
-        }
-        MouseTarget::ConfigEditor | MouseTarget::ConfigInput => {
-            crate::config_edit::scroll_to(app, position)
-        }
-        MouseTarget::RailWindow => crate::rail::scroll_to(app, position),
-        MouseTarget::ReleaseNotes => app.release_notes.scroll = position,
-        MouseTarget::CodePreview => crate::code_preview::scroll_to(app, position),
-        MouseTarget::ProxySetup => {
-            app.proxy_setup.scroll = position;
-            app.proxy_setup.free_scroll = true;
-        }
-        MouseTarget::SessionsPreview => {
-            crate::sessions_page::preview_view::scroll_to(app, transcript_scroll(position, max));
-        }
-        // The console's scrollbar position is its top line; the console's
-        // scroll offset counts up from the bottom, like the transcript's.
-        MouseTarget::DebugConsole => {
-            app.debug_console.scroll = transcript_scroll(position, max);
-        }
-        // The wizard's theme preview reads the live drag position itself
-        // (`drag_scroll`): its scroll state is not app-owned.
-        _ => {}
-    }
 }

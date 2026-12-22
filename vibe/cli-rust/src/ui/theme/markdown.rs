@@ -16,12 +16,43 @@ pub fn md_accent() -> Color {
     }
 }
 
-/// Bold headings ranked by color: H1 underlined accent, H2 accent, H3 text, H4+ muted.
+/// Subordinate H3 headings: `$text-secondary`, or a calmer ANSI accent than H1/H2.
+pub fn md_heading_sub() -> Color {
+    match (is_ansi(), is_dark()) {
+        (false, _) => text_secondary(),
+        (true, true) => Color::Magenta,
+        (true, false) => Color::Blue,
+    }
+}
+
+/// Bold emphasis: `$text-warning` (darkened on light themes), distinct from headings and code.
+pub fn md_strong() -> Color {
+    match (is_ansi(), is_dark()) {
+        (false, true) => text_warning(),
+        (false, false) => blend(text_warning(), auto_contrast(), 0.25),
+        (true, true) => Color::Yellow,
+        (true, false) => Color::Red,
+    }
+}
+
+/// Inline emphasis in answers. A stronger role wins regardless of nesting order.
+pub(crate) fn md_emphasis(style: Style) -> Style {
+    let attrs = style.add_modifier;
+    if attrs.contains(Modifier::CROSSED_OUT) {
+        return style.patch(muted_style());
+    }
+    if attrs.contains(Modifier::BOLD) || is_ansi() {
+        return style.patch(text(md_strong()));
+    }
+    style.patch(text(blend(foreground(), md_strong(), 0.5)))
+}
+
+/// Bold headings ranked by color: H1 underlined accent, H2 accent, H3 sub-accent, H4+ muted.
 pub fn md_heading(level: u8) -> Style {
     let style = match level {
         1 => text(md_accent()).add_modifier(Modifier::UNDERLINED),
         2 => text(md_accent()),
-        3 => text(foreground()),
+        3 => text(md_heading_sub()),
         _ => muted_style(),
     };
     style.add_modifier(Modifier::BOLD)
@@ -32,13 +63,20 @@ pub fn md_table_header() -> Style {
     text(md_accent()).add_modifier(Modifier::BOLD)
 }
 
-/// Inline code: `$text-success`, darkened on light themes; ANSI follows the widget's yellow/red.
+/// List bullets and item numbers in assistant replies: tinted secondary, or cyan on ANSI themes.
+pub fn md_list_marker() -> Color {
+    if is_ansi() {
+        return Color::Cyan;
+    }
+    blend(foreground(), text_secondary(), 0.65)
+}
+
+/// Inline code: `$text-success`, darkened on light themes; green on ANSI themes to stay distinct from bold.
 pub fn md_code_inline() -> Color {
     match (is_ansi(), is_dark()) {
         (false, true) => text_success(),
         (false, false) => blend(text_success(), auto_contrast(), 0.2),
-        (true, true) => Color::Yellow,
-        (true, false) => Color::Red,
+        (true, _) => Color::Green,
     }
 }
 

@@ -97,7 +97,8 @@ fn apply(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Option<Strin
             super::busy::rekey_cancel(app, &message_id, &queue_item_id);
             if app.queue.items[index].sent {
                 let text = app.queue.items[index].prompt.text.clone();
-                local::set_prompt(&mut app.view.transcript, &message_id, &text, &images);
+                // The answer can land after the server's echo, whose text it must not overwrite.
+                local::set_sent_prompt(&mut app.view.transcript, &message_id, &text, &images);
             }
             if app.queue.take_started(&queue_item_id) {
                 consume_group(app, client, &server_message_id, &[]);

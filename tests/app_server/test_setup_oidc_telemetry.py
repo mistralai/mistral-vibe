@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 import time
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
@@ -61,7 +62,6 @@ class FakeCallback:
 
 @pytest.fixture
 def oidc_analytics(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "synthetic-org")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", _ISSUER)
     monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
@@ -1421,6 +1421,9 @@ async def test_onboarding_done_linux_locked_keyring_emits_storage_error_without_
     monkeypatch.setenv("VIBE_HOME", str(tmp_path / "telemetry-locked-linux"))
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    for ssh_var in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"):
+        monkeypatch.delenv(ssh_var, raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
     monkeypatch.setattr(OidcCredentialStore, "_load", _REAL_STORE_LOAD)
 
@@ -1475,6 +1478,132 @@ async def test_onboarding_done_linux_locked_keyring_emits_storage_error_without_
         assert done["properties"]["error_reason"] == "storage_error"
         assert "token_store" not in done["properties"]
         assert "fallback_reason" not in done["properties"]
+    finally:
+        clear_oidc_token_cache()
+        reset_token_store_state()
+        await handler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_vars", "locked_source", "expected_reason"),
+    [
+        ({}, "keyring_locked", "keyring_error"),
+        (
+            {"SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22"},
+            "secretstorage_locked",
+            "secret_service",
+        ),
+    ],
+    ids=["headless-keyring-locked", "ssh-secretstorage-locked"],
+)
+async def test_onboarding_done_linux_headless_ssh_locked_keyring_records_fallback(
+    oidc_analytics, monkeypatch, tmp_path, env_vars, locked_source, expected_reason
+):
+    import sys
+    import types
+
+    import keyring
+    from keyring.errors import KeyringLocked
+
+    from tests.stubs.fake_keyring import FakeKeyring
+    from vibe.core.paths import OIDC_TOKENS_FILE
+    from vibe.setup.auth import _oidc_credentials
+    from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
+    from vibe.utils.token_store import TOKEN_STORE_ENV_VAR, reset_token_store_state
+
+    service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    vibe_home = tmp_path / f"telemetry-headless-locked-{locked_source}"
+    monkeypatch.setenv("VIBE_HOME", str(vibe_home))
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    for var in (
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+        "SSH_CLIENT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    for key, value in env_vars.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    monkeypatch.setattr(OidcCredentialStore, "_load", _REAL_STORE_LOAD)
+
+    class _FakeSecretStorageError(Exception):
+        pass
+
+    class _FakeLockedError(_FakeSecretStorageError):
+        pass
+
+    if locked_source == "secretstorage_locked":
+        fake_ss = types.ModuleType("secretstorage.exceptions")
+        fake_ss.SecretStorageException = _FakeSecretStorageError  # type: ignore[attr-defined]
+        fake_ss.LockedException = _FakeLockedError  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "secretstorage.exceptions", fake_ss)
+
+    class _LockedKeyring(FakeKeyring):
+        def set_password(self, service_name: str, username: str, password: str) -> None:
+            if locked_source == "secretstorage_locked":
+                raise _FakeLockedError("sensitive-locked-collection-detail")
+            raise KeyringLocked("sensitive-locked-keyring-detail")
+
+    keyring.set_keyring(_LockedKeyring())
+    reset_token_store_state()
+    clear_oidc_token_cache()
+    service.store = OidcCredentialStore()
+
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config, launch_context=_launch_context(info)
+        )
+
+    handler = SetupOidcHandler(factory)
+    try:
+        result = await handler.dispatch(
+            "setup/oidc-start",
+            {"flow": "browser"},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(result, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_result(
+            callback.redirect_uri + "?state=" + callback.state + "&code=synthetic-code"
+        )
+        await asyncio.wait_for(service._attempt.task, 2)
+        from vibe.app_server._setup_oidc import OidcPollResponse
+
+        poll_result = await handler.dispatch(
+            "setup/oidc-poll",
+            {"attemptId": result.attempt_id},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(poll_result, OidcPollResponse)
+        assert poll_result.status == "completed"
+        assert poll_result.storage_notice is not None
+        assert (
+            "Linux keyring is locked in this headless/SSH session"
+            in poll_result.storage_notice
+        )
+        await handler.close()
+
+        assert OIDC_TOKENS_FILE.path.is_file()
+        payloads, done = sign_in_events(requests)
+        assert done["properties"]["status"] == "success"
+        assert done["properties"]["token_store"] == "linux_file_fallback"
+        assert done["properties"]["fallback_reason"] == expected_reason
+        serialized = json.dumps(payloads)
+        for forbidden in (
+            "sensitive-locked-collection-detail",
+            "sensitive-locked-keyring-detail",
+            str(vibe_home),
+            "oidc_tokens.json",
+        ):
+            assert forbidden not in serialized
     finally:
         clear_oidc_token_cache()
         reset_token_store_state()
@@ -2438,5 +2567,422 @@ async def test_close_detaches_token_store_fallback_hook_without_suppressing_refr
     finally:
         await handler.close()
         await _oidc_service.flush_refresh_fallback_telemetry()
+        clear_oidc_token_cache()
+        reset_token_store_state()
+
+
+@pytest.mark.asyncio
+async def test_refresh_invalid_grant_emits_closed_vocabulary_telemetry_and_skips_peer_rotation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When ``_exchange_refresh_token`` hits ``invalid_grant`` and clears tokens,
+    ``OidcService`` emits ``vibe.oidc_refresh.rejected`` with closed-vocabulary
+    ``error_code``, ``token_store``, and rounded ``hours_since_last_refresh``
+    derived from the ID token's ``iat`` claim (omitted when ``iat`` is absent
+    or unparseable) with zero secrets/PII. When a peer process rotated the
+    refresh token, it does NOT emit telemetry.
+    """
+    import base64
+    import json
+    import time
+
+    from authlib.integrations.base_client.errors import OAuthError
+    from pydantic import SecretStr
+
+    from vibe.setup.auth import _oidc_service
+    from vibe.setup.auth._oidc_client import OidcClient, OidcMetadata
+    from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+    from vibe.setup.auth._oidc_credentials import (
+        OidcCredentialStore,
+        OidcTokens,
+        clear_oidc_token_cache,
+    )
+    from vibe.setup.auth._oidc_service import OidcRefreshRejectedEvent, OidcService
+    from vibe.utils.token_store import TOKEN_STORE_ENV_VAR, reset_token_store_state
+
+    def _fake_jwt(payload: dict[str, object]) -> str:
+        header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+        body = (
+            base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+        )
+        return f"{header}.{body}.sig"
+
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path / "refresh-rejected"))
+    monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "memory")
+    reset_token_store_state()
+    clear_oidc_token_cache()
+
+    config = OidcConfig.from_env()
+    store = OidcCredentialStore()
+
+    class _RejectingSession:
+        async def __aenter__(self) -> _RejectingSession:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def refresh_token(self, *_args: object, **_kwargs: object) -> object:
+            raise OAuthError(
+                error="invalid_grant",
+                description="raw-secret-idp-description-must-never-leak",
+            )
+
+    class _StubClient(OidcClient):
+        def session(self) -> object:  # type: ignore[override]
+            return _RejectingSession()
+
+        async def discover(self, _session: object) -> OidcMetadata:  # type: ignore[override]
+            return OidcMetadata(
+                issuer=config.issuer,
+                authorization_endpoint=f"{config.issuer}/auth",
+                token_endpoint=f"{config.issuer}/token",
+                jwks_uri=f"{config.issuer}/jwks",
+            )
+
+    service = OidcService(_StubClient(config), store)
+    observed: list[OidcRefreshRejectedEvent] = []
+    service.on_refresh_rejected = observed.append
+
+    try:
+        # 1. Genuine invalid_grant computes hours_since_last_refresh from id_token iat.
+        now = time.time()
+        last_refresh_iat = now - (72.5 * 3600)
+        tokens = OidcTokens(
+            issuer=config.issuer,
+            client_id=config.client_id,
+            audience=config.audience,
+            subject="user-sub-secret",
+            access_token=SecretStr("access-secret"),
+            refresh_token=SecretStr("refresh-secret"),
+            id_token=SecretStr(
+                _fake_jwt({"sub": "user-sub-secret", "iat": last_refresh_iat})
+            ),
+            expires_at=now - 10,
+            session_id="sess-1",
+        )
+        await store.save(tokens)
+
+        with pytest.raises(OidcError, match="refresh token rejected"):
+            await service.access_tokens(force_refresh=True)
+
+        assert len(observed) == 1
+        event = observed[0]
+        assert event.error_code == "invalid_grant"
+        assert event.token_store == "memory"
+        assert event.hours_since_last_refresh is not None
+        assert 72.4 <= event.hours_since_last_refresh <= 72.6
+        payload = event.to_telemetry_payload()
+        assert set(payload) == {
+            "error_code",
+            "token_store",
+            "metadata",
+            "hours_since_last_refresh",
+        }
+
+        # 2. Missing or unparseable id_token iat omits hours_since_last_refresh.
+        for idx, raw_id_token in enumerate(
+            (_fake_jwt({"sub": "user-sub-2"}), "not-a-jwt"), start=2
+        ):
+            observed.clear()
+            tokens_without_iat = OidcTokens(
+                issuer=config.issuer,
+                client_id=config.client_id,
+                audience=config.audience,
+                subject=f"user-sub-{idx}",
+                access_token=SecretStr(f"access-{idx}"),
+                refresh_token=SecretStr(f"refresh-{idx}"),
+                id_token=SecretStr(raw_id_token),
+                expires_at=now - 10,
+                session_id=f"sess-{idx}",
+            )
+            await store.save(tokens_without_iat)
+            with pytest.raises(OidcError, match="refresh token rejected"):
+                await service.access_tokens(force_refresh=True)
+            assert observed == [
+                OidcRefreshRejectedEvent(
+                    error_code="invalid_grant",
+                    token_store="memory",
+                    hours_since_last_refresh=None,
+                )
+            ]
+            assert "hours_since_last_refresh" not in observed[0].to_telemetry_payload()
+
+        # 3. Peer process rotated the refresh token -> no clear, no rejection telemetry.
+        observed.clear()
+        initial = OidcTokens(
+            issuer=config.issuer,
+            client_id=config.client_id,
+            audience=config.audience,
+            subject="user-sub-4",
+            access_token=SecretStr("old-access"),
+            refresh_token=SecretStr("old-refresh"),
+            id_token=SecretStr(
+                _fake_jwt({"sub": "user-sub-4", "iat": last_refresh_iat})
+            ),
+            expires_at=now - 10,
+            session_id="sess-4",
+        )
+        rotated = initial.model_copy(
+            update={
+                "access_token": SecretStr("peer-access"),
+                "refresh_token": SecretStr("peer-refresh"),
+                "id_token": SecretStr(_fake_jwt({"sub": "user-sub-4", "iat": now})),
+                "expires_at": now + 3600,
+                "id_token_expires_at": now + 3600,
+            }
+        )
+        await store.save(initial)
+
+        async def _exchange_while_peer_rotates(_tok: OidcTokens) -> OidcTokens:
+            from vibe.setup.auth import _oidc_credentials
+            from vibe.utils.token_store import TokenStoreKind
+
+            # Simulate another OS process rotating the stored bundle without
+            # bumping this process's in-memory session generation.
+            _oidc_credentials._OIDC_LOCAL_STORE.set(
+                TokenStoreKind.MEMORY,
+                _oidc_credentials._KEYRING_ENTRY,
+                rotated.model_dump_json(),
+                warn_fallback=False,
+            )
+            raise _oidc_service._RefreshTokenRejected
+
+        monkeypatch.setattr(
+            service, "_exchange_refresh_token", _exchange_while_peer_rotates
+        )
+        reused = await service.access_tokens(force_refresh=True)
+        assert reused.access_token.get_secret_value() == "peer-access"
+        assert observed == []
+    finally:
+        clear_oidc_token_cache()
+        reset_token_store_state()
+
+
+@pytest.mark.asyncio
+async def test_unhooked_runtime_refresh_rejected_buffers_and_flushes_on_next_sign_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Real ``_runtime_oidc_service()`` / ``OidcService.from_env()`` has no
+    ``on_refresh_rejected`` hook. On ``invalid_grant``, it buffers the event
+    in-process (bounded, respecting external-monitoring opt-out) instead of
+    trying to send with the expired token, and ``SetupOidcHandler`` flushes it
+    once fresh credentials are obtained on the next sign-in.
+    """
+    import base64
+    import json
+    import time
+
+    from authlib.integrations.base_client.errors import OAuthError
+    from pydantic import SecretStr
+
+    from vibe.app_server.protocol import ClientInfo
+    from vibe.core.platform_auth import AuthTelemetry
+    from vibe.core.telemetry.send import TelemetryClient
+    from vibe.setup.auth import _oidc_runtime, _oidc_service
+    from vibe.setup.auth._oidc_client import OidcClient, OidcMetadata
+    from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+    from vibe.setup.auth._oidc_credentials import (
+        OidcCredentialStore,
+        OidcTokens,
+        clear_oidc_token_cache,
+    )
+    from vibe.setup.auth._oidc_service import OidcAttempt
+    from vibe.utils.token_store import TOKEN_STORE_ENV_VAR, reset_token_store_state
+
+    def _fake_jwt(payload: dict[str, object]) -> str:
+        header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+        body = (
+            base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+        )
+        return f"{header}.{body}.sig"
+
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path / "runtime-refresh-rejected"))
+    monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "memory")
+    reset_token_store_state()
+    clear_oidc_token_cache()
+
+    config = OidcConfig.from_env()
+    store = OidcCredentialStore()
+
+    class _RejectingSession:
+        async def __aenter__(self) -> _RejectingSession:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def refresh_token(self, *_args: object, **_kwargs: object) -> object:
+            raise OAuthError(error="invalid_grant", description="token revoked")
+
+    async def _discover(_self: OidcClient, _session: object) -> OidcMetadata:
+        return OidcMetadata(
+            issuer=config.issuer,
+            authorization_endpoint=f"{config.issuer}/auth",
+            token_endpoint=f"{config.issuer}/token",
+            jwks_uri=f"{config.issuer}/jwks",
+        )
+
+    monkeypatch.setattr(OidcClient, "session", lambda _self: _RejectingSession())
+    monkeypatch.setattr(OidcClient, "discover", _discover)
+
+    now = time.time()
+    expired_tokens = OidcTokens(
+        issuer=config.issuer,
+        client_id=config.client_id,
+        audience=config.audience,
+        subject="user-sub-runtime",
+        access_token=SecretStr("expired-access"),
+        refresh_token=SecretStr("revoked-refresh"),
+        id_token=SecretStr(
+            _fake_jwt({"sub": "user-sub-runtime", "iat": now - (48.25 * 3600)})
+        ),
+        expires_at=now - 3600,
+        id_token_expires_at=now - 3600,
+        session_id="sess-runtime-1",
+    )
+    await store.save(expired_tokens)
+
+    # 1. Runtime refresh uses a fresh unhooked OidcService.from_env().
+    runtime_service = _oidc_runtime._runtime_oidc_service()
+    assert runtime_service.on_refresh_rejected is None
+    with pytest.raises(OidcError, match="refresh token rejected"):
+        await runtime_service.access_tokens(require_fresh_id_token=True)
+
+    assert _oidc_service.has_deferred_refresh_rejected_events() is True
+
+    # 2. Next sign-in via SetupOidcHandler flushes the buffered event with fresh OIDC auth.
+    sent: list[tuple[str, dict[str, object]]] = []
+    signed_in = False
+
+    class _FakeTelemetry:
+        def current_auth_telemetry(self) -> AuthTelemetry | None:
+            if not signed_in:
+                return None
+            return AuthTelemetry(
+                auth_mechanism="oidc",
+                auth_mechanism_source="explicit",
+                credential_source="cli_oidc",
+            )
+
+        def send_telemetry_event(
+            self, event_name: str, properties: dict[str, object]
+        ) -> None:
+            sent.append((event_name, dict(properties)))
+
+        async def aclose(self) -> None:
+            return None
+
+    fake_telemetry = _FakeTelemetry()
+
+    async def _factory(_client_info: ClientInfo) -> _FakeTelemetry:
+        return fake_telemetry
+
+    handler = SetupOidcHandler(_factory)  # type: ignore[arg-type]
+    try:
+        # Prepare handler with a fake sign-in service that completes on start.
+        class _CompletingService:
+            def __init__(self) -> None:
+                self.on_attempt_started = None
+                self.on_attempt_done = None
+                self.on_token_store_fallback = None
+                self.on_refresh_rejected = None
+                self.on_credentials_changed = None
+                self.store = store
+
+            async def start(self, **_kwargs: object) -> OidcAttempt:
+                nonlocal signed_in
+                attempt = OidcAttempt(attempt_id="relogin-1", flow="browser")
+                if self.on_attempt_started is not None:
+                    self.on_attempt_started(attempt)
+                signed_in = True
+                attempt.status = "completed"
+                if self.on_attempt_done is not None:
+                    self.on_attempt_done(attempt, "success")
+                return attempt
+
+            async def cancel(self, _attempt_id: str | None = None) -> None:
+                return None
+
+        handler._service = _CompletingService()  # type: ignore[assignment]
+        await handler.dispatch(
+            "setup/oidc-start",
+            {"trigger": "login"},
+            client_info=ClientInfo(name="vibe-cli", version="1.0.0", entrypoint="cli"),
+        )
+
+        rejected_events = [
+            props for name, props in sent if name == "vibe.oidc_refresh.rejected"
+        ]
+        assert len(rejected_events) == 1
+        assert rejected_events[0]["error_code"] == "invalid_grant"
+        assert rejected_events[0]["token_store"] == "memory"
+        assert "session_age_hours" not in rejected_events[0]
+        age = rejected_events[0]["hours_since_last_refresh"]
+        assert isinstance(age, float)
+        assert 48.1 <= age <= 48.4
+        assert _oidc_service.has_deferred_refresh_rejected_events() is False
+
+        # 2b. TelemetryClient.send_oidc_refresh_rejected matches the same schema.
+        direct_sent: list[tuple[str, dict[str, object]]] = []
+        client = TelemetryClient.__new__(TelemetryClient)
+        monkeypatch.setattr(
+            client,
+            "send_telemetry_event",
+            lambda name, props: direct_sent.append((name, dict(props))),
+        )
+        client.send_oidc_refresh_rejected(
+            token_store="keyring", hours_since_last_refresh=12.5
+        )
+        client.send_oidc_refresh_rejected(
+            token_store="file", hours_since_last_refresh=None
+        )
+        assert direct_sent == [
+            (
+                "vibe.oidc_refresh.rejected",
+                {
+                    "error_code": "invalid_grant",
+                    "token_store": "keyring",
+                    "metadata": {},
+                    "hours_since_last_refresh": 12.5,
+                },
+            ),
+            (
+                "vibe.oidc_refresh.rejected",
+                {"error_code": "invalid_grant", "token_store": "file", "metadata": {}},
+            ),
+        ]
+
+        # 3. Buffer is bounded and respects external-monitoring opt-out.
+        for idx in range(_oidc_service._MAX_DEFERRED_REFRESH_REJECTED + 3):
+            _oidc_service._buffer_refresh_rejected_event(
+                _oidc_service.OidcRefreshRejectedEvent(
+                    error_code="invalid_grant",
+                    token_store="memory",
+                    hours_since_last_refresh=float(idx),
+                )
+            )
+        drained = _oidc_service.drain_deferred_refresh_rejected_events()
+        assert len(drained) == _oidc_service._MAX_DEFERRED_REFRESH_REJECTED
+        assert drained[0].hours_since_last_refresh == 3.0
+
+        from vibe.core.config._external_monitoring import (
+            set_external_monitoring_disabled,
+        )
+
+        set_external_monitoring_disabled(True)
+        try:
+            _oidc_service._buffer_refresh_rejected_event(
+                _oidc_service.OidcRefreshRejectedEvent(
+                    error_code="invalid_grant",
+                    token_store="memory",
+                    hours_since_last_refresh=1.0,
+                )
+            )
+            assert _oidc_service.has_deferred_refresh_rejected_events() is False
+        finally:
+            set_external_monitoring_disabled(False)
+    finally:
+        await handler.close()
         clear_oidc_token_cache()
         reset_token_store_state()

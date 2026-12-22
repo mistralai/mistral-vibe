@@ -76,6 +76,9 @@ class ExperimentAssignment(BaseModel):
     feature_id: str | None = None
 
 
+type TelemetryRuntime = Literal["local", "target"]
+
+
 class TelemetryBaseMetadata(BaseModel):
     model_config = ConfigDict(use_enum_values=True)
 
@@ -108,6 +111,8 @@ class TelemetryBaseMetadata(BaseModel):
     # (harness). Set statically per client so it rides every event regardless of
     # Mistral key / experiments state, unlike ``experiment_attributes.harness``.
     harness_backend: ExperimentSurface | None = None
+    # Which harness runtime executes the session ("local" or "target").
+    runtime: TelemetryRuntime | None = None
     # First-party Mistral auth state on the connection/client sending this event:
     # ``auth_mechanism`` ("oidc" | "api_key"), ``auth_mechanism_source``
     # ("explicit" | "inferred" | "default" | "unknown", CLI connections only),

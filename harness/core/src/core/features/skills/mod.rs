@@ -8,7 +8,9 @@ use serde_json::Value;
 
 use crate::core::helpers::normalized_similarity_score;
 
-pub(crate) use prompt::{catalog_prompt_section, rules_prompt_section};
+pub(crate) use prompt::{
+    Prompts, SkillListing, catalog_note, catalog_prompt_section, exposed, rules_prompt_section,
+};
 pub(crate) use tools::{ToolName, direct_tool, is_direct_name, tool};
 
 pub(crate) const NAMESPACE: &str = "skill";
@@ -16,11 +18,11 @@ const MAX_SKILL_NAME_SUGGESTIONS: usize = 3;
 
 /// Whether the Session exposes the `skill` tool and its rules.
 ///
-/// `Enabled` and `WhenConfigured` expose them only while the catalog is not
-/// empty, so an agent with no skills is never offered a tool that has nothing
-/// to load. `WhenConfigured` is the default, so settings recorded before this
-/// field existed keep their behavior. `Disabled` exposes nothing and rejects a
-/// non-empty catalog.
+/// `Enabled` and `WhenConfigured` expose them only while the Session has a
+/// skill the model can find (see [`exposed`]), so an agent is not offered a
+/// tool that has nothing to load. `WhenConfigured` is the default, so settings recorded before this
+/// field existed keep their behavior. `Disabled` exposes nothing and rejects any
+/// skill, a tool group's included.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Mode {
@@ -37,13 +39,6 @@ impl Mode {
 
     pub(crate) fn is_disabled(&self) -> bool {
         matches!(self, Self::Disabled)
-    }
-
-    pub(crate) fn exposes<'a>(self, skills: impl IntoIterator<Item = &'a SkillDefinition>) -> bool {
-        match self {
-            Self::Disabled => false,
-            Self::WhenConfigured | Self::Enabled => skills.into_iter().next().is_some(),
-        }
     }
 }
 

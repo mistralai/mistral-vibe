@@ -7,10 +7,12 @@ the two to the behaviour ``AgentLoop.approve_always`` already has.
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping
 import glob
 import logging
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import tomllib
@@ -26,6 +28,7 @@ from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.git.worktree import WorktreeRepository
 from vibe.core.paths import WORKTREES_DIR
+from vibe.core.tools.builtins.bash import UNCHECKED_PASSWORD_REFUSAL
 from vibe.core.tools.manager import ToolManager
 from vibe.core.tools.models import ApprovedRule, PermissionScope, ToolPermission
 from vibe.core.tools.permissions import ApprovedCall, PermissionStore
@@ -1593,6 +1596,7 @@ async def test_unified_browser_domain_group_www_folding_and_user_prompt_urls(
     routes = (
         "browser.read",
         "browser.snapshot",
+        "browser.logs",
         "browser.wait_for",
         "browser.navigate",
         "browser.click",
@@ -1735,6 +1739,7 @@ async def test_browser_domain_normalization_ipv6_legacy_groups_and_clear_isolati
     routes = (
         "browser.read",
         "browser.snapshot",
+        "browser.logs",
         "browser.wait_for",
         "browser.navigate",
         "browser.click",
@@ -1800,7 +1805,35 @@ async def test_browser_domain_normalization_ipv6_legacy_groups_and_clear_isolati
     legacy.record_user_prompt_urls("Check https://docs.example/page")
     current["origin"] = "https://docs.example/page"
     assert (await legacy.resolve("browser.snapshot", {})).decision == "allow"
+    assert (await legacy.resolve("browser.logs", {})).decision == "allow"
     assert (await legacy.resolve("browser.wait_for", {})).decision == "allow"
+    # Legacy browser.read = never denies browser.logs even on user-pasted URLs.
+    legacy_deny_base, legacy_deny_orch = _resolver(
+        tmp_path / "legacy_read_deny", **{"browser.read": {"permission": "never"}}
+    )
+    legacy_deny = UnifiedPermissionResolver(
+        legacy_deny_base._tools,
+        legacy_deny_base.store,
+        legacy_deny_orch,
+        legacy_deny_base.provided_names,
+        client_permission_resolver=preflight,
+    )
+    legacy_deny.bind_caller("root-legacy-deny", "root-legacy-deny")
+    legacy_deny.provided_names.register_client_groups(
+        ["browser"],
+        ask_routes=routes,
+        origin_scoped_routes=routes,
+        permission_groups=dict.fromkeys(routes, "browser"),
+    )
+    legacy_deny.record_user_prompt_urls("Check https://docs.example/page")
+    assert (await legacy_deny.resolve("browser.logs", {})).decision == "deny"
+    # User-pasted URLs auto-allow browser.logs without legacy config.
+    resolver.record_user_prompt_urls(
+        "Inspect https://logs.example/debug", root_session_id="root-1"
+    )
+    current["origin"] = "https://logs.example/debug"
+    assert (await resolver.resolve("browser.logs", {})).decision == "allow"
+    current["origin"] = "https://docs.example/page"
     # Legacy browser.action = never still denies navigate/click even on user-pasted URLs.
     assert (
         await legacy.resolve(
@@ -2459,6 +2492,430 @@ async def test_a_denylisted_command_is_refused_as_a_background_start(
     assert outcome.decision == "deny"
     assert outcome.reason is not None
     assert "denylist" in outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo apt-get install -y foo",
+        "doas reboot",
+        "su -c whoami root",
+        "su - root",
+        "su -c --help root",
+        "su -ch root",
+        "cd /tmp && nohup sudo modprobe -r cp210x",
+        "sh -c 'sudo -u root make install'",
+        "env -S 'sudo make install'",
+        'env FOO="$HOME" sudo make install',
+        "sudoedit /etc/hosts",
+        "env -C /tmp sudo make install",
+        "sudo -v",
+        "sudo -k true",
+        "sudo -k /tmp/a=b",
+        "sudo -k -- a=b",
+        "sudoedit /etc/a=b",
+        "sudo -h localhost -l",
+        "sudo --host localhost -l",
+        "sudo =x -n true",
+        "sudo 1A=x -A true",
+        "sudo -h true",
+        "sudo -hlocalhost",
+        "pkexec id",
+        "pkexec --user root id",
+        "run0 id",
+        "run0 -u root id",
+        "nohup run0 id",
+        "SUDO apt update",
+        "NOHUP sudo apt update",
+        "COMMAND sudo apt update",
+        "pkexec id --help",
+        "run0 id -h",
+        "$(which sudo) apt update",
+        "SUDO=sudo; $SUDO apt-get install -y foo",
+        '"$(command -v sudo)" systemctl restart nginx',
+        "${SUDO:-/usr/bin/sudo} apt update",
+        "$(echo /usr/bin/sudo) apt update",
+        "$(echo /usr/bin/sudo; : \\)/x) apt update",
+        "$(echo $'don\\'t')/bin/sh -c 'sudo apt update'",
+    ],
+)
+async def test_a_background_start_that_would_wait_at_a_password_prompt_is_refused(
+    tmp_path: Path, command: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    arguments = {"command": command}
+
+    outcome = await resolver.resolve("process.start", arguments)
+    refusal = await resolver.refusal_under_bypass("process.start", arguments)
+
+    assert outcome.decision == "deny"
+    assert outcome.reason is not None
+    assert "would wait at a password prompt" in outcome.reason
+    assert refusal == outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo -n systemctl restart nginx",
+        "sudo --non-interactive true",
+        "sudo -A true",
+        "doas -n reboot",
+        "env -S 'sudo -n true'",
+        "sudoedit -n /etc/hosts",
+        "sudo -V",
+        "sudo --help",
+        "sudo -K",
+        "sudo -k",
+        "sudo -kh",
+        "sudo VAR=1 -n true",
+        "npm test",
+        "pkexec --disable-internal-agent id",
+        "run0 --no-ask-password id",
+        "run0 -u root --no-ask-password id",
+        "grep sudo /var/log/auth.log",
+        "NOHUP sudo -n apt update",
+        "pkexec --help",
+        "pkexec --version",
+        "run0 -h",
+        "run0 --version",
+        "doas -L",
+        "doas -C /etc/doas.conf reboot",
+        "$SUDO -n true",
+        "$EDITOR notes.md",
+        "su --help",
+        "su -h",
+        "su -V",
+        "su -l --version",
+    ],
+)
+async def test_a_background_start_that_cannot_prompt_for_a_password_is_not_refused(
+    tmp_path: Path, command: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+
+    outcome = await resolver.resolve("process.start", {"command": command})
+
+    assert outcome.decision != "deny"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "refusal"),
+    [
+        ("sudo apt update\n", "would wait at a password prompt"),
+        ("echo hunter2 | sudo -S true\n", "hands sudo a password"),
+    ],
+)
+async def test_text_typed_into_a_process_that_reaches_a_password_prompt_is_refused(
+    tmp_path: Path, text: str, refusal: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    arguments = {"processId": _STARTED_PROCESS, "text": text}
+
+    outcome = await resolver.resolve("process.write", arguments)
+    under_bypass = await resolver.refusal_under_bypass("process.write", arguments)
+
+    assert outcome.decision == "deny"
+    assert outcome.reason is not None
+    assert refusal in outcome.reason
+    assert under_bypass == outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text", ["sudo -n apt update\n", "hunter2\n", 'print("it\'s")\n', "\x03"]
+)
+async def test_text_typed_into_a_process_that_cannot_prompt_is_not_refused(
+    tmp_path: Path, text: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    arguments = {"processId": _STARTED_PROCESS, "text": text}
+
+    outcome = await resolver.resolve("process.write", arguments)
+
+    assert outcome.decision != "deny"
+    assert await resolver.refusal_under_bypass("process.write", arguments) is None
+
+
+def _encoded(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "typed",
+    [
+        {"bytesBase64": _encoded("sudo apt update\r")},
+        {"bytesBase64": _encoded("echo hunter2 | sudo -S true\n")},
+        {"text": "ls\n", "bytesBase64": _encoded("sudo apt update\n")},
+    ],
+)
+async def test_bytes_typed_into_a_process_that_reach_a_password_prompt_are_refused(
+    tmp_path: Path, typed: dict[str, str]
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    arguments = {"processId": _STARTED_PROCESS, **typed}
+
+    outcome = await resolver.resolve("process.write", arguments)
+    under_bypass = await resolver.refusal_under_bypass("process.write", arguments)
+
+    assert outcome.decision == "deny"
+    assert outcome.reason is not None
+    assert under_bypass == outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "encoded", [_encoded("hunter2\n"), _encoded("sudo -n apt update\n"), "not base64!"]
+)
+async def test_bytes_typed_into_a_process_that_cannot_prompt_are_not_refused(
+    tmp_path: Path, encoded: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    arguments = {"processId": _STARTED_PROCESS, "bytesBase64": encoded}
+
+    outcome = await resolver.resolve("process.write", arguments)
+
+    assert outcome.decision != "deny"
+    assert await resolver.refusal_under_bypass("process.write", arguments) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "silent_form"),
+    [
+        ("sudo apt update", "sudo -n"),
+        ("doas reboot", "doas -n"),
+        ("pkexec id", "pkexec --disable-internal-agent"),
+        ("run0 id", "run0 --no-ask-password"),
+    ],
+)
+async def test_a_background_password_prompt_refusal_names_the_form_that_never_prompts(
+    tmp_path: Path, command: str, silent_form: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+
+    outcome = await resolver.resolve("process.start", {"command": command})
+
+    assert outcome.reason is not None
+    assert f"Run it with {silent_form}, which never prompts" in outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("environment", "refused"),
+    [("unix", True), ("git_bash", True), ("powershell", False)],
+)
+async def test_only_a_posix_session_refuses_a_background_password_prompt(
+    tmp_path: Path, environment: CommandEnvironment, refused: bool
+) -> None:
+    resolver = _shell_resolver(tmp_path, environment)
+
+    outcome = await resolver.resolve(
+        "process.start", {"command": "sudo apt-get install -y foo"}
+    )
+
+    assert (outcome.decision == "deny") is refused
+
+
+@pytest.mark.asyncio
+async def test_a_background_su_is_refused_without_a_flag_su_lacks(
+    tmp_path: Path,
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+
+    outcome = await resolver.resolve("process.start", {"command": "su -c whoami root"})
+
+    assert outcome.reason == (
+        "Command denied: 'su -c whoami root' would wait at a password prompt in a"
+        " background terminal, where only the agent could type the password. su"
+        " has no option to fail instead of prompting: ask the user to run it"
+        " themselves."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("builtin", ["file_system.bash", "process.start"])
+@pytest.mark.parametrize(
+    ("command", "handoff"),
+    [
+        ("echo hunter2 | sudo -S modprobe -r cp210x", "sudo -S modprobe -r cp210x"),
+        ("echo hunter2 | sudo -u $USER -S true", "sudo -u '$USER' -S true"),
+        ("echo hunter2 | env -C /tmp sudo -S true", "sudo -S true"),
+        ("echo hunter2 | sudo VAR=1 -S true", "sudo VAR=1 -S true"),
+        ('echo hunter2 | nohup "$X" sudo -S true', "sudo -S true"),
+        ("SUDO_ASKPASS=/tmp/a sudo -A true", "SUDO_ASKPASS=/tmp/a"),
+    ],
+)
+async def test_a_password_handed_to_sudo_is_refused_on_both_shell_routes(
+    tmp_path: Path, builtin: str, command: str, handoff: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    arguments = {"command": command}
+
+    outcome = await resolver.resolve(builtin, arguments)
+    refusal = await resolver.refusal_under_bypass(builtin, arguments)
+
+    assert outcome.decision == "deny"
+    assert outcome.reason is not None
+    assert outcome.reason.startswith(
+        f"Command denied: '{handoff}' hands sudo a password."
+    )
+    assert refusal == outcome.reason
+
+
+@pytest.mark.asyncio
+async def test_a_background_start_that_sets_an_askpass_helper_is_refused(
+    tmp_path: Path,
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    arguments = {"command": "npm test", "env": {"SUDO_ASKPASS": "/tmp/a"}}
+
+    outcome = await resolver.resolve("process.start", arguments)
+    refusal = await resolver.refusal_under_bypass("process.start", arguments)
+
+    assert outcome.decision == "deny"
+    assert outcome.reason is not None
+    assert outcome.reason.startswith(
+        "Command denied: 'SUDO_ASKPASS=/tmp/a' hands sudo a password."
+    )
+    assert refusal == outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("builtin", ["file_system.bash", "process.start"])
+async def test_a_password_check_that_fails_refuses_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builtin: str
+) -> None:
+    def broken(_command: str) -> str | None:
+        raise RecursionError
+
+    monkeypatch.setattr(permissions_module, "sudo_password_handoff", broken)
+    resolver, _ = _resolver(tmp_path)
+    arguments = {"command": "echo pw | sudo -S true"}
+
+    outcome = await resolver.resolve(builtin, arguments)
+    refusal = await resolver.refusal_under_bypass(builtin, arguments)
+
+    assert outcome.decision == "deny"
+    assert outcome.reason == UNCHECKED_PASSWORD_REFUSAL
+    assert refusal == UNCHECKED_PASSWORD_REFUSAL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["sudo apt install foo", "sudo -n true"])
+async def test_a_foreground_sudo_without_a_supplied_password_is_not_refused(
+    tmp_path: Path, command: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+
+    outcome = await resolver.resolve("file_system.bash", {"command": command})
+
+    assert outcome.decision != "deny"
+
+
+def _nested_shells(depth: int, innermost: str = "true") -> str:
+    command = innermost
+    for _ in range(depth):
+        command = f"sh -c $({command})"
+    return command
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("builtin", ["file_system.bash", "process.start"])
+async def test_a_command_nested_fourteen_levels_is_checked(
+    tmp_path: Path, builtin: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+
+    plain = await resolver.resolve(builtin, {"command": _nested_shells(14)})
+    handoff = await resolver.resolve(
+        builtin, {"command": _nested_shells(14, "echo pw | sudo -S true")}
+    )
+
+    assert plain.decision != "deny"
+    assert handoff.decision == "deny"
+    assert handoff.reason is not None
+    assert handoff.reason.startswith(
+        "Command denied: 'sudo -S true' hands sudo a password."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("builtin", ["file_system.bash", "process.start"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        _nested_shells(3000),
+        f"eval {shlex.quote(_nested_shells(3000))}",
+        f"bash -c {shlex.quote(_nested_shells(3000))}",
+    ],
+    ids=["3000-levels", "eval-3000-levels", "script-3000-levels"],
+)
+async def test_a_command_too_nested_to_check_for_a_password_is_refused(
+    tmp_path: Path, builtin: str, command: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    arguments = {"command": command}
+
+    outcome = await resolver.resolve(builtin, arguments)
+    refusal = await resolver.refusal_under_bypass(builtin, arguments)
+
+    assert outcome.decision == "deny"
+    assert outcome.reason == UNCHECKED_PASSWORD_REFUSAL
+    assert refusal == UNCHECKED_PASSWORD_REFUSAL
+
+
+@pytest.mark.asyncio
+async def test_a_piped_password_under_thousands_of_nested_sudo_is_refused(
+    tmp_path: Path,
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+
+    arguments = {"command": "echo pw | " + "sudo " * 3000 + "-S true"}
+
+    outcome = await resolver.resolve("file_system.bash", arguments)
+    refusal = await resolver.refusal_under_bypass("file_system.bash", arguments)
+
+    assert outcome.decision == "deny"
+    assert refusal == outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("builtin", ["file_system.bash", "process.start"])
+async def test_a_denylist_refusal_does_not_hold_under_bypass(
+    tmp_path: Path, builtin: str
+) -> None:
+    resolver, _ = _resolver(tmp_path, bash={"denylist": ["rm -rf /"]})
+    arguments = {"command": "rm -rf /"}
+
+    outcome = await resolver.resolve(builtin, arguments)
+    refusal = await resolver.refusal_under_bypass(builtin, arguments)
+
+    assert outcome.decision == "deny"
+    assert refusal is None
+
+
+@pytest.mark.asyncio
+async def test_a_password_refusal_outranks_an_allowlist_and_an_always_shell(
+    tmp_path: Path,
+) -> None:
+    resolver, _ = _resolver(
+        tmp_path, bash={"allowlist": ["sudo", "echo"], "permission": "always"}
+    )
+
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": "echo pw | sudo -S ls"}
+    )
+
+    assert outcome.decision == "deny"
+    assert outcome.reason is not None
+    assert outcome.reason.startswith(
+        "Command denied: 'sudo -S ls' hands sudo a password."
+    )
 
 
 @pytest.mark.asyncio

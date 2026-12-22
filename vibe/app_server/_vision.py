@@ -35,16 +35,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from typing import Any
 
-    from mistralai_vibe_local_harness.vibe import (
-        ProviderCredentialProvider,
-        UtilityReply,
-    )
+    from mistralai_vibe_local_harness.vibe import ProviderCredentialProvider
     from vibe.app_server.models import (
         ContentBlock,
         ImageAttachment,
         SessionContentBlock,
     )
     from vibe.core.config import ModelConfig, VibeConfigSchema
+    from vibe.core.llm.completion import UtilityCompletionBackend, UtilityReply
     from vibe.core.types import LLMMessage
     from vibe.core.vision import DescribeReport
 
@@ -70,6 +68,7 @@ class SessionImageDescriber:
         record_event: Callable[[str, dict[str, Any]], None],
         credentials: Callable[[str], ProviderCredentialProvider] | None = None,
         http_transport_pool: object | None = None,
+        completion_backend: UtilityCompletionBackend | None = None,
     ) -> None:
         self._config = config
         self._notice = notice
@@ -78,6 +77,7 @@ class SessionImageDescriber:
         # The session's credential for a provider by name; None reads the key.
         self._credentials = credentials
         self._http_transport_pool = http_transport_pool
+        self._completion_backend = completion_backend
         self._describer = ImageDescriber(self._complete)
 
     async def described_blocks(self, blocks: list[ContentBlock]) -> list[ContentBlock]:
@@ -193,6 +193,7 @@ class SessionImageDescriber:
             ),
             session_id=self._session_id(),
             credentials=self._credentials(provider.name) if self._credentials else None,
+            completion_backend=self._completion_backend,
         )
 
 

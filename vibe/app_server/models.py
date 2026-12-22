@@ -123,6 +123,16 @@ class AccountApiKeyView(ProtocolModel):
     access_scope: str | None = None
 
 
+class AccountBudgetWindowView(ProtocolModel):
+    """A shorter window inside the month: the week."""
+
+    # Billing's name for it: "week".
+    name: str
+    usage_percentage: float
+    # None while the window starts with the user's next request.
+    resets_at: str | None = None
+
+
 class AccountBudgetView(ProtocolModel):
     """The monthly Vibe Code allowance, from ``/v1/billing/budget``."""
 
@@ -130,6 +140,10 @@ class AccountBudgetView(ProtocolModel):
     reset_at: str | None = None
     # Usage past 100% is billed instead of paused.
     payg_enabled: bool = False
+    # The week, when Billing has one; empty from a Billing without budget windows.
+    windows: list[AccountBudgetWindowView] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
 
 
 class OidcRecoveryKind(StrEnum):
@@ -518,7 +532,7 @@ class TurnErrorCode(StrEnum):
     INVALID_MODEL = auto()
     INVALID_API_KEY = auto()
     INTERNAL_ERROR = auto()
-    # The provider refused the request because the account has no credit left.
+    # Billing refused the request (HTTP 402): included usage used up, a spending limit, or no credit left.
     USAGE_LIMIT = auto()
     # A price budget is set, but a model the run uses has no price.
     PRICING_UNAVAILABLE = auto()

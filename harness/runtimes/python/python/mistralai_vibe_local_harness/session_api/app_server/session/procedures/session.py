@@ -82,6 +82,7 @@ type Procedure = Literal[
     "app_server/session/tool/call",
     "app_server/session/plugin/info",
     "app_server/session/plugin/reload",
+    "app_server/session/plugins/set",
     "app_server/session/callback/result",
     "app_server/session/callbacks/tree",
     "app_server/session/events/read",

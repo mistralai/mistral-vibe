@@ -16,9 +16,18 @@ pub struct Event {
     pub(super) hits: Vec<Hit>,
 }
 
+/// The transcript revision the index answers for, and the account's plan: a goal
+/// billing stopped is titled by the plan (`usage_limit::goal_stop_title`), so a
+/// plan change rebuilds the index too.
+pub(super) fn index_revision(app: &App) -> u64 {
+    let vibe_plan = crate::usage_gauge::vibe_key(app);
+    crate::usage_limit::set_vibe_plan(vibe_plan);
+    app.view.transcript.revision() << 1 | u64::from(vibe_plan)
+}
+
 /// Ensure the background index and hits match the current transcript, query, and `/raw` mode.
 pub fn sync(app: &mut App) {
-    let revision = app.view.transcript.revision();
+    let revision = index_revision(app);
     let raw = app.view.raw;
     let query = app.transcript_search.search.query.clone();
     let index_fresh = app
@@ -87,7 +96,7 @@ pub fn apply_event(app: &mut App, event: Event) {
     if app.transcript_search.querying == Some(event.generation) {
         app.transcript_search.querying = None;
     }
-    let revision = app.view.transcript.revision();
+    let revision = index_revision(app);
     let raw = app.view.raw;
     let index_matches = event.index.revision == revision && event.index.raw == raw;
     if index_matches {

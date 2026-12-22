@@ -532,19 +532,6 @@ pub(crate) enum CompactionRequest<'a> {
     Manual { extra_instructions: &'a str },
 }
 
-impl<'a> CompactionRequest<'a> {
-    pub(crate) fn automatic(turn_id: &'a str, iterations: u32) -> Self {
-        Self::Automatic {
-            turn_id,
-            iterations,
-        }
-    }
-
-    pub(crate) fn manual(extra_instructions: &'a str) -> Self {
-        Self::Manual { extra_instructions }
-    }
-}
-
 pub(crate) fn start_compaction(
     context: &mut ModelContext,
     compaction_count: &mut u64,

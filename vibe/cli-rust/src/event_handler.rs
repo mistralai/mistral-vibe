@@ -1150,7 +1150,14 @@ fn turn_error_message(app: &App, turn: &PublicTurn, retryable: bool) -> Option<(
     }
     let message = match turn.error_code() {
         Some("rate_limit") => rate_limit_message(app.whoami.account()),
-        Some("usage_limit") => USAGE_LIMIT_MESSAGE.to_owned(),
+        Some("usage_limit") => crate::usage_limit::message(
+            // The account read for the model this turn used, as the footer gauge reads it.
+            app.whoami
+                .hit(crate::usage_gauge::account_model(app))
+                .map_or(&serde_json::Value::Null, |reads| &reads.account),
+            turn.error_message(),
+            crate::usage_limit::now(),
+        ),
         _ => bounded_message(turn.error_message().unwrap_or("Turn failed")).into_owned(),
     };
     let hint = if retryable {
@@ -1160,10 +1167,6 @@ fn turn_error_message(app: &App, turn: &PublicTurn, retryable: bool) -> Option<(
     };
     Some((message, hint))
 }
-
-/// The `usage_limit` failure: the account has no credit left.
-pub const USAGE_LIMIT_MESSAGE: &str =
-    "Your account has no credit left. Add credit, then run /goal resume or retry.";
 
 /// The friendly rate-limit text, with the
 /// upgrade line only when the account exposes a rate-limit action.

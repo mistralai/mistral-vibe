@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from collections.abc import Callable
 import ctypes
 import errno
 import gc
@@ -316,6 +317,26 @@ def _timed_collect() -> dict[str, Any]:
     }
 
 
+def _glibc() -> Any:
+    return ctypes.CDLL("libc.so.6")
+
+
+def release_free_heap(load_libc: Callable[[], Any] = _glibc) -> bool:
+    """Give the allocator's free heap back to the OS (glibc's ``malloc_trim(0)``).
+
+    glibc keeps heap that the process freed and reuses it later, so the resident set after a
+    phase depends on how the freed blocks happened to lie: on CI the 96-turn turn held 111 to 227
+    MiB over 24 repeats, and 83 to 85 once trimmed. False, and nothing done, where the C library
+    has no ``malloc_trim`` (macOS, musl).
+    """
+    try:
+        trim = load_libc().malloc_trim
+    except (OSError, AttributeError):
+        return False
+    trim(0)
+    return True
+
+
 class SharedProbe:
     def __init__(self, *, traced: bool = False, count_bytes: bool = False) -> None:
         self.traced = traced
@@ -392,8 +413,8 @@ class SharedProbe:
             if sys.platform == "darwin":
                 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
                 libc.malloc_zone_pressure_relief(None, 0)
-            else:
-                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            elif not release_free_heap():
+                return None
         except (OSError, AttributeError):
             return None
         if self._osinfo is None:
@@ -401,8 +422,13 @@ class SharedProbe:
         return self._osinfo.process_stats().get("footprint_mb")
 
     def collect(self) -> dict[str, Any]:
-        """A full collection and the live object count, with no walk of the objects after it."""
-        return {**_timed_collect(), "gc_objects": len(gc.get_objects())}
+        """A full collection, the free heap given back, and the live object count (no walk)."""
+        collected = _timed_collect()
+        return {
+            **collected,
+            "heap_trimmed": release_free_heap(),
+            "gc_objects": len(gc.get_objects()),
+        }
 
     def take_snapshot(
         self, *, relief: bool = False, drain_timers: bool = False

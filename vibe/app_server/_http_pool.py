@@ -14,6 +14,7 @@ if TYPE_CHECKING:
         HttpTransportPool as LocalHttpTransportPool,
         HttpTransportPoolPolicy as LocalHttpTransportPoolPolicy,
     )
+    from vibe.core.llm.completion import UtilityCompletionBackend
 
 
 class TargetHttpTransportPool(Protocol):
@@ -130,4 +131,23 @@ class SharedHttpTransportPool:
             raise first_error
 
 
-__all__ = ["SharedHttpTransportPool", "TargetHttpTransportPool"]
+def utility_completion_backend_for(
+    runtime_type: Literal["local", "target"],
+    http_pool: SharedHttpTransportPool | None = None,
+) -> UtilityCompletionBackend | None:
+    if runtime_type != "target":
+        return None
+    from vibe.app_server._target_utility_completion import (
+        TargetUtilityCompletionBackend,
+    )
+
+    return TargetUtilityCompletionBackend(
+        http_transport_pool=None if http_pool is None else http_pool.target
+    )
+
+
+__all__ = [
+    "SharedHttpTransportPool",
+    "TargetHttpTransportPool",
+    "utility_completion_backend_for",
+]

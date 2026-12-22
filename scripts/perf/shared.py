@@ -706,7 +706,10 @@ class _SharedDriver:
         return probe
 
     async def collect(self) -> dict[str, Any]:
-        """A full collection in the server: its duration, unreachable objects and live objects."""
+        """A full collection in the server and its free heap given back (``malloc_trim`` on glibc).
+
+        Answers the collection's duration, unreachable and live objects, and ``heap_trimmed``.
+        """
         return await self._ask({"collect_only": True})
 
     async def _ask(self, options: dict[str, Any]) -> dict[str, Any]:

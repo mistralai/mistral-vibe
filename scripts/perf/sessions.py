@@ -42,7 +42,7 @@ Sessions reach the server through a transport (``--transport``):
 - ``shared-socket``: the shared app server (``--shared``), started as the CLI starts it, with
   one connection to its socket per session, the way each ``vibe`` CLI connects
   (``socket_client``). It sends the bench's environment in ``initialize``, as the CLI does,
-  so its sessions run on the local runtime. One process only, on a source checkout only.
+  so each session uses the variant's runtime. One process only, on a source checkout only.
 """
 
 from __future__ import annotations
@@ -176,11 +176,6 @@ async def shared_socket(
     """One shared app server (``--shared``), started as the CLI starts it; every session gets a
     connection of its own to its socket, as every ``vibe`` CLI does.
     """
-    if launcher.variant.runtime == "target":
-        raise ValueError(
-            "the shared app server keeps the sessions of a client that sends its environment, "
-            "as the CLI does, on the local runtime: pick a local runtime"
-        )
     env = launcher.env(
         home, extra={"HOME": str(home.parent), TEST_CLI_ENV: str(this_program())}
     )

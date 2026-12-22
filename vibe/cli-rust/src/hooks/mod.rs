@@ -38,6 +38,8 @@ pub struct State {
     /// Enter, `e`, `x` and `o` act on the highlight, so a click highlights first.
     pub list: OptionList<MultiAction>,
     pub list_area: Rect,
+    /// The highlighted hook's details pane, scrolled on its own.
+    pub details: crate::pane_scroll::PaneScroll,
     /// The add or edit form, in place of the list while open.
     pub form: Option<Form>,
     /// A deletion waiting to be confirmed, in place of the list.

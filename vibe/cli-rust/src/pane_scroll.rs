@@ -1,4 +1,4 @@
-//! A details pane's scroll over the text it last showed: a loop's instructions, a setting's description.
+//! A details pane's scroll over the text it last showed: a loop's instructions, a setting's description, a hook's details.
 
 #[derive(Debug, Default)]
 pub struct PaneScroll {
@@ -17,7 +17,12 @@ impl PaneScroll {
             true => self.scroll.saturating_add(amount),
             false => self.scroll.saturating_sub(amount),
         };
-        self.scroll = target.min(self.lines.saturating_sub(self.visible));
+        self.scroll_to(target);
+    }
+
+    /// Scroll to `position`, stopping at the last line.
+    pub fn scroll_to(&mut self, position: usize) {
+        self.scroll = position.min(self.lines.saturating_sub(self.visible));
     }
 
     /// Show `item` in `lines` rows, `visible` at a time; returns the clamped offset and whether the item changed.
@@ -29,7 +34,7 @@ impl PaneScroll {
         }
         self.lines = lines;
         self.visible = visible;
-        self.scroll_by(false, 0);
+        self.scroll_to(self.scroll);
         (self.scroll, changed)
     }
 }

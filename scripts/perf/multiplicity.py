@@ -42,7 +42,7 @@ TARGET_ONLY: dict[str, str] = {
     "TargetSessionStore": "the target session store is built per channel or session",
     "LocalSessionManager": "the target session manager is built per channel or session",
 }
-TARGET_OPTIONAL = ("PluginPackageStore", "SharedReadStores")
+TARGET_OPTIONAL = ("PluginPackageStore", "MCPStdioPool", "SharedReadStores")
 LOCAL_HOST = "UnifiedHarnessSessionBackendHost"
 PER_SESSION = shared.PER_SESSION
 PER_AGENT = shared.PER_AGENT

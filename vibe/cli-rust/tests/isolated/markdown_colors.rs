@@ -34,8 +34,11 @@ fn truecolor_text_roles_meet_wcag_aa_contrast() {
         let bg = theme::background();
         for (role, color) in [
             ("heading", theme::md_accent()),
+            ("heading_sub", theme::md_heading_sub()),
+            ("strong", theme::md_strong()),
             ("code", theme::md_code_inline()),
             ("link", theme::md_link()),
+            ("list_marker", theme::md_list_marker()),
         ] {
             assert!(
                 contrast(color, bg) >= 4.5,
@@ -43,6 +46,8 @@ fn truecolor_text_roles_meet_wcag_aa_contrast() {
                 contrast(color, bg)
             );
         }
+        assert_ne!(theme::md_strong(), theme::md_accent(), "{name}");
+        assert_ne!(theme::md_heading_sub(), theme::md_accent(), "{name}");
         assert!(
             contrast(theme::md_keyline().fg.unwrap(), bg) >= 1.5,
             "{name} keyline"
@@ -56,17 +61,68 @@ fn truecolor_text_roles_meet_wcag_aa_contrast() {
 }
 
 #[test]
+fn answer_emphasis_preserves_typography_and_contrast_on_every_theme() {
+    for t in theme::ALL {
+        theme::set_active(t.name);
+        let lines = vibe_rs::ui::markdown::render(
+            "**bold** *italic* <u>underline</u> ~~deleted~~ ***both*** [**link**](https://example.com) *`code`*",
+            80,
+        );
+        let style = |word: &str| {
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content == word)
+                .unwrap_or_else(|| panic!("missing {word} on {}", t.name))
+                .style
+        };
+        for (word, modifier) in [
+            ("bold", Modifier::BOLD),
+            ("italic", Modifier::ITALIC),
+            ("underline", Modifier::UNDERLINED),
+            ("deleted", Modifier::CROSSED_OUT),
+            ("both", Modifier::BOLD | Modifier::ITALIC),
+            ("link", Modifier::BOLD | Modifier::UNDERLINED),
+            ("code", Modifier::BOLD | Modifier::ITALIC),
+        ] {
+            let span = style(word);
+            assert!(span.add_modifier.contains(modifier), "{} {word}", t.name);
+            if !theme::is_ansi() {
+                assert!(
+                    contrast(span.fg.unwrap(), theme::background()) >= 4.5,
+                    "{} {word}",
+                    t.name
+                );
+            }
+        }
+        assert_eq!(style("bold").fg, Some(theme::md_strong()));
+        assert_eq!(style("both").fg, style("bold").fg);
+        assert_eq!(style("underline").fg, style("italic").fg);
+        assert_ne!(style("italic").fg, Some(theme::foreground()));
+        assert_eq!(style("deleted").fg, Some(theme::muted()));
+        assert_eq!(style("link").fg, Some(theme::md_link()));
+        assert_eq!(style("code").fg, Some(theme::md_code_inline()));
+    }
+}
+
+#[test]
 fn ansi_roles_follow_the_terminal_brightness() {
     theme::set_active("ansi-dark");
     assert_eq!(theme::md_accent(), Color::LightMagenta);
+    assert_eq!(theme::md_heading_sub(), Color::Magenta);
+    assert_eq!(theme::md_strong(), Color::Yellow);
     assert_eq!(theme::md_link(), Color::LightBlue);
-    assert_eq!(theme::md_code_inline(), Color::Yellow);
+    assert_eq!(theme::md_code_inline(), Color::Green);
+    assert_eq!(theme::md_list_marker(), Color::Cyan);
     assert!(theme::md_keyline().add_modifier.contains(Modifier::DIM));
 
     theme::set_active("ansi-light");
     assert_eq!(theme::md_accent(), Color::Magenta);
+    assert_eq!(theme::md_heading_sub(), Color::Blue);
+    assert_eq!(theme::md_strong(), Color::Red);
     assert_eq!(theme::md_link(), Color::Blue);
-    assert_eq!(theme::md_code_inline(), Color::Red);
+    assert_eq!(theme::md_code_inline(), Color::Green);
+    assert_eq!(theme::md_list_marker(), Color::Cyan);
     assert!(theme::md_keyline().add_modifier.contains(Modifier::DIM));
 }
 
@@ -80,9 +136,25 @@ fn headings_rank_by_style() {
         .contains(Modifier::BOLD | Modifier::UNDERLINED));
     assert!(!h2.add_modifier.contains(Modifier::UNDERLINED));
     assert_eq!(h1.fg, h2.fg);
-    assert_eq!(theme::md_heading(3).fg, Some(theme::foreground()));
+    assert_eq!(theme::md_heading(3).fg, Some(theme::md_heading_sub()));
+    assert_ne!(theme::md_heading(3).fg, h2.fg);
     assert_eq!(theme::md_heading(4).fg, Some(theme::muted()));
     assert_eq!(theme::md_heading(6), theme::md_heading(4));
+}
+
+#[test]
+fn list_markers_use_distinct_color_on_every_theme() {
+    for t in theme::ALL {
+        theme::set_active(t.name);
+        let lines = vibe_rs::ui::markdown::render("- first item", 80);
+        let bullet = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains('•'))
+            .unwrap_or_else(|| panic!("missing bullet on {}", t.name));
+        assert_eq!(bullet.style.fg, Some(theme::md_list_marker()), "{}", t.name);
+        assert_ne!(bullet.style.fg, Some(theme::foreground()), "{}", t.name);
+    }
 }
 
 #[test]
@@ -135,4 +207,44 @@ fn rust_strings_take_the_string_tint_on_truecolor_and_stay_plain_on_ansi() {
     assert_ne!(string_fg(), Some(theme::code_plain()));
     theme::set_active("ansi-dark");
     assert_eq!(string_fg(), Some(theme::code_plain()));
+}
+
+#[test]
+fn hovered_links_keep_their_color_over_a_readable_tint() {
+    for name in theme::ALL
+        .iter()
+        .map(|t| t.name)
+        .filter(|n| !n.starts_with("ansi"))
+    {
+        theme::set_active(name);
+        let link = theme::md_link();
+        let tint = theme::link_hover_bg(theme::background(), link);
+        assert_ne!(tint, theme::background(), "{name}");
+        assert!(
+            contrast(link, tint) >= 3.0,
+            "{name}: {:.2}",
+            contrast(link, tint)
+        );
+    }
+}
+
+#[test]
+fn emphasis_in_a_heading_keeps_the_heading_color() {
+    for t in theme::ALL {
+        theme::set_active(t.name);
+        for (level, source) in [
+            (3, "### Step *one* and <u>two</u>"),
+            (4, "#### Note **bold** and ~~gone~~"),
+        ] {
+            let lines = vibe_rs::ui::markdown::render(source, 80);
+            let heading = theme::md_heading(level).fg;
+            for span in lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .filter(|span| !span.content.trim().is_empty())
+            {
+                assert_eq!(span.style.fg, heading, "{} {:?}", t.name, span.content);
+            }
+        }
+    }
 }

@@ -38,12 +38,25 @@ runtime connection moves. Ownership stays as in
   target `pre_tool_call` hooks) rather than crossing the Session API; plugin-owned
   MCP servers remain explicitly excluded from target MCP Apps (refused with
   `mcp_app_unknown_server` and emitting no `mcp_app` metadata). What target
-  Sessions do not support yet (such as client-supplied environments on resume
-  or unsupported provider API styles)
+  Sessions do not support yet (such as unsupported provider API styles)
   is refused with `NOT_IMPLEMENTED` and reason `target_runtime_unsupported`.
 - **Direct calls are gaps.** On that path, a direct call to a runtime object is
   allowed only where the Session API has no procedure or field for the request.
-  Each one is temporary and is removed when the procedure or field exists.
+  Each one is temporary and is removed when the procedure or field exists. Two
+  narrow temporary exceptions read saved child storage directly without
+  reopening or starting idle subagents:
+  - Cold-resume preflight validates a running child's saved journal, snapshot,
+    and Core checkpoint before counting recovery attempts via `local_store` and
+    `local_saved` (`_load_and_verify_running_child_state` in
+    `vibe/app_server/_target_recovery.py`, invoked only from `prepare_reopen`).
+  - Resume (including when the root is resident) and closed-source fork check
+    saved child `client:*` hook bindings without opening the unloaded child via
+    `load_reopen_snapshot` and `load_reopen_state` (backed by `local_saved`
+    storage helpers in `_read_saved_child_conflict` and
+    `_verify_saved_children_without_root_lock` of
+    `vibe/app_server/_target_session_store.py`).
+  Both are temporary until `agents/harness/` exposes a typed non-reopening
+  Session API preflight for recovery status and ordered saved hook bindings.
 - **No product extension point.** Vibe-only data does not become a Session API
   extension. Data the runtime produces becomes a Session API field. The app
   server keeps its own per-Session data in its files in the Session folder

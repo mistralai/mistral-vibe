@@ -12,13 +12,18 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
+from urllib.parse import urlsplit
+
+import httpx2
 
 from vibe.core.config import ProviderConfig
 from vibe.core.config._defaults import (
     DEFAULT_CONSOLE_BASE_URL,
+    DEFAULT_MISTRAL_API_BASE,
     DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
     DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
 )
+from vibe.core.platform_auth import is_mistral_platform_host
 from vibe.setup.auth import (
     BrowserSignInAttempt,
     BrowserSignInError,
@@ -26,6 +31,7 @@ from vibe.setup.auth import (
     BrowserSignInService,
     HttpBrowserSignInGateway,
 )
+from vibe.setup.auth._oidc_config import oidc_enabled
 from vibe.setup.auth.api_key_persistence import (
     ProviderCredentialsPersistRequest,
     ProviderCredentialsPersistResult,
@@ -33,13 +39,20 @@ from vibe.setup.auth.api_key_persistence import (
     persist_provider_credentials,
     resolve_api_key_provider,
 )
+from vibe.setup.auth.auth_state import (
+    supports_cli_oidc_provider,
+    targets_default_mistral_console,
+)
+from vibe.setup.auth.browser_sign_in_gateway import normalize_url_origin
 from vibe.setup.auth.onboarding_context import (
+    MISTRAL_SIGN_IN_URLS,
     OnboardingContext,
     browser_auth_account_base,
     browser_auth_requires_origin_rewrite,
     is_valid_custom_domain,
     pinned_console_api_base,
     resolve_browser_auth_urls,
+    with_sign_in_urls,
 )
 from vibe.setup.auth.whoami import resolve_tenant_domains
 
@@ -97,18 +110,65 @@ def custom_domain_of(provider: ProviderConfig) -> str | None:
     return base_url
 
 
+type _NormalizedBrowserAuthUrlKey = (
+    tuple[str, str, int | None, str | None, str | None, str, str, str] | str
+)
+
+
+def _normalized_browser_auth_url_key(url: str) -> _NormalizedBrowserAuthUrlKey:
+    """Canonical comparison key for a browser-auth URL.
+
+    Normalizes scheme case, hostname case, default HTTP(S) port, and trailing
+    path slashes while preserving non-default ports, paths, query, fragment,
+    and userinfo. Falls back to the raw URL on malformed ports so hand-edited
+    config never crashes or falsely matches a valid origin.
+    """
+    try:
+        parsed = urlsplit(url)
+        scheme, host, port = normalize_url_origin(parsed)
+    except ValueError:
+        return url
+    if not host:
+        return url
+    return (
+        scheme,
+        host,
+        port,
+        parsed.username,
+        parsed.password,
+        parsed.path.rstrip("/"),
+        parsed.query,
+        parsed.fragment,
+    )
+
+
+def _normalized_tenant_urls(
+    provider: ProviderConfig,
+) -> tuple[_NormalizedBrowserAuthUrlKey, _NormalizedBrowserAuthUrlKey] | None:
+    if not provider.browser_auth_base_url:
+        return None
+    base_url, api_base_url = resolve_browser_auth_urls(
+        provider.browser_auth_base_url, provider.browser_auth_api_base_url
+    )
+    return (
+        _normalized_browser_auth_url_key(base_url),
+        _normalized_browser_auth_url_key(api_base_url),
+    )
+
+
 def is_same_tenant(requested: ProviderConfig, current: ProviderConfig) -> bool:
     """Compare the sign-in URLs that identify a tenant.
 
-    Configured URLs may be hand-written (trailing slash, no scheme), so both
-    sides go through the normalization applied to a requested custom domain.
+    Configured URLs may be hand-written (trailing slash, no scheme, uppercase
+    scheme/host, explicit default port), so both sides are resolved and
+    compared by normalized origin and path.
     """
-    if not requested.browser_auth_base_url or not current.browser_auth_base_url:
-        return False
-    return resolve_browser_auth_urls(
-        requested.browser_auth_base_url, requested.browser_auth_api_base_url
-    ) == resolve_browser_auth_urls(
-        current.browser_auth_base_url, current.browser_auth_api_base_url
+    requested_urls = _normalized_tenant_urls(requested)
+    current_urls = _normalized_tenant_urls(current)
+    return (
+        requested_urls is not None
+        and current_urls is not None
+        and requested_urls == current_urls
     )
 
 
@@ -135,6 +195,31 @@ async def _default_credentials_persister(
     request: ProviderCredentialsPersistRequest,
 ) -> ProviderCredentialsPersistResult:
     return await persist_provider_credentials(request)
+
+
+def _is_mistral_platform_url(url: str) -> bool:
+    try:
+        return is_mistral_platform_host(url)
+    except (ValueError, httpx2.InvalidURL):
+        return False
+
+
+def reset_api_base_for_mistral_default(
+    resolved: ProviderConfig, current: ProviderConfig
+) -> ProviderConfig:
+    """Canonicalize default Mistral console sign-in URLs and, when switching
+    from another console tenant back to the unsplit default Mistral console,
+    reset a non-Mistral tenant ``api_base`` to the default Mistral API base
+    (while preserving same-tenant custom gateways and ``preserve_api_base``).
+    """
+    if not targets_default_mistral_console(resolved):
+        return resolved
+    canonical = with_sign_in_urls(resolved, MISTRAL_SIGN_IN_URLS)
+    if is_same_tenant(canonical, current):
+        return canonical
+    if canonical.preserve_api_base or _is_mistral_platform_url(canonical.api_base):
+        return canonical
+    return canonical.model_copy(update={"api_base": DEFAULT_MISTRAL_API_BASE})
 
 
 class DelegatedBrowserSignInController:
@@ -187,9 +272,9 @@ class DelegatedBrowserSignInController:
                 provider, pinned, pinned_console_api_base(provider, pinned)
             )
         if sign_in_target is None:
-            return provider
-        if sign_in_target == SIGN_IN_TARGET_MISTRAL:
-            return provider.model_copy(
+            resolved = provider
+        elif sign_in_target == SIGN_IN_TARGET_MISTRAL:
+            resolved = provider.model_copy(
                 update={
                     "browser_auth_base_url": DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
                     "browser_auth_api_base_url": (
@@ -198,28 +283,39 @@ class DelegatedBrowserSignInController:
                     "browser_auth_allow_origin_rewrite": False,
                 }
             )
-        if sign_in_target != SIGN_IN_TARGET_CUSTOM:
+        elif sign_in_target == SIGN_IN_TARGET_CUSTOM:
+            if not isinstance(domain, str) or not is_valid_custom_domain(domain):
+                raise InvalidSignInRequestError(
+                    f"Invalid custom sign-in domain: {domain!r}"
+                )
+            # api_base_url is the browser-auth /api sign-in base, not the /v1 LLM API
+            # base. Callers behind a split-horizon proxy pass the CLI-reachable host
+            # here; absent (or empty), it is derived as domain/api (prior behavior).
+            # A non-string value is a client bug and is rejected rather than ignored.
+            if api_base_url is not None and not isinstance(api_base_url, str):
+                raise InvalidSignInRequestError(
+                    f"Invalid custom sign-in API base URL: {api_base_url!r}"
+                )
+            api_base_arg = (
+                api_base_url.strip() if isinstance(api_base_url, str) else None
+            )
+            if api_base_arg and not is_valid_custom_domain(api_base_arg):
+                raise InvalidSignInRequestError(
+                    f"Invalid custom sign-in API base URL: {api_base_arg!r}"
+                )
+            resolved = self._provider_for_console_url(
+                provider, domain, api_base_arg or None
+            )
+        else:
             raise InvalidSignInRequestError(
                 f"Unsupported sign-in target: {sign_in_target}"
             )
-        if not isinstance(domain, str) or not is_valid_custom_domain(domain):
+        resolved = reset_api_base_for_mistral_default(resolved, provider)
+        if oidc_enabled() and supports_cli_oidc_provider(resolved):
             raise InvalidSignInRequestError(
-                f"Invalid custom sign-in domain: {domain!r}"
+                "Default Mistral sign-in uses OIDC; use setup/oidc-start instead."
             )
-        # api_base_url is the browser-auth /api sign-in base, not the /v1 LLM API
-        # base. Callers behind a split-horizon proxy pass the CLI-reachable host
-        # here; absent (or empty), it is derived as domain/api (prior behavior).
-        # A non-string value is a client bug and is rejected rather than ignored.
-        if api_base_url is not None and not isinstance(api_base_url, str):
-            raise InvalidSignInRequestError(
-                f"Invalid custom sign-in API base URL: {api_base_url!r}"
-            )
-        api_base_arg = api_base_url.strip() if isinstance(api_base_url, str) else None
-        if api_base_arg and not is_valid_custom_domain(api_base_arg):
-            raise InvalidSignInRequestError(
-                f"Invalid custom sign-in API base URL: {api_base_arg!r}"
-            )
-        return self._provider_for_console_url(provider, domain, api_base_arg or None)
+        return resolved
 
     async def start(self, provider: ProviderConfig) -> PendingBrowserSignIn:
         service = self._service_factory(provider)

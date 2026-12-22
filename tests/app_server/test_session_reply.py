@@ -512,7 +512,7 @@ async def test_a_detached_starters_task_and_messages_are_delegated_requests(
     assert task is not None
     assert (task.text, task.delegated) == ("Tidy up", True)
     assert message is not None
-    assert message.text.endswith("Now the docs")
+    assert message.text.endswith("Now the docs\n</session_message>")
     assert message.delegated
     await host.shutdown()
 
@@ -647,7 +647,7 @@ async def test_a_message_from_a_starter_that_was_cleared_is_a_delegated_request(
     # Assert
     request = host._host.request_in_force(child.session_id)
     assert request is not None
-    assert request.text.endswith("Now the docs")
+    assert request.text.endswith("Now the docs\n</session_message>")
     assert request.delegated
     await host.shutdown()
 

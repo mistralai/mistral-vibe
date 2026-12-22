@@ -123,6 +123,13 @@ class UsageSnapshot(BaseModel):
     cached_input_tokens: int = Field(default=0, ge=0)
 
 
+class RunningTurnAgent(BaseModel):
+    """Agent applied to an unfinished turn when a mid-turn agent switch is pending."""
+
+    turn_id: str = Field(min_length=1)
+    agent: str = Field(min_length=1)
+
+
 class SessionMetadata(BaseModel):
     """The app server's ``meta.json``, written by ``_session_data_store``.
 
@@ -243,6 +250,14 @@ class SessionMetadata(BaseModel):
     # Notes for the model a change made while no process held the session,
     # such as a move to another directory; its next turn sends and clears them.
     pending_context_notes: list[str] = Field(default_factory=list)
+    # Agent applied to an unfinished turn while a mid-turn agent switch is
+    # pending, so live resume and cold recovery keep its hook scope and defer
+    # instruction replacement until the turn ends. ``None`` when no mid-turn
+    # switch is pending (absent in older builds); a fork starts idle so it
+    # never carries over.
+    running_turn_agent: RunningTurnAgent | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # The git repository and the checkout (main or linked worktree) the
     # session's folder belongs to, recorded when the folder is set so a session
     # still groups and reads by them once the folder is gone.

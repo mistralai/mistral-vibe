@@ -278,14 +278,10 @@ pub(crate) fn builtin_direct_tools(config: &HarnessConfig) -> Vec<ToolDefinition
                 parameters: tool.descriptor.input_schema,
             }),
     );
-    if let Some(spec) = skills::direct_tool(
-        config.settings.tools.skills,
-        config.skills(),
-        config.settings.context.catalogs,
-    ) {
+    if let Some(spec) = skills::direct_tool(config) {
         tools.push(ToolDefinition {
             name: spec.name.direct_name().to_string(),
-            description: spec.description.to_string(),
+            description: spec.description,
             parameters: spec.input_schema,
         });
     }

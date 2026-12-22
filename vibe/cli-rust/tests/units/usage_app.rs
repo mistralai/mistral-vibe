@@ -3,7 +3,9 @@
 use serde_json::{json, Value};
 use vibe_rs::app::App;
 use vibe_rs::post_ready::AccountReads;
-use vibe_rs::usage_app::{agent_statistics, budget_note, no_budget_reason, pending_text, Stat};
+use vibe_rs::usage_app::{
+    agent_statistics, budget_note, no_budget_reason, pending_text, windows, Stat,
+};
 
 use crate::support::{render, rows};
 
@@ -32,6 +34,182 @@ fn the_note_gives_the_reset_date_and_what_happens_past_the_allowance() {
             expected,
             "{budget}"
         );
+    }
+}
+
+fn with_windows(month: f64, week: Value, day: Value) -> Value {
+    json!({ "budget": {
+        "usagePercentage": month,
+        "resetAt": "2027-01-01T00:00:00Z",
+        "windows": [
+            { "name": "week", "usagePercentage": week["used"], "resetsAt": week["resets"] },
+            // A window the client does not know: left out.
+            { "name": "day", "usagePercentage": day["used"], "resetsAt": day["resets"] },
+        ],
+    } })
+}
+
+#[test]
+fn the_week_says_when_it_resets_or_why_it_has_no_reset() {
+    let rows = |week: Value| {
+        windows(&with_windows(
+            42.0,
+            week,
+            json!({ "used": 100.0, "resets": "2026-12-25T09:00:00Z" }),
+        ))
+        .into_iter()
+        .map(|window| (window.label, window.percent, window.note))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(json!({ "used": 70.0, "resets": "2026-12-21T09:00:00Z" })),
+        [(
+            "Week".to_owned(),
+            70.0,
+            "Resets Mon 21 Dec, 09:00 UTC".to_owned()
+        )]
+    );
+    assert_eq!(
+        rows(json!({ "used": 0.0, "resets": null })),
+        [(
+            "Week".to_owned(),
+            0.0,
+            "Starts with your next included usage".to_owned()
+        )]
+    );
+    // Started, but Billing sent no reset time yet.
+    assert_eq!(
+        rows(json!({ "used": 30.0, "resets": null })),
+        [(
+            "Week".to_owned(),
+            30.0,
+            "Reset time not known yet".to_owned()
+        )]
+    );
+    // Billing sends a window staff set to 0 as spent with no reset.
+    assert_eq!(
+        rows(json!({ "used": 100.0, "resets": null })),
+        [(
+            "Week".to_owned(),
+            100.0,
+            "No included usage here".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_plan_without_a_week_shows_no_window() {
+    let account = json!({ "budget": {
+        "usagePercentage": 10.0,
+        "resetAt": "2027-01-01T00:00:00Z",
+        "windows": [
+            { "name": "fortnight", "usagePercentage": 100.0, "resetsAt": "2026-12-21T09:00:00Z" },
+        ],
+    } });
+    assert!(windows(&account).is_empty());
+    assert_eq!(
+        budget_note(&account),
+        "Resets on 1 Jan 2027 · Pay-as-you-go off: Vibe Code pauses at 100%"
+    );
+}
+
+#[test]
+fn with_pay_as_you_go_a_spent_week_pauses_nothing() {
+    let mut account = with_windows(
+        60.0,
+        json!({ "used": 100.0, "resets": "2026-12-21T09:00:00Z" }),
+        json!({ "used": 0.0, "resets": null }),
+    );
+    account["budget"]["paygEnabled"] = json!(true);
+    assert_eq!(
+        budget_note(&account),
+        "Resets on 1 Jan 2027 · Pay-as-you-go on: usage past 100% is billed"
+    );
+
+    // A spent month keeps its own line, whatever its week.
+    let mut month_spent = with_windows(
+        100.0,
+        json!({ "used": 100.0, "resets": "2026-12-21T09:00:00Z" }),
+        json!({ "used": 0.0, "resets": null }),
+    );
+    month_spent["budget"]["paygEnabled"] = json!(false);
+    assert_eq!(
+        budget_note(&month_spent),
+        "Resets on 1 Jan 2027 · Vibe Code is paused until it resets"
+    );
+}
+
+#[test]
+fn a_spent_week_pauses_vibe_code_until_it_resets() {
+    // The unknown window, spent until later, does not move the date.
+    let account = with_windows(
+        60.0,
+        json!({ "used": 100.0, "resets": "2026-12-21T09:00:00Z" }),
+        json!({ "used": 100.0, "resets": "2026-12-25T09:00:00Z" }),
+    );
+    assert_eq!(
+        budget_note(&account),
+        "Resets on 1 Jan 2027 · Vibe Code is paused until Mon 21 Dec, 09:00 UTC"
+    );
+
+    // 99.6% is still served.
+    let almost = with_windows(
+        60.0,
+        json!({ "used": 99.6, "resets": "2026-12-21T09:00:00Z" }),
+        json!({ "used": 100.0, "resets": "2026-12-25T09:00:00Z" }),
+    );
+    assert_eq!(
+        budget_note(&almost),
+        "Resets on 1 Jan 2027 · Pay-as-you-go off: Vibe Code pauses at 100%"
+    );
+
+    // A spent week with no reset promises no date.
+    let zeroed = with_windows(
+        60.0,
+        json!({ "used": 100.0, "resets": null }),
+        json!({ "used": 0.0, "resets": null }),
+    );
+    assert_eq!(
+        budget_note(&zeroed),
+        "Resets on 1 Jan 2027 · Vibe Code is paused"
+    );
+}
+
+#[test]
+fn the_app_shows_a_gauge_and_a_note_for_the_week() {
+    let mut app = App::default();
+    app.session.startup_config.active_model = "mistral-medium-3.5".into();
+    let mut account = with_windows(
+        42.0,
+        json!({ "used": 100.0, "resets": "2026-12-21T09:00:00Z" }),
+        json!({ "used": 100.0, "resets": "2026-12-25T09:00:00Z" }),
+    );
+    account["status"] = json!("ready");
+    let reads = AccountReads {
+        identity: Value::Null,
+        account,
+        auth: None,
+    };
+    app.whoami.store("mistral-medium-3.5".into(), reads);
+
+    let screen = rows(&render(100, 30, |frame| {
+        vibe_rs::ui::usage_app::draw(&mut app, frame, frame.area())
+    }))
+    .join("\n");
+
+    for text in [
+        "Month",
+        "42% used",
+        "Vibe Code is paused until Mon 21 Dec, 09:00 UTC",
+        "Week",
+        "100% used",
+        "Resets Mon 21 Dec, 09:00 UTC",
+        "Agent Statistics",
+    ] {
+        assert!(screen.contains(text), "{text} missing from:\n{screen}");
+    }
+    for text in ["Day ", "25 Dec"] {
+        assert!(!screen.contains(text), "{text} shown in:\n{screen}");
     }
 }
 

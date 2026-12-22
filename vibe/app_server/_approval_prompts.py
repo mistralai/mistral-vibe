@@ -97,6 +97,9 @@ class ApprovalPrompts:
         gate: str | None = None
         if approval.outside_default_scope:
             choices = list(_NON_REMEMBERING_CHOICES)
+        elif rules.held_reason is not None:
+            gate = "guard"
+            choices = list(_NON_REMEMBERING_CHOICES)
         elif rules.git_hold is not None:
             gate = "guard"
             choices = (

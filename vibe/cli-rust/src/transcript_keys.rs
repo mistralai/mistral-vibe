@@ -78,7 +78,7 @@ fn page(app: &mut App, up: bool) {
         .mouse_regions
         .iter()
         .rev()
-        .find(|region| region.target == MouseTarget::Transcript)
+        .find(|region| region.target == MouseTarget::Transcript && region.scrollbar.is_none())
         .map(|region| region.area.height)
     else {
         return;

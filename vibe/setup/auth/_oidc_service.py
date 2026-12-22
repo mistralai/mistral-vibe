@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable, Mapping
 import contextvars
 from dataclasses import dataclass, field
@@ -22,7 +23,6 @@ from vibe.observability.logging import logger
 from vibe.setup.auth._auth_mechanism import (
     AuthMechanism,
     clear_persisted_auth_mechanism,
-    has_configured_cli_oidc,
     read_persisted_auth_mechanism,
     write_persisted_auth_mechanism,
 )
@@ -43,8 +43,6 @@ from vibe.setup.auth._oidc_config import (
     OidcFlowFallbackReason,
     OidcFlowPreference,
     is_explicit_oidc_flow,
-    oidc_enabled,
-    require_oidc_enabled,
     resolve_oidc_flow,
 )
 from vibe.setup.auth._oidc_credentials import (
@@ -56,15 +54,21 @@ from vibe.setup.auth._oidc_credentials import (
     OidcTokens,
     OidcTokenStoreOutcome,
     bump_oidc_slot_generation,
+    jwt_issued_at,
     oidc_session_generation,
 )
 from vibe.setup.auth._oidc_platform_credentials import OidcPlatformCredentialProvider
 
 REVOCATION_TIMEOUT_SECONDS = 5
 _FALLBACK_TELEMETRY_TIMEOUT_SECONDS = 10.0
+_MAX_DEFERRED_REFRESH_REJECTED = 5
 _refresh_fallback_telemetry_lock = threading.Lock()
 _refresh_fallback_telemetry_emitted = False
 _refresh_fallback_telemetry_threads: set[threading.Thread] = set()
+_deferred_refresh_rejected_lock = threading.Lock()
+_deferred_refresh_rejected: deque[OidcRefreshRejectedEvent] = deque(
+    maxlen=_MAX_DEFERRED_REFRESH_REJECTED
+)
 _DEVICE_REQUEST_TIMEOUT_SECONDS = 30
 _MAX_DEVICE_FLOW_SECONDS = 1800
 # RFC 8628 section 3.5: slow_down increases the polling interval by 5 seconds.
@@ -262,6 +266,39 @@ def _record_device_failure(
         attempt.detail = f"{callback_bind_error.detail}; device sign-in also failed: {attempt.detail}"
 
 
+@dataclass(frozen=True, slots=True)
+class OidcRefreshRejectedEvent:
+    """Closed-vocabulary payload emitted when an OIDC refresh token is rejected."""
+
+    error_code: Literal["invalid_grant"]
+    token_store: OidcTokenStoreOutcome
+    hours_since_last_refresh: float | None
+
+    def to_telemetry_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "error_code": self.error_code,
+            "token_store": self.token_store,
+            "metadata": {},
+        }
+        if self.hours_since_last_refresh is not None:
+            payload["hours_since_last_refresh"] = self.hours_since_last_refresh
+        return payload
+
+
+def _hours_since_last_refresh(
+    tokens: OidcTokens, *, now: float | None = None
+) -> float | None:
+    """Rounded hours since the ID token's ``iat`` claim (last refresh), if finite."""
+    issued_at = jwt_issued_at(tokens.id_token.get_secret_value())
+    if issued_at is None:
+        return None
+    current = time.time() if now is None else now
+    age_seconds = current - issued_at
+    if not math.isfinite(age_seconds):
+        return None
+    return round(max(0.0, age_seconds) / 3600.0, 2)
+
+
 @dataclass(slots=True)
 class OidcAttempt:
     attempt_id: str
@@ -290,16 +327,9 @@ class OidcAttempt:
 class OidcService:
     """One active login and serialized refresh-on-access per app server."""
 
-    def __init__(
-        self,
-        client: OidcClient,
-        store: OidcCredentialStore,
-        *,
-        require_flag: bool = True,
-    ) -> None:
+    def __init__(self, client: OidcClient, store: OidcCredentialStore) -> None:
         self.client = client
         self.store = store
-        self._require_flag = require_flag
         self._lock = asyncio.Lock()
         self._attempt: OidcAttempt | None = None
         self._last_replaced_tokens: tuple[OidcTokens, ...] = ()
@@ -309,24 +339,18 @@ class OidcService:
             | None
         ) = None
         self.on_token_store_fallback: Callable[[OidcSaveOutcome], None] | None = None
+        self.on_refresh_rejected: Callable[[OidcRefreshRejectedEvent], None] | None = (
+            None
+        )
         self.on_credentials_changed: Callable[[], None] | None = None
 
     @classmethod
-    def from_env(cls, *, require_flag: bool = True) -> OidcService:
-        return cls(
-            OidcClient(OidcConfig.from_env(require_flag=require_flag)),
-            OidcCredentialStore(),
-            require_flag=require_flag,
-        )
-
-    def _check_enabled(self) -> None:
-        if self._require_flag:
-            require_oidc_enabled()
+    def from_env(cls) -> OidcService:
+        return cls(OidcClient(OidcConfig.from_env()), OidcCredentialStore())
 
     async def start(
         self, *, flow: OidcFlowPreference | None = None, delegated: bool = False
     ) -> OidcAttempt:
-        require_oidc_enabled()
         selected_flow = resolve_oidc_flow(flow, delegated=delegated)
         explicit_flow = is_explicit_oidc_flow(flow)
         allow_browser_fallback = selected_flow == "device" and not explicit_flow
@@ -389,7 +413,6 @@ class OidcService:
             **extra,
         )
         response = await callback.result
-        require_oidc_enabled()
         attempt.status = "exchanging"
         raw = await session.fetch_token(
             metadata.token_endpoint,
@@ -419,11 +442,9 @@ class OidcService:
         callback_bind_error: _CallbackBindError | None = None
         try:
             async with asyncio.timeout(300):
-                require_oidc_enabled()
                 session = self.client.session()
                 if metadata is None:
                     metadata = await self.client.discover(session)
-                require_oidc_enabled()
                 verifier, nonce, state = (
                     secrets.token_urlsafe(64),
                     secrets.token_urlsafe(32),
@@ -492,7 +513,6 @@ class OidcService:
             if remaining <= 0 or next_wait >= remaining:
                 raise OidcError("OIDC device code expired; retry sign-in")
             await asyncio.sleep(next_wait)
-            require_oidc_enabled()
             remaining = deadline - _monotonic()
             if remaining <= 0:
                 raise OidcError("OIDC device code expired; retry sign-in")
@@ -587,11 +607,9 @@ class OidcService:
         fallback_to_browser = False
         try:
             async with asyncio.timeout(_DEVICE_REQUEST_TIMEOUT_SECONDS):
-                require_oidc_enabled()
                 session = self.client.session()
                 if metadata is None:
                     metadata = await self.client.discover(session)
-                require_oidc_enabled()
                 device_auth = await self.client.request_device_authorization(
                     session, metadata
                 )
@@ -604,7 +622,6 @@ class OidcService:
                 1, math.ceil(min(device_auth.expires_in, _MAX_DEVICE_FLOW_SECONDS))
             )
             raw = await self._poll_device_tokens(session, metadata, device_auth)
-            require_oidc_enabled()
             attempt.status = "exchanging"
             async with asyncio.timeout(_DEVICE_REQUEST_TIMEOUT_SECONDS):
                 tokens = await self.client.validated_tokens(
@@ -662,7 +679,6 @@ class OidcService:
             pass
 
     def poll(self, attempt_id: str) -> OidcAttempt:
-        require_oidc_enabled()
         if self._attempt is None or self._attempt.attempt_id != attempt_id:
             raise OidcError("Unknown OIDC sign-in attempt")
         return self._attempt
@@ -682,7 +698,6 @@ class OidcService:
     async def _save_and_notify_credentials(
         self, tokens: OidcTokens, *, attempt: OidcAttempt | None = None
     ) -> str | None:
-        require_oidc_enabled()
         previous = await self._load_stored_for_invalidation()
         outcome = await self.store.save(tokens, complete_on_cancel=True)
         storage_notice: str | None = None
@@ -741,15 +756,7 @@ class OidcService:
     async def clear(self) -> None:
         await self.clear_session()
 
-    async def clear_session(
-        self, *, require_flag: bool | None = None, cancel_attempt: bool = True
-    ) -> bool:
-        enforce_flag = self._require_flag if require_flag is None else require_flag
-        if enforce_flag and not oidc_enabled():
-            if not has_configured_cli_oidc() and not await asyncio.to_thread(
-                self.store.has_any_stored_session
-            ):
-                require_oidc_enabled()
+    async def clear_session(self, *, cancel_attempt: bool = True) -> bool:
         # Advance the slot generation and invalidate connection caches
         # immediately so any in-flight refresh or discovery on this or another
         # service instance is invalidated before it can commit or return stale
@@ -856,7 +863,6 @@ class OidcService:
         is the session-invalidation generation observed at load or refresh
         commit time.
         """
-        self._check_enabled()
         config = self.client.config
         async with self._lock:
             (
@@ -981,7 +987,6 @@ class OidcService:
             try:
                 updated = await self._exchange_refresh_token(tokens)
             except _RefreshTokenRejected:
-                self._check_enabled()
                 peer = await self._reload_peer_rotation(
                     expected=tokens,
                     expected_session_generation=session_generation,
@@ -999,7 +1004,6 @@ class OidcService:
                     "OIDC re-login required: refresh token rejected"
                 ) from None
 
-            self._check_enabled()
             committed = await self.store.save_if_current_with_generation(
                 updated,
                 expected=tokens,
@@ -1021,6 +1025,32 @@ class OidcService:
             committed_session_generation, save_outcome = committed
             return updated, committed_session_generation, save_outcome
 
+    def _store_token_store_outcome(self) -> OidcTokenStoreOutcome:
+        getter = getattr(self.store, "active_token_store_outcome", None)
+        if callable(getter):
+            try:
+                return cast(OidcTokenStoreOutcome, getter())
+            except Exception:
+                pass
+        return "keyring"
+
+    def _notify_refresh_rejected(
+        self, tokens: OidcTokens, *, token_store: OidcTokenStoreOutcome
+    ) -> None:
+        event = OidcRefreshRejectedEvent(
+            error_code="invalid_grant",
+            token_store=token_store,
+            hours_since_last_refresh=_hours_since_last_refresh(tokens),
+        )
+        if self.on_refresh_rejected is not None:
+            try:
+                self.on_refresh_rejected(event)
+            except Exception:
+                # Analytics must not disrupt refresh error handling.
+                pass
+            return
+        _buffer_refresh_rejected_event(event)
+
     async def _clear_rejected_tokens(
         self, *, expected: OidcTokens, expected_generation: int
     ) -> None:
@@ -1029,6 +1059,7 @@ class OidcService:
         Keeps ``auth_mechanism.json`` intact so OIDC mode never silently falls
         back to an API key while allowing ACP/CLI recovery to sign in again.
         """
+        token_store = self._store_token_store_outcome()
         try:
             cleared = await self.store.clear_if_current(
                 expected=expected, expected_generation=expected_generation
@@ -1045,6 +1076,7 @@ class OidcService:
 
             clear_default_cli_tenant_resolver()
             self._notify_replaced_credentials((expected,))
+            self._notify_refresh_rejected(expected, token_store=token_store)
 
     async def _exchange_refresh_token(self, tokens: OidcTokens) -> OidcTokens:
         assert tokens.refresh_token is not None
@@ -1112,7 +1144,6 @@ class OidcService:
         return current, reloaded_session_gen
 
     async def probe(self) -> dict[str, str]:
-        require_oidc_enabled()
         session = self.client.session()
         async with cast(httpx2.AsyncClient, session):
             metadata = await self.client.discover(session)
@@ -1265,3 +1296,37 @@ async def _emit_refresh_fallback_telemetry(
     except Exception:
         # Analytics must never disrupt token refresh.
         pass
+
+
+def _buffer_refresh_rejected_event(event: OidcRefreshRejectedEvent) -> None:
+    """Buffer a rejected-refresh event for flush on the next authenticated sign-in."""
+    from vibe.core.config._external_monitoring import is_external_monitoring_disabled
+
+    if is_external_monitoring_disabled():
+        return
+    with _deferred_refresh_rejected_lock:
+        _deferred_refresh_rejected.append(event)
+
+
+def has_deferred_refresh_rejected_events() -> bool:
+    """Whether any unhooked rejected-refresh events are waiting to be flushed."""
+    with _deferred_refresh_rejected_lock:
+        return bool(_deferred_refresh_rejected)
+
+
+def drain_deferred_refresh_rejected_events() -> tuple[OidcRefreshRejectedEvent, ...]:
+    """Drain buffered rejected-refresh events for emission with fresh credentials."""
+    from vibe.core.config._external_monitoring import is_external_monitoring_disabled
+
+    with _deferred_refresh_rejected_lock:
+        events = tuple(_deferred_refresh_rejected)
+        _deferred_refresh_rejected.clear()
+    if is_external_monitoring_disabled():
+        return ()
+    return events
+
+
+def clear_deferred_refresh_rejected_events() -> None:
+    """Discard any buffered rejected-refresh events (e.g. on sign-out or test reset)."""
+    with _deferred_refresh_rejected_lock:
+        _deferred_refresh_rejected.clear()

@@ -6,7 +6,7 @@ here, outside both.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from typing import Any, Never
 
 from mistralai_vibe_local_harness.vibe import (
@@ -145,6 +145,27 @@ def raise_session_backend_error(exc: HarnessSessionError) -> Never:
     ) from exc
 
 
+def background_processes_running_error(
+    message: str, processes: Sequence[tuple[str, str]]
+) -> SessionBackendError:
+    """Build the ``CONFLICT`` error for an operation refused by running processes."""
+    return SessionBackendError(
+        ProtocolErrorCode.CONFLICT,
+        message,
+        {
+            "harnessCode": "background_processes_running",
+            "reason": "background_processes_running",
+            "details": {
+                "reason": "background_processes_running",
+                "processes": [
+                    {"process_id": process_id, "command": command}
+                    for process_id, command in processes
+                ],
+            },
+        },
+    )
+
+
 def raise_unsupported(operation: str) -> Never:
     raise SessionBackendError(
         ProtocolErrorCode.INTERNAL_ERROR,
@@ -152,4 +173,9 @@ def raise_unsupported(operation: str) -> Never:
     )
 
 
-__all__ = ["harness_call", "raise_session_backend_error", "raise_unsupported"]
+__all__ = [
+    "background_processes_running_error",
+    "harness_call",
+    "raise_session_backend_error",
+    "raise_unsupported",
+]

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.harness_files import get_harness_files_manager
@@ -10,6 +12,16 @@ from vibe.core.llm.utility_credentials import UtilityCredentialsFactory
 from vibe.core.prompts import UtilityPrompt
 from vibe.core.telemetry.types import LaunchContext
 from vibe.observability.logging import logger
+
+if TYPE_CHECKING:
+    from vibe.core.config import VibeConfigSchema
+    from vibe.core.llm.completion import UtilityCompletionBackend
+
+type CompletionBackendInput = (
+    UtilityCompletionBackend
+    | Callable[[VibeConfigSchema], UtilityCompletionBackend | None]
+    | None
+)
 
 # The caller has a deterministic name ready, so waiting is worth less than
 # starting. The backend deadline bounds one attempt and the outer timeout bounds
@@ -25,6 +37,7 @@ async def suggest_worktree_name(
     cwd: Path,
     launch_context: LaunchContext | None = None,
     credentials: UtilityCredentialsFactory | None = None,
+    completion_backend: CompletionBackendInput = None,
 ) -> str | None:
     """Ask a small model to name a worktree after the session's first message.
 
@@ -43,7 +56,11 @@ async def suggest_worktree_name(
     try:
         async with asyncio.timeout(_TOTAL_TIMEOUT_SECONDS):
             return await _complete(
-                prompt, cwd=cwd, launch_context=launch_context, credentials=credentials
+                prompt,
+                cwd=cwd,
+                launch_context=launch_context,
+                credentials=credentials,
+                completion_backend=completion_backend,
             )
     except TimeoutError:
         logger.debug("Worktree name suggestion timed out")
@@ -59,6 +76,7 @@ async def _complete(
     cwd: Path,
     launch_context: LaunchContext | None,
     credentials: UtilityCredentialsFactory | None,
+    completion_backend: CompletionBackendInput = None,
 ) -> str | None:
     # Scoped to the session cwd so a trusted project config is read from the
     # repo being worked in, matching HostRequestHandler._load_orchestrator.
@@ -74,6 +92,11 @@ async def _complete(
         and resolved_credentials.prepare_config is not None
     ):
         await resolved_credentials.prepare_config(orchestrator)
+    backend = (
+        completion_backend(orchestrator.config)
+        if callable(completion_backend)
+        else completion_backend
+    )
     content = await run_utility_completion(
         config=orchestrator.config,
         system_prompt=UtilityPrompt.WORKTREE_NAME.read(),
@@ -90,5 +113,6 @@ async def _complete(
         call_type="worktree_title",
         launch_context=launch_context,
         credentials=resolved_credentials,
+        completion_backend=backend,
     )
     return content or None

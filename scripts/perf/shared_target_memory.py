@@ -12,8 +12,9 @@ through the phases of a session's life, and the scenario reports for each phase:
   would otherwise read a bigger peak for the same allocations. The quiet phases (``idle``,
   ``close``, ``reopen_close``) allocate nothing on top of an earlier phase's leftovers and keep
   the rise over their own start, which is what makes a few MiB of transient visible there;
-- ``held``: its steady level after the phase and a full garbage collection in the server, over
-  the level before the session was touched (read after one too). The level before the collection
+- ``held``: its steady level after the phase, a full garbage collection in the server and the
+  free heap given back to the OS (glibc's ``malloc_trim``; nothing on macOS), over the level
+  before the session was touched (read after both too). The level before the collection
   is ``held_uncollected_mib``, with ``gc_unreachable`` (what the collection found in reference
   cycles) and ``gc_objects`` (live objects after it); no limit reads them. Without the collection,
   one 96-turn repeat in ten read about 60 MiB of garbage the server had not collected yet.
@@ -163,7 +164,7 @@ async def _phase(
         "wall_s": round(wall_s, 2),
         **seen,
     }
-    for key in ("gc_objects", "gc_unreachable"):
+    for key in ("gc_objects", "gc_unreachable", "heap_trimmed"):
         if key in collected:
             phase[key] = collected[key]
     return phase
@@ -588,7 +589,7 @@ def render_section(name: str, sc: dict[str, Any]) -> list[str]:
         f"(the lowest for {', '.join(sorted(LOWEST_OF_REPEATS))}), "
         "MiB over the level before the session was touched: the highest level of the phase "
         "(peak; over the phase's start for idle, close and reopen_close) and its steady level "
-        "after a full garbage collection (held).",
+        "after a full garbage collection and the free heap given back (held).",
         "",
         "| phase | "
         + " | ".join(f"{turns}-turn peak | {turns}-turn held" for turns in shapes)

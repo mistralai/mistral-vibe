@@ -400,7 +400,7 @@ def _is_public_mistral_saas_provider(
 
 def _has_valid_public_oidc_config() -> bool:
     try:
-        oidc_config = OidcConfig.from_env(require_flag=False)
+        oidc_config = OidcConfig.from_env()
         resolve_oidc_flow()
     except OidcError:
         return False

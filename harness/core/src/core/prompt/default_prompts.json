@@ -54,5 +54,15 @@
     "note": "<Instructions key=\"{key}\">\n{content}\n</Instructions>",
     "overwrite_note": "Instructions `{key}` have been overwritten: the previous text no longer applies.\n<Instructions key=\"{key}\">\n{content}\n</Instructions>",
     "deletion_note": "Instructions `{key}` no longer apply."
+  },
+  "skills": {
+    "connector_skills": "Connectors can also ship skills. They are not under `## Skill catalog`: a `search_tool_functions` result lists them in the connector's `<skills>` block. Treat them like listed skills: when a request matches a connector skill description, call `skill` with its exact name before you call that connector's tools.",
+    "connector_skills_without_catalog": "Connectors can also ship skills. A `search_tool_functions` result lists them in the connector's `<skills>` block. Treat them like listed skills: when a request matches a connector skill description, call `skill` with its exact name before you call that connector's tools.",
+    "connector_skill_names": "Call `skill` only with a name listed under `## Skill catalog` or in a connector's `<skills>` block returned by `search_tool_functions`. Connector names and unlisted names in skill instructions are not skills.",
+    "connector_skill_names_without_catalog": "Call `skill` only with a name listed in a connector's `<skills>` block returned by `search_tool_functions`. Connector names and unlisted names in skill instructions are not skills.",
+    "connector_skill_names_as_instructions": "You can also call `skill` with a name listed in a connector's `<skills>` block returned by `search_tool_functions`.",
+    "search_note": "Some connectors below ship skills, listed in their `<skills>` block. Before you call such a connector's tools, load each of its skills that matches the request with `skill`.",
+    "tool_description_location": "your system prompt or in a connector's `<skills>` block of a `search_tool_functions` result",
+    "tool_description_location_without_catalog": "a connector's `<skills>` block of a `search_tool_functions` result"
   }
 }

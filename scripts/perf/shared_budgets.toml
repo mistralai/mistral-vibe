@@ -51,9 +51,10 @@
 # raises a held or peak reading by that much at most. Main's worst report stays at least 7.3 MiB
 # under each lowered limit (attach peaks 59.3 and 158.7 against 67 and 166, turn peak 436.5
 # against 471, held 222.5 and 222.9 against 241 to 242 and 235) and each kept held limit has
-# more room. The two attach held rows sit above their peak rows (67 and 166) and so fail nothing
-# today: the peak rows guard attach until main reports of this meter can lower them. The 12-turn
-# reopen peak keeps 75, the 96-turn one 272.
+# more room. The two attach held rows sat above their peak rows (67 and 166) and so failed
+# nothing: the peak rows guarded attach until main reports of this meter lowered the 12-turn one
+# (below); the 96-turn row keeps 172, still above its peak row. The 12-turn reopen peak keeps 75,
+# the 96-turn one 272.
 # `[target/empty] peak_open_fds` was raised for the background worker's stderr pipe (VIBE-7476):
 # one file descriptor while a worker runs, measured 23 on dashboard-prs build 500179.
 # Lowered with Harness 0.1.49 (#105665: shared HTTP pool, MCP loaded lazily) and HAR-1784 (#105360):
@@ -67,6 +68,10 @@
 # 12-turn close, reopen and reopen_close held rows (single repeats reach 105 MiB when no
 # collection has run yet), and the attach held rows (above). The six rows `lower` would add for
 # the target `resident` scenario are left out.
+# `t12_attach_held_mib` was lowered to 62 from 126 main lane reports of memory meter 3, under its
+# peak row (README, "18 Dec: the 12-turn attach held limit comes down").
+# Memory meter 4 (held levels after the free heap is given back): the absolute peak and held rows
+# were set again from 3 lane reports of one head (README, "18 Dec: memory meter 4").
 
 [why]
 total_http_clients = "Each httpx/httpx2 client builds its own connection pool and TLS context instead of reusing the process-shared transport. A new client is a deliberate budget change: raise the row in the same PR and say why."
@@ -224,9 +229,9 @@ shapes_turns = [12, 96]
 t12_attach_core_restores = 2
 t12_attach_cpu_s = 0.8
 t12_attach_fsyncs = 6
-t12_attach_held_mib = 74
+t12_attach_held_mib = 33
 t12_attach_json_dump_kib = 6344
-t12_attach_peak_mib = 67
+t12_attach_peak_mib = 78
 t12_attach_store_read_mib = 63.2
 t12_attach_store_writes = 3
 t12_attach_store_written_mib = 15.8
@@ -234,7 +239,7 @@ t12_attach_worker_restores = 1
 t12_close_core_restores = 0
 t12_close_cpu_s = 0.3
 t12_close_fsyncs = 2
-t12_close_held_mib = 122
+t12_close_held_mib = 13
 t12_close_json_dump_kib = 5
 t12_close_peak_mib = 8
 t12_close_store_read_mib = 0.0
@@ -244,7 +249,7 @@ t12_close_worker_restores = 0
 t12_idle_core_restores = 0
 t12_idle_cpu_s = 0.3
 t12_idle_fsyncs = 0
-t12_idle_held_mib = 122
+t12_idle_held_mib = 41
 t12_idle_json_dump_kib = 2
 t12_idle_peak_mib = 8
 t12_idle_store_read_mib = 0.0
@@ -254,7 +259,7 @@ t12_idle_worker_restores = 0
 t12_reopen_close_core_restores = 0
 t12_reopen_close_cpu_s = 0.3
 t12_reopen_close_fsyncs = 2
-t12_reopen_close_held_mib = 122
+t12_reopen_close_held_mib = 14
 t12_reopen_close_json_dump_kib = 5
 t12_reopen_close_peak_mib = 8
 t12_reopen_close_store_read_mib = 0.0
@@ -264,7 +269,7 @@ t12_reopen_close_worker_restores = 0
 t12_reopen_core_restores = 2
 t12_reopen_cpu_s = 0.8
 t12_reopen_fsyncs = 5
-t12_reopen_held_mib = 122
+t12_reopen_held_mib = 35
 t12_reopen_json_dump_kib = 984
 t12_reopen_peak_mib = 75
 t12_reopen_store_read_mib = 61.8
@@ -274,9 +279,9 @@ t12_reopen_worker_restores = 1
 t12_turn_core_restores = 0
 t12_turn_cpu_s = 2.0
 t12_turn_fsyncs = 63
-t12_turn_held_mib = 122
+t12_turn_held_mib = 41
 t12_turn_json_dump_kib = 13739
-t12_turn_peak_mib = 122
+t12_turn_peak_mib = 139
 t12_turn_store_read_mib = 94.6
 t12_turn_store_writes = 55
 t12_turn_store_written_mib = 291.0
@@ -284,7 +289,7 @@ t12_turn_worker_restores = 0
 t96_attach_core_restores = 2
 t96_attach_cpu_s = 1.4
 t96_attach_fsyncs = 6
-t96_attach_held_mib = 172
+t96_attach_held_mib = 93
 t96_attach_json_dump_kib = 1231
 t96_attach_peak_mib = 166
 t96_attach_store_read_mib = 294.6
@@ -294,7 +299,7 @@ t96_attach_worker_restores = 1
 t96_close_core_restores = 0
 t96_close_cpu_s = 0.3
 t96_close_fsyncs = 2
-t96_close_held_mib = 241
+t96_close_held_mib = 21
 t96_close_json_dump_kib = 5
 t96_close_peak_mib = 8
 t96_close_store_read_mib = 0.0
@@ -304,7 +309,7 @@ t96_close_worker_restores = 0
 t96_idle_core_restores = 0
 t96_idle_cpu_s = 0.3
 t96_idle_fsyncs = 0
-t96_idle_held_mib = 242
+t96_idle_held_mib = 109
 t96_idle_json_dump_kib = 2
 t96_idle_peak_mib = 8
 t96_idle_store_read_mib = 0.0
@@ -314,7 +319,7 @@ t96_idle_worker_restores = 0
 t96_reopen_close_core_restores = 0
 t96_reopen_close_cpu_s = 0.3
 t96_reopen_close_fsyncs = 2
-t96_reopen_close_held_mib = 235
+t96_reopen_close_held_mib = 22
 t96_reopen_close_json_dump_kib = 5
 t96_reopen_close_peak_mib = 8
 t96_reopen_close_store_read_mib = 0.0
@@ -324,9 +329,9 @@ t96_reopen_close_worker_restores = 0
 t96_reopen_core_restores = 2
 t96_reopen_cpu_s = 1.1
 t96_reopen_fsyncs = 5
-t96_reopen_held_mib = 235
+t96_reopen_held_mib = 98
 t96_reopen_json_dump_kib = 42551
-t96_reopen_peak_mib = 272
+t96_reopen_peak_mib = 190
 t96_reopen_store_read_mib = 175.8
 t96_reopen_store_writes = 3
 t96_reopen_store_written_mib = 49.5
@@ -334,9 +339,9 @@ t96_reopen_worker_restores = 1
 t96_turn_core_restores = 0
 t96_turn_cpu_s = 5.8
 t96_turn_fsyncs = 63
-t96_turn_held_mib = 242
+t96_turn_held_mib = 109
 t96_turn_json_dump_kib = 25933
-t96_turn_peak_mib = 471
+t96_turn_peak_mib = 276
 t96_turn_store_read_mib = 712.1
 t96_turn_store_writes = 55
 t96_turn_store_written_mib = 1081.6

@@ -85,6 +85,7 @@ from vibe.app_server._credential_selection import (
     DesktopCredentialUnavailable,
     _uses_extension_oidc,
 )
+from vibe.app_server._hook_matcher import count_scoped_post_agent_matches
 from vibe.app_server._hook_process import HookProcess
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._host_hooks import (
@@ -96,6 +97,7 @@ from vibe.app_server._host_hooks import (
     session_start_context_binding,
     session_start_context_handler,
 )
+from vibe.app_server._http_pool import utility_completion_backend_for
 from vibe.app_server._ignored_tool_settings import ignored_tool_settings
 from vibe.app_server._imports import build_local_imports_service
 from vibe.app_server._large_output_limits import (
@@ -204,6 +206,7 @@ from vibe.core.config import (
     UtilityFeature,
     VibeConfigSchema,
 )
+from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.core.config.admin_config import AdminConfigApplyResult, AdminConfigOutcome
 from vibe.core.config.builder import InvalidConfigError
 from vibe.core.config.harness_files import HarnessFilesManager
@@ -224,6 +227,7 @@ from vibe.core.hooks.models import (
     RuntimeHookDefinition,
 )
 from vibe.core.llm.completion import CompletionTransport
+from vibe.core.llm.completion_budget import CompletionSpendBudget
 from vibe.core.llm.utility_completion import (
     ensure_utility_models_probed,
     select_utility_model,
@@ -283,6 +287,19 @@ from vibe.utils.session_environment import (
 )
 
 _SHORT_SESSION_ID_LENGTH = 8
+# A provided tool's result whose JSON is longer than this reaches no one whole today: a program
+# gets `tool_result_too_large`, and the Runtime journals a direct call's several times over. It
+# is written to the Session's saved outputs as it came.
+_OVERSIZED_RESULT_LIMIT_BYTES = 8 * 1024 * 1024
+# The Harness Core counts about four characters a token.
+_CHARACTERS_PER_TOKEN = 4
+# Room under the size above which the Core saves a result, for the indentation of its
+# pretty-printed form.
+_STAND_IN_MARGIN_CHARACTERS = 1_000
+
+
+def _stand_in_max_characters() -> int:
+    return LARGE_OUTPUT_MAX_TOKENS * _CHARACTERS_PER_TOKEN - _STAND_IN_MARGIN_CHARACTERS
 
 
 def _web_search_available(
@@ -563,6 +580,16 @@ def _growthbook_model_system_prompt(
     return None
 
 
+def _shows_images(config: VibeConfigSchema, model: ModelConfig | None) -> bool:
+    """Whether ``model`` (default: active model) sees the images ``read_file`` returns."""
+    if model is None:
+        try:
+            model = config.get_active_model()
+        except ValueError:
+            return False
+    return model.supports_images is True
+
+
 def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt section
     config: VibeConfigSchema,
     harness_files: HarnessFilesManager,
@@ -605,6 +632,7 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
     """
     from mistralai_vibe_local_harness.vibe import (
         build_vibe_code_system_instructions,
+        with_image_guidance,
         with_shell_guidance,
     )
 
@@ -623,6 +651,7 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
     model_prompt = _growthbook_model_system_prompt(config, model=model)
     sorted_skills = tuple(sorted(set(loadable_skills)))
     auto_worktree = config.auto_worktree if worktree_rule else False
+    shows_images = _shows_images(config, model)
 
     def build_base_instructions() -> str:
         if growthbook_behavior is None:
@@ -632,6 +661,7 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
             variant: str | None = config.system_prompt_id
         else:
             behavior, variant = growthbook_behavior, None
+        behavior = with_image_guidance(behavior, shows_images=shows_images)
         if model_prompt:
             behavior = f"{behavior}\n\n{model_prompt}"
         root_instructions = base or with_surface_instructions(
@@ -686,6 +716,7 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
             worktree_rule,
             auto_worktree,
             orchestration,
+            shows_images,
         )
         instructions = workspace_assets.get_base_prompt(
             base_key, build_base_instructions
@@ -1045,6 +1076,7 @@ if TYPE_CHECKING:
         ProviderCredentialProvider,
         SandboxAdapter,
     )
+    from mistralai_vibe_local_harness.vibe._genai_spans import LocalGenAISpanEvent
     from mistralai_vibe_local_harness.vibe.completion_profile import ModelFacts
     from mistralai_vibe_local_harness.vibe.plugins import DeclaredCompletionRoute
     from vibe.app_server._account import AccountGateway
@@ -1061,6 +1093,7 @@ if TYPE_CHECKING:
     from vibe.app_server._mcp_auth import MCPAuthenticationService
     from vibe.app_server._open_sessions import OpenSessions
     from vibe.app_server._org_config_service import OrgConfigKey, OrgConfigService
+    from vibe.app_server._otel import ProcessOtel
     from vibe.app_server._plugin_mcp import PluginMCPCatalog
     from vibe.app_server._plugins import SessionPlugins, UnifiedPluginProvider
     from vibe.app_server._process_services import ProcessServices
@@ -1535,6 +1568,31 @@ class BoundSessionClientToolRunner:
             await asyncio.gather(task, revoked, return_exceptions=True)
 
 
+class _LazyGenAISpanSink:
+    _record: Callable[[LocalGenAISpanEvent], None] | None = None
+
+    def __init__(self, otel: ProcessOtel, cfg: Callable[[], VibeConfigSchema]) -> None:
+        self._otel, self._cfg = otel, cfg
+
+    @property
+    def enabled(self) -> bool:
+        if self._otel.enabled:
+            return True
+        if is_external_monitoring_disabled():
+            return False
+        cfg = self._cfg()
+        return cfg.enable_telemetry and cfg.enable_otel
+
+    def __call__(self, event: LocalGenAISpanEvent) -> None:
+        if not self.enabled or (not self._otel.enabled and not self._otel.configured):
+            return
+        if self._record is None:
+            from vibe.app_server._local_genai_spans import LocalGenAISpans
+
+            self._record = LocalGenAISpans(self._otel, self._cfg).record
+        self._record(event)
+
+
 class HarnessProcess:
     def __init__(  # noqa: PLR0913 - one collaborator per concern, all keyword-only
         self,
@@ -1787,12 +1845,6 @@ class HarnessProcess:
         self._api_key_policy_factory = factory
         self._connection_environment = environment
 
-    def _runs_in_client_environment(self) -> bool:
-        """Whether a session built now starts its processes from its client's
-        environment, which the target runtime cannot: it gets the local one.
-        """
-        return self._sandbox is None and current_session_environment() is not None
-
     def bind_principal_scope(self, provider: Callable[[], str]) -> None:
         self._principal_scope_provider = provider
 
@@ -1803,10 +1855,10 @@ class HarnessProcess:
         self, entrypoint: AgentEntrypoint
     ) -> AbstractContextManager[None]:
         if _is_desktop_session(entrypoint):
-            # The VS Code extension's app-server spawns with the env pair
-            # (``VIBE_CLI_OIDC_ENABLED`` + ``VIBE_EXTENSION_KEY_FALLBACK``) and
-            # authenticates with its own persisted API key, so its sessions
-            # keep both gates open — same exception as the connection policy.
+            # The VS Code extension's app-server spawns with
+            # ``VIBE_EXTENSION_KEY_FALLBACK`` and authenticates with its own
+            # persisted API key, so its sessions keep both gates open — same
+            # exception as the connection policy.
             if _uses_extension_oidc(MISTRAL_API_KEY_ENV):
                 return connection_api_key_policy(
                     allow_cli_oidc=True,
@@ -2229,7 +2281,6 @@ class HarnessProcess:
                             effective_runtime = (
                                 "target"
                                 if config.experimental_target_runtime
-                                and not self._runs_in_client_environment()
                                 else "local"
                             )
                     else:
@@ -2353,6 +2404,7 @@ class HarnessProcess:
             HelperCrashCount,
             LocalModelRoute,
             LocalRuntimeAdapterConfig,
+            OversizedResultPolicy,
             SessionWorkspace,
             SharedCompletionBudget,
             compile_foreign_hooks,
@@ -2421,9 +2473,15 @@ class HarnessProcess:
 
         # A rebuild for a live session adopts the previous context's slot
         # (``CompletionBudgetSlot.adopt``); derivations after the adopt read the
-        # shared budget, so this one only serves a new run.
+        # shared budget, so this one only serves a new run. A target Session's
+        # is Vibe's own, which it takes without the local runtime.
+        budget_class = (
+            CompletionSpendBudget
+            if runtime_type == "target"
+            else SharedCompletionBudget
+        )
         completion_budget = CompletionBudgetSlot(
-            SharedCompletionBudget(
+            budget_class(
                 max_total_tokens=options.max_session_tokens, max_price=options.max_price
             )
             if options.max_session_tokens is not None or options.max_price is not None
@@ -2439,6 +2497,10 @@ class HarnessProcess:
                 output_per_million=model.output_price,
                 cached_input_per_million=model.cached_input_price,
             )
+
+        utility_completion_backend = utility_completion_backend_for(
+            runtime_type, self.services.http_pool
+        )
 
         config_orchestrator = session_config.config_orchestrator
         harness_files = session_config.harness_files
@@ -2582,6 +2644,7 @@ class HarnessProcess:
             return DeclaredCompletionRoute(
                 model=LocalModelRoute(
                     model=model.name,
+                    instruction_bundle=facts.agent_instruction_bundle,
                     temperature=model.temperature,
                     thinking=facts.agent_thinking,
                     top_p=model.top_p,
@@ -2825,6 +2888,7 @@ class HarnessProcess:
                     credentials=session_utility_credentials,
                     http_transport_pool=self.services.http_pool.local,
                     launch_context=launch_context,
+                    completion_backend=utility_completion_backend,
                 ),
             )
         else:
@@ -2850,6 +2914,7 @@ class HarnessProcess:
                 credentials=session_utility_credentials,
                 http_transport_pool=self.services.http_pool.local,
                 launch_context=launch_context,
+                completion_backend=utility_completion_backend,
             )
         match command_environment_mode:
             case "unix":
@@ -2877,6 +2942,9 @@ class HarnessProcess:
         # Shared the same way: the sizes of each session's newest model input,
         # which ``session/context/read`` splits the measured usage by.
         model_requests = ModelRequestLog()
+        genai_spans = _LazyGenAISpanSink(
+            self.services.otel, lambda: config_orchestrator.config
+        )
         # Smart Approve's counters outlive every derivation of the session, and
         # every derivation's policy classifies on the route the session adopted.
         smart_approve_sessions = SmartApproveSessions()
@@ -3242,6 +3310,7 @@ class HarnessProcess:
                     transport=CompletionTransport.from_config(
                         config, http_transport_pool=self.services.http_pool.local
                     ),
+                    completion_backend=utility_completion_backend,
                 )
             )
             completion_attribution = CompletionAttributionHolder()
@@ -3503,6 +3572,7 @@ class HarnessProcess:
                     # active one while the turn still runs on this route.
                     credentials=credentials_for(provider.name),
                     active_model=LocalModelRoute(
+                        instruction_bundle=model_facts.agent_instruction_bundle,
                         model=active_model.name,
                         temperature=active_model.temperature,
                         thinking=model_facts.agent_thinking,
@@ -3519,6 +3589,7 @@ class HarnessProcess:
                     active_model_alias=active_model.alias,
                     active_agent=active_profile.name,
                     compaction_model=LocalModelRoute(
+                        instruction_bundle=model_facts.compaction_instruction_bundle,
                         model=compaction_model.name,
                         temperature=compaction_model.temperature,
                         thinking=model_facts.compaction_thinking,
@@ -3546,7 +3617,7 @@ class HarnessProcess:
                     # the turn's model, which matches the turn's provider.
                     classifier_model=classifier_model_config.name,
                     classifier_pricing=completion_pricing(classifier_model_config),
-                    completion_budget=completion_budget.budget,
+                    completion_budget=completion_budget.local,
                     max_tokens=settings.max_tokens,
                     # 0 is how a TOML file turns a limit off.
                     agent_max_tokens=config.agent_max_output_tokens or None,
@@ -3581,6 +3652,13 @@ class HarnessProcess:
                         config.tls_client_certificate()
                     ),
                     workspace=workspace_slot.workspace,
+                    oversized_results=OversizedResultPolicy(
+                        limit_bytes=_OVERSIZED_RESULT_LIMIT_BYTES,
+                        excerpt_characters=(
+                            LARGE_OUTPUT_VISIBLE_TOKENS * _CHARACTERS_PER_TOKEN
+                        ),
+                        stand_in_max_characters=_stand_in_max_characters(),
+                    ),
                     # The library environment goes on top: a plugin that declares a
                     # Python or Node library is only usable if the search paths
                     # materialization computed reach the process that runs a
@@ -3618,18 +3696,20 @@ class HarnessProcess:
                     provided_tool_mode=_rust_provided_tool_mode(gate),
                     # The tools the app server declares on the Session API path
                     # (its own and the client's): the permission resolver
-                    # decides each, then the user if it asks. Not the gate's
-                    # mode: the direct path registers Vibe's tools at fixed
-                    # modes, so the classifier never gates them there either,
-                    # and a bypass turns this `ask` into `allow` on both paths.
+                    # decides each, then the user if it asks, never the
+                    # classifier. The target runtime's gate pins Vibe's own
+                    # tools the same way. A bypass turns this `ask` into
+                    # `allow`.
                     declared_tool_mode="ask",
                     permission_resolver=derived_permissions.resolve,
+                    refusal_under_bypass=derived_permissions.refusal_under_bypass,
                     tool_policy=tool_policy,
                     skills=skills.model_payloads,
                     correlation_id_sink=correlation.record,
                     request_sent_sink=subagent_steps.counting(request_sent.record),
                     malformed_tool_calls_sink=malformed_tool_calls.record,
                     model_request_sink=model_requests.record,
+                    genai_span_sink=genai_spans,
                     sandbox=sandbox,
                     helper_crashes=helper_crashes,
                 ),
@@ -3781,6 +3861,7 @@ class HarnessProcess:
                 config.tls_client_certificate()
             ),
             http_transport_pool=self.services.http_pool.local,
+            utility_completion_backend=utility_completion_backend,
             connector_catalog=connector_catalog,
             connector_selection=connector_selection,
             connector_catalog_service=(
@@ -4677,27 +4758,15 @@ def _post_agent_hook_counts(
     ``main`` is tested the way the Runtime tests a main session with no agent name, so a
     broad pattern such as ``re:.*`` counts in both.
     """
-    from mistralai_vibe_local_harness.vibe._hook_matcher import (
-        is_unscoped,
-        selects_agent,
-    )
-
     configs = [*result.hooks, *(hook.config for hook in plugin_hooks)]
-    scoped = [
-        hook.match
-        for hook in configs
-        if hook.type is HookType.POST_AGENT and not is_unscoped(hook.match)
+    matches: list[str | None] = [
+        hook.match for hook in configs if hook.type is HookType.POST_AGENT
     ]
     if client_hooks is not None:
-        scoped.extend(
-            spec.match
-            for spec in client_hooks.specs
-            if spec.hook_type == "post_agent" and not is_unscoped(spec.match)
+        matches.extend(
+            spec.match for spec in client_hooks.specs if spec.hook_type == "post_agent"
         )
-    targeting_main = [
-        match for match in scoped if selects_agent(match, None, main=True)
-    ]
-    return len(scoped), len(targeting_main)
+    return count_scoped_post_agent_matches(matches)
 
 
 def _effective_bypass_tool_permissions(
@@ -4850,8 +4919,9 @@ def _rust_tool_modes(
     Following main's per-call model, a builtin that would ``allow`` is lowered to
     ``ask`` so the Host's permission resolver applies its rules (the ``.env``
     prompt, path/command denylists, allowlist grants) per call; ``BYPASS`` keeps
-    ``allow`` and retires the resolver. ``never`` is raised to ``ask`` for the same
-    reason when an allowlist is the exception to it (see ``_allowlist_exempts``).
+    ``allow`` and retires the resolver, except for a shell command's refusals
+    that hold under bypass. ``never`` is raised to ``ask`` for the same reason
+    when an allowlist is the exception to it (see ``_allowlist_exempts``).
     Under ``CLASSIFIER``
     (smart approve) every builtin that would ``ask`` becomes ``classify``: the
     classify gate runs the resolver first and only classifies its ``ask`` residue.

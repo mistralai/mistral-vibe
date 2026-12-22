@@ -70,7 +70,7 @@ def is_mistral_platform_host(api_base: str) -> bool:
     from vibe.setup.auth._oidc_config import OidcConfig, OidcError
 
     try:
-        config = OidcConfig.from_env(require_flag=False)
+        config = OidcConfig.from_env()
     except OidcError:
         return False
     return destination_allowed(config, api_base)

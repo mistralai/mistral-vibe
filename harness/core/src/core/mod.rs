@@ -86,14 +86,14 @@ pub(crate) use testing::{
     HookToolKey, HookToolTarget, ImageCostRule, ImageDeliveryMode, ImageDeliverySettings,
     InputModality, ModelFacts, ModelInputUpdate, ModelMessageUpdate, ModelToolCatalogUpdate,
     Notification, NotificationLevel, NotificationSource, PendingActionInspection,
-    PendingCompletionPurpose, PendingLifecycleHook, PreAgentTurnOutput, PreToolCallOutput,
-    ProcessTerminalStatus, ProgramExecution, ProgrammaticToolSettings, ProtocolError,
-    ProvidedToolCall, ProvidedToolDefinition, ProvidedToolExposure, ReasoningContent,
-    RuntimeBuiltinToolCall, RuntimeBuiltinToolName, SessionStatus, SkillDefinition,
-    StateInspection, StoredMessageSource, StructuredContent, SubagentMode, TokenUsage,
-    ToolArguments, ToolBatch, ToolCall, ToolContext, ToolDefinition, ToolExecution,
-    ToolExecutionState, ToolGroupDefinition, ToolGroupMetadata, ToolOrigin, ToolOutcome,
-    ToolResult, ToolSettings, ToolTarget, Turn, TurnOutcome, TurnSettings, UserMessageMode,
+    PendingLifecycleHook, PreAgentTurnOutput, PreToolCallOutput, ProcessTerminalStatus,
+    ProgramExecution, ProgrammaticToolSettings, ProtocolError, ProvidedToolCall,
+    ProvidedToolDefinition, ProvidedToolExposure, ReasoningContent, RuntimeBuiltinToolCall,
+    RuntimeBuiltinToolName, SessionStatus, SkillDefinition, StateInspection, StoredMessageSource,
+    StructuredContent, SubagentMode, TokenUsage, ToolArguments, ToolBatch, ToolCall, ToolContext,
+    ToolDefinition, ToolExecution, ToolExecutionState, ToolGroupDefinition, ToolGroupMetadata,
+    ToolOrigin, ToolOutcome, ToolResult, ToolSettings, ToolTarget, Turn, TurnOutcome, TurnSettings,
+    UserMessageMode,
 };
 
 use std::sync::Arc;
@@ -379,7 +379,9 @@ fn carried_measurements(
         measured
     };
     let context = &next.settings.context;
-    if context.model_facts != current.model_facts {
+    // A new image limit alone is no model switch: the context the Session carries
+    // still fits as it did.
+    if context.model_facts.without_image_limit() != current.model_facts.without_image_limit() {
         validate_model_switch(next, next_tools, messages, measurements)?;
     } else if context.compaction_model_window != current.compaction_model_window {
         validate_compaction_window_switch(next, next_tools, messages, measurements)?;

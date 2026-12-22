@@ -8,12 +8,19 @@ import os
 from pathlib import Path
 import stat
 import sys
+from typing import NoReturn
 
 import keyring
 import keyring.backends.fail
 import keyring.backends.null
+from pydantic import SecretStr
 import pytest
 
+from vibe.setup.auth._oidc_credentials import (
+    OidcCredentialStore,
+    OidcStorageError,
+    OidcTokens,
+)
 from vibe.utils.file_lock import sibling_lock_path
 from vibe.utils.token_store import (
     TOKEN_STORE_ENV_VAR,
@@ -411,3 +418,124 @@ def test_memory_token_store_round_trip_and_reset() -> None:
     store.set("k", "v2")
     reset_token_store_state()
     assert store.get("k") is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(
+            errno.EACCES,
+            "Permission denied",
+            "/home/user/.config/python_keyring/keyringrc.cfg",
+        ),
+        OSError(errno.EIO, "Input/output error"),
+        configparser.MissingSectionHeaderError("keyringrc.cfg", 1, "garbage"),
+        configparser.ParsingError("keyringrc.cfg"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ],
+    ids=[
+        "permission_error",
+        "os_error",
+        "missing_section_header",
+        "parsing_error",
+        "unicode_decode_error",
+    ],
+)
+def test_has_keyring_backend_and_resolve_token_store_handle_keyringrc_errors(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def _fail_get_keyring() -> NoReturn:
+        raise error
+
+    monkeypatch.setattr(keyring, "get_keyring", _fail_get_keyring)
+
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    assert has_keyring_backend() is False
+    assert resolve_token_store() == (TokenStoreKind.FILE, True)
+
+    monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
+    assert resolve_token_store() == (TokenStoreKind.KEYRING, False)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX non-root directory permission checks",
+)
+def test_has_keyring_backend_handles_real_unreadable_and_malformed_keyringrc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PYTHON_KEYRING_BACKEND", raising=False)
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(keyring.core, "_keyring_backend", None)
+
+    cfg_dir = tmp_path / "python_keyring"
+    cfg_dir.mkdir()
+    cfg_file = cfg_dir / "keyringrc.cfg"
+    cfg_file.write_text("[backend]\ndefault-keyring=keyring.backends.null.Keyring\n")
+
+    os.chmod(cfg_dir, 0o000)
+    try:
+        assert has_keyring_backend() is False
+        assert resolve_token_store() == (TokenStoreKind.FILE, True)
+    finally:
+        os.chmod(cfg_dir, 0o700)
+
+    monkeypatch.setattr(keyring.core, "_keyring_backend", None)
+    cfg_file.write_text("not valid ini content\n", encoding="utf-8")
+    assert has_keyring_backend() is False
+    assert resolve_token_store() == (TokenStoreKind.FILE, True)
+
+    monkeypatch.setattr(keyring.core, "_keyring_backend", None)
+    cfg_file.write_bytes(b"\xff\xfe[backend]\n")
+    assert has_keyring_backend() is False
+    assert resolve_token_store() == (TokenStoreKind.FILE, True)
+
+
+@pytest.mark.asyncio
+async def test_oidc_store_falls_back_in_auto_and_fails_closed_when_forced_on_keyringrc_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+
+    def _fail_get_keyring() -> NoReturn:
+        raise PermissionError(
+            errno.EACCES,
+            "Permission denied",
+            "/home/user/.config/python_keyring/keyringrc.cfg",
+        )
+
+    monkeypatch.setattr(keyring, "get_keyring", _fail_get_keyring)
+
+    tokens = OidcTokens(
+        issuer="https://auth.example.com",
+        client_id="vibe-cli",
+        audience="https://api.example.com",
+        subject="user-1",
+        access_token=SecretStr("access-token"),
+        refresh_token=SecretStr("refresh-token"),
+        id_token=SecretStr("id-token"),
+        expires_at=4_000_000_000.0,
+    )
+    store = OidcCredentialStore()
+
+    # Auto mode falls back cleanly to the 0600 file store.
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    await store.save(tokens)
+    assert await store.load() == tokens
+    await store.clear()
+    assert await store.load() is None
+
+    # Explicit VIBE_TOKEN_STORE=keyring fails closed with sanitized OidcStorageError.
+    monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
+    for op in (store.save(tokens), store.load(), store.clear()):
+        with pytest.raises(OidcStorageError) as exc_info:
+            await op
+        message = str(exc_info.value)
+        assert "keyringrc.cfg" not in message
+        assert "Permission denied" not in message
+
+    with pytest.raises(OidcStorageError) as probe_exc:
+        store.has_any_stored_session()
+    assert "keyringrc.cfg" not in str(probe_exc.value)
+    assert "Permission denied" not in str(probe_exc.value)

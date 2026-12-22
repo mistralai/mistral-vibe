@@ -18,7 +18,6 @@ from vibe.acp.oidc_setup import OidcPoll, OidcSetupError, OidcSetupPort
 from vibe.core.config import ProviderConfig
 from vibe.core.config._defaults import (
     DEFAULT_CONSOLE_BASE_URL,
-    DEFAULT_MISTRAL_API_BASE,
     DEFAULT_MISTRAL_API_ENV_KEY,
     DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
     DEFAULT_VIBE_BASE_URL,
@@ -51,13 +50,16 @@ from vibe.setup.auth.api_key_persistence import (
 )
 from vibe.setup.auth.auth_state import supports_cli_oidc_provider
 from vibe.setup.auth.browser_sign_in import BrowserOpener
+from vibe.setup.auth.delegated_browser_sign_in import (
+    is_same_tenant,
+    reset_api_base_for_mistral_default,
+)
 from vibe.setup.auth.onboarding_context import (
     MISTRAL_SIGN_IN_URLS,
     OnboardingContext,
     browser_auth_account_base,
     pinned_console_api_base,
     provider_on_console,
-    resolve_browser_auth_urls,
     with_sign_in_urls,
 )
 from vibe.setup.auth.whoami import resolve_tenant_domains
@@ -133,21 +135,6 @@ def _utc_timestamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _is_same_tenant(requested: ProviderConfig, current: ProviderConfig) -> bool:
-    """Compare the sign-in URLs that identify a tenant.
-
-    Configured URLs may be hand-written (trailing slash, no scheme), so both
-    sides go through the normalization applied to a requested custom domain.
-    """
-    if not requested.browser_auth_base_url or not current.browser_auth_base_url:
-        return False
-    return resolve_browser_auth_urls(
-        requested.browser_auth_base_url, requested.browser_auth_api_base_url
-    ) == resolve_browser_auth_urls(
-        current.browser_auth_base_url, current.browser_auth_api_base_url
-    )
-
-
 def _account_base_of(provider: ProviderConfig) -> str | None:
     """CLI-reachable console origin for account calls, or None for the default.
 
@@ -186,7 +173,7 @@ def _is_oidc_allowed_api_base(url: str) -> bool:
     from vibe.setup.auth._oidc_config import OidcConfig, OidcError
 
     try:
-        return destination_allowed(OidcConfig.from_env(require_flag=False), url)
+        return destination_allowed(OidcConfig.from_env(), url)
     except (OidcError, ValueError, httpx2.InvalidURL):
         return False
 
@@ -411,7 +398,7 @@ class AcpAuthController:
         # load backs the tenant check and the state assessment, so both describe
         # the same config even if the files change mid-request.
         if (
-            _is_same_tenant(provider, context.provider)
+            is_same_tenant(provider, context.provider)
             and (await self._assess_state(context)).can_use_active_provider
         ):
             return AuthenticateResponse()
@@ -714,7 +701,7 @@ class AcpAuthController:
             provider, desired_vibe_base_url = await self._resolve_tenant_domains(
                 provider, desired_console, api_key, context.vibe_base_url
             )
-        elif account_base is None and not _is_same_tenant(provider, context.provider):
+        elif account_base is None and not is_same_tenant(provider, context.provider):
             desired_vibe_base_url = DEFAULT_VIBE_BASE_URL
 
         request = ProviderCredentialsPersistRequest(
@@ -757,35 +744,30 @@ class AcpAuthController:
             return provider
         if target == SIGN_IN_TARGET_MISTRAL:
             resolved = with_sign_in_urls(provider, MISTRAL_SIGN_IN_URLS)
-            if (
-                not _is_same_tenant(resolved, provider)
-                and not resolved.preserve_api_base
-                and not _is_mistral_platform_url(resolved.api_base)
-            ):
-                resolved = resolved.model_copy(
-                    update={"api_base": DEFAULT_MISTRAL_API_BASE}
+        elif target == SIGN_IN_TARGET_CUSTOM:
+            domain = arguments.get("domain")
+            if not isinstance(domain, str) or not is_valid_custom_domain(domain):
+                raise InvalidRequestError(f"Invalid custom sign-in domain: {domain!r}")
+            # apiBaseUrl is the browser-auth /api sign-in base, not the /v1 LLM API
+            # base. Callers behind a split-horizon proxy pass the CLI-reachable host
+            # here; absent (or empty), it is derived as domain/api (prior behavior). A
+            # non-string value is a client bug and is rejected rather than ignored.
+            api_base_raw = arguments.get("apiBaseUrl")
+            if api_base_raw is not None and not isinstance(api_base_raw, str):
+                raise InvalidRequestError(
+                    f"Invalid custom sign-in API base URL: {api_base_raw!r}"
                 )
-            return resolved
-        if target != SIGN_IN_TARGET_CUSTOM:
+            api_base_arg = (
+                api_base_raw.strip() if isinstance(api_base_raw, str) else None
+            )
+            if api_base_arg and not is_valid_custom_domain(api_base_arg):
+                raise InvalidRequestError(
+                    f"Invalid custom sign-in API base URL: {api_base_arg!r}"
+                )
+            resolved = provider_on_console(provider, domain, api_base_arg or None)
+        else:
             raise InvalidRequestError(f"Unsupported sign-in target: {target}")
-        domain = arguments.get("domain")
-        if not isinstance(domain, str) or not is_valid_custom_domain(domain):
-            raise InvalidRequestError(f"Invalid custom sign-in domain: {domain!r}")
-        # apiBaseUrl is the browser-auth /api sign-in base, not the /v1 LLM API
-        # base. Callers behind a split-horizon proxy pass the CLI-reachable host
-        # here; absent (or empty), it is derived as domain/api (prior behavior). A
-        # non-string value is a client bug and is rejected rather than ignored.
-        api_base_raw = arguments.get("apiBaseUrl")
-        if api_base_raw is not None and not isinstance(api_base_raw, str):
-            raise InvalidRequestError(
-                f"Invalid custom sign-in API base URL: {api_base_raw!r}"
-            )
-        api_base_arg = api_base_raw.strip() if isinstance(api_base_raw, str) else None
-        if api_base_arg and not is_valid_custom_domain(api_base_arg):
-            raise InvalidRequestError(
-                f"Invalid custom sign-in API base URL: {api_base_arg!r}"
-            )
-        return provider_on_console(provider, domain, api_base_arg or None)
+        return reset_api_base_for_mistral_default(resolved, provider)
 
     async def _enabled_context(self) -> OnboardingContext:
         context = await self._load_context()

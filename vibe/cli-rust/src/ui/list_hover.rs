@@ -22,9 +22,7 @@ pub(super) fn paint(app: &mut App, f: &mut Frame) {
         match hovered.look {
             Look::Tint => tint(buffer, row),
             Look::Button => paint_button(buffer, row),
-            Look::Link => {
-                buffer.set_style(row.intersection(buffer.area), theme::link_hover_style())
-            }
+            Look::Link => paint_link(buffer, row),
             Look::Rail => heavy_rail(buffer, row),
             Look::Own | Look::Caret => {}
         }
@@ -39,6 +37,16 @@ fn heavy_rail(buffer: &mut Buffer, area: Rect) {
             cell.set_symbol("┃");
             cell.modifier.insert(Modifier::BOLD);
         }
+    }
+}
+
+/// A hovered link keeps each cell's color, turns bold and underlined, over `theme::link_hover_bg`.
+pub(crate) fn paint_link(buffer: &mut Buffer, area: Rect) {
+    for position in area.intersection(buffer.area).positions() {
+        let cell = &mut buffer[position];
+        cell.modifier.insert(Modifier::BOLD | Modifier::UNDERLINED);
+        cell.modifier.remove(Modifier::DIM);
+        cell.set_bg(theme::link_hover_bg(cell.bg, cell.fg));
     }
 }
 

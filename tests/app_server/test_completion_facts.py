@@ -1225,7 +1225,6 @@ def test_cli_oidc_catalogue_lookup_authenticates_and_isolates_cache_by_account(
     from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcTokens
     from vibe.setup.auth._oidc_tenant import OidcTenant
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
     monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
@@ -1340,7 +1339,6 @@ def test_desktop_and_api_key_connections_never_borrow_cli_oidc_for_catalogue(
     from vibe.setup.auth._oidc_config import OidcConfig
     from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcTokens
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "bound-api-key")
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
     monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
@@ -1717,3 +1715,12 @@ async def test_slow_oidc_resolve_is_bounded_by_catalogue_timeout(
         timeout=2.0,
     )
     assert facts2.catalogue is None
+
+
+def test_summary_alias_uses_the_catalogue_instruction_bundle(
+    catalogue: _CountingFetcher,
+) -> None:
+    catalogue.entry = CatalogueEntry(name="mistral-5-nano")
+    model = _model("summary-latest")
+    facts = compile_session_model_facts(_keyed_provider(), model, model)
+    assert facts.compaction_instruction_bundle == "mistral_5"

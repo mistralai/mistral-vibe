@@ -35,6 +35,7 @@ from vibe.app_server._session_backend_port import (
     ResolvedConnectorTool,
 )
 from vibe.app_server._session_data_store import SessionDataStore
+from vibe.app_server.events import unchanged_prefix
 from vibe.app_server.models import (
     EffectCallDisplay,
     GenericEffectDetail,
@@ -149,6 +150,26 @@ def test_a_call_keeps_the_app_it_was_shown_with() -> None:
     assert (first, second) == (_APP, None)
     assert (_app_of(apps, "effect-1"), _app_of(apps, "effect-2")) == (_APP, None)
     assert _app_of(apps, "effect-3") == _APP
+
+
+def test_an_unchanged_call_keeps_its_shown_object_across_updates() -> None:
+    """*Prepare*: A session showing two calls of a tool with an app.
+    *Do*: Show the history again with only the second call replaced.
+    *Assert*: The first call is the same object as before, so the update
+      costs only what changed; the replaced call is shown afresh.
+    """
+    # Prepare
+    apps = SessionMcpApps()
+    _routes(apps, _catalog("ui://charts/chart"))
+    first = _call("effect-1")
+    before = apps.apply([first, _call("effect-2")])
+
+    # Do
+    after = apps.apply([first, _call("effect-2")])
+
+    # Assert
+    assert unchanged_prefix(before, after) == 1
+    assert after[1] is not before[1]
 
 
 _PLUGIN_APP = PluginMcpAppReference(

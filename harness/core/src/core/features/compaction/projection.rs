@@ -411,7 +411,10 @@ fn summary_scope(
             .collect::<Vec<_>>();
         messages.extend(placeholders);
     }
-    messages.push(prompt_message(extra_instructions));
+    messages.push(prompt_message(
+        prompts.in_context.as_deref(),
+        extra_instructions,
+    ));
     messages
 }
 

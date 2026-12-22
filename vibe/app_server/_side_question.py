@@ -75,7 +75,7 @@ class SideQuestionAnswerer:
         # The lowest level: a quick answer, and no reasoning eating the cap.
         levels = lowest_first(model.thinking_levels)
         thinking = levels[0] if levels else None
-        from mistralai_vibe_local_harness.vibe import UtilityCompletionError
+        from vibe.core.llm.completion import UtilityCompletionError
 
         throttle = None if on_text is None else _Throttle(on_text)
         try:
@@ -102,6 +102,7 @@ class SideQuestionAnswerer:
                 thinking=thinking,
                 http_transport_pool=context.http_transport_pool,
                 on_text=None if throttle is None else throttle.tell,
+                completion_backend=context.completion_backend,
             )
         except UtilityCompletionError as exc:
             # The provider's own one-line explanation, never its raw failure.

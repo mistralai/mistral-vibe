@@ -27,15 +27,10 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if overflows {
         lines = wrap(text, style, usize::from(area.width - 2));
     }
-    let details = &mut app.loops.details;
-    if details.shown.as_ref() != Some(&id) {
-        details.shown = Some(id);
-        details.scroll = 0;
-    }
-    details.lines = lines.len();
-    details.visible = usize::from(area.height);
-    details.scroll_by(false, 0);
-    let offset = details.scroll;
+    let (offset, _) = app
+        .loops
+        .details
+        .show(&id, lines.len(), usize::from(area.height));
     crate::mouse::register_region(app, area, MouseTarget::LoopsDetails);
     for (row, line) in lines
         .iter()

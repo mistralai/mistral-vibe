@@ -236,7 +236,6 @@ def isolated_oidc_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
@@ -324,13 +323,6 @@ def test_config_from_env_preserves_exact_issuer_identity(monkeypatch, issuer) ->
     # supplies the optional display-name claims: services/auth/services/oidc_id_token.py.
     assert set(config.scope.split()) == {"openid", "offline_access", "email", "profile"}
     assert config.redirect_uri == "http://127.0.0.1:8766/callback"
-
-
-@pytest.mark.parametrize("enabled", ["0", "false", "FALSE", "no", "NO", "off", "OFF"])
-def test_config_requires_experiment_flag(monkeypatch, enabled) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", enabled)
-    with pytest.raises(OidcError, match="disabled"):
-        OidcConfig.from_env()
 
 
 @pytest.mark.parametrize(
@@ -2077,7 +2069,6 @@ _oidc_credentials._cross_process_lock_path = lambda: lock_base
 keyring_utils._should_use_macos_security = lambda: False
 os.environ["VIBE_TOKEN_STORE"] = "keyring"
 os.environ.pop("VIBE_TEST_DISABLE_KEYRING", None)
-os.environ["VIBE_CLI_OIDC_ENABLED"] = "true"
 os.environ["VIBE_CLI_OIDC_ISSUER"] = "https://issuer.example"
 os.environ["VIBE_CLI_OIDC_CLIENT_ID"] = "vibe-public-cli"
 os.environ["VIBE_CLI_OIDC_AUDIENCE"] = "https://api.example"
@@ -2162,19 +2153,17 @@ async def idp_reply(request: httpx2.Request) -> httpx2.Response:
             )
     raise AssertionError(f"Unexpected path: {request.url.path}")
 
-def build_service(*, require_flag: bool = True) -> OidcService:
-    client = OidcClient(OidcConfig.from_env(require_flag=require_flag))
+def build_service() -> OidcService:
+    client = OidcClient(OidcConfig.from_env())
     client.session = lambda: AsyncOAuth2Client(
         client_id="vibe-public-cli",
         token_endpoint_auth_method="none",
         transport=httpx2.MockTransport(idp_reply),
         follow_redirects=False,
     )
-    return OidcService(client, OidcCredentialStore(), require_flag=require_flag)
+    return OidcService(client, OidcCredentialStore())
 
-OidcService.from_env = classmethod(
-    lambda cls, *, require_flag=True: build_service(require_flag=require_flag)
-)
+OidcService.from_env = classmethod(lambda cls: build_service())
 """
 
 
@@ -2975,3 +2964,45 @@ async def test_browser_flow_surfaces_macos_keychain_guidance_in_attempt_detail(
     assert "/Users/alice" not in attempt.detail
     assert ACCESS_TOKEN not in attempt.detail
     assert REFRESH_TOKEN not in attempt.detail
+
+
+@pytest.mark.asyncio
+async def test_validated_tokens_preserves_v1_wire_schema(flow: Flow) -> None:
+    """Serialized ``OidcTokens`` keeps the exact v1 field set so older Vibe
+    processes enforcing ``extra='forbid'`` can still read updated bundles.
+    """
+    expected_v1_fields = {
+        "version",
+        "issuer",
+        "client_id",
+        "audience",
+        "subject",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "expires_at",
+        "nonce",
+        "id_token_expires_at",
+        "tenant",
+        "session_id",
+    }
+    session = flow.client.session()
+    async with cast(httpx2.AsyncClient, session):
+        metadata = await flow.client.discover(session)
+        initial = await flow.client.validated_tokens(
+            session, metadata, flow.issuer.token_response(), nonce="expected-nonce"
+        )
+        assert set(json.loads(initial.model_dump_json())) == expected_v1_fields
+
+        refreshed = await flow.client.validated_tokens(
+            session,
+            metadata,
+            {
+                **flow.issuer.token_response(),
+                "access_token": "access-2",
+                "refresh_token": "ref-2",
+            },
+            previous=initial,
+        )
+        assert set(json.loads(refreshed.model_dump_json())) == expected_v1_fields
+        assert refreshed.session_id == initial.session_id

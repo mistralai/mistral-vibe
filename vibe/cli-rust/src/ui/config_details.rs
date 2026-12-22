@@ -13,26 +13,7 @@ use crate::mouse::{register_region, MouseTarget};
 
 /// The details as a side column (`side`) or as a strip under the list, scrolled on their own once they overflow.
 pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect, field: &ConfigField, side: bool) {
-    let bg = theme::background();
-    let plain = Style::default().fg(theme::foreground()).bg(bg);
-    let dim = theme::dim(theme::muted()).bg(bg);
-    let name = Span::styled(field.title().to_owned(), plain.add_modifier(Modifier::BOLD));
-    let value = Line::from(config_options::value_spans(field, plain, usize::MAX));
-    let mut lines = match side {
-        true => vec![Line::from(name), Line::default(), value],
-        false => vec![Line::from(name)],
-    };
-    if side || config_options::changed(field) {
-        lines.push(Line::styled(origin(field), dim));
-    }
-    if !field.description.is_empty() {
-        if side {
-            lines.push(Line::default());
-        }
-        let description = Style::default().fg(theme::muted()).bg(bg);
-        lines.push(Line::styled(field.description.clone(), description));
-    }
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let paragraph = paragraph(field, side);
     let mut text = area;
     let mut total = paragraph.line_count(text.width);
     if total > usize::from(area.height) {
@@ -54,6 +35,35 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect, field: &ConfigField
     f.render_widget(paragraph.scroll((scroll, 0)), text);
     let x = area.right().saturating_sub(1);
     scrollbar::column(app, f, target, x, area, total, offset);
+}
+
+/// Whether the details of `field` overflow `area`, so they scroll.
+pub(super) fn overflows(field: &ConfigField, side: bool, area: Rect) -> bool {
+    paragraph(field, side).line_count(area.width) > usize::from(area.height)
+}
+
+/// The details' text, wrapped: the name, the value and origin, then the description.
+fn paragraph(field: &ConfigField, side: bool) -> Paragraph<'static> {
+    let bg = theme::background();
+    let plain = Style::default().fg(theme::foreground()).bg(bg);
+    let dim = theme::dim(theme::muted()).bg(bg);
+    let name = Span::styled(field.title().to_owned(), plain.add_modifier(Modifier::BOLD));
+    let value = Line::from(config_options::value_spans(field, plain, usize::MAX));
+    let mut lines = match side {
+        true => vec![Line::from(name), Line::default(), value],
+        false => vec![Line::from(name)],
+    };
+    if side || config_options::changed(field) {
+        lines.push(Line::styled(origin(field), dim));
+    }
+    if !field.description.is_empty() {
+        if side {
+            lines.push(Line::default());
+        }
+        let description = Style::default().fg(theme::muted()).bg(bg);
+        lines.push(Line::styled(field.description.clone(), description));
+    }
+    Paragraph::new(lines).wrap(Wrap { trim: false })
 }
 
 /// Where the value comes from, and the default it replaces.

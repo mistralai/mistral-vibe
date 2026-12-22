@@ -9,10 +9,7 @@ from typing import cast
 from pydantic import JsonValue
 
 from mistralai_vibe_local_harness.vibe._errors import HarnessForkEntryNotFoundError
-from mistralai_vibe_local_harness.vibe._projection import (
-    SKIPPED_USER_MESSAGE_OUTCOME,
-    content_is_injected,
-)
+from mistralai_vibe_local_harness.vibe._projection import content_is_injected
 from mistralai_vibe_local_harness.vibe._storage import (
     InteropHistoryMessageV1,
     InteropUserMessageV1,
@@ -50,11 +47,11 @@ def history_for_fork(
     try:
         anchor = history_user_anchor(history, entry_id)
     except ValueError as exc:
-        skipped = skipped_user_anchor(history, entry_id, public_entries)
-        if skipped is None:
+        discarded = discarded_user_anchor(history, entry_id, public_entries)
+        if discarded is None:
             raise HarnessForkEntryNotFoundError(entry_id) from exc
-        # A skipped message has no answer: keeping it keeps nothing more.
-        return list(history[:skipped])
+        # A discarded message has no answer: keeping it keeps nothing more.
+        return list(history[:discarded])
     if not include_entry:
         return list(history[: injected_turn_start(checkpoint, history, anchor)])
 
@@ -142,15 +139,16 @@ def history_user_anchor(
     return anchor
 
 
-def skipped_user_anchor(
+def discarded_user_anchor(
     history: Sequence[InteropHistoryMessageV1],
     entry_id: str,
     public_entries: Sequence[Mapping[str, object]],
 ) -> int | None:
-    """Where a user message a pre_agent hook blocked would sit in ``history``.
+    """Where a user message no model call read would sit in ``history``.
 
-    The message is published, marked skipped, but its Turn is skipped and the
-    Core history holds no trace of it. It sits right before the next user
+    The message is published, marked discarded: a pre_agent hook skipped its
+    Turn, or the Turn was interrupted or failed before the hook passed it on.
+    The Core history holds no trace of it. It sits right before the next user
     message the Core kept, or at the end when none follows. ``None`` for any
     other entry, and when a user message the Core keeps without its id (a loop
     prompt) lies between: the cut cannot be placed before it, and the Core
@@ -164,15 +162,12 @@ def skipped_user_anchor(
         ),
         None,
     )
-    if (
-        public_index is None
-        or public_entries[public_index].get("outcome") != SKIPPED_USER_MESSAGE_OUTCOME
-    ):
+    if public_index is None or not _is_discarded(public_entries[public_index]):
         return None
     for entry in public_entries[public_index + 1 :]:
         if not _is_user_entry(entry):
             continue
-        if entry.get("outcome") == SKIPPED_USER_MESSAGE_OUTCOME:
+        if _is_discarded(entry):
             continue
         later_id = entry.get("id")
         if not isinstance(later_id, str):
@@ -294,14 +289,19 @@ def turn_public_start(
 ) -> int:
     """Where the Turn opened by the user message at ``anchor`` starts in public history.
 
-    A Turn's pre_agent hooks run before its user message is recorded, so their
-    notices sit right before it, naming the message's Turn: a cut that removes
-    the message removes them too, and stops at any other entry. Older sessions
-    recorded notices that name no Turn: those are taken by position, the
-    pre_agent notices directly before the message, unless the Turn's own named
-    notices came first, as they belong to an earlier Turn then. A cut at the
-    end opens no Turn there, and stays where it is.
+    A Turn starts when its pre_agent hooks are requested, so its user message
+    comes first and the hook notices follow it, naming the message's Turn: a cut
+    at the message removes them. Sessions recorded by earlier releases put a
+    Turn's pre_agent notices right before its message instead: the cut takes
+    those too, and stops at any other entry. Notices that name another Turn
+    belong to it. Older sessions recorded notices that name no Turn: those are
+    taken by position, the pre_agent notices directly before the message when
+    the history has the earlier order there, unless the Turn's own named notices
+    came first, as they belong to an earlier Turn then. A cut at the end opens
+    no Turn there, and stays where it is.
     """
+    # TODO: remove the walk back once sessions recorded with pre_agent notices
+    # before their user message are no longer rewound.
     if anchor == len(public_entries):
         return anchor
     turn = public_entries[anchor].get("turnId")
@@ -319,7 +319,38 @@ def turn_public_start(
         else:
             named = True
         start -= 1
+    if (
+        start < anchor
+        and not named
+        and not _notices_lead_their_message(public_entries, start)
+    ):
+        return anchor
     return start
+
+
+def _notices_start(entries: Sequence[Mapping[str, object]], end: int) -> int:
+    """The start of the pre_agent notices directly before ``end``."""
+    start = end
+    while start > 0 and _is_pre_agent_notice(entries[start - 1]):
+        start -= 1
+    return start
+
+
+def _notices_lead_their_message(
+    entries: Sequence[Mapping[str, object]], start: int
+) -> bool:
+    """Whether the pre_agent notices at ``start`` belong to the message after them.
+
+    Messages and notice runs that alternate share one order. Walking back, a user
+    message with no notices before it has its notices after it; notices with no
+    user message before them belong to the message after them.
+    """
+    while start > 0 and _is_user_entry(entries[start - 1]):
+        message = start - 1
+        start = _notices_start(entries, message)
+        if start == message:
+            return False
+    return True
 
 
 def public_fork_cut(
@@ -429,6 +460,16 @@ def _pre_agent_notice_turn(entry: Mapping[str, object]) -> object:
     return entry.get("turnId")
 
 
+def _is_pre_agent_notice(entry: Mapping[str, object]) -> bool:
+    return _pre_agent_notice_turn(entry) is not _NOT_PRE_AGENT
+
+
+def _is_discarded(entry: Mapping[str, object]) -> bool:
+    """Whether ``entry`` is marked discarded, whatever the cause."""
+    outcome = entry.get("outcome")
+    return isinstance(outcome, Mapping) and outcome.get("type") == "discarded"
+
+
 def _is_user_entry(entry: Mapping[str, object]) -> bool:
     return entry.get("type") == "message" and entry.get("role") == "user"
 
@@ -460,9 +501,9 @@ def imported_entry_id(index: int) -> str:
 __all__ = [
     "SessionForkSnapshot",
     "active_turn_start",
+    "discarded_user_anchor",
     "history_for_fork",
     "history_user_anchor",
     "imported_entry_id",
-    "skipped_user_anchor",
     "turn_public_start",
 ]

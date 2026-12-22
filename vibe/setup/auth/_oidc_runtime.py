@@ -40,26 +40,13 @@ class _Workspaces(BaseModel):
 
 
 def _runtime_oidc_config() -> OidcConfig:
-    """OIDC configuration for an already-selected OIDC runtime path.
-
-    Does not re-gate on ``VIBE_CLI_OIDC_ENABLED``: once a connection or setup
-    has selected OIDC, rollout flag changes must not break token resolution or
-    refresh.
-    """
-    return OidcConfig.from_env(require_flag=False)
+    """OIDC configuration for an already-selected OIDC runtime path."""
+    return OidcConfig.from_env()
 
 
 def _runtime_oidc_service() -> OidcService:
-    """Build ``OidcService`` for runtime token resolution/refresh.
-
-    Calls ``OidcService.from_env`` with ``require_flag=False`` when supported,
-    falling back to zero-argument ``OidcService.from_env()`` for test doubles
-    that patch ``from_env`` with a zero-arg factory.
-    """
-    try:
-        return OidcService.from_env(require_flag=False)
-    except TypeError:
-        return OidcService.from_env()
+    """Build ``OidcService`` for runtime token resolution/refresh."""
+    return OidcService.from_env()
 
 
 def read_stored_oidc_tokens() -> OidcTokens | None:

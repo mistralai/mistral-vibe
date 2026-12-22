@@ -147,6 +147,11 @@ class ResolverApprovalRules:
             remembered_by=outcome.call_remembered_by | outcome.tool_remembered_by,
             allow_source=outcome.allow_source,
             grant_scope_kind=outcome.grant_scope_kind,
+            authorized_path=(
+                str(outcome.authorized_path)
+                if outcome.authorized_path is not None
+                else None
+            ),
         )
 
     async def grant(

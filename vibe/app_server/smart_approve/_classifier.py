@@ -11,7 +11,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import time
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from vibe.app_server.smart_approve._prompt import CLASSIFIER_PROMPT
 from vibe.app_server.smart_approve._request import (
@@ -22,7 +22,13 @@ from vibe.app_server.smart_approve._request import (
     classifier_user_message,
     parse_classification,
 )
-from vibe.core.llm.completion import CompletionTransport, complete_once
+from vibe.core.llm.completion import (
+    CompletionTransport,
+    ProviderRetry,
+    UtilityCompletionBackend,
+    UtilityCompletionError,
+    complete_once,
+)
 from vibe.core.types import LLMMessage, Role
 from vibe.observability.logging import logger
 from vibe.utils.http import with_user_agent
@@ -34,14 +40,10 @@ if TYPE_CHECKING:
         ProviderCredentialProvider,
         ProviderCredentialResult,
         ProviderRejectionReason,
-        ProviderRetry,
-        SharedCompletionBudget,
     )
-    from mistralai_vibe_local_harness.vibe.completion_profile import (
-        ReasoningSupport,
-        RequestReasoning,
-    )
+    from mistralai_vibe_local_harness.vibe.completion_profile import ReasoningSupport
     from vibe.core.config import ModelConfig, ProviderConfig
+    from vibe.core.llm.completion_budget import RunCompletionBudget
 
 # The gate blocks the tool on this call, and a Session's calls are classified one
 # at a time, so a Turn with N classified tools pays up to N of these back to back.
@@ -75,6 +77,7 @@ class ClassifierRoute:
     """The Session's own reply cap, which every request of the Session sends."""
     session_reasoning: ReasoningSupport | None
     """The reasoning levels compiled for the Session's model, catalogue included."""
+    completion_backend: UtilityCompletionBackend | None = None
 
 
 class ClassifierReports(Protocol):
@@ -94,7 +97,7 @@ class ClassifierReports(Protocol):
         reasoning_effort: str,
     ) -> None: ...
 
-    def budget(self) -> SharedCompletionBudget | None:
+    def budget(self) -> RunCompletionBudget | None:
         """The Session's budget, which admits the call and is charged its usage."""
         ...
 
@@ -162,32 +165,39 @@ class ModelClassifier:
             )
 
         on_session_model = route.model.name == route.session_model.name
+        from mistralai_vibe_local_harness.vibe import without_refused_sampling
+
         try:
             reply = await asyncio.wait_for(
-                complete_once(
-                    provider=route.provider,
-                    # Greedy sampling keeps verdicts stable, but some reasoning
-                    # models reject any temperature other than their own. On the
-                    # Session's model the classifier samples as the Session does.
-                    model=route.session_model if on_session_model else route.model,
-                    messages=[
-                        LLMMessage(role=Role.system, content=CLASSIFIER_PROMPT),
-                        LLMMessage(role=Role.user, content=user_message),
-                    ],
-                    max_tokens=route.max_tokens,
-                    metadata=self._reports.request_metadata(),
-                    transport=route.transport,
-                    temperature=None if on_session_model else 0.0,
-                    request_thinking=_lowest_reasoning(),
-                    credentials=credentials,
-                    on_request=report_request,
-                    thinking="off",
-                    max_output_tokens=None,
-                    extra_headers=self._headers(route),
-                    on_retry=record_retry,
-                    pricing=route.pricing,
-                    reasoning=_classifier_reasoning(route),
-                    budget=self._reports.budget(),
+                without_refused_sampling(
+                    route.model.name,
+                    lambda without_sampling: complete_once(
+                        provider=route.provider,
+                        # Greedy sampling keeps verdicts stable, but some reasoning
+                        # models reject any temperature other than their own. On the
+                        # Session's model the classifier samples as the Session does.
+                        model=route.session_model if on_session_model else route.model,
+                        messages=[
+                            LLMMessage(role=Role.system, content=CLASSIFIER_PROMPT),
+                            LLMMessage(role=Role.user, content=user_message),
+                        ],
+                        max_tokens=route.max_tokens,
+                        metadata=self._reports.request_metadata(),
+                        transport=route.transport,
+                        temperature=None if on_session_model else 0.0,
+                        request_thinking="lowest",
+                        credentials=credentials,
+                        on_request=report_request,
+                        thinking="off",
+                        max_output_tokens=None,
+                        extra_headers=self._headers(route),
+                        on_retry=record_retry,
+                        pricing=route.pricing,
+                        reasoning=_classifier_reasoning(route),
+                        picks_own_sampling=True if without_sampling else "model",
+                        budget=self._reports.budget(),
+                        completion_backend=route.completion_backend,
+                    ),
                 ),
                 timeout=self._timeout_s,
             )
@@ -227,10 +237,9 @@ class _ResolvedOnce:
     """
 
     def __init__(self, resolved: ProviderCredentialResult) -> None:
-        from mistralai_vibe_local_harness.vibe import ProviderAuthRequired
-
-        if isinstance(resolved, ProviderAuthRequired):
-            raise RuntimeError(f"classifier credential unavailable: {resolved.reason}")
+        reason = getattr(resolved, "reason", None)
+        if not hasattr(resolved, "revision") and reason is not None:
+            raise RuntimeError(f"classifier credential unavailable: {reason}")
         self._resolved = resolved
 
     async def resolve(self) -> ProviderCredentialResult:
@@ -269,21 +278,19 @@ def describe_classifier_error(error: BaseException) -> str:
     return f"{name}: {message}" if message else name
 
 
-def _classifier_reasoning(route: ClassifierRoute) -> ReasoningSupport | None:
+def _classifier_reasoning(
+    route: ClassifierRoute,
+) -> ReasoningSupport | None | Literal["model"]:
     # The Session's levels belong to the Session's model, as compiled for it;
     # another model uses its own known levels, or none.
-    from mistralai_vibe_local_harness.vibe.completion_profile import find_known_model
-
     if route.model.name == route.session_model.name:
         return route.session_reasoning
+    if route.completion_backend is not None:
+        return "model"
+    from mistralai_vibe_local_harness.vibe.completion_profile import find_known_model
+
     known = find_known_model(route.model.name)
     return None if known is None else known.reasoning
-
-
-def _lowest_reasoning() -> RequestReasoning:
-    from mistralai_vibe_local_harness.vibe.completion_profile import REASONING_LOWEST
-
-    return REASONING_LOWEST
 
 
 def _error_reason(error: BaseException, described: str) -> str:
@@ -300,8 +307,6 @@ def _error_reason(error: BaseException, described: str) -> str:
 
 def _provider_failure(error: BaseException) -> BaseException:
     # Telemetry tells failures apart by the adapter's error, not its wrapper.
-    from mistralai_vibe_local_harness.vibe import UtilityCompletionError
-
     if isinstance(error, UtilityCompletionError) and error.__cause__ is not None:
         return error.__cause__
     return error

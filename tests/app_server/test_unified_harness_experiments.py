@@ -3272,7 +3272,6 @@ async def test_cached_forced_oidc_migration_confirms_live_and_marks_layer_live(
         "TF_BUILD",
         "VIBE_CLI_OIDC_MIGRATION_MODE",
         "VIBE_CLI_OIDC_MIGRATION_ENABLED",
-        "VIBE_CLI_OIDC_ENABLED",
         "VIBE_AUTH_MECHANISM",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -3420,7 +3419,6 @@ async def test_cached_forced_oidc_migration_skips_confirm_live_for_non_vibe_keys
         "TF_BUILD",
         "VIBE_CLI_OIDC_MIGRATION_MODE",
         "VIBE_CLI_OIDC_MIGRATION_ENABLED",
-        "VIBE_CLI_OIDC_ENABLED",
         "VIBE_AUTH_MECHANISM",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -3509,7 +3507,6 @@ async def test_cached_forced_oidc_migration_honors_is_vibe_api_key_for_confirm_l
         "TF_BUILD",
         "VIBE_CLI_OIDC_MIGRATION_MODE",
         "VIBE_CLI_OIDC_MIGRATION_ENABLED",
-        "VIBE_CLI_OIDC_ENABLED",
         "VIBE_AUTH_MECHANISM",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -3588,7 +3585,6 @@ async def test_session_initialized_from_cache_transitions_layer_to_live_on_later
         "TF_BUILD",
         "VIBE_CLI_OIDC_MIGRATION_MODE",
         "VIBE_CLI_OIDC_MIGRATION_ENABLED",
-        "VIBE_CLI_OIDC_ENABLED",
         "VIBE_AUTH_MECHANISM",
     ):
         monkeypatch.delenv(var, raising=False)

@@ -21,9 +21,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager
 import logging
-import time
 from typing import Any, cast
 from uuid import uuid4
 
@@ -74,7 +73,6 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
 )
 from mistralai_vibe_local_harness.session_protocol import JsonValue
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
-    NOTICE,
     TURN_DETAILS,
     StreamBatch,
     VibeExtensionEvent,
@@ -156,27 +154,6 @@ class TargetSessionApiTransport:
         self._closed = False
         self._stream_tasks: dict[object, asyncio.Task[object] | None] = {}
         self._stream_exited = asyncio.Event()
-        self._notice_queues: dict[
-            str, set[asyncio.Queue[StreamBatch | BaseException | None]]
-        ] = {}
-
-    def push_notice(
-        self, data: dict[str, JsonValue], *, session_id: str | None = None
-    ) -> None:
-        target_session_id = session_id or self._session_id
-        queues = self._notice_queues.get(target_session_id)
-        if self._closed or not queues:
-            return
-        event = VibeExtensionEvent(
-            event_id=f"notice-{uuid4().hex}",
-            emitted_at=time.time_ns() // 1_000_000,
-            session_id=target_session_id,
-            type=NOTICE,
-            data=data,
-        )
-        batch = StreamBatch(events=(event,))
-        for queue in tuple(queues):
-            queue.put_nowait(batch)
 
     @property
     def session_id(self) -> str:
@@ -215,9 +192,6 @@ class TargetSessionApiTransport:
 
     async def close(self) -> None:
         self._closed = True
-        for queues in tuple(self._notice_queues.values()):
-            for queue in tuple(queues):
-                queue.put_nowait(None)
         self._started.set()
         await self._attachment.close()
         current = asyncio.current_task()
@@ -436,50 +410,17 @@ class TargetSessionApiTransport:
                 self._subagent_streams.get(subagent, 0) + 1
             )
         items = cast(AsyncGenerator[TransportStreamItem], self.read_events(params))
-        queue: asyncio.Queue[StreamBatch | BaseException | None] = asyncio.Queue()
-        session_queues = self._notice_queues.setdefault(params.session_id, set())
-        session_queues.add(queue)
-
-        async def _pump() -> None:
-            try:
-                async with aclosing(items):
-                    async for item in items:
-                        batch = self._item_batch(item)
-                        if batch is not None:
-                            queue.put_nowait(batch)
-            except asyncio.CancelledError:
-                raise
-            except BaseException as exc:
-                queue.put_nowait(exc)
-            else:
-                queue.put_nowait(None)
-
-        pump = asyncio.create_task(_pump())
         try:
-            while True:
-                entry = await queue.get()
-                if entry is None:
-                    return
-                if isinstance(entry, BaseException):
-                    raise entry
-                yield entry
+            async with aclosing(items):
+                async for item in items:
+                    if isinstance(item, EventBatch):
+                        yield self._batch(item.events)
+                    elif isinstance(item, Event):
+                        yield self._batch([item])
+                    # Other items are stream markers (start, heartbeat, end).
         finally:
-            session_queues.discard(queue)
-            if not session_queues:
-                self._notice_queues.pop(params.session_id, None)
-            if not pump.done():
-                pump.cancel()
-                with suppress(asyncio.CancelledError):
-                    await pump
             if subagent is not None:
                 self._unfollow_subagent(subagent)
-
-    def _item_batch(self, item: TransportStreamItem) -> StreamBatch | None:
-        if isinstance(item, EventBatch):
-            return self._batch(item.events)
-        if isinstance(item, Event):
-            return self._batch([item])
-        return None
 
     async def read_events(
         self, params: EventsReadParams

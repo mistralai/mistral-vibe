@@ -442,6 +442,7 @@ mod tests {
             description: "Workspace operations".to_string(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![
                 ProvidedToolDefinition {
                     name: "programmatic_only".to_string(),
@@ -528,6 +529,7 @@ mod tests {
             description: String::new(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![
                 ProvidedToolDefinition {
                     name: "direct_only".to_string(),
@@ -595,6 +597,7 @@ mod tests {
             description: "Read user libraries.".to_string(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![ProvidedToolDefinition {
                 name: "listDocuments".to_string(),
                 description: "List documents.".to_string(),

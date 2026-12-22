@@ -47,7 +47,6 @@ def clean_migration_env(
 ) -> dict[str, str]:
     for var in _CI_VARS:
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv(OIDC_MIGRATION_ENV_VAR, "true")
     monkeypatch.delenv(OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR, raising=False)
     monkeypatch.delenv(OIDC_MIGRATION_MODE_ENV_VAR, raising=False)
@@ -139,10 +138,11 @@ async def test_excludes_non_cli_entrypoints(
 
 
 @pytest.mark.asyncio
-async def test_excludes_when_oidc_disabled(
+async def test_excludes_when_oidc_issuer_unregistered(
     clean_migration_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     assert (
         await evaluate_oidc_migration_eligibility(
             client_entrypoint="cli",
@@ -1385,7 +1385,8 @@ async def test_forced_mode_never_activates_when_safety_invariants_fail(
     if case == "ci_env":
         environ["CI"] = "1"
     elif case == "oidc_disabled":
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+        monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+        monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     elif case == "auth_mechanism_api_key_override":
         environ[AUTH_MECHANISM_ENV_VAR] = "api_key"
     elif case == "custom_console":

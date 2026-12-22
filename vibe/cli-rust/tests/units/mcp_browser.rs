@@ -153,6 +153,18 @@ fn the_key_hint_shows_only_when_connectors_fail_or_are_scoped() {
     assert!(!has_hint(json!({})));
     assert!(has_hint(json!({"connectorError": "HTTP 401"})));
     assert!(has_hint(json!({"privateConnectorsHidden": true})));
+    assert!(!has_hint(json!({
+        "connectorError": "Your Mistral sign-in has expired. Run `/login` (or `vibe --setup`) to sign in again."
+    })));
+    let expired_app = open_app(&runtime(
+        vec![source("gh", "connector", json!({}))],
+        json!({
+            "connectorError": "Your Mistral sign-in has expired. Run `/login` (or `vibe --setup`) to sign in again."
+        }),
+    ));
+    assert!(rows::rows(&expired_app.mcp)
+        .iter()
+        .any(|row| matches!(row, Row::Detail(hint) if hint == rows::SIGN_IN_HINT)));
 }
 
 fn shared_only_app() -> App {

@@ -176,12 +176,8 @@ fn word_width(chars: &[Sc]) -> usize {
 /// Each grapheme of `chars` as its end char index and cell width.
 fn graphemes(chars: &[Sc]) -> Vec<(usize, usize)> {
     let text = chars.iter().map(|sc| sc.0).collect::<String>();
-    let mut end = 0;
-    text.graphemes(true)
-        .map(|grapheme| {
-            end += grapheme.chars().count();
-            (end, grapheme.width())
-        })
+    crate::utils::graphemes::glyphs(&text)
+        .map(|glyph| (glyph.chars.end, usize::from(glyph.width)))
         .collect()
 }
 

@@ -315,6 +315,264 @@ async def test_only_a_redirect_outside_the_roots_asks_on_both_runtimes(
         Path(target).unlink(missing_ok=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.one_path
+@pytest.mark.usefixtures("smart_approve_in_app_server")
+@pytest.mark.parametrize("runtime", ["local", "target"])
+@pytest.mark.parametrize(
+    ("tool", "arguments", "permissions"),
+    [
+        pytest.param(
+            "todo", {"action": "read"}, {"todo": {"permission": "ask"}}, id="todo"
+        ),
+        pytest.param(
+            "start_session",
+            {
+                "prompt": "Fix the flaky test",
+                "placement": "current_checkout",
+                "link": "attached",
+            },
+            {},
+            id="start_session",
+        ),
+    ],
+)
+async def test_a_vibe_tool_its_rules_ask_about_asks_the_user_on_both_runtimes(
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    runtime: str,
+    tool: str,
+    arguments: dict[str, str],
+    permissions: dict[str, Any],
+) -> None:
+    """*Prepare*: A Session in Smart Approve mode on each runtime; the rules
+        ask about ``start_session`` by default, and about ``todo`` once
+        configured to; the classifier would judge either safe.
+    *Do*: Run a Turn whose model calls the tool; refuse when asked.
+    *Assert*: The user is asked once and the classifier never runs, the same
+        on both runtimes.
+    """
+    # Prepare
+    if runtime == "target":
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true")
+    else:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config.setdefault("tools", {}).update(permissions)
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    classified = 0
+    turn_calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal classified, turn_calls
+        body = json.loads(request.content)
+        if any(
+            message.get("role") == "system"
+            and "security classifier" in str(message.get("content", "")).lower()
+            for message in body.get("messages", [])
+        ):
+            classified += 1
+            return backend_contract_mistral_response(_SAFE)
+        turn_calls += 1
+        if turn_calls == 1:
+            return backend_contract_mistral_response(
+                "",
+                tool_calls=[
+                    {
+                        "id": "t1",
+                        "index": 0,
+                        "function": {"name": tool, "arguments": json.dumps(arguments)},
+                    }
+                ],
+            )
+        return backend_contract_mistral_response("done")
+
+    target_model.mock(side_effect=handle)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(tmp_path), enabled_tools=[tool], agent="smart-approve"
+        ),
+        capabilities=ClientCapabilities(
+            callback_kinds=["approval"], session_spawn=True
+        ),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.open_session()
+
+        # Do
+        asked: list[str] = []
+        async for event in session.act("go"):
+            if not isinstance(event, CallbackRequested):
+                continue
+            asked.append(event.callback.callback_id)
+            await session.respond_to_callback(
+                event.callback.callback_id,
+                ApprovalCallbackOutput(
+                    decision=ApprovalDecision(type=ApprovalDecisionType.DENY)
+                ),
+            )
+
+        # Assert
+        assert len(asked) == 1
+        assert classified == 0
+        assert isinstance(_effect(session.history).state, FailedEffectState)
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_app_server", [True, False], ids=["app-server", "harness"])
+@pytest.mark.parametrize("model", ["mistral-5-0-flash", "mistral-5-0-nano"])
+async def test_on_mistral_5_the_classifier_sends_no_temperature_or_top_p(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    config_dir: Path,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    in_app_server: bool,
+    model: str,
+) -> None:
+    """*Prepare*: A Session in Smart Approve mode whose classifier runs on Mistral
+        5 Flash or Nano, which refuse any temperature or top_p other than 1.0
+        (HTTP 400, code 3051), in the app server or in the local runtime.
+    *Do*: Run a Turn whose model calls ``bash`` once.
+    *Assert*: The classifier request names the model and sends neither a
+        temperature nor a top_p.
+    """
+    # Prepare
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["smart_approve_available"] = True
+    config["smart_approve_in_app_server"] = in_app_server
+    config["models"].append({"name": model, "provider": "mistral", "alias": "m5"})
+    config["utility_models"] = {"smart_approve": "m5"}
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    classifier_bodies: list[dict[str, Any]] = []
+    turn_calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal turn_calls
+        body = json.loads(request.content)
+        if any(
+            message.get("role") == "system"
+            and "security classifier" in str(message.get("content", "")).lower()
+            for message in body.get("messages", [])
+        ):
+            classifier_bodies.append(body)
+            return backend_contract_mistral_response(_SAFE)
+        turn_calls += 1
+        if turn_calls == 1:
+            return _bash_call(backend_contract_mistral_response, "printf ok")
+        return backend_contract_mistral_response("done")
+
+    backend_contract_mistral_api.mock(side_effect=handle)
+    connection = await _connect(tmp_path, process_services)
+    try:
+        session = await connection.host.open_session()
+
+        # Do
+        async for _ in session.act("print ok"):
+            pass
+
+        # Assert
+        [body] = classifier_bodies
+        assert body["model"] == model
+        assert "temperature" not in body
+        assert "top_p" not in body
+    finally:
+        await connection.host.close()
+
+
+_SAMPLING_REFUSED = {
+    "object": "error",
+    "message": "temperature/top_p must be omitted or 1.0",
+    "type": "invalid_request_message_error",
+    "param": None,
+    "code": "3051",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_app_server", [True, False], ids=["app-server", "harness"])
+async def test_a_model_that_refuses_sampling_is_classified_without_it(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    config_dir: Path,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    in_app_server: bool,
+) -> None:
+    """*Prepare*: A Session in Smart Approve mode whose classifier runs on a model
+        no table knows, which refuses any temperature or top_p (HTTP 400, code
+        3051), in the app server or in the local runtime.
+    *Do*: Run a Turn whose model calls ``bash`` twice, one call after the other.
+    *Assert*: The first classification is sent again without temperature and
+        top_p, the second is sent without them at once, and both calls run with
+        no approval asked.
+    """
+    # Prepare
+    model = f"mistral-next-{uuid4().hex[:8]}"
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["smart_approve_available"] = True
+    config["smart_approve_in_app_server"] = in_app_server
+    config["models"].append({"name": model, "provider": "mistral", "alias": "next"})
+    config["utility_models"] = {"smart_approve": "next"}
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    sampled: list[bool] = []
+    turn_calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal turn_calls
+        body = json.loads(request.content)
+        if any(
+            message.get("role") == "system"
+            and "security classifier" in str(message.get("content", "")).lower()
+            for message in body.get("messages", [])
+        ):
+            sampled.append("temperature" in body or "top_p" in body)
+            if sampled[-1]:
+                return httpx.Response(400, json=_SAMPLING_REFUSED)
+            return backend_contract_mistral_response(_SAFE)
+        turn_calls += 1
+        if turn_calls == 1:
+            return _bash_call(backend_contract_mistral_response, "printf one")
+        if turn_calls == 2:
+            return _bash_call(
+                backend_contract_mistral_response, "printf two", call_id="b2"
+            )
+        return backend_contract_mistral_response("done")
+
+    backend_contract_mistral_api.mock(side_effect=handle)
+    connection = await _connect(tmp_path, process_services)
+    try:
+        session = await connection.host.open_session()
+
+        # Do
+        callbacks = [
+            event
+            async for event in session.act("print one, then two")
+            if isinstance(event, CallbackRequested)
+        ]
+
+        # Assert
+        effects = [
+            entry for entry in session.history if isinstance(entry, PublicEffectEntry)
+        ]
+        assert sampled == [True, False, False]
+        assert callbacks == []
+        assert len(effects) == 2
+        assert all(isinstance(effect.state, CompletedEffectState) for effect in effects)
+    finally:
+        await connection.host.close()
+
+
 async def _connect(tmp_path: Path, process_services: ProcessServices):
     return await connect_backend_contract_host(
         session_options=SessionOptions(

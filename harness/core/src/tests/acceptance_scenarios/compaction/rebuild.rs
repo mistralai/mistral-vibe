@@ -156,14 +156,7 @@ fn a_huge_task_message_and_a_new_tool_result_over_the_threshold_both_give_way() 
     let turn_id = "turn-huge-task-and-tool-result";
     let request = large_text("huge task");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config_with_threshold(20_000));
-    let first = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let first = start_preflight_compaction(&mut runtime, turn_id, &request);
     let agent = runtime
         .apply(
             summary_completion(&first, "first summary"),
@@ -301,14 +294,7 @@ fn a_new_message_larger_than_the_threshold_comes_back_cut_as_the_last_message() 
         "Reply with exactly: Output 2\n{}\nend of the message",
         "0123456789abcdef".repeat(6_000)
     );
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
 
     let resumed = runtime
         .apply(
@@ -351,14 +337,7 @@ fn compacted_replacement_fits_before_resuming_the_agent() {
         history,
     );
     let turn_id = "turn-fitted-replacement";
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, "continue", "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, "continue")),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, "continue");
 
     let resumed = runtime
         .apply(
@@ -395,14 +374,7 @@ fn untagged_plain_text_is_accepted_as_the_compaction_summary() {
     let turn_id = "turn-plain-summary";
     let request = large_text("request requiring compaction");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
 
     let resumed = runtime
         .apply(
@@ -428,14 +400,7 @@ fn a_summary_too_long_for_the_room_is_cut_at_a_line_end_with_the_note() {
     let turn_id = "turn-oversized-valid-summary";
     let request = large_text("request requiring compaction");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
     let summary = (0..40_000)
         .map(|line| format!("summary line {line}"))
         .collect::<Vec<_>>()
@@ -477,14 +442,7 @@ fn fitted_compaction_projection_survives_checkpoint_restore() {
     let turn_id = "turn-restored-fitted-projection";
     let request = large_text("request before restore");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
     let projected_messages = action_messages(&compaction).to_vec();
     let checkpoint = runtime.checkpoint_value();
 

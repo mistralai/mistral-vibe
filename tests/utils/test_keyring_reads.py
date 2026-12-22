@@ -10,10 +10,7 @@ import time
 from keyring.errors import NoKeyringError
 import pytest
 
-from mistralai_vibe_local_harness.vibe import (
-    ProviderCredentialSnapshot,
-    UtilityCompletionError,
-)
+from mistralai_vibe_local_harness.vibe import ProviderCredentialSnapshot
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from tests.stubs.fake_utility_completion import FakeUtilityCompletion
@@ -22,7 +19,11 @@ from tests.stubs.slow_keyring import SlowKeyring
 from vibe.app_server._provider_credentials import ProviderCredentialService
 from vibe.core.config import MissingAPIKeyError, ModelConfig, ProviderConfig
 import vibe.core.llm.completion as completion_module
-from vibe.core.llm.completion import CompletionTransport, complete_once
+from vibe.core.llm.completion import (
+    CompletionTransport,
+    UtilityCompletionError,
+    complete_once,
+)
 from vibe.core.types import LLMMessage, Role
 from vibe.utils.api_keys import (
     connection_api_key_policy,

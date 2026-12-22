@@ -39,6 +39,7 @@ from pydantic import (
     ValidationInfo,
     WrapSerializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 import rfc8785
@@ -46,6 +47,7 @@ import rfc8785
 from mistralai_vibe_local_harness import HarnessSession
 from mistralai_vibe_local_harness.protocol import (
     RustAcceptedApplyResult,
+    RustActionAbandonedObservation,
     RustActionDirective,
     RustActionsNextAction,
     RustAudioContentBlock,
@@ -54,11 +56,14 @@ from mistralai_vibe_local_harness.protocol import (
     RustContentBlock,
     RustDispatchActionDirective,
     RustEmbeddedResourceContentBlock,
+    RustEvent,
     RustHarnessCapabilitySet,
     RustHarnessConfig,
     RustHarnessHookBinding,
     RustHarnessInput,
     RustHarnessSettings,
+    RustHookCompletedEvent,
+    RustHookFailedEvent,
     RustImageContentBlock,
     RustKeepActionDirective,
     RustLLMCallAction,
@@ -67,17 +72,20 @@ from mistralai_vibe_local_harness.protocol import (
     RustModelToolCallPart,
     RustModelToolCatalogKeep,
     RustNotificationEvent,
+    RustPendingHookCallAction,
     RustPluginContextDefinition,
     RustPluginsChange,
     RustPostAgentTurnHookAction,
     RustPostLlmCallHookAction,
     RustPostToolCallHookAction,
+    RustPreAgentTurnHookAction,
     RustPromptSettings,
     RustProvidedToolDefinition,
     RustReasoningPart,
     RustReconfigureEvent,
     RustRefreshActionDirective,
     RustResourceLinkContentBlock,
+    RustSessionInspection,
     RustSessionTransition,
     RustSettingsChange,
     RustSystemInstructionsChange,
@@ -473,59 +481,16 @@ def _drop_commits_without_call(value: object) -> object:
     return {**value, "observations": kept}
 
 
-def _without_stock_prompts(settings: object) -> object:
-    """Settings without their prompt choice while it is the stock guidance.
-
-    Absent reads back as the stock guidance, and a build whose settings predate
-    the prompt choice can then still load the document.
-    """
-    if not isinstance(settings, dict) or settings.get("prompts") != _STOCK_PROMPTS:
-        return settings
-    return {key: value for key, value in settings.items() if key != "prompts"}
-
-
 _STOCK_PROMPTS = RustPromptSettings(guidance="stock").model_dump(
     mode="json", by_alias=True
 )
 
 
-def _dump_stored_settings(
-    settings: RustHarnessSettings, handler: SerializerFunctionWrapHandler
-) -> object:
-    return _without_stock_prompts(handler(settings))
-
-
-def _dump_stored_input(
-    value: RustHarnessInput, handler: SerializerFunctionWrapHandler
-) -> object:
-    """Store an input with each reconfigured setting's stock prompts left out."""
-    dumped = handler(value)
-    if not isinstance(dumped, dict):
-        return dumped
-    command = dumped.get("command")
-    if not isinstance(command, dict) or command.get("type") != "reconfigure":
-        return dumped
-    changes = command.get("changes")
-    if not isinstance(changes, list):
-        return dumped
-    stored = [
-        {**change, "value": _without_stock_prompts(change.get("value"))}
-        if isinstance(change, dict) and change.get("type") == "settings"
-        else change
-        for change in changes
-    ]
-    return {**dumped, "command": {**command, "changes": stored}}
-
-
 type StoredHarnessSettings = Annotated[
-    RustHarnessSettings,
-    BeforeValidator(_fill_stored_settings),
-    WrapSerializer(_dump_stored_settings),
+    RustHarnessSettings, BeforeValidator(_fill_stored_settings)
 ]
 type StoredHarnessInput = Annotated[
-    RustHarnessInput,
-    BeforeValidator(_fill_stored_input),
-    WrapSerializer(_dump_stored_input),
+    RustHarnessInput, BeforeValidator(_fill_stored_input)
 ]
 
 
@@ -571,6 +536,74 @@ class _StoredModel(BaseModel):
     """
 
     model_config = ConfigDict(extra="allow")
+
+
+class _SettingsDocument(_StoredModel):
+    """Pin exact replay instructions outside the strict Core protocol.
+
+    Older readers preserve unknown document fields but reject unknown prompt
+    settings. Key reconfigurations by change index, not by the active route:
+    a journal can span multiple models and catalogue revisions.
+    """
+
+    @model_serializer(mode="wrap")
+    def _store_prompts(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        instructions: dict[str, str] = {}
+        for slot, settings in self._settings_slots(data):
+            prompts = settings.get("prompts")
+            if not isinstance(prompts, dict):
+                continue
+            compaction = prompts.pop("compaction", None)
+            if compaction is not None:
+                instructions[slot] = compaction["in_context"]
+            if prompts == _STOCK_PROMPTS:
+                del settings["prompts"]
+        if instructions:
+            data["compaction_instructions"] = instructions
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def _restore_prompts(cls, value: object) -> object:
+        if not isinstance(value, dict) or "compaction_instructions" not in value:
+            return value
+        data = dict(value)
+        instructions = TypeAdapter(dict[str, str]).validate_python(
+            data.pop("compaction_instructions")
+        )
+        for slot, settings in cls._settings_slots(data):
+            if slot in instructions:
+                settings["prompts"] = {
+                    **settings.get("prompts", _STOCK_PROMPTS),
+                    "compaction": {"in_context": instructions[slot]},
+                }
+        return data
+
+    @staticmethod
+    def _settings_slots(data: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+        for slot in ("core_settings", "checkpoint_settings"):
+            settings = data.get(slot)
+            if isinstance(settings, dict):
+                data[slot] = settings.copy()
+                yield slot, data[slot]
+        item = data.get("input")
+        if not isinstance(item, dict):
+            return
+        command = item.get("command")
+        if not isinstance(command, dict) or command.get("type") != "reconfigure":
+            return
+        changes = list(command.get("changes", []))
+        data["input"] = {**item, "command": {**command, "changes": changes}}
+        for index, change in enumerate(changes):
+            if (
+                isinstance(change, dict)
+                and change.get("type") == "settings"
+                and isinstance(change.get("value"), dict)
+            ):
+                settings = change["value"].copy()
+                changes[index] = {**change, "value": settings}
+                yield str(index), settings
 
 
 class HarnessStoreCapacityError(RuntimeError):
@@ -1025,7 +1058,7 @@ class SessionMetadataV1(_StoredModel):
         )
 
 
-class _RuntimeStateBase(_StoredModel):
+class _RuntimeStateBase(_SettingsDocument):
     session_id: str
     snapshot_sequence: int = Field(ge=0)
     command_receipts: list[CommandReceiptV1]
@@ -2176,7 +2209,7 @@ def shape_divergence(
     return differences
 
 
-class CoreInputPayloadV1(_StoredModel):
+class CoreInputPayloadV1(_SettingsDocument):
     """One accepted Core input, and on a generation's first, its configuration.
 
     Each ``checkpoint_*`` baseline is the value in force when the generation's
@@ -2859,6 +2892,19 @@ class StoredSession:
         )
         transitions: list[RustSessionTransition] = []
         performed_after = _actions_performed_after_each_core_input(self.journal)
+        # pre_agent_turn Hooks whose Turn start the replayed journal will not report
+        # with their answer: those whose request replay reported a start its record
+        # lacks, and those already pending in the checkpoint. Core reports the start
+        # with the request, so a checkpoint taken while the Hook was pending already
+        # holds it; a Core before ADR 0046 recorded it with the answer instead.
+        hooks_started_on_replay: set[str] = {
+            action.action_id
+            for action in RustSessionInspection.model_validate_json(
+                core.inspect()
+            ).pending_actions
+            if isinstance(action, RustPendingHookCallAction)
+            and action.hook == "pre_agent_turn"
+        }
         for record in self.journal:
             if not isinstance(record, CoreInputRecordV1):
                 continue
@@ -2886,6 +2932,7 @@ class StoredSession:
                 record.payload,
                 self.runtime_state.actions,
                 performed_after.get(record.sequence, ()),
+                hooks_started_on_replay,
             ):
                 transitions.append(result.transition)
                 # Logged as it is accepted: a later divergence truncates the
@@ -6127,11 +6174,86 @@ def _transition_matches_digest(
     return legacy_digest == payload.transition_sha256
 
 
+# What Core reports about the user input a `pre_agent_turn` Hook held: how it settles,
+# once, when the Hook passes it on or the Turn ends while the Hook holds it. An earlier
+# Core reported nothing about that input.
+_HELD_INPUT_SETTLED = frozenset({"turn_input_settled"})
+
+
+def _turn_start_move(
+    recorded: TransitionShapeV1,
+    transition: RustSessionTransition,
+    command: RustEvent,
+    hooks_started_on_replay: set[str],
+) -> list[str] | None:
+    """The pre_agent_turn Hooks whose request now reports the Turn's start, or None if replay reached another decision.
+
+    Core reports a Turn's start with its `pre_agent_turn` Hook request (ADR 0046); earlier
+    releases reported it with the Hook's answer, and nothing about the input the Hook held.
+    Replaying a journal they wrote, the request reports a start its record lacks. The
+    transition that ends the hold, the Hook's answer or an interrupt or failure of its Turn,
+    reports the held input's settling its record lacks, and an answer lacks the start its
+    record holds; the Turn and every Action are the same. Any other `turn_started` or
+    settling difference is a different decision.
+    TODO(once journals written by releases before ADR 0046 are no longer replayed): compare
+    the shapes directly.
+    """
+    replayed = transition_shape(transition)
+    if recorded == replayed:
+        return []
+
+    def without(shape: TransitionShapeV1, kinds: set[str]) -> TransitionShapeV1:
+        observations = [kind for kind in shape.observations if kind not in kinds]
+        return shape.model_copy(update={"observations": observations})
+
+    moved = replayed.observations.count("turn_started") - recorded.observations.count(
+        "turn_started"
+    )
+    if moved == 1:
+        hooks = [
+            action.action_id
+            for action in transition.actions
+            if isinstance(action, RustPreAgentTurnHookAction)
+        ]
+        started = {"turn_started"}
+        if hooks and without(recorded, started) == without(replayed, started):
+            return hooks
+        return None
+
+    answers_a_started_hook = (
+        isinstance(command, RustHookCompletedEvent | RustHookFailedEvent)
+        and command.action_id in hooks_started_on_replay
+    )
+    abandons_a_started_hook = any(
+        isinstance(observation, RustActionAbandonedObservation)
+        and observation.action_id in hooks_started_on_replay
+        for observation in transition.observations
+    )
+    ends_the_hold = (moved == -1 and answers_a_started_hook) or (
+        moved == 0 and abandons_a_started_hook
+    )
+
+    def settled(shape: TransitionShapeV1) -> int:
+        return sum(kind in _HELD_INPUT_SETTLED for kind in shape.observations)
+
+    # An earlier Core reported no settling; this one reports at most one.
+    settling_is_new = settled(recorded) == 0 and settled(replayed) <= 1
+    ignored = {"turn_started", *_HELD_INPUT_SETTLED}
+    if (
+        ends_the_hold
+        and settling_is_new
+        and without(recorded, ignored) == without(replayed, ignored)
+    ):
+        return []
+    return None
+
+
 def _transition_matches_recorded_decision(
     transition: RustSessionTransition,
     payload: CoreInputPayloadV1,
     durable_actions: list[RuntimeActionV1],
     performed_after: Sequence[str],
+    hooks_started_on_replay: set[str],
 ) -> bool:
     """Whether replay reached the recorded decision, whatever it reported about it.
 
@@ -6143,10 +6265,17 @@ def _transition_matches_recorded_decision(
     Runtime performed after this input must be one the transition holds, and one
     it dispatched must carry the request recorded for it, or recovery would
     perform a second Action in its place. A kept Action was dispatched, and
-    checked, by an earlier record.
+    checked, by an earlier record. ``hooks_started_on_replay`` gains the
+    `pre_agent_turn` Hooks of an accepted record whose request now reports
+    the Turn's start.
     """
     recorded = payload.transition_shape
-    if recorded is None or recorded != transition_shape(transition):
+    if recorded is None:
+        return False
+    started_hooks = _turn_start_move(
+        recorded, transition, payload.input.command, hooks_started_on_replay
+    )
+    if started_hooks is None:
         return False
     dispatched = {action.action_id: action for action in transition.actions}
     held = dispatched.keys() | _kept_action_ids(transition)
@@ -6166,6 +6295,7 @@ def _transition_matches_recorded_decision(
             durable.request
         ):
             return False
+    hooks_started_on_replay.update(started_hooks)
     return True
 
 

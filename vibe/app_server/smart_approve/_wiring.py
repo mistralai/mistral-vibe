@@ -25,10 +25,8 @@ from vibe.app_server.smart_approve._policy import (
 )
 
 if TYPE_CHECKING:
-    from mistralai_vibe_local_harness.vibe import (
-        RequestSentTelemetry,
-        SharedCompletionBudget,
-    )
+    from mistralai_vibe_local_harness.vibe import RequestSentTelemetry
+    from vibe.core.llm.completion_budget import RunCompletionBudget
 
 type ClassificationSink = Callable[[Mapping[str, JsonValue]], None]
 
@@ -118,7 +116,7 @@ class _SessionReports:
         metadata: Callable[[], Mapping[str, str]],
         affinity_id: Callable[[], str | None],
         request_sent: Callable[[RequestSentTelemetry], None],
-        budget: Callable[[], SharedCompletionBudget | None],
+        budget: Callable[[], RunCompletionBudget | None],
     ) -> None:
         self._metadata = metadata
         self._affinity_id = affinity_id
@@ -154,7 +152,7 @@ class _SessionReports:
             )
         )
 
-    def budget(self) -> SharedCompletionBudget | None:
+    def budget(self) -> RunCompletionBudget | None:
         return self._budget()
 
 
@@ -178,7 +176,7 @@ def smart_approve_policy(
     metadata: Callable[[], Mapping[str, str]],
     affinity_id: Callable[[], str | None],
     request_sent: Callable[[RequestSentTelemetry], None],
-    budget: Callable[[], SharedCompletionBudget | None],
+    budget: Callable[[], RunCompletionBudget | None],
     record: ClassificationRecorder | None = None,
 ) -> SmartApprovePolicy:
     """Build one Session's ``SmartApprovePolicy``, reading its adopted route.
@@ -207,7 +205,7 @@ def local_tool_policy(
     metadata: Callable[[], Mapping[str, str]],
     affinity_id: Callable[[], str | None],
     request_sent: Callable[[RequestSentTelemetry], None],
-    budget: Callable[[], SharedCompletionBudget | None],
+    budget: Callable[[], RunCompletionBudget | None],
 ) -> LocalToolPolicy:
     """The local runtime's ``tool_policy`` for one derivation of a Session.
 

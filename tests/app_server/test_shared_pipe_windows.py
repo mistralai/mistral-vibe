@@ -61,6 +61,7 @@ from vibe.app_server._turns_in_flight_peers import APP_SERVERS, _register, _unre
 from vibe.app_server._win_security import (
     ADMINISTRATORS_SID,
     NETWORK_SID,
+    OWNER_RIGHTS_SID,
     SYSTEM_SID,
     assign_to_job,
     close_handle,
@@ -195,6 +196,23 @@ def test_a_publication_parent_made_in_the_users_home_passes(
 
     check_shared_parent_dir(home / "active", user_sid)
     assert directory_state(os.fspath(home / "active")).security.owner == user_sid
+
+
+def test_a_publication_parent_under_a_folder_python_made_owner_only_passes(
+    tmp_path: Path, user_sid: str
+) -> None:
+    # VIBE-7278: the DACL CPython 3.12+ gives what mkdtemp or mkdir(0o700)
+    # makes. The home inherits OWNER RIGHTS, which grants only the owner.
+    home = tmp_path / "home"
+    create_directory(
+        os.fspath(home),
+        f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{ADMINISTRATORS_SID})(A;OICI;FA;;;OW)",
+    )
+    create_directory(os.fspath(home / "active"), f"O:{user_sid}")
+
+    security = directory_state(os.fspath(home / "active")).security
+    assert OWNER_RIGHTS_SID in {ace.sid for ace in security.dacl or ()}
+    check_shared_parent_dir(home / "active", user_sid)
 
 
 def test_a_publication_parent_with_profile_permissions_passes(

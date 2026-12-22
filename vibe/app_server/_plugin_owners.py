@@ -88,6 +88,9 @@ class SessionPluginOwners:
         self._tools: dict[str, str] = {}
         self._skills: tuple[ResolvedPluginSnapshot | None, dict[str, str]] = (None, {})
         self._by_entry: dict[tuple[str, int], str] = {}
+        # Each entry's last copy with its owner, reused while the entry is the
+        # same object, so an update keeps unchanged entries (``unchanged_prefix``).
+        self._shown: dict[str, tuple[PublicEffectEntry, PublicEffectEntry]] = {}
         self._recorded: dict[str, str] = {}
         self._writes = (
             None if record is None else ToolCallRecordWrites(record, what="plugin")
@@ -143,9 +146,16 @@ class SessionPluginOwners:
             if owner is None:
                 return entry
             self._by_entry[key] = owner
-        return entry.model_copy(
-            update={"detail": detail.model_copy(update={"plugin_name": owner})}
-        )
+        shown = self._shown.get(entry.id)
+        if shown is None or shown[0] is not entry:
+            shown = (
+                entry,
+                entry.model_copy(
+                    update={"detail": detail.model_copy(update={"plugin_name": owner})}
+                ),
+            )
+            self._shown[entry.id] = shown
+        return shown[1]
 
     def _live_owner(
         self, entry: PublicEffectEntry, detail: GenericEffectDetail | SkillEffectDetail

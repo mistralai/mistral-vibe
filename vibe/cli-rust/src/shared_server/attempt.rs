@@ -22,7 +22,8 @@ pub enum Attempt {
     NoServer,
     /// The connection ended before an answer: a draining server closes queued connections.
     Closed,
-    /// A hello error (`build_mismatch`, `bad_hello`, `overloaded`, or the `not_allowed` reason).
+    /// A hello error (`build_mismatch`, `bad_hello`, `overloaded`, `check_failed`, or the
+    /// `not_allowed` reason).
     Refused(String),
     /// The endpoint's server runs as another user, or is not the published one: nothing was sent.
     WrongOwner,

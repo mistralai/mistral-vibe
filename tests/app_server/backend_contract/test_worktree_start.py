@@ -63,11 +63,7 @@ from vibe.app_server.protocol import (
     TurnStartResponse,
 )
 from vibe.app_server.session import AppServerSession, AppServerTurnError
-from vibe.core.git.worktree import (
-    ManagedWorktree,
-    WorktreeProgressCallback,
-    WorktreeRepository,
-)
+from vibe.core.git.worktree import ManagedWorktree, WorktreeRepository
 import vibe.core.session.worktrees as worktree_lifecycle_module
 from vibe.core.trusted_folders import TrustedFoldersManager
 
@@ -302,30 +298,13 @@ async def test_first_turn_response_does_not_wait_for_worktree_creation(
     original = SessionWorktrees.resolve_for_start
 
     async def blocked_resolve(
-        worktrees: SessionWorktrees,
-        options: SessionOptions,
-        on_progress: WorktreeProgressCallback | None = None,
-        *,
-        trust_store: TrustedFoldersManager | None = None,
-        copy_on_write: bool = False,
+        worktrees: SessionWorktrees, options: SessionOptions, *args: Any, **kwargs: Any
     ) -> WorktreeResolution:
         if options.worktree is None:
-            return await original(
-                worktrees,
-                options,
-                on_progress,
-                trust_store=trust_store,
-                copy_on_write=copy_on_write,
-            )
+            return await original(worktrees, options, *args, **kwargs)
         setup_started.set()
         await release_setup.wait()
-        return await original(
-            worktrees,
-            options,
-            on_progress,
-            trust_store=trust_store,
-            copy_on_write=copy_on_write,
-        )
+        return await original(worktrees, options, *args, **kwargs)
 
     monkeypatch.setattr(SessionWorktrees, "resolve_for_start", blocked_resolve)
     connection = await connect_backend_contract_host(
@@ -382,30 +361,13 @@ async def test_a_selection_switch_does_not_wait_for_worktree_creation(
     original = SessionWorktrees.resolve_for_start
 
     async def blocked_resolve(
-        worktrees: SessionWorktrees,
-        options: SessionOptions,
-        on_progress: WorktreeProgressCallback | None = None,
-        *,
-        trust_store: TrustedFoldersManager | None = None,
-        copy_on_write: bool = False,
+        worktrees: SessionWorktrees, options: SessionOptions, *args: Any, **kwargs: Any
     ) -> WorktreeResolution:
         if options.worktree is None:
-            return await original(
-                worktrees,
-                options,
-                on_progress,
-                trust_store=trust_store,
-                copy_on_write=copy_on_write,
-            )
+            return await original(worktrees, options, *args, **kwargs)
         setup_started.set()
         await release_setup.wait()
-        return await original(
-            worktrees,
-            options,
-            on_progress,
-            trust_store=trust_store,
-            copy_on_write=copy_on_write,
-        )
+        return await original(worktrees, options, *args, **kwargs)
 
     monkeypatch.setattr(SessionWorktrees, "resolve_for_start", blocked_resolve)
     connection = await connect_backend_contract_host(
@@ -462,21 +424,10 @@ async def test_a_turn_claimed_before_a_failed_worktree_reports_it_once(
     original = SessionWorktrees.resolve_for_start
 
     async def failing_resolve(
-        worktrees: SessionWorktrees,
-        options: SessionOptions,
-        on_progress: WorktreeProgressCallback | None = None,
-        *,
-        trust_store: TrustedFoldersManager | None = None,
-        copy_on_write: bool = False,
+        worktrees: SessionWorktrees, options: SessionOptions, *args: Any, **kwargs: Any
     ) -> WorktreeResolution:
         if options.worktree is None:
-            return await original(
-                worktrees,
-                options,
-                on_progress,
-                trust_store=trust_store,
-                copy_on_write=copy_on_write,
-            )
+            return await original(worktrees, options, *args, **kwargs)
         setup_started.set()
         await release_setup.wait()
         raise RuntimeError("worktree preparation failed")
@@ -560,21 +511,10 @@ async def test_a_due_loop_fires_once_a_failed_worktree_ends_the_claimed_turn(
     original = SessionWorktrees.resolve_for_start
 
     async def failing_resolve(
-        worktrees: SessionWorktrees,
-        options: SessionOptions,
-        on_progress: WorktreeProgressCallback | None = None,
-        *,
-        trust_store: TrustedFoldersManager | None = None,
-        copy_on_write: bool = False,
+        worktrees: SessionWorktrees, options: SessionOptions, *args: Any, **kwargs: Any
     ) -> WorktreeResolution:
         if options.worktree is None:
-            return await original(
-                worktrees,
-                options,
-                on_progress,
-                trust_store=trust_store,
-                copy_on_write=copy_on_write,
-            )
+            return await original(worktrees, options, *args, **kwargs)
         setup_started.set()
         await release_setup.wait()
         raise RuntimeError("worktree preparation failed")
@@ -861,22 +801,11 @@ async def test_a_worktree_that_cannot_be_raised_refuses_the_turn(
     original_start = UnifiedHarnessBackendAdapter._start_deferred_turn
 
     async def resolve_after_the_turn(
-        worktrees: SessionWorktrees,
-        options: SessionOptions,
-        on_progress: WorktreeProgressCallback | None = None,
-        *,
-        trust_store: TrustedFoldersManager | None = None,
-        copy_on_write: bool = False,
+        worktrees: SessionWorktrees, options: SessionOptions, *args: Any, **kwargs: Any
     ) -> WorktreeResolution:
         if options.worktree is not None:
             await turn_accepted.wait()
-        return await original_resolve(
-            worktrees,
-            options,
-            on_progress,
-            trust_store=trust_store,
-            copy_on_write=copy_on_write,
-        )
+        return await original_resolve(worktrees, options, *args, **kwargs)
 
     async def start_then_release(
         adapter: UnifiedHarnessBackendAdapter,

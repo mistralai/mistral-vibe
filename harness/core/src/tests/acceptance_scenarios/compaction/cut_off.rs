@@ -12,14 +12,7 @@ fn bare_summary_cut_off_twice_at_the_output_limit_is_kept_with_the_note() {
     let turn_id = "turn-truncated-summary";
     let request = large_text("request requiring compaction");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
 
     let partial = "a bare summary that stops mid";
     let fallback = runtime
@@ -64,14 +57,7 @@ fn an_empty_cut_off_retry_keeps_the_first_cut_off_text() {
     let turn_id = "turn-empty-cut-off-retry";
     let request = large_text("request requiring compaction");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
     let partial = "the first cut-off text";
     let retry = runtime
         .apply(
@@ -106,14 +92,7 @@ fn cut_off_twice_with_no_text_fails_the_compaction() {
         let turn_id = turn_id.as_str();
         let request = large_text("request requiring compaction");
         let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-        let compaction = runtime
-            .apply(
-                user_message(turn_id, &request, "queue"),
-                running(turn_id)
-                    .dispatch(compaction_call("automatic", 0, 1))
-                    .observe(turn_started(turn_id, &request)),
-            )
-            .only_action();
+        let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
         let retry = runtime
             .apply(
                 length_completion(&compaction, first),
@@ -147,14 +126,7 @@ fn reasoning_then_whitespace_cut_off_fails_without_an_empty_summary() {
     let turn_id = "turn-reasoning-cut-offs";
     let request = large_text("request requiring compaction");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
     let mut stopped = reasoning_only_completion(&compaction);
     stopped["result"]["finish_reason"] = json!("length");
     let retry = runtime
@@ -183,14 +155,7 @@ fn delimited_summary_at_the_output_limit_is_accepted() {
     let turn_id = "turn-complete-summary-at-limit";
     let request = large_text("request requiring compaction");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
 
     let resumed = runtime
         .apply(
@@ -213,14 +178,7 @@ fn a_cut_off_summary_is_asked_for_again_briefly() {
     let turn_id = "turn-cut-off-retry";
     let request = large_text("request requiring compaction");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
     let retry = runtime
         .apply(
             length_completion(&compaction, "<summary>a summary that stops mid"),
@@ -248,14 +206,7 @@ fn a_cut_off_retry_survives_checkpoint_restore() {
     let turn_id = "turn-cut-off-retry-restore";
     let request = large_text("request requiring compaction");
     let mut runtime = SynchronousRuntime::new(automatic_compaction_config());
-    let compaction = runtime
-        .apply(
-            user_message(turn_id, &request, "queue"),
-            running(turn_id)
-                .dispatch(compaction_call("automatic", 0, 1))
-                .observe(turn_started(turn_id, &request)),
-        )
-        .only_action();
+    let compaction = start_preflight_compaction(&mut runtime, turn_id, &request);
     let retry = runtime
         .apply(
             length_completion(&compaction, "<summary>a summary that stops mid"),

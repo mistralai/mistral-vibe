@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import PropertyMock, patch
 
@@ -31,13 +32,13 @@ from mistralai_vibe_local_harness.vibe import (
     ProviderCredentialSnapshot,
     invalid_api_key_message,
 )
+from mistralai_vibe_local_harness.vibe.adapters.generic import _vertex as local_vertex
 from mistralai_vibe_local_harness.vibe.adapters.generic._vertex import (
-    VERTEX_CREDENTIALS,
     VertexAnthropicAdapter,
-    VertexCredentials,
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import ANTHROPIC_VERSION
 from vibe.app_server._provider_credentials import ProviderCredentialService
+from vibe.app_server._vertex_credentials import VERTEX_CREDENTIALS, VertexCredentials
 from vibe.core.platform_auth import UNAUTHORIZED_AFTER_REFRESH_MESSAGE
 from vibe.core.platform_auth._mistral import api_key_credentials
 
@@ -370,14 +371,29 @@ async def test_a_client_key_refused_after_its_request_is_not_offered_again() -> 
     assert result.reason == "rejected"
 
 
+@pytest.fixture(autouse=True)
+def _local_vertex_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restores the local runtime's Vertex credential, which the service
+    points at its own once the adapter is loaded.
+    """
+    monkeypatch.setattr(
+        local_vertex, "VERTEX_CREDENTIALS", local_vertex.VERTEX_CREDENTIALS
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_vertex_rejection_drops_the_shared_google_credential() -> None:
-    """*Prepare*: A Vertex provider whose process-wide credential is minted.
+async def test_a_vertex_rejection_drops_the_shared_google_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Vertex provider whose process-wide credential is minted,
+        with the local runtime's Vertex adapter loaded.
     *Do*: Report a rejection of the minted token.
-    *Assert*: The shared credential is cleared so the next call re-mints.
+    *Assert*: The shared credential is cleared so the next call re-mints, and
+        the local adapter sends that same credential: one token per process.
     """
     # Prepare
     service = ProviderCredentialService(_orchestrator(_config(_vertex_provider())))
+    monkeypatch.setattr(VERTEX_CREDENTIALS, "_credentials", object())
     with patch.object(
         VertexCredentials,
         "access_token",
@@ -386,7 +402,6 @@ async def test_a_vertex_rejection_drops_the_shared_google_credential() -> None:
     ):
         resolved = await service.resolve()
         assert isinstance(resolved, ProviderCredentialSnapshot)
-        VERTEX_CREDENTIALS._credentials = object()  # pyright: ignore[reportAttributeAccessIssue]
 
         # Do
         await service.reject(
@@ -396,6 +411,37 @@ async def test_a_vertex_rejection_drops_the_shared_google_credential() -> None:
     # Assert
     assert VertexAnthropicAdapter().credentials is VERTEX_CREDENTIALS
     assert VERTEX_CREDENTIALS._credentials is None
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_credential_needs_no_local_runtime_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A process that never ran a local Session's Vertex call.
+    *Do*: Resolve a Vertex credential and report it rejected, as a target
+        Session does.
+    *Assert*: The local runtime's Vertex adapter is never imported.
+    """
+    # Prepare
+    adapter = local_vertex.__name__
+    monkeypatch.delitem(sys.modules, adapter)
+    service = ProviderCredentialService(_orchestrator(_config(_vertex_provider())))
+
+    # Do
+    with patch.object(
+        VertexCredentials,
+        "access_token",
+        new_callable=PropertyMock,
+        return_value="adc-token",
+    ):
+        resolved = await service.resolve()
+        assert isinstance(resolved, ProviderCredentialSnapshot)
+        await service.reject(
+            observed_revision=resolved.revision, reason="http_unauthorized"
+        )
+
+    # Assert
+    assert adapter not in sys.modules
 
 
 @pytest.mark.asyncio
@@ -1121,9 +1167,8 @@ async def test_explicit_shell_mistral_key_overrides_persisted_oidc_and_run_keys_
     from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     tokens = OidcTokens(
         issuer=config.issuer,
         client_id=config.client_id,
@@ -1242,7 +1287,6 @@ async def test_api_key_utility_credentials_ignore_global_oidc_switch(
     )
     # Another CLI switches persisted auth to OIDC.
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setattr(
         "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: object()
     )
@@ -1635,7 +1679,6 @@ async def test_non_mistral_provider_reusing_mistral_env_var_ignores_cli_oidc(
     from vibe.core.config import ModelConfig, ProviderConfig
     from vibe.core.types import Backend
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.setenv("MISTRAL_API_KEY", "proxy-api-key")
     config = build_test_vibe_config(
         providers=[

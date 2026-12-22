@@ -37,6 +37,7 @@ class OtelConfig(BaseModel):
     """Configuration needed to initialize one process-shared OTel pipeline."""
 
     model_config = ConfigDict(frozen=True)
+    enable_telemetry: bool = True
     enable_otel: bool = False
     otel_endpoint: str = ""
     otel_redaction: OtelRedactionMode = OtelRedactionMode.DEFAULT
@@ -107,6 +108,7 @@ async def build_process_otel_config(
 
     cfg = await builder.build() if extra else pre
     return OtelConfig(
+        enable_telemetry=cfg.enable_telemetry,
         enable_otel=cfg.enable_otel,
         otel_endpoint=cfg.otel_endpoint,
         otel_redaction=cfg.otel_redaction,

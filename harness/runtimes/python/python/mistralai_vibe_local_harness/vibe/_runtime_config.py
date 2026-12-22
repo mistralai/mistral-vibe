@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from mistralai_vibe_local_harness.protocol import (
+    RustCompactionPrompts,
     RustEnabledAgentTools,
     RustEnabledBackgroundProcesses,
     RustEnabledRuntimeToolFeature,
@@ -25,7 +26,11 @@ from mistralai_vibe_local_harness.vibe._credentials import (
     ProviderCredentialProvider,
     StaticProviderCredentials,
 )
-from mistralai_vibe_local_harness.vibe._permissions import PermissionResolver
+from mistralai_vibe_local_harness.vibe._instructions import IN_CONTEXT
+from mistralai_vibe_local_harness.vibe._permissions import (
+    PermissionResolver,
+    RefusalUnderBypass,
+)
 from mistralai_vibe_local_harness.vibe._sandbox import (
     HelperCrashCount,
     SandboxAdapter,
@@ -45,11 +50,15 @@ from mistralai_vibe_local_harness.vibe.completion_profile import (
     WireFormat,
     request_reasoning,
 )
+from mistralai_vibe_local_harness.vibe.completion_profile.known_models import (
+    instruction_bundle,
+)
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.session_api.app_server.session.models.configuration import (
         ExperimentalIdleStarts,
     )
+    from mistralai_vibe_local_harness.vibe._genai_spans import LocalGenAISpanSink
     from mistralai_vibe_local_harness.vibe._http_pool import HttpTransportPool
 
 # Off, a standard level, or a level of the model's own: sent as written.
@@ -276,6 +285,7 @@ class LocalModelRoute:
     # ``thinking``.
     request_thinking: RequestReasoning | None = None
     pricing: CompletionPricing | None = None
+    instruction_bundle: str | None = None
 
     def reasoning_setting(self, wire: WireFormat) -> ReasoningSetting | None:
         """The setting one request on this route sends; None leaves the field out."""
@@ -383,8 +393,10 @@ class LocalRuntimeAdapterPorts:
     correlation_id_sink: CorrelationIdSink | None
     request_sent_sink: RequestSentSink | None
     tool_policy: ToolPolicy | None = None
+    refusal_under_bypass: RefusalUnderBypass | None = None
     malformed_tool_calls_sink: MalformedToolCallsSink | None = None
     model_request_sink: ModelRequestSink | None = None
+    genai_span_sink: LocalGenAISpanSink | None = None
     sandbox: SandboxAdapter | None = None
     helper_crashes: HelperCrashCount = field(
         default_factory=HelperCrashCount, compare=False
@@ -399,6 +411,35 @@ def this_process_environment() -> Mapping[str, str]:
     environment of its own (``LocalRuntimeAdapterConfig.base_env``).
     """
     return os.environ
+
+
+_MIN_EXCERPT_CHARACTERS = 4
+
+
+@dataclass(frozen=True, slots=True)
+class OversizedResultPolicy:
+    """When a tool result is saved to a file as it comes instead of being held.
+
+    A provided tool's result whose JSON is longer than ``limit_bytes`` is written to the
+    Session's saved outputs. The Runtime keeps a stand-in of about ``excerpt_characters``
+    characters in its place, shrunk until it is under ``stand_in_max_characters``: the size
+    above which the Core saves a result, which the stand-in must not reach or its path would
+    sit in a second file.
+    """
+
+    limit_bytes: int
+    excerpt_characters: int = 8_000
+    stand_in_max_characters: int = 15_000
+
+    def __post_init__(self) -> None:
+        if (
+            self.limit_bytes < 1
+            or self.excerpt_characters < _MIN_EXCERPT_CHARACTERS
+            or self.stand_in_max_characters < self.excerpt_characters
+        ):
+            raise ValueError(
+                f"an oversized-result policy needs a positive limit, an excerpt of at least {_MIN_EXCERPT_CHARACTERS} characters and a stand-in cap above it"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,6 +543,10 @@ class LocalRuntimeAdapterConfig:
     # Presented to a provider that asks for a client certificate (mTLS).
     client_certificate: ClientCertificate | None = None
     workspace: SessionWorkspace = field(default_factory=SessionWorkspace)
+    # Saves a provided tool's result above its limit to a file before the Runtime journals it
+    # or the Harness Core reads it. ``None``: the result goes on as it is. A Session whose tools
+    # run in a Sandbox Environment never saves one.
+    oversized_results: OversizedResultPolicy | None = None
     # What commands run on the host add to ``base_env``. Commands in a Sandbox
     # Environment run with the sandbox's own environment and never see it.
     env: dict[str, str] = field(default_factory=dict)
@@ -557,6 +602,9 @@ class LocalRuntimeAdapterConfig:
     # name or a provided tool's full route. Under smart approve it runs first, and only
     # its ``ask`` residue is classified.
     permission_resolver: PermissionResolver | None = None
+    # Host-bound check of a shell command that ``bypass_approval`` runs unasked:
+    # the reason it is refused all the same, or None to run it.
+    refusal_under_bypass: RefusalUnderBypass | None = None
     # Host-bound decision for ``classify`` calls. When set, it decides each call the
     # resolver does not deny, in place of the built-in classifier.
     tool_policy: ToolPolicy | None = None
@@ -564,6 +612,7 @@ class LocalRuntimeAdapterConfig:
     request_sent_sink: RequestSentSink | None = None
     malformed_tool_calls_sink: MalformedToolCallsSink | None = None
     model_request_sink: ModelRequestSink | None = None
+    genai_span_sink: LocalGenAISpanSink | None = None
     skills: Mapping[str, str] = field(default_factory=dict)
     # Where workspace file and shell tools run. None runs them on this host;
     # an adapter runs them in its Sandbox Environment, whose paths ``workspace``
@@ -715,10 +764,12 @@ class LocalRuntimeAdapterConfig:
             completion_metadata=self.completion_metadata,
             permission_resolver=self.permission_resolver,
             tool_policy=self.tool_policy,
+            refusal_under_bypass=self.refusal_under_bypass,
             correlation_id_sink=self.correlation_id_sink,
             request_sent_sink=self.request_sent_sink,
             malformed_tool_calls_sink=self.malformed_tool_calls_sink,
             model_request_sink=self.model_request_sink,
+            genai_span_sink=self.genai_span_sink,
             sandbox=self.sandbox,
             helper_crashes=self.helper_crashes,
             http_transport_pool=self.http_transport_pool,
@@ -738,10 +789,12 @@ class LocalRuntimeAdapterConfig:
             completion_metadata=ports.completion_metadata,
             permission_resolver=ports.permission_resolver,
             tool_policy=ports.tool_policy,
+            refusal_under_bypass=ports.refusal_under_bypass,
             correlation_id_sink=ports.correlation_id_sink,
             request_sent_sink=ports.request_sent_sink,
             malformed_tool_calls_sink=ports.malformed_tool_calls_sink,
             model_request_sink=ports.model_request_sink,
+            genai_span_sink=ports.genai_span_sink,
             sandbox=ports.sandbox,
             helper_crashes=ports.helper_crashes,
             http_transport_pool=ports.http_transport_pool,
@@ -796,6 +849,7 @@ _LOCAL_RUNTIME_ADAPTER_BEHAVIOR_FIELDS = frozenset({
     "session_api",
     "execution_metadata_limit",
     "skills",
+    "oversized_results",
 })
 
 
@@ -820,6 +874,22 @@ class SessionConfig:
     local: LocalRuntimeAdapterConfig
 
 
+def with_model_prompts(
+    config: RustHarnessConfig, adapter: LocalRuntimeAdapterConfig | None
+) -> RustHarnessConfig:
+    if adapter is None:
+        return config
+    route = adapter.compaction_model
+    bundle = route.instruction_bundle or instruction_bundle(route.model)
+    instruction = IN_CONTEXT.get(bundle) if bundle is not None else None
+    compaction = RustCompactionPrompts(in_context=instruction) if instruction else None
+    if config.settings.prompts.compaction == compaction:
+        return config
+    prompts = config.settings.prompts.model_copy(update={"compaction": compaction})
+    settings = config.settings.model_copy(update={"prompts": prompts})
+    return config.model_copy(update={"settings": settings})
+
+
 def with_idle_start_guidance(
     config: RustHarnessConfig, adapter: LocalRuntimeAdapterConfig | None, *, root: bool
 ) -> RustHarnessConfig:
@@ -829,6 +899,7 @@ def with_idle_start_guidance(
     ``wake_idle_on_commands``: a subagent Session never starts a Turn on its own. Applied wherever a Session's Core takes its
     settings, as at a restore or a reload.
     """
+    config = with_model_prompts(config, adapter)
     tools_update: dict[str, object] = {}
     subagents = _updated_child_result_wakes(config.settings.tools.subagents, adapter)
     if subagents is not None:
@@ -858,6 +929,7 @@ def with_child_result_wakes(
     (none starts nothing): Core words the agent tools' guidance after
     ``children_wake_idle_parent``.
     """
+    config = with_model_prompts(config, adapter)
     subagents = _updated_child_result_wakes(config.settings.tools.subagents, adapter)
     if subagents is None:
         return config
@@ -948,6 +1020,7 @@ __all__ = [
     "MalformedToolCallsTelemetry",
     "ModelRequest",
     "ModelRequestSink",
+    "OversizedResultPolicy",
     "ProcessAuthority",
     "ProviderDeltaObserver",
     "ProviderStreamDelta",

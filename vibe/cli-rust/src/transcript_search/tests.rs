@@ -57,3 +57,28 @@ fn stale_query_event_after_current_generation_does_not_redispatch() {
     assert_eq!(app.transcript_search.hits.len(), 1);
     assert_eq!(app.transcript_search.applied_query, "alpha b");
 }
+
+#[test]
+fn a_plan_change_rebuilds_the_index_for_the_goal_title() {
+    let mut app = App::default();
+    app.session.startup_config.active_model = "model".to_owned();
+    let unread = super::worker::index_revision(&app);
+    assert_eq!(
+        crate::usage_limit::goal_stop_title(),
+        "Goal stopped: no credit left"
+    );
+    app.whoami.store(
+        "model".to_owned(),
+        crate::post_ready::AccountReads {
+            identity: serde_json::Value::Null,
+            account: json!({"plan": {"kind": "chat"}}),
+            auth: None,
+        },
+    );
+    assert_ne!(super::worker::index_revision(&app), unread);
+    assert_eq!(
+        crate::usage_limit::goal_stop_title(),
+        "Goal stopped: out of usage",
+        "the index is built under the plan it is keyed by"
+    );
+}

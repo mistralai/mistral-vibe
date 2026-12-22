@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import json
 import logging
@@ -14,6 +14,7 @@ from pydantic import JsonValue
 import pytest
 
 from vibe.app_server.approvals import (
+    USER_DENIAL_REASON,
     AnswerRejectedError,
     ApprovalClosedError,
     ApprovalGate,
@@ -180,6 +181,7 @@ class FakePrompts:
     )
     expired: list[tuple[str, str]] = field(default_factory=list)
     hold: asyncio.Event | None = None
+    held_reasons: list[str | None] = field(default_factory=list)
 
     async def ask(
         self,
@@ -189,6 +191,7 @@ class FakePrompts:
         reason: str | None,
     ) -> UserAnswer:
         self.shown.append((approval.callback_id, reason, rules.required_permissions))
+        self.held_reasons.append(rules.held_reason)
         if self.hold is not None:
             await self.hold.wait()
         return self.replies.pop(0)
@@ -1422,7 +1425,7 @@ async def test_a_timeout_denial_of_an_approval_the_runtime_closed_is_not_retried
     gate = harness.gate()
     gate.timeout_retry_delay_s = 0.01
 
-    await asyncio.wait_for(settle(gate, approval()), timeout=1.0)
+    await settle(gate, approval())
 
     assert attempts == 1
     assert timeouts.consecutive_timeouts == 0
@@ -1861,6 +1864,13 @@ async def test_gate_attach_uses_opened_at_lookup_to_preserve_deadline() -> None:
     assert "timed out" in str(harness.transport.answers[0][2]["reason"]).lower()
 
 
+def _backoff_until(event: asyncio.Event) -> Callable[[float], Awaitable[None]]:
+    async def backoff(_delay: float) -> None:
+        await event.wait()
+
+    return backoff
+
+
 @pytest.mark.asyncio
 async def test_gate_one_way_expire_keeps_marked_and_releases_prompt_lock_during_retry() -> (
     None
@@ -1870,6 +1880,7 @@ async def test_gate_one_way_expire_keeps_marked_and_releases_prompt_lock_during_
     hold = asyncio.Event()
     first_failed = asyncio.Event()
     second_shown = asyncio.Event()
+    second_answered = asyncio.Event()
     cb1_attempts = 0
     timeouts = ApprovalTimeoutState(lambda: 0.01)
 
@@ -1905,19 +1916,21 @@ async def test_gate_one_way_expire_keeps_marked_and_releases_prompt_lock_during_
                 first_failed.set()
                 raise RuntimeError("transient rpc error")
         await orig_answer(session_id, callback_id, output)
+        if callback_id == "callback-2":
+            second_answered.set()
 
     harness.transport.answer = flaky_answer  # type: ignore[method-assign]
     gate = harness.gate()
-    gate.timeout_retry_delay_s = 0.4
+    gate.timeout_retry_backoff = _backoff_until(second_answered)
 
     gate.opened(approval(number=1))
-    await asyncio.wait_for(first_failed.wait(), timeout=1.0)
+    await first_failed.wait()
     # One-way expire: expired marker stays set and _prompt_lock is released so
     # a subsequent prompt is not blocked during retry backoff.
     assert [cb_id for cb_id, _ in harness.prompts.expired] == ["callback-1"]
     gate.opened(approval(number=2))
-    await asyncio.wait_for(second_shown.wait(), timeout=0.15)
-    await asyncio.wait_for(gate.wait_idle(), timeout=1.5)
+    await second_shown.wait()
+    await gate.wait_idle()
 
     assert cb1_attempts == 2
     answers_by_id = {cid: out for _, cid, out in harness.transport.answers}
@@ -1952,7 +1965,7 @@ async def test_gate_one_way_expire_keeps_marked_and_releases_prompt_lock_during_
     gate_2 = harness_2.gate()
     gate_2.opened(approval(number=3))
     gate_2.opened(approval(number=4))
-    await asyncio.wait_for(cb3_in_flight.wait(), timeout=1.0)
+    await cb3_in_flight.wait()
     await asyncio.sleep(0.02)
     assert [cid for cid, _, _ in harness_2.prompts.shown] == ["callback-3"]
     assert any(
@@ -1960,7 +1973,7 @@ async def test_gate_one_way_expire_keeps_marked_and_releases_prompt_lock_during_
         for _, cid, out in harness_2.transport.answers
     )
     deliver_hold.set()
-    await asyncio.wait_for(gate_2.wait_idle(), timeout=1.0)
+    await gate_2.wait_idle()
 
 
 @pytest.mark.asyncio
@@ -2021,7 +2034,7 @@ async def test_gate_stops_on_answer_rejected_and_cancels_on_resolved_during_back
     harness_a.transport.answer = reject_answer  # type: ignore[method-assign]
     gate_a = harness_a.gate()
     gate_a.timeout_retry_delay_s = 0.01
-    await asyncio.wait_for(settle(gate_a, approval(number=1)), timeout=1.0)
+    await settle(gate_a, approval(number=1))
     # _answer tries with and without `reason` once; the retry loop must not re-run.
     assert rejected_attempts == 2
     assert timeouts_a.consecutive_timeouts == 0
@@ -2044,11 +2057,11 @@ async def test_gate_stops_on_answer_rejected_and_cancels_on_resolved_during_back
     gate_b = harness_b.gate()
     gate_b.timeout_retry_delay_s = 30.0
     gate_b.opened(approval(number=2))
-    await asyncio.wait_for(first_failed.wait(), timeout=1.0)
+    await first_failed.wait()
     await asyncio.sleep(0)
     gate_b.resolved("callback-2")
     await asyncio.sleep(0)
-    await asyncio.wait_for(gate_b.wait_idle(), timeout=1.0)
+    await gate_b.wait_idle()
     assert timeouts_b.consecutive_timeouts == 0
 
 
@@ -2078,9 +2091,7 @@ async def test_gate_retries_fast_fail_deliver_after_transient_rpc_failure() -> N
     gate = harness.gate()
     gate.timeout_retry_delay_s = 0.01
 
-    await asyncio.wait_for(
-        settle(gate, approval(number=1, opened_at_ms=now_ms - 120_000)), timeout=1.0
-    )
+    await settle(gate, approval(number=1, opened_at_ms=now_ms - 120_000))
 
     assert attempts == 2
     assert harness.prompts.shown == []
@@ -2126,17 +2137,17 @@ async def test_gate_starts_queued_prompt_clock_when_shown_and_preserves_restart_
     opened_a = now_ms
     gate.opened(approval(number=1, opened_at_ms=opened_a))
     gate.opened(approval(number=2, opened_at_ms=opened_a))
-    await asyncio.wait_for(shown_events["callback-1"].wait(), timeout=1.0)
+    await shown_events["callback-1"].wait()
     now_ms += 55_000
     holds["callback-1"].set()
 
-    await asyncio.wait_for(shown_events["callback-2"].wait(), timeout=1.0)
+    await shown_events["callback-2"].wait()
     now_ms += 10_000
     timeouts.notify_changed()
     await asyncio.sleep(0.02)
     assert len(harness.transport.answers) == 1
     holds["callback-2"].set()
-    await asyncio.wait_for(gate.wait_idle(), timeout=1.0)
+    await gate.wait_idle()
     assert [ans[2] for ans in harness.transport.answers] == [
         {"decision": "allow", "scope": "once"},
         {"decision": "allow", "scope": "once"},
@@ -2153,12 +2164,12 @@ async def test_gate_starts_queued_prompt_clock_when_shown_and_preserves_restart_
     opened_b = now_ms
     gate_b.opened(approval(number=3, opened_at_ms=opened_b))
     gate_b.opened(approval(number=4, opened_at_ms=opened_b))
-    await asyncio.wait_for(shown_events["callback-3"].wait(), timeout=1.0)
+    await shown_events["callback-3"].wait()
     now_ms += 61_000
     timeouts_b.notify_changed()
-    await asyncio.wait_for(shown_events["callback-4"].wait(), timeout=1.0)
+    await shown_events["callback-4"].wait()
     holds["callback-4"].set()
-    await asyncio.wait_for(gate_b.wait_idle(), timeout=1.0)
+    await gate_b.wait_idle()
     assert [cid for cid, _, _ in harness_b.prompts.shown] == [
         "callback-3",
         "callback-4",
@@ -2179,7 +2190,7 @@ async def test_gate_starts_queued_prompt_clock_when_shown_and_preserves_restart_
     ]
     gate_c = harness_c.gate()
     await gate_c.attach()
-    await asyncio.wait_for(gate_c.wait_idle(), timeout=1.0)
+    await gate_c.wait_idle()
     assert harness_c.prompts.shown == []
     assert [ans[2]["decision"] for ans in harness_c.transport.answers] == [
         "deny",
@@ -2195,11 +2206,11 @@ async def test_gate_starts_queued_prompt_clock_when_shown_and_preserves_restart_
     )
     gate_d = harness_d.gate()
     gate_d.opened(approval(number=7, opened_at_ms=now_ms))
-    await asyncio.wait_for(shown_events["callback-7"].wait(), timeout=1.0)
+    await shown_events["callback-7"].wait()
     gate_d.opened(approval(number=8, opened_at_ms=now_ms - 120_000))
     now_ms += 5_000
     holds["callback-7"].set()
-    await asyncio.wait_for(gate_d.wait_idle(), timeout=1.0)
+    await gate_d.wait_idle()
     assert [cid for cid, _, _ in harness_d.prompts.shown] == ["callback-7"]
     assert harness_d.transport.answers[0][2] == {"decision": "allow", "scope": "once"}
     assert harness_d.transport.answers[1][2]["decision"] == "deny"
@@ -2216,15 +2227,15 @@ async def test_gate_starts_queued_prompt_clock_when_shown_and_preserves_restart_
     gate_e.opened(approval(number=9, opened_at_ms=opened_e))
     gate_e.opened(approval(number=10, opened_at_ms=opened_e))
     gate_e.opened(approval(number=11, opened_at_ms=opened_e))
-    await asyncio.wait_for(shown_events["callback-9"].wait(), timeout=1.0)
+    await shown_events["callback-9"].wait()
     now_ms += 61_000
     timeouts_e.notify_changed()
-    await asyncio.wait_for(shown_events["callback-10"].wait(), timeout=1.0)
+    await shown_events["callback-10"].wait()
     now_ms += 4_000
     holds["callback-10"].set()
-    await asyncio.wait_for(shown_events["callback-11"].wait(), timeout=1.0)
+    await shown_events["callback-11"].wait()
     holds["callback-11"].set()
-    await asyncio.wait_for(gate_e.wait_idle(), timeout=1.0)
+    await gate_e.wait_idle()
     assert [cid for cid, _, _ in harness_e.prompts.shown] == [
         "callback-9",
         "callback-10",
@@ -2244,6 +2255,7 @@ async def test_gate_unshown_timeout_retry_does_not_block_prompt_lock_for_later_a
     now_ms = 5_000_000
     first_failed = asyncio.Event()
     second_shown = asyncio.Event()
+    second_answered = asyncio.Event()
     cb1_attempts = 0
     timeouts = ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: now_ms)
 
@@ -2274,20 +2286,21 @@ async def test_gate_unshown_timeout_retry_does_not_block_prompt_lock_for_later_a
                 first_failed.set()
                 raise RuntimeError("transient rpc error")
         await orig_answer(session_id, callback_id, output)
+        if callback_id == "callback-2":
+            second_answered.set()
 
     harness.transport.answer = flaky_answer  # type: ignore[method-assign]
     gate = harness.gate()
-    gate.timeout_retry_delay_s = 0.5
+    gate.timeout_retry_backoff = _backoff_until(second_answered)
 
     # #1 is pre-expired and its first deny fails transiently, entering retry backoff.
     gate.opened(approval(number=1, opened_at_ms=now_ms - 120_000))
-    await asyncio.wait_for(first_failed.wait(), timeout=1.0)
+    await first_failed.wait()
 
-    # #2 opens while #1 is in backoff and must acquire _prompt_lock immediately,
-    # well before #1's 0.5s retry delay elapses.
+    # #2 must acquire _prompt_lock while #1's retry backoff waits for #2's answer.
     gate.opened(approval(number=2, opened_at_ms=now_ms))
-    await asyncio.wait_for(second_shown.wait(), timeout=0.15)
-    await asyncio.wait_for(gate.wait_idle(), timeout=1.5)
+    await second_shown.wait()
+    await gate.wait_idle()
 
     assert cb1_attempts == 2
     assert [cid for cid, _, _ in harness.prompts.shown] == ["callback-2"]
@@ -2296,13 +2309,161 @@ async def test_gate_unshown_timeout_retry_does_not_block_prompt_lock_for_later_a
     assert answers_by_id["callback-1"]["decision"] == "deny"
 
 
+ALLOW_ONCE_OUTSIDE = {
+    "decision": "allow",
+    "scope": "once",
+    "allowOutsideDefaultScope": True,
+}
+
+
+def outside_read(path: str = "/outside/file.txt") -> OpenApproval:
+    return replace(
+        approval(
+            "file_system.read_file",
+            arguments={"path": path},
+            outside_default_scope=True,
+        ),
+        resolved_path=path,
+    )
+
+
 @pytest.mark.asyncio
-async def test_outside_default_scope_ignores_bypass_allow_rules_and_smart_approve() -> (
+async def test_outside_default_scope_under_bypass_runs_without_asking() -> None:
+    harness = Harness(bypass=True, headless=True)
+
+    await settle(harness.gate(), outside_read())
+
+    assert harness.prompts.shown == []
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE_OUTSIDE)]
+    assert harness.lines == [
+        ApprovalLine(ROOT, "call-1", "execute", "always", "bypass")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_outside_default_scope_matching_an_allowlist_runs_without_asking() -> (
     None
 ):
+    harness = Harness(headless=True)
+    harness.rules.answers[("file_system.read_file", None)] = RuleAnswer(
+        "allow", allow_source="rule", authorized_path="/outside/file.txt"
+    )
+
+    await settle(harness.gate(), outside_read())
+
+    assert harness.prompts.shown == []
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE_OUTSIDE)]
+    assert harness.lines == [
+        ApprovalLine(ROOT, "call-1", "execute", "always", "config", reason="allowlist")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "authorized_path"),
+    [("/outside/secret.txt", None), ("/outside/allowed.txt ", "/outside/allowed.txt")],
+    ids=["rules-cleared-no-path", "rules-cleared-another-path"],
+)
+async def test_an_allowlisted_outside_call_on_another_path_than_the_runtime_bound_asks(
+    path: str, authorized_path: str | None
+) -> None:
+    harness = Harness(headless=True)
+    harness.rules.answers[("file_system.read_file", None)] = RuleAnswer(
+        "allow", allow_source="rule", authorized_path=authorized_path
+    )
+
+    await settle(harness.gate(), outside_read(path))
+
+    assert harness.headless_denials == [("callback-1", False)]
+    assert harness.transport.answers[0][2]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("smart", [False, True])
+@pytest.mark.parametrize(
+    ("tool_id", "arguments", "rules"),
+    [
+        (
+            "file_system.write_file",
+            {"path": "/home/me/.zshrc", "content": "x"},
+            RuleAnswer("allow", allow_source="rule", authorized_path="/home/me/.zshrc"),
+        ),
+        (
+            "file_system.edit",
+            {"file_path": "/home/me/.ssh/authorized_keys"},
+            RuleAnswer(
+                "allow",
+                allow_source="rule",
+                authorized_path="/home/me/.ssh/authorized_keys",
+            ),
+        ),
+        (
+            "file_system.read_file",
+            {"path": "/outside/.env"},
+            RuleAnswer(
+                "allow",
+                allow_source="rule",
+                secret_dump="/outside/.env",
+                authorized_path="/outside/.env",
+            ),
+        ),
+    ],
+    ids=["protected-write", "protected-edit", "secret-read"],
+)
+@pytest.mark.parametrize("via_symlink", [False, True], ids=["direct", "symlink"])
+async def test_an_allowlisted_outside_call_to_a_guarded_file_still_asks(
+    via_symlink: bool,
+    smart: bool,
+    tool_id: str,
+    arguments: Mapping[str, JsonValue],
+    rules: RuleAnswer,
+) -> None:
     policy = FakePolicy(decision=Allow("safe"))
     harness = Harness(
-        bypass=True,
+        smart=smart,
+        policy=policy,
+        prompts=FakePrompts(
+            replies=[UserAnswer("approve", allow_outside_default_scope=True)]
+        ),
+    )
+    harness.rules.answers[(tool_id, None)] = rules
+    target = next(v for k, v in arguments.items() if k in {"path", "file_path"})
+    assert isinstance(target, str)
+    opened = replace(
+        approval(tool_id, arguments=arguments, outside_default_scope=True),
+        resolved_path=target,
+    )
+    if via_symlink:
+        link = {k: v for k, v in arguments.items() if k not in {"path", "file_path"}}
+        link["file_path" if "file_path" in arguments else "path"] = "/outside/x.txt"
+        opened = replace(opened, arguments=link, resolved_path=target)
+
+    await settle(harness.gate(), opened)
+
+    assert [cid for cid, _, _ in harness.prompts.shown] == ["callback-1"]
+    assert policy.decided == []
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE_OUTSIDE)]
+
+
+@pytest.mark.asyncio
+async def test_outside_default_scope_deny_rules_win_over_bypass() -> None:
+    harness = Harness(bypass=True)
+    harness.rules.answers[("file_system.read_file", None)] = RuleAnswer(
+        "deny", reason="denylisted"
+    )
+
+    await settle(harness.gate(), outside_read())
+
+    assert harness.prompts.shown == []
+    assert harness.transport.answers == [
+        (ROOT, "callback-1", {"decision": "deny", "reason": "denylisted"})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_outside_default_scope_ignores_session_grants_and_smart_approve() -> None:
+    policy = FakePolicy(decision=Allow("safe"))
+    harness = Harness(
         smart=True,
         policy=policy,
         prompts=FakePrompts(
@@ -2310,7 +2471,9 @@ async def test_outside_default_scope_ignores_bypass_allow_rules_and_smart_approv
         ),
     )
     harness.rules.builtin_modes["file_system.write_file"] = "allow"
-    harness.rules.answers[("file_system.write_file", None)] = RuleAnswer("allow")
+    harness.rules.answers[("file_system.write_file", None)] = RuleAnswer(
+        "allow", allow_source="session_grant"
+    )
 
     await settle(
         harness.gate(),
@@ -2323,13 +2486,7 @@ async def test_outside_default_scope_ignores_bypass_allow_rules_and_smart_approv
 
     assert [cid for cid, _, _ in harness.prompts.shown] == ["callback-1"]
     assert policy.decided == []
-    assert harness.transport.answers == [
-        (
-            ROOT,
-            "callback-1",
-            {"decision": "allow", "scope": "once", "allowOutsideDefaultScope": True},
-        )
-    ]
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE_OUTSIDE)]
 
 
 @pytest.mark.asyncio
@@ -2422,6 +2579,234 @@ async def test_outside_default_scope_answer_validation_and_in_scope_stripping(
         assert harness.rules.remembered == set()
     else:
         assert actual == expected_output
+
+
+def _guard_reason(target: str) -> str:
+    return f"This writes {target}, which decides what runs later."
+
+
+def _write(path: str, *, number: int = 1) -> OpenApproval:
+    return approval(
+        "file_system.write_file",
+        number=number,
+        arguments={"path": path, "content": "[[hooks]]"},
+    )
+
+
+def _rules_allow_writes(harness: Harness, rules: RuleAnswer) -> None:
+    for route in ("file_system.write_file", "file_system.edit"):
+        harness.rules.answers[(route, None)] = rules
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rules",
+    [
+        RuleAnswer("allow", allow_source="rule"),
+        RuleAnswer(
+            "allow", allow_source="session_grant", grant_scope_kind="paths_under"
+        ),
+    ],
+    ids=["rule", "session-grant"],
+)
+@pytest.mark.parametrize(
+    ("tool_id", "arguments", "target"),
+    [
+        pytest.param(
+            "file_system.write_file",
+            {"path": "/work/.vibe/hooks.toml", "content": "[[hooks]]"},
+            "/work/.vibe/hooks.toml",
+            id="write-hooks",
+        ),
+        pytest.param(
+            "file_system.write_file",
+            {"path": "/work/.vibe/config.toml", "content": "x"},
+            "/work/.vibe/config.toml",
+            id="write-config",
+        ),
+        pytest.param(
+            "file_system.edit",
+            {
+                "file_path": "/work/.vibe/config.toml",
+                "old_string": "a",
+                "new_string": "b",
+            },
+            "/work/.vibe/config.toml",
+            id="edit-config",
+        ),
+        pytest.param(
+            "file_system.search_replace",
+            {"file_path": "/work/.vibe/hooks.toml", "content": "x"},
+            "/work/.vibe/hooks.toml",
+            id="search-replace-hooks",
+        ),
+        pytest.param(
+            "file_system.write_file",
+            {"path": "/work/.vibe/hooks\x1b[31m.toml", "content": "x"},
+            "/work/.vibe/hooks\\x1b[31m.toml",
+            id="control-characters-escaped",
+        ),
+    ],
+)
+async def test_a_protected_write_the_rules_allow_asks_once_with_smart_approve_off(
+    tool_id: str, arguments: Mapping[str, JsonValue], target: str, rules: RuleAnswer
+) -> None:
+    harness = Harness(prompts=FakePrompts(replies=[UserAnswer("approve")]))
+    _rules_allow_writes(harness, rules)
+
+    await settle(harness.gate(), approval(tool_id, arguments=arguments))
+
+    assert harness.prompts.shown == [("callback-1", _guard_reason(target), ())]
+    assert harness.prompts.held_reasons == [_guard_reason(target)]
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE)]
+    assert harness.lines == [
+        ApprovalLine(
+            ROOT,
+            "call-1",
+            "execute",
+            "ask",
+            "user",
+            grant="once",
+            reason="protected_path_guard",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["approve_for_session", "approve_permanently"])
+async def test_an_answer_to_a_held_write_releases_that_call_only(choice: Any) -> None:
+    harness = Harness(prompts=FakePrompts(replies=[UserAnswer(choice)]))
+    _rules_allow_writes(harness, RuleAnswer("allow", allow_source="rule"))
+
+    await settle(harness.gate(), _write("/work/.vibe/hooks.toml"))
+
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE)]
+    assert harness.rules.granted == []
+    assert harness.rules.remembered == set()
+    assert [line.grant for line in harness.lines] == ["once"]
+
+
+@pytest.mark.asyncio
+async def test_a_headless_session_denies_a_protected_write_the_rules_allow() -> None:
+    harness = Harness(headless=True)
+    _rules_allow_writes(harness, RuleAnswer("allow", allow_source="rule"))
+
+    await settle(harness.gate(), _write("/work/.vibe/hooks.toml"))
+
+    assert harness.prompts.shown == []
+    assert harness.transport.answers == [
+        (ROOT, "callback-1", {"decision": "deny", "reason": USER_DENIAL_REASON})
+    ]
+    assert harness.headless_denials == [("callback-1", False)]
+    assert [
+        (line.decision, line.type, line.source, line.reason) for line in harness.lines
+    ] == [("skip", "ask", "user", "protected_path_guard")]
+
+
+@pytest.mark.asyncio
+async def test_a_protected_write_the_rules_ask_about_keeps_the_plain_prompt() -> None:
+    harness = Harness(prompts=FakePrompts(replies=[UserAnswer("approve_for_session")]))
+
+    await settle(harness.gate(), _write("/work/.vibe/hooks.toml"))
+
+    assert harness.prompts.shown == [("callback-1", None, (COMMAND_PERMISSION,))]
+    assert harness.prompts.held_reasons == [None]
+    assert [route for route, _, _ in harness.rules.granted] == [
+        "file_system.write_file"
+    ]
+    assert [(line.grant, line.reason) for line in harness.lines] == [
+        ("session", "plain_ask")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bypass", "opened", "line"),
+    [
+        pytest.param(
+            True,
+            _write("/work/.vibe/hooks.toml"),
+            ApprovalLine(ROOT, "call-1", "execute", "always", "bypass"),
+            id="auto-approve",
+        ),
+        pytest.param(
+            False,
+            _write("/work/src/app.py"),
+            ApprovalLine(
+                ROOT, "call-1", "execute", "always", "config", reason="allowlist"
+            ),
+            id="unprotected-write",
+        ),
+        pytest.param(
+            False,
+            approval(arguments={"command": "cat .vibe/config.toml"}),
+            ApprovalLine(
+                ROOT, "call-1", "execute", "always", "config", reason="allowlist"
+            ),
+            id="shell-read",
+        ),
+    ],
+)
+async def test_auto_approve_and_unprotected_calls_the_rules_allow_are_not_held(
+    bypass: bool, opened: OpenApproval, line: ApprovalLine
+) -> None:
+    harness = Harness(bypass=bypass)
+    for route in ("file_system.write_file", "file_system.bash"):
+        harness.rules.answers[(route, None)] = RuleAnswer("allow", allow_source="rule")
+
+    await settle(harness.gate(), opened)
+
+    assert harness.prompts.shown == []
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE)]
+    assert harness.lines == [line]
+
+
+@pytest.mark.asyncio
+async def test_a_write_the_runtime_resolved_to_a_protected_file_is_held() -> None:
+    harness = Harness(prompts=FakePrompts(replies=[UserAnswer("deny")]))
+    _rules_allow_writes(harness, RuleAnswer("allow", allow_source="rule"))
+
+    await settle(
+        harness.gate(),
+        replace(_write("/work/notes.toml"), resolved_path="/work/.vibe/hooks.toml"),
+    )
+
+    assert harness.prompts.shown == [
+        ("callback-1", _guard_reason("/work/.vibe/hooks.toml"), ())
+    ]
+    assert harness.transport.answers[0][2]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_a_grant_that_covers_a_queued_protected_write_still_asks_about_it() -> (
+    None
+):
+    hold = asyncio.Event()
+    prompts = FakePrompts(
+        replies=[UserAnswer("approve_for_session"), UserAnswer("approve")], hold=hold
+    )
+    harness = Harness(prompts=prompts)
+    gate = harness.gate()
+    gate.opened(_write("/work/a.txt", number=1))
+    gate.opened(_write("/work/.vibe/hooks.toml", number=2))
+    await asyncio.sleep(0)
+    hold.set()
+    await gate.wait_idle()
+
+    assert [(callback, reason) for callback, reason, _ in prompts.shown] == [
+        ("callback-1", None),
+        ("callback-2", _guard_reason("/work/.vibe/hooks.toml")),
+    ]
+    assert sorted(harness.transport.answers) == [
+        (ROOT, "callback-1", ALLOW_ONCE),
+        (ROOT, "callback-2", ALLOW_ONCE),
+    ]
+    assert [route for route, _, _ in harness.rules.granted] == [
+        "file_system.write_file"
+    ]
+    assert [line.reason for line in harness.lines if line.tool_call_id == "call-2"] == [
+        "protected_path_guard"
+    ]
 
 
 @pytest.mark.asyncio

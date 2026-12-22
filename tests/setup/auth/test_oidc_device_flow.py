@@ -200,7 +200,6 @@ def isolated_oidc_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "device")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
@@ -1454,7 +1453,6 @@ async def test_shared_app_server_session_env_controls_browser_bind_fallback(
     _use_auto_browser_env(monkeypatch)
     with using_session_environment(
         SessionEnvironment.from_client({
-            "VIBE_CLI_OIDC_ENABLED": "true",
             "VIBE_CLI_OIDC_FLOW": "browser",
             "DISPLAY": ":0",
         })
@@ -1470,12 +1468,7 @@ async def test_shared_app_server_session_env_controls_browser_bind_fallback(
 
     # Server process pins browser; client A leaves VIBE_CLI_OIDC_FLOW unset (auto).
     monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
-    with using_session_environment(
-        SessionEnvironment.from_client({
-            "VIBE_CLI_OIDC_ENABLED": "true",
-            "DISPLAY": ":0",
-        })
-    ):
+    with using_session_environment(SessionEnvironment.from_client({"DISPLAY": ":0"})):
         auto_attempt = await harness.service.start()
         await _wait_done(auto_attempt)
 

@@ -319,3 +319,71 @@ def test_build_agent_config_is_left_out_with_one_agent() -> None:
     offered = [_agent("default"), _agent("explore", agent_type=AgentType.SUBAGENT)]
 
     assert build_agent_config(offered, offered[0]) is None
+
+
+_OUTSIDE_CHOICES = [
+    ApprovalDecisionType.APPROVE,
+    ApprovalDecisionType.DENY,
+    ApprovalDecisionType.CANCEL_TURN,
+]
+
+
+def test_build_permission_options_offers_allow_once_with_the_resolved_path_outside_the_workspace() -> (
+    None
+):
+    options = build_permission_options(
+        _detail(
+            choices=_OUTSIDE_CHOICES,
+            outside_default_scope=True,
+            resolved_path="/Users/x/notes/a.md",
+        )
+    )
+
+    assert [(option.option_id, option.name) for option in options] == [
+        (
+            ToolOption.ALLOW_ONCE_OUTSIDE_WORKSPACE,
+            "Allow once (outside the workspace: /Users/x/notes/a.md)",
+        ),
+        (ToolOption.REJECT_ONCE, "Deny"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("choices", "resolved_path"),
+    [
+        (_OUTSIDE_CHOICES, None),
+        (_OUTSIDE_CHOICES, ""),
+        (_OUTSIDE_CHOICES, "   "),
+        (
+            [ApprovalDecisionType.DENY, ApprovalDecisionType.CANCEL_TURN],
+            "/Users/x/notes/a.md",
+        ),
+    ],
+)
+def test_build_permission_options_offers_only_deny_outside_the_workspace_without_a_path_or_approve(
+    choices: list[ApprovalDecisionType], resolved_path: str | None
+) -> None:
+    options = build_permission_options(
+        _detail(
+            choices=choices, outside_default_scope=True, resolved_path=resolved_path
+        )
+    )
+
+    assert [option.option_id for option in options] == [ToolOption.REJECT_ONCE]
+
+
+def test_build_permission_options_escapes_hidden_characters_in_the_resolved_path() -> (
+    None
+):
+    options = build_permission_options(
+        _detail(
+            choices=_OUTSIDE_CHOICES,
+            outside_default_scope=True,
+            resolved_path="/Users/x/notes/\u202egpj.md\nb\u2028c",
+        )
+    )
+
+    assert options[0].name == (
+        "Allow once (outside the workspace: /Users/x/notes/\\u202egpj.md\\nb\\u2028c)"
+    )
+    assert options[0].kind == "allow_once"

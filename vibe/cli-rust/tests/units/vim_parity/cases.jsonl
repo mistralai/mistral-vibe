@@ -305,3 +305,74 @@
 {"text": "ab\n\ncd", "at": 0, "keys": "2CX⎋", "want": "X\ncd", "caret": 0, "reg": "ab\n", "lines": false}
 {"text": "ab\n\ncd", "at": 0, "keys": "c2$X⎋p", "want": "Xab\n\ncd", "caret": 1, "reg": "ab\n", "lines": false}
 {"text": " \n  \nx", "at": 2, "keys": "2d⌫", "want": "x", "caret": 0, "reg": " \n  \n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 1, "keys": "dj", "want": "ef\n gh", "caret": 0, "reg": "  ab\n  cd\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "dj", "want": "  ab\n gh", "caret": 6, "reg": "  cd\nef\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 11, "keys": "dj", "want": "  ab\n  cd", "caret": 7, "reg": "ef\n gh\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 14, "keys": "dj", "want": "  ab\n  cd\nef\n gh", "caret": 14, "reg": "", "lines": false}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "dk", "want": "ef\n gh", "caret": 0, "reg": "  ab\n  cd\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 1, "keys": "dk", "want": "  ab\n  cd\nef\n gh", "caret": 1, "reg": "", "lines": false}
+{"text": "  ab\n  cd\nef\n gh", "at": 14, "keys": "5dk", "want": "", "caret": 0, "reg": "  ab\n  cd\nef\n gh\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "5dj", "want": "  ab", "caret": 2, "reg": "  cd\nef\n gh\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 1, "keys": "cjX⎋", "want": "X\nef\n gh", "caret": 0, "reg": "  ab\n  cd\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "ckX⎋", "want": "X\nef\n gh", "caret": 0, "reg": "  ab\n  cd\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 14, "keys": "cjX⎋", "want": "  ab\n  cd\nef\ngh", "caret": 13, "reg": " ", "lines": false}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "yj", "want": "  ab\n  cd\nef\n gh", "caret": 6, "reg": "  cd\nef\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 11, "keys": "yk", "want": "  ab\n  cd\nef\n gh", "caret": 6, "reg": "  cd\nef\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 14, "keys": "yG", "want": "  ab\n  cd\nef\n gh", "caret": 14, "reg": " gh\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "ygg", "want": "  ab\n  cd\nef\n gh", "caret": 2, "reg": "  ab\n  cd\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 11, "keys": "ygg", "want": "  ab\n  cd\nef\n gh", "caret": 2, "reg": "  ab\n  cd\nef\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 1, "keys": "dG", "want": "", "caret": 0, "reg": "  ab\n  cd\nef\n gh\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 14, "keys": "dG", "want": "  ab\n  cd\nef", "caret": 10, "reg": " gh\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "dgg", "want": "ef\n gh", "caret": 0, "reg": "  ab\n  cd\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 11, "keys": "d2G", "want": "  ab\n gh", "caret": 6, "reg": "  cd\nef\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 11, "keys": "d3gg", "want": "  ab\n  cd\n gh", "caret": 11, "reg": "ef\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 11, "keys": "y3G", "want": "  ab\n  cd\nef\n gh", "caret": 10, "reg": "ef\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "dku", "want": "  ab\n  cd\nef\n gh", "caret": 1, "reg": "  ab\n  cd\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 11, "keys": "dju", "want": "  ab\n  cd\nef\n gh", "caret": 11, "reg": "ef\n gh\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "dggu", "want": "  ab\n  cd\nef\n gh", "caret": 2, "reg": "  ab\n  cd\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "cjX⎋u", "want": "  ab\n  cd\nef\n gh", "caret": 11, "reg": "  cd\nef\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 11, "keys": "cGX⎋u", "want": "  ab\n  cd\nef\n gh", "caret": 14, "reg": "ef\n gh\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 1, "keys": "dg", "want": "  ab\n  cd\nef\n gh", "caret": 1, "reg": "", "lines": false}
+{"text": "  ab\n  cd\nef\n gh", "at": 1, "keys": "dgx", "want": "  ab\n  cd\nef\n gh", "caret": 1, "reg": "", "lines": false}
+{"text": "  ab\n  cd\nef\n gh", "at": 6, "keys": "dk.", "want": "ef\n gh", "caret": 0, "reg": "  ab\n  cd\n", "lines": true}
+{"text": "  ab\n  cd\nef\n gh", "at": 1, "keys": "2dj.", "want": " gh", "caret": 1, "reg": "  ab\n  cd\nef\n", "lines": true}
+{"text": "ab\ncd\nef\ngh", "at": 1, "keys": "djp", "want": "ef\nab\ncd\ngh", "caret": 3, "reg": "ab\ncd\n", "lines": true}
+{"text": "ab\ncd\nef\ngh", "at": 4, "keys": "djP", "want": "ab\ncd\nef\ngh", "caret": 3, "reg": "cd\nef\n", "lines": true}
+{"text": "ab\ncd\nef\ngh", "at": 4, "keys": "ykP", "want": "ab\ncd\nab\ncd\nef\ngh", "caret": 0, "reg": "ab\ncd\n", "lines": true}
+{"text": "ab\ncd\nef\ngh", "at": 1, "keys": "2d3j", "want": "", "caret": 0, "reg": "ab\ncd\nef\ngh\n", "lines": true}
+{"text": "ab\ncd\nef\ngh", "at": 10, "keys": "2c3kX⎋", "want": "X", "caret": 0, "reg": "ab\ncd\nef\ngh\n", "lines": true}
+{"text": "abc", "at": 1, "keys": "dj", "want": "abc", "caret": 1, "reg": "", "lines": false}
+{"text": "abc", "at": 1, "keys": "dG", "want": "", "caret": 0, "reg": "abc\n", "lines": true}
+{"text": "abc", "at": 1, "keys": "cggX⎋", "want": "X", "caret": 0, "reg": "abc\n", "lines": true}
+{"text": "a\n\nb\n", "at": 3, "keys": "dj", "want": "a\n", "caret": 2, "reg": "b\n\n", "lines": true}
+{"text": "a\n\nb\n", "at": 5, "keys": "dk", "want": "a\n", "caret": 2, "reg": "b\n\n", "lines": true}
+{"text": "a\n\nb\n", "at": 0, "keys": "dG", "want": "", "caret": 0, "reg": "a\n\nb\n\n", "lines": true}
+{"text": "éé\nab", "at": 6, "keys": "yk", "want": "éé\nab", "caret": 2, "reg": "éé\nab\n", "lines": true}
+{"text": "abcd\néé", "at": 7, "keys": "dku", "want": "abcd\néé", "caret": 1, "reg": "abcd\néé\n", "lines": true}
+{"text": "x\tb\nabcdefghij", "at": 10, "keys": "yk", "want": "x\tb\nabcdefghij", "caret": 2, "reg": "x\tb\nabcdefghij\n", "lines": true}
+{"text": "abcdefghij\nx\tb", "at": 6, "keys": "yj", "want": "abcdefghij\nx\tb", "caret": 6, "reg": "abcdefghij\nx\tb\n", "lines": true}
+{"text": "中文\nabcd", "at": 8, "keys": "yk", "want": "中文\nabcd", "caret": 0, "reg": "中文\nabcd\n", "lines": true}
+{"text": "abcd\n中文x", "at": 8, "keys": "ckX⎋u", "want": "abcd\n中文x", "caret": 5, "reg": "abcd\n中文x\n", "lines": true}
+{"text": "ab\ncd\nef\ngh\nij", "at": 4, "keys": "dgg.", "want": "gh\nij", "caret": 0, "reg": "ef\n", "lines": true}
+{"text": "ab\ncd\nef\ngh\nij", "at": 4, "keys": "dG.", "want": "", "caret": 0, "reg": "ab\n", "lines": true}
+{"text": "ab\ncd\nef\ngh\nij", "at": 4, "keys": "cjX⎋j.", "want": "ab\nX\nX", "caret": 5, "reg": "gh\nij\n", "lines": true}
+{"text": "ab\ncd\nef\ngh\nij", "at": 4, "keys": "d9G", "want": "ab", "caret": 0, "reg": "cd\nef\ngh\nij\n", "lines": true}
+{"text": "ab\ncd\nef\ngh\nij", "at": 13, "keys": "5yk", "want": "ab\ncd\nef\ngh\nij", "caret": 1, "reg": "ab\ncd\nef\ngh\nij\n", "lines": true}
+{"text": "ab\ncd\nef\ngh\nij", "at": 7, "keys": "dg⎋", "want": "ab\ncd\nef\ngh\nij", "caret": 7, "reg": "", "lines": false}
+{"text": "ab\ncd\nef\ngh\nij", "at": 7, "keys": "2dgg", "want": "ab\ngh\nij", "caret": 3, "reg": "cd\nef\n", "lines": true}
+{"text": "ab\ncd\nef\ngh\nij", "at": 7, "keys": "c2kX⎋u", "want": "ab\ncd\nef\ngh\nij", "caret": 4, "reg": "ab\ncd\nef\n", "lines": true}
+{"text": "  \n\t\nab\n   \n", "at": 3, "keys": "dj", "want": "  \n   \n", "caret": 5, "reg": "\t\nab\n", "lines": true}
+{"text": "  \n\t\nab\n   \n", "at": 9, "keys": "ygg", "want": "  \n\t\nab\n   \n", "caret": 1, "reg": "  \n\t\nab\n   \n", "lines": true}
+{"text": "  \n\t\nab\n   \n", "at": 12, "keys": "cggX⎋", "want": "X", "caret": 0, "reg": "  \n\t\nab\n   \n\n", "lines": true}
+{"text": "", "at": 0, "keys": "dj", "want": "", "caret": 0, "reg": "", "lines": false}
+{"text": "", "at": 0, "keys": "yG", "want": "", "caret": 0, "reg": "\n", "lines": true}
+{"text": "x\tbc\nabcdefgh", "at": 7, "keys": "yk", "want": "x\tbc\nabcdefgh", "caret": 1, "reg": "x\tbc\nabcdefgh\n", "lines": true}
+{"text": "abcdefgh\nab\nabcdefgh", "at": 6, "keys": "jyk", "want": "abcdefgh\nab\nabcdefgh", "caret": 6, "reg": "abcdefgh\nab\n", "lines": true}
+{"text": "abcdefgh\nab\nabcdefgh", "at": 6, "keys": "jdku", "want": "abcdefgh\nab\nabcdefgh", "caret": 6, "reg": "abcdefgh\nab\n", "lines": true}
+{"text": "abcdef\nab\nabcdef", "at": 12, "keys": "kyk", "want": "abcdef\nab\nabcdef", "caret": 2, "reg": "abcdef\nab\n", "lines": true}
+{"text": "abcdefgh\nabc", "at": 9, "keys": "$yk", "want": "abcdefgh\nabc", "caret": 7, "reg": "abcdefgh\nabc\n", "lines": true}
+{"text": "abcdefgh\nabc", "at": 9, "keys": "$dku", "want": "abcdefgh\nabc", "caret": 7, "reg": "abcdefgh\nabc\n", "lines": true}
+{"text": "abcdefgh\nab\nabcdefgh", "at": 6, "keys": "jlyk", "want": "abcdefgh\nab\nabcdefgh", "caret": 6, "reg": "abcdefgh\nab\n", "lines": true}
+{"text": "abcdefgh\nab\nabcdefgh", "at": 6, "keys": "jyyk", "want": "abcdefgh\nab\nabcdefgh", "caret": 1, "reg": "ab\n", "lines": true}
+{"text": "abcdefgh\nab\nabcdefgh", "at": 6, "keys": "jYk", "want": "abcdefgh\nab\nabcdefgh", "caret": 1, "reg": "ab\n", "lines": true}
+{"text": "abcdefgh\nab\nabcdefgh", "at": 6, "keys": "jyyyk", "want": "abcdefgh\nab\nabcdefgh", "caret": 1, "reg": "abcdefgh\nab\n", "lines": true}

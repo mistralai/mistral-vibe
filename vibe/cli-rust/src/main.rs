@@ -1,6 +1,7 @@
 //! vibe-rs: the Vibe TUI over the app-server JSON-RPC protocol.
 
 use anyhow::{Context, Result};
+use futures::FutureExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -430,7 +431,7 @@ async fn run(
     }
 
     let mut retry_version: Option<Option<String>> = None;
-    let mut held_input = Vec::new();
+    let mut connecting: Option<event_loop::Connecting> = None;
     let (client, server, notifications, crash_rx, ready_tx, ready_rx, trust_tx, mut replay) =
         match early {
             Some(early) => {
@@ -441,7 +442,7 @@ async fn run(
                 drop(early.ready);
                 (
                     early.client,
-                    vibe_rs::server::ServerHandle::Process(early.child),
+                    Some(vibe_rs::server::ServerHandle::Process(early.child)),
                     early.notifications,
                     early.crash_rx,
                     ready_tx,
@@ -487,7 +488,7 @@ async fn run(
                         let (ready_tx, ready_rx) = mpsc::channel::<StartupEvent>(1);
                         (
                             booted.client,
-                            vibe_rs::server::ServerHandle::Process(booted.child),
+                            Some(vibe_rs::server::ServerHandle::Process(booted.child)),
                             booted.notifications,
                             booted.crash_rx,
                             ready_tx,
@@ -499,87 +500,34 @@ async fn run(
                 }
             }
             None => {
-                // The shared app server when the flag and its gates hold (ADR 0023), else a private child.
-                // Its connect can last the shared server's whole boot, so it runs behind the
-                // drawn frame: the loading animation moves, Ctrl+C quits, other input waits.
-                let start =
-                    vibe_rs::shared_server::start_server(&launch, &cwd_text, stdin_was_terminal);
-                let waited = vibe_rs::startup::frame_wait::behind_first_frame(
-                    start,
-                    &mut input,
-                    shutdown.wait(),
-                    || {
-                        app.view.pulse_frame = app.view.pulse_frame.wrapping_add(1);
-                        app.view.loading.tick();
-                        terminal::draw(&mut terminal, &mut app)
-                    },
-                )
-                .await?;
-                let started = match waited {
-                    vibe_rs::startup::frame_wait::Waited::Done { value, held } => {
-                        held_input = held;
-                        value?
-                    }
-                    vibe_rs::startup::frame_wait::Waited::Quit(reason) => {
-                        // The loop's own quit teardown: nothing has a session to stop yet.
-                        let _paused = event_loop::release_terminal(
-                            &mut app,
-                            &mut input,
-                            &input_reader,
-                            terminal_guard,
-                            terminal,
-                            Some(reason),
-                        )
-                        .await;
-                        setup::exit::exit_flushes(&history_flush, &timings);
-                        return Ok(std::process::ExitCode::SUCCESS);
-                    }
-                };
-                let client = started.client;
-                if let Some(line) = started
-                    .shared
-                    .as_ref()
-                    .and_then(|s| s.report.fallback_line())
-                {
-                    vibe_rs::notices::warn(&mut app, &line);
+                // Keep connecting even while an external editor owns the terminal.
+                let server_launch = launch.clone();
+                let (connect, handle) = async move {
+                    vibe_rs::shared_server::start_server(
+                        &server_launch,
+                        &cwd_text,
+                        stdin_was_terminal,
+                    )
+                    .await
                 }
-                app.session.shared_launch = started.shared;
-                timings.record("child_spawned");
-                // One boot task owns the ready channel end to end: it
-                // initializes the connection and runs the session
-                // handshake on the same child (the probe already said the
-                // key is present, so no pre-session status is asked).
+                .remote_handle();
+                vibe_rs::work::spawn(connect);
+                connecting = Some(handle);
                 let (ready_tx, ready_rx) = mpsc::channel::<StartupEvent>(1);
-                let (trust_tx, trust_rx) = mpsc::channel::<String>(1);
-                vibe_rs::work::spawn_daemon(setup::boot::background_boot(
-                    client.clone(),
-                    ready_tx.clone(),
-                    trust_rx,
-                    vibe_rs::startup::HandshakeParams {
-                        cwd: app.session.cwd.clone(),
-                        show_unready_config,
-                        resume: app.session.startup_resume.clone(),
-                        agent_config: interactive_agent_config.clone(),
-                        start_model,
-                        notifications: None,
-                        pre_initialized: started.pre_initialized,
-                        trust_already_resolved: false,
-                    },
-                ));
                 (
-                    client,
-                    started.server,
-                    started.notifications,
-                    started.crash_rx,
+                    Arc::new(vibe_rs::server::Client::disconnected()),
+                    None,
+                    mpsc::channel(1).1,
+                    tokio::sync::watch::channel(false).1,
                     ready_tx,
                     ready_rx,
-                    Some(trust_tx),
+                    None,
                     None,
                 )
             }
         };
     app.trust.tx = trust_tx;
-    app.credential_client = Some(client.clone());
+    app.credential_client = server.as_ref().map(|_| client.clone());
     let channels = vibe_rs::channels::connect(&mut app);
     let config_tx = channels.config_tx.clone();
 
@@ -589,14 +537,15 @@ async fn run(
         terminal_guard,
         app,
         client,
-        server: Some(server),
+        server,
+        connecting,
         launch,
         config_tx,
         ready_tx,
         show_unready_config,
         sources,
         input,
-        held_input,
+        held_input: Vec::new(),
         input_reader,
         crash_rx,
         shutdown,

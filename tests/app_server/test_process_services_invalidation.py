@@ -580,7 +580,6 @@ async def test_setup_oidc_clear_purges_account_caches(
     from vibe.app_server.client import AppServerClient
     from vibe.app_server.transport import memory_transport_pair
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     org_server = FakeOrgConfigServer(answers=['theme = "nord"\n'])
     services = fake_process_services(org_server=org_server)
     client_transport, server_transport = memory_transport_pair()
@@ -648,7 +647,6 @@ async def test_setup_oidc_clear_with_unknown_principal_does_not_wipe_other_accou
     from vibe.app_server.client import AppServerClient
     from vibe.app_server.transport import memory_transport_pair
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     org_server = FakeOrgConfigServer(answers=['theme = "nord"\n'])
     services = fake_process_services(org_server=org_server)
     client_transport, server_transport = memory_transport_pair()
@@ -908,7 +906,6 @@ async def test_cli_oidc_account_switch_invalidates_prior_principal_after_store_s
     )
     from vibe.setup.auth._oidc_tenant import OidcTenant, tenant_principal
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
 
@@ -1025,7 +1022,6 @@ async def test_setup_oidc_clear_on_api_key_bound_cli_connection_invalidates_stor
     )
     from vibe.setup.auth._oidc_tenant import OidcTenant, tenant_principal
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "api-key-mode-key")
 
     tokens_a = OidcTokens(
@@ -1165,11 +1161,10 @@ async def test_oidc_service_account_switch_captures_replaced_principal_before_sa
         async def load(self) -> OidcTokens | None:
             return self.tokens
 
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     service = OidcService(
         OidcClient(config),
         _FakeStore(),  # type: ignore[arg-type]
-        require_flag=False,
     )
     tenants = OidcTenantResolver()
     seen: list[set[str]] = []
@@ -1590,8 +1585,6 @@ async def test_setup_oidc_clear_invalidates_principal_whose_tenant_lives_only_in
 ) -> None:
     from pydantic import SecretStr
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
-
     from vibe.app_server._connection_protocol import ClientInfo
     from vibe.app_server._setup_oidc import SetupOidcHandler
     from vibe.app_server.server import AppServer
@@ -1644,11 +1637,10 @@ async def test_setup_oidc_clear_invalidates_principal_whose_tenant_lives_only_in
     server._pre_clear_oidc_tenants = []
     server._invalidate_account = lambda p: invalidated.append(p)
 
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     service = OidcService(
         OidcClient(config),
         _FakeStore(),  # type: ignore[arg-type]
-        require_flag=False,
     )
     service.on_credentials_changed = server._on_cli_oidc_credentials_changed
     coordinator = SetupOidcHandler(
@@ -1744,9 +1736,6 @@ async def test_cli_oidc_account_switch_invalidates_both_replaced_and_new_princip
             stored_box[0] = tokens
 
     monkeypatch.setattr(cli_oidc_mod, "_stored_tokens", lambda: stored_box[0])
-    monkeypatch.setattr(
-        "vibe.setup.auth._oidc_service.require_oidc_enabled", lambda: None
-    )
 
     async def noop_persist() -> None:
         return None
@@ -1775,11 +1764,10 @@ async def test_cli_oidc_account_switch_invalidates_both_replaced_and_new_princip
     server._pre_clear_oidc_tenants = []
     server._invalidate_account = lambda p: invalidated.append(p)
 
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     service = OidcService(
         OidcClient(config),
         _FakeCliStore(),  # type: ignore[arg-type]
-        require_flag=False,
     )
     service.on_credentials_changed = server._on_cli_oidc_credentials_changed
     coordinator = SetupOidcHandler(
@@ -1810,8 +1798,6 @@ async def test_setup_oidc_clear_snapshot_does_not_leak_across_overlapping_rpc(
         OidcTenantResolver,
         TenantSelection,
     )
-
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
 
     tokens = OidcTokens(
         access_token=SecretStr("at-overlap"),
@@ -1850,11 +1836,10 @@ async def test_setup_oidc_clear_snapshot_does_not_leak_across_overlapping_rpc(
     server._pre_clear_oidc_tenants = []
     server._invalidate_account = lambda p: invalidated.append(p)
 
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     service = OidcService(
         OidcClient(config),
         _FakeStore(),  # type: ignore[arg-type]
-        require_flag=False,
     )
 
     async def slow_cancel(attempt_id: str | None = None) -> None:

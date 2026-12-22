@@ -74,6 +74,7 @@ _ABC_NEW = pipe_name(_USER, "abc", "3" * 32)
 _EVERYONE = "S-1-1-0"
 _USERS = "S-1-5-32-545"
 _CREATOR_OWNER = "S-1-3-0"
+_OWNER_RIGHTS = "S-1-3-4"
 _ALLOW, _DENY = 0, 1
 _OBJECT_ALLOW = 5
 
@@ -183,6 +184,8 @@ def _allow(sid: str, flags: int = 0) -> Ace:
         (_info(_allow(_OTHER, flags=0x0B)), f"lets {_OTHER} in"),
         # An object ACE whose SID was not read is not trusted.
         (_info(Ace(_OBJECT_ALLOW, 0, 0x1F01FF, "")), "lets an unknown account in"),
+        # Vibe makes these with a protected DACL, which never holds it.
+        (_info(_allow(_USER), _allow(_OWNER_RIGHTS)), f"lets {_OWNER_RIGHTS} in"),
     ],
 )
 def test_only_an_owner_only_descriptor_passes(
@@ -1061,6 +1064,7 @@ _READ_EXECUTE = 0x1200A9
 _DELETE_CHILD = 0x40
 _GENERIC_WRITE = 0x40000000
 _INHERIT_ONLY = 0x0B  # OI | CI | IO
+_INHERITED = 0x13  # OI | CI | INHERITED
 
 
 @pytest.mark.parametrize(
@@ -1076,6 +1080,19 @@ _INHERIT_ONLY = 0x0B  # OI | CI | IO
             ),
             None,
         ),
+        # What it inherits from a folder Python's mkdtemp or mkdir(0o700)
+        # made (VIBE-7278): OWNER RIGHTS grants only the owner, the user.
+        (
+            _info(
+                _allow(SYSTEM_SID, flags=_INHERITED),
+                _allow(_ADMINISTRATORS, flags=_INHERITED),
+                _allow(_OWNER_RIGHTS, flags=_INHERITED),
+            ),
+            None,
+        ),
+        # Set on the folder itself, not inherited: still only the owner.
+        (_info(_allow(_OWNER_RIGHTS)), None),
+        (_info(_allow(_OWNER_RIGHTS), owner=_OTHER), f"belongs to {_OTHER}"),
         # Reading and listing it changes nothing in it.
         (_info(_allow(_USER), Ace(_ALLOW, 0, _READ_EXECUTE, _USERS)), None),
         (_info(Ace(_DENY, 0, 0x1F01FF, _EVERYONE), _allow(_USER)), None),

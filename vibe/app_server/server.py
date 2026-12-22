@@ -214,6 +214,7 @@ from vibe.app_server._session_ownership import (
     is_write,
     named_session,
     no_holder,
+    takes_back,
 )
 from vibe.app_server._session_peer_routing import (
     ChannelPeerRouting,
@@ -293,7 +294,10 @@ from vibe.app_server._worktree_deletion import (
     DeletedSessionsWorktrees,
     remove_deleted_sessions_worktrees,
 )
-from vibe.app_server.connector_catalog import ConnectorCatalogService
+from vibe.app_server.connector_catalog import (
+    ConnectorCatalogService,
+    SessionConnectorCatalogBinding,
+)
 from vibe.app_server.events import (
     CallbackRequested,
     ConnectorAuthorizationRequiredEvent,
@@ -328,6 +332,8 @@ from vibe.app_server.protocol import (
     ConfigSubscribeParams,
     ConfigWriteParams,
     ContextInjectParams,
+    CutSessionsReadParams,
+    CutSessionsReadResponse,
     EmptyResponse,
     EventNotificationParams,
     EventsReadParams,
@@ -614,6 +620,24 @@ _SESSION_BACKEND_HOST_LIFECYCLE_METHODS = frozenset({
     "session/continue",
 })
 
+# Requests that start or feed a turn of the session they name, or compact it:
+# while one is in flight, the channel's session counts as busy for a take-back.
+_TURN_WORK_METHODS = frozenset({
+    # An active goal or a loop made due starts a turn on the next idle tick.
+    "goal/set",
+    "loops/run",
+    "session/compact",
+    "session/turn/enqueue",
+    # Both release the edit hold and can start the next queued turn.
+    "session/turn/queue/edit/cancel",
+    "session/turn/queue/edit/save",
+    "session/turn/queue/resume",
+    "session/turn/queue/steer",
+    "turn/retry",
+    "turn/start",
+    "turn/steer",
+})
+
 _SESSION_OPTIONAL_METHODS = frozenset({
     "agents/list",
     "config/read",
@@ -791,6 +815,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         # it is the connection's keep-running switch, off until its client
         # sets it with ``session/clientLoss/update``.
         self._park_on_close = park_on_close
+        # A ``session/stop`` began on the channel: the switch stays off.
+        self._stop_begun = False
         # The client process at the other end, when the transport tells it:
         # the shared server names it to a connection it refuses a write.
         self._client_pid = client_pid
@@ -811,6 +837,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 on_api_key_migrated=self._on_api_key_migrated,
                 check_migration_eligibility=self._check_oidc_migration_eligibility,
                 fetch_oidc_customer_id=self._fetch_oidc_customer_id,
+                check_login_supported=self._check_cli_login_supported,
             ),
             SetupBrowserSignInHandler(),
         )
@@ -867,6 +894,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._closed = False
         self._closing_root = False
         self._held_requests = 0
+        # Requests that start or feed a turn (``_TURN_WORK_METHODS``), from
+        # their receipt until answered.
+        self.turn_requests_in_flight = 0
         self._held_requests_drained = asyncio.Event()
         self._held_requests_drained.set()
         self._shutdown_complete = False
@@ -908,6 +938,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._pre_clear_oidc_tenants: list[OidcTenantResolver] = []
         self._platform_credential_lenders = platform_credential_lenders
         self._open_sessions = open_sessions
+        self._cuts = open_sessions.cuts if open_sessions is not None else None
         # With ``left_turn_session``, this channel is the process's own resume
         # of that session: it waits for no one, and borrows a sign-in without
         # lending its own.
@@ -1351,9 +1382,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                         if message.method == "initialize":
                             await self._initialize_until_input_ends(transport, message)
                             continue
-                        task = asyncio.create_task(self._handle_request(message))
-                        self._request_tasks.add(task)
-                        task.add_done_callback(self._request_finished)
+                        self._start_handling_request(message)
                         continue
                     if isinstance(message, Notification):
                         self._handle_notification(message)
@@ -1465,12 +1494,14 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             and self._root.has_scheduled_loops
         ):
             await self._loop_handoff.check()
-        if self._park_running_session():
+        if await self._park_running_session():
             self._closing_root = False
             self._tell_states_missed_while_closing()
             return
         await self._loop_handoff.stop()
         self._tell_states_missed_while_closing(parked=False)
+        if self._cuts is not None and not self._stop_begun:
+            await self._cuts.stopping(self._root, parked=False)
         try:
             await self._close_root()
         except BaseException as exc:
@@ -1494,7 +1525,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return None
         return await host.storage_root()
 
-    def _park_running_session(self) -> bool:
+    async def _park_running_session(self) -> bool:
+        if self._cuts is not None and self._cuts.drain is not None:
+            return False
         if self._open_sessions is None or not self._park_on_close:
             return False
         # A root being deleted is not parked: another channel would resume a session the
@@ -1506,7 +1539,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             root is self._root for root in self._backend_deletes.values()
         ):
             return False
-        return park_running_session(
+        return await park_running_session(
             self, self._open_sessions, loop_handoff=self._loop_handoff
         )
 
@@ -1534,11 +1567,66 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if (
             self._enforces_ownership()
             and self._left_turn_session is None
+            and params.viewing
             and self._open_sessions.parked(params.session_id)
         ):
-            # A client's take-over, which the shared server does not offer yet.
+            # Watching a background session is a take-over the shared server
+            # does not offer yet: only taking it back is.
             raise no_holder(params.session_id)
         return await attach_parked(self, self._open_sessions, params)
+
+    async def _let_go_of_root(self) -> None:
+        """Stop the session this channel holds as a resume that replaces it
+        does, keeping the channel's host: the session's events, lease and
+        replay go, the states missed meanwhile and its loops are told. Before
+        a take-back attaches a background session to this channel.
+
+        The channel lets go of it before the first await: a request that
+        comes after finds no session, and a resume of it from another
+        connection waits until its lease is free.
+        """
+        root = self._root
+        if root is None:
+            return
+        had_loops = (
+            isinstance(root, SessionBackendScheduledWork) and root.has_scheduled_loops
+        )
+        defer_until = (
+            root.unpersisted_defer_until
+            if isinstance(root, SessionBackendLoopScheduling)
+            else None
+        )
+        closing = (
+            self._open_sessions.closing(root.session_id)
+            if self._open_sessions is not None
+            else nullcontext()
+        )
+        with closing:
+            self._set_root(None)
+            self._replay_attached_root_id = None
+            backend_events = self._backend_event_task
+            self._backend_event_task = None
+            self._backend_event_backend = None
+            try:
+                if backend_events is not None:
+                    await cancel_tasks(
+                        [backend_events], label="replaced session events"
+                    )
+                await root.shutdown()
+            except Exception as exc:
+                logger.warning(
+                    "Failed to shut down previous session backend", exc_info=exc
+                )
+            finally:
+                self._event_replay.discard_root(root.session_id)
+                if self._connector_catalog_service is not None:
+                    self._connector_catalog_service.discard_session(root.session_id)
+                if self._session_states is not None:
+                    self._session_states.let_go(root.session_id)
+        if had_loops:
+            self.notify_scheduled_loops_changed(
+                root.session_id, defer_until=defer_until
+            )
 
     def _subscribe_artifacts(self) -> None:
         self._stop_artifact_subscription()
@@ -1751,6 +1839,19 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 errors.append(exc)
         return errors
 
+    def _start_handling_request(self, message: ServerRequest) -> None:
+        task = asyncio.create_task(self._handle_request(message))
+        self._request_tasks.add(task)
+        task.add_done_callback(self._request_finished)
+        if message.method in _TURN_WORK_METHODS:
+            # Counted on receipt: a take-back that checks the connection's
+            # session sees a turn request not yet registered on it.
+            self.turn_requests_in_flight += 1
+            task.add_done_callback(self._turn_request_finished)
+
+    def _turn_request_finished(self, _task: asyncio.Task[None]) -> None:
+        self.turn_requests_in_flight -= 1
+
     def _request_finished(self, task: asyncio.Task[None]) -> None:
         self._request_tasks.discard(task)
         if task.cancelled():
@@ -1808,13 +1909,13 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         ``_client_info`` / ``_platform_credentials`` alone.
 
         The VS Code extension's app-server is the one desktop process that
-        does read the ambient key: its spawn sets the env pair
-        (``VIBE_CLI_OIDC_ENABLED`` + ``VIBE_EXTENSION_KEY_FALLBACK``) and its
-        sign-in persists a plain key as the credential, so both gates stay
-        open for it. That pair is the interim recognition — the extension
-        declares ``entrypoint: "desktop"`` until VEXT-412 gives it its own
-        ``"vscode"`` entrypoint, after which these gates key on
-        ``clientInfo`` instead of the spawn environment.
+        does read the ambient key: its spawn sets
+        ``VIBE_EXTENSION_KEY_FALLBACK`` and its sign-in persists a plain key
+        as the credential, so both gates stay open for it. That env var is
+        the interim recognition — the extension declares ``entrypoint:
+        "desktop"`` until VEXT-412 gives it its own ``"vscode"`` entrypoint,
+        after which these gates key on ``clientInfo`` instead of the spawn
+        environment.
 
         It also carries the environment the client sent, which replaces the
         process environment for everything the connection runs.
@@ -2054,7 +2155,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if request.method == "session/stop":
             await self.close()
 
-    async def _dispatch_request(  # noqa: PLR0911, PLR0912, PLR0915 - explicit route ownership
+    async def _dispatch_request(  # noqa: PLR0911, PLR0912 - explicit route ownership
         self, method: str, raw_params: dict[str, Any]
     ) -> DispatchResult:
         if method not in SERVER_METHODS:
@@ -2259,15 +2360,30 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 session_id=self._root.session_id if self._root is not None else None,
                 client_info=self._client_info,
             )
+        if method == "session/stop":
+            return await self._dispatch_session_stop(raw_params)
         if self._root is None:
             return await self._dispatch_without_root(method, raw_params)
-        if method == "session/stop" and self._enforces_ownership():
-            # Whatever the switch says, even when the stop fails and the
-            # connection closes after it.
+        return await self._dispatch_to_root(method, raw_params)
+
+    async def _dispatch_session_stop(
+        self, raw_params: dict[str, Any]
+    ) -> DispatchResult:
+        if self._enforces_ownership():
+            # Even if the stop fails or a pipelined update arrives, the
+            # connection must not park the session when it closes.
             self._park_on_close = False
-        result = await self._dispatch_to_root(method, raw_params)
-        if method == "session/stop":
-            await self._close_attached_runtime()
+            self._stop_begun = True
+        if self._root is None:
+            # A stop between roots can wait for a take-back and succeed on
+            # the incoming session. Close it before replying, as below.
+            result = await self._dispatch_without_root("session/stop", raw_params)
+            session_id = named_session(raw_params)
+            if session_id is None or not self.holds_session(session_id):
+                return result
+        else:
+            result = await self._dispatch_to_root("session/stop", raw_params)
+        await self._close_attached_runtime()
         return result
 
     def _update_client_loss(self, raw_params: dict[str, Any]) -> DispatchResult:
@@ -2278,7 +2394,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         server it stops, whatever the switch says.
         """
         params = validate_params(SessionClientLossUpdateParams, raw_params, strict=True)
-        if not self._enforces_ownership():
+        if not self._enforces_ownership() or self._stop_begun:
+            # Once a ``session/stop`` began on the connection, nothing keeps
+            # its session running: an update after it is answered and ignored.
             return DispatchResult(EmptyResponse())
         # As a request naming a session the connection does not hold is
         # refused: before any session, then for another one.
@@ -2307,6 +2425,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
     async def _close_attached_runtime(self) -> None:
         self._closed = True
         self._close_client_hooks("The app server closed")
+        if self._cuts is not None:
+            await self._cuts.recovered(self._root)
         errors = await self._stop_background_tasks(asyncio.current_task())
         try:
             await self._close_root()
@@ -2589,7 +2709,12 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         route_held: bool = True,
         publish_started_archives: bool = True,
     ) -> DispatchResult | None:
-        if method in {"session/list", "session/read", "config/read"}:
+        if method in {
+            "session/list",
+            "session/read",
+            "config/read",
+            "session/cut/read",
+        }:
             return await self._dispatch_backend_host_read(method, raw_params)
         # The artifacts namespace is session-scoped but answers without a
         # runtime: a stored session reads, marks viewed and syncs its persisted
@@ -2957,6 +3082,12 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
     ) -> DispatchResult | None:
         if method == "config/read":
             return await self._read_stored_session_config(raw_params)
+        if method == "session/cut/read":
+            validate_params(CutSessionsReadParams, raw_params)
+            if self._cuts is None:
+                return DispatchResult(CutSessionsReadResponse())
+            config = (await self._host_handler.user_config_orchestrator()).config
+            return DispatchResult(await self._cuts.read(config.session_logging))
         if method == "session/list":
             response = await self._session_backend_host.list(
                 validate_params(SessionListParams, raw_params)
@@ -3050,9 +3181,12 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             # A resume reattaching the compacting root replaces nothing, but
             # that compaction refuses another one anyway.
             with self._replacing_root():
-                return await self._dispatch_backend_host_lifecycle_locked(
+                result = await self._dispatch_backend_host_lifecycle_locked(
                     method, raw_params
                 )
+                if self._cuts is not None and method == "session/continue":
+                    await self._cuts.recovered(self._root)
+                return result
 
     async def _dispatch_backend_host_lifecycle_locked(
         self, method: str, raw_params: dict[str, Any]
@@ -3120,6 +3254,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                     response = await self._activate_lifecycle_backend(
                         method, lifecycle.backend, params.history_limit
                     )
+            # A viewing resume can still carry on the saved turn. The
+            # runtime, not the viewing hint, tells us whether it did.
+            if self._cuts is not None:
+                await self._cuts.recovered(self._root, taken_back=attached_parked)
             self._idle_release.opened(
                 viewing=params.viewing, idle_enabled=self._idle_release_enabled()
             )
@@ -3288,9 +3426,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             )
         return None
 
-    @staticmethod
     async def _dispatch_backend_turn(
-        root: SessionBackend, method: str, raw_params: dict[str, Any]
+        self, root: SessionBackend, method: str, raw_params: dict[str, Any]
     ) -> DispatchResult | None:
         if method == "session/turn/enqueue":
             result = await root.enqueue_turn(
@@ -3345,9 +3482,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         elif method == "turn/retry":
             result = await root.retry_turn(validate_params(TurnRetryParams, raw_params))
         elif method == "turn/interrupt":
-            result = await root.interrupt_turn(
-                validate_params(TurnInterruptParams, raw_params)
-            )
+            params = validate_params(TurnInterruptParams, raw_params)
+            result = await root.interrupt_turn(params)
+            if self._cuts is not None and params.session_id == root.session_id:
+                await self._cuts.remove(root)
         else:
             return None
         return DispatchResult(
@@ -4785,6 +4923,19 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if self._invalidate_account is not None:
             self._invalidate_account(old_principal)
 
+    def _check_cli_login_supported(
+        self, client_info: ClientInfo | None, environ: Mapping[str, str] | None
+    ) -> str | None:
+        from vibe.setup.auth._oidc_recovery import cli_login_unavailable_reason
+
+        del client_info
+        config = (
+            self._root.connector_config_orchestrator.config
+            if isinstance(self._root, SessionConnectorCatalogBinding)
+            else None
+        )
+        return cli_login_unavailable_reason(config=config, environ=environ)
+
     async def _check_oidc_migration_eligibility(
         self, client_info: ClientInfo
     ) -> OidcMigrationEligibility:
@@ -5338,7 +5489,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             or not is_write(method, raw_params)
         ):
             return None
-        return await sessions.ownership_refusal(session_id, asker=self)
+        return await sessions.ownership_refusal(
+            session_id, asker=self, taking_back=takes_back(method, raw_params)
+        )
 
     async def _fork_source_settled(self, raw_params: dict[str, Any]) -> None:
         """Under ownership, a fork's source checked again once another

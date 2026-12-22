@@ -32,6 +32,7 @@ from vibe.app_server._host_hooks import (
 from vibe.app_server._runtime_host_port import context_capabilities
 from vibe.app_server._target_hooks import (
     TargetHookEnv,
+    resolve_target_hook_callable,
     target_hook_definitions,
     target_hook_registrations,
 )
@@ -881,7 +882,9 @@ async def test_gate_target_mcp_app_tool_call_omits_turn_notices_while_in_turn_ho
     )
     assert isinstance(out, caps.PreToolCallHookSkip)
     assert [(n.kind, n.hook_name, n.turn_id) for n in notices] == [
-        ("hook_completed", "deny-show", "turn-1")
+        ("hook_run_started", "", "turn-1"),
+        ("hook_completed", "deny-show", "turn-1"),
+        ("hook_run_completed", "", "turn-1"),
     ]
 
 
@@ -1205,7 +1208,9 @@ def test_hooks_run_on_a_target_session_without_the_local_runtime() -> None:
                 "blocked_reason": [b.text for b in getattr(blocked, "reason", [])],
                 "allowed": type(allowed).__name__,
                 "posted": [b.text for b in posted.tool_result.content],
-                "notices": [(n.hook_name, n.status) for n in notices],
+                "notices": [
+                    (n.kind, n.scope, n.hook_name, n.status) for n in notices
+                ],
                 "session_start": [
                     started.additional_context, list(started.system_messages)
                 ],
@@ -1230,8 +1235,184 @@ def test_hooks_run_on_a_target_session_without_the_local_runtime() -> None:
         "blocked_reason": ["no bash"],
         "allowed": "PreToolCallHookContinue",
         "posted": ["body", "checked"],
-        "notices": [["guard", "error"], ["note", "warning"]],
+        "notices": [
+            ["hook_run_started", "pre_tool", "", ""],
+            ["hook_completed", "pre_tool", "guard", "error"],
+            ["hook_run_completed", "pre_tool", "", ""],
+            ["hook_run_started", "post_tool", "", ""],
+            ["hook_completed", "post_tool", "note", "warning"],
+            ["hook_run_completed", "post_tool", "", ""],
+        ],
         "session_start": ["repo notes", [["greet", "hello"]]],
         "notification_failures": [["bell", "timed out"]],
         "local_runtime_loaded": False,
     }
+
+
+def _client_hook_state(
+    cwd: Path, tag: str, hooks: CompiledHooks, outcomes: Any, client_hooks: Any = None
+) -> tuple[Any, Any]:
+    from vibe.app_server._target_session_store import _OpenState, _RuntimeState
+
+    ctx = cast(
+        Any,
+        SimpleNamespace(
+            hooks=hooks,
+            client_hooks=client_hooks,
+            client_hook_outcomes=outcomes,
+            session_start_contexts=SessionStartContexts(),
+            agents=None,
+            config_orchestrator=SimpleNamespace(
+                config=SimpleNamespace(
+                    get_active_model=lambda: SimpleNamespace(name="m", alias="m")
+                )
+            ),
+        ),
+    )
+    adapter = LocalRuntimeAdapterConfig.at(
+        cwd=cwd,
+        command_environment=f"env-{tag}",
+        shell=f"/bin/sh-{tag}",
+        env={"SHELL_TAG": tag},
+        base_env=lambda: {"HOOK_OWNER": tag},
+    )
+    return (
+        _OpenState(object(), cwd, None, lambda: ctx, lambda: adapter),
+        _RuntimeState(derived=lambda: adapter, context=lambda: ctx),
+    )
+
+
+@pytest.mark.asyncio
+async def test_resident_hook_registrations_switch_to_resuming_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe.app_server import _client_hooks, _hook_runner, _target_session_store as _s
+    from vibe.app_server._connection_protocol import ClientHookDefinitionParams
+    from vibe.app_server._local_client_hooks import merge_client_hooks
+
+    calls: list[tuple[Any, ...]] = []
+
+    async def fake_run(command: str, **kw: Any) -> str:
+        calls.append((
+            command,
+            dict(kw["base_env"]()),
+            kw["shell"],
+            dict(kw["shell_env"]),
+            kw["command_environment"],
+        ))
+        return "{}"
+
+    async def fail_runner(params: Any) -> Any:
+        raise AssertionError(f"Previous client runner must not run: {params}")
+
+    monkeypatch.setattr(_hook_runner, "run_hook_command", fake_run)
+    seen_b: list[Any] = []
+    out_a, out_b = (
+        _client_hooks.ClientHookOutcomeSink(),
+        _client_hooks.ClientHookOutcomeSink(),
+    )
+    out_a.bind(lambda *a: pytest.fail(f"Previous client sink must not run: {a}"))
+    out_b.bind(lambda *a: seen_b.append(a))
+
+    cli_a = _client_hooks.compile_client_hooks(
+        [
+            ClientHookDefinitionParams(
+                id="rm-cli", type="pre_tool", match="*", on_error="block"
+            )
+        ],
+        cast(Any, SimpleNamespace(invoke_hook=fail_runner)),
+        on_outcome=out_a.record,
+    )
+
+    def pre_tool(cmd: str) -> CompiledHooks:
+        return compile_foreign_hooks([
+            ForeignHookDefinition(name="keep", point="pre_tool", match="*", command=cmd)
+        ])
+
+    hooks_a = merge_client_hooks(pre_tool("cmd-a"), cli_a)
+    open_a, _ = _client_hook_state(tmp_path, "A", hooks_a, out_a, cli_a)
+    open_b, rt_b = _client_hook_state(tmp_path, "B", pre_tool("cmd-b"), out_b)
+
+    owner = "root-1"
+    store = object.__new__(_s.TargetSessionStore)
+    store._open, store._runtime, store._transports = {owner: open_a}, {}, {}
+    store._sessions = tmp_path / "sessions"
+    regs = store._hook_registrations(
+        session_id=owner,
+        owner=owner,
+        root_id=None,
+        workspace=tmp_path,
+        open_state=open_a,
+        definition=cast(Any, None),
+        binding_context=None,
+    )
+    resolved = {
+        d.name: regs.resolve(d.binding_reference)
+        for d in target_hook_definitions(hooks_a, client_hooks=cli_a)
+    }
+    tool_call = core_protocol.HookToolCall(
+        action_id="a",
+        call_id="c",
+        call=core_protocol.RuntimeBuiltinToolCall(
+            name="file_system.read_file", arguments={}
+        ),
+    )
+
+    async def invoke(needle: str) -> Any:
+        name, reg = next((n, r) for n, r in resolved.items() if needle in n)
+        assert isinstance(reg, CallableRegistration)
+        return await cast(Any, reg.callable)(
+            caps.PreToolCallHookInvocation(
+                action_id="a", turn_id="t", binding_id=name, tool_call=tool_call
+            )
+        )
+
+    store._open[owner], store._runtime[owner] = open_b, rt_b
+    assert isinstance(await invoke("keep"), caps.PreToolCallHookContinue)
+    assert isinstance(await invoke("rm-cli"), caps.PreToolCallHookSkip)
+    assert len(seen_b) == 1
+
+    store._open.pop(owner)
+    assert isinstance(await invoke("keep"), caps.PreToolCallHookContinue)
+    assert (
+        calls
+        == [("cmd-b", {"HOOK_OWNER": "B"}, "/bin/sh-B", {"SHELL_TAG": "B"}, "env-B")]
+        * 2
+    )
+
+
+def test_resolve_target_hook_callable_covers_all_points(tmp_path: Path) -> None:
+    cases = (
+        ("pre_tool", "pre_tool_call", caps.PreToolCallHookInvocation),
+        ("post_tool", "post_tool_call", caps.PostToolCallHookInvocation),
+        ("pre_agent", "pre_agent_turn", caps.PreAgentTurnHookInvocation),
+        ("pre_llm", "pre_llm_call", caps.PreLlmCallHookInvocation),
+        ("post_llm", "post_llm_call", caps.PostLlmCallHookInvocation),
+        ("post_agent", "post_agent_turn", caps.PostAgentTurnHookInvocation),
+    )
+    compiled = compile_foreign_hooks([
+        ForeignHookDefinition(name=f"h-{fp}", point=fp, command="echo {}")
+        for fp, _, _ in cases
+    ])
+    session_start = session_start_context_binding(order=0)
+    hooks = CompiledHooks(
+        specs=compiled.specs, bindings=(*compiled.bindings, session_start)
+    )
+    env = TargetHookEnv(session_id="s1", cwd=tmp_path, is_main=True)
+    contexts = SessionStartContexts()
+    by_point = {
+        d.type: d.name
+        for d in target_hook_definitions(hooks)
+        if d.name != session_start.id
+    }
+
+    def resolve(invocation: Any, name: str) -> Any:
+        return resolve_target_hook_callable(
+            invocation, name, hooks=hooks, env=env, session_start_contexts=contexts
+        )
+
+    for _, point, cls in cases:
+        assert resolve(cls.model_construct(), by_point[point]) is not None
+    assert resolve(caps.PreAgentTurnHookInvocation.model_construct(), session_start.id)
+    assert resolve(caps.PreToolCallHookInvocation.model_construct(), "missing") is None
+    assert resolve(object(), by_point["pre_tool_call"]) is None

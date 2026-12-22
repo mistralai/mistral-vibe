@@ -144,7 +144,10 @@ fn notify_transition(app: &mut App, previous: Option<GoalStatus>) {
         GoalStatus::Complete => "Goal complete",
         GoalStatus::Blocked => "Goal blocked",
         GoalStatus::BudgetLimited => format::stop_message(goal.reached_budget),
-        GoalStatus::UsageLimited => "Goal stopped: usage limit",
+        // The event handler runs before the next frame records the plan.
+        GoalStatus::UsageLimited => {
+            crate::usage_limit::goal_stop_title_for(crate::usage_gauge::vibe_key(app))
+        }
         _ => return,
     };
     app.goal.notified = true;

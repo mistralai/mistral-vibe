@@ -18,6 +18,7 @@ fn large_output_config(exposure: ProvidedToolExposure) -> HarnessConfig {
             description: "Data tools".to_string(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![ProvidedToolDefinition {
                 name: "large_lookup".to_string(),
                 description: "Return lookup data".to_string(),

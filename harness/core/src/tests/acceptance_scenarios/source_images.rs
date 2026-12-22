@@ -956,11 +956,13 @@ fn every_command_that_gives_content_refuses_a_malformed_source_image() {
     let pre_agent = runtime
         .apply(
             user_message(turn_id, "read the picture", "queue"),
-            running(turn_id).dispatch(hook_call(
-                "pre_agent_turn",
-                &["every-pre-agent"],
-                json!({"user_content": [text("read the picture")]}),
-            )),
+            running(turn_id)
+                .dispatch(hook_call(
+                    "pre_agent_turn",
+                    &["every-pre-agent"],
+                    json!({"user_content": [text("read the picture")]}),
+                ))
+                .observe(turn_started(turn_id, "read the picture")),
         )
         .only_action();
     refuse_each(
@@ -984,8 +986,8 @@ fn every_command_that_gives_content_refuses_a_malformed_source_image() {
                 json!({"type": "continue", "user_content": [text("read the picture")]}),
             ),
             running(turn_id)
-                .dispatch(hook_call("pre_llm_call", &["every-pre-llm"], Value::Null))
-                .observe(turn_started(turn_id, "read the picture")),
+                .observe(turn_input_settled_committed(turn_id, "read the picture"))
+                .dispatch(hook_call("pre_llm_call", &["every-pre-llm"], Value::Null)),
         )
         .only_action();
     refuse_each(

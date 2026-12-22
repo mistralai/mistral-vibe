@@ -269,27 +269,42 @@ active_tts_model = "voxtral-tts"
 ### OpenTelemetry Tracing
 
 Set `enable_otel = true` to export traces for agent, model, and tool operations
-over OTLP/HTTP. `enable_telemetry` must also be enabled. With no explicit
-endpoint, Vibe derives the telemetry endpoint and API key from the configured
+over OTLP/HTTP. `enable_telemetry` must also be enabled (and tracing is still
+disabled when `VIBE_DISABLE_EXTERNAL_MONITORING=1`). With no explicit
+endpoint, Vibe derives the telemetry endpoint and credential from the configured
 Mistral provider, except public regional API hosts that do not serve telemetry.
 
 To use another collector, set `otel_endpoint` to its base URL; Vibe appends
-`/v1/traces`. Configure custom-collector authentication through the standard
-`OTEL_EXPORTER_OTLP_*` environment variables.
+`/v1/traces`. Configure authentication for non-Mistral custom collectors through
+the standard `OTEL_EXPORTER_OTLP_*` environment variables (ambient OTLP headers
+are stripped when exporting to default or Mistral endpoints).
 
-Only Sessions on the target runtime (`experimental_target_runtime`, an
-experimental runtime for new Sessions, off by default) export spans; Sessions on
-the local runtime export none. Each Turn is one trace: an
-`invoke_agent mistral-vibe` span over its `chat <model>` and
-`execute_tool <tool>` spans, with the prompts, answers, tool arguments and
-results, as `service.name = mistral-vibe`. A subagent's Turns join the trace
-of the root Turn whose spawn started them. A Session reads its destination
-(endpoint, credential, redaction) when it opens. Turning either setting off
-stops the export from the next Turn; turning it on applies when the Session is
-reopened. One app server process sends spans to one destination, the first one
-a Session opened with: a Session whose config names another `otel_endpoint` or
-`otel_redaction`, or, without `otel_endpoint`, another Mistral server or API
-key, is not exported, with a warning in the log, until Vibe restarts.
+Sessions on both the local and target runtimes export spans when enabled, using
+the same opt-in settings, destination, and redaction configured at app-server
+startup. Each Turn is one trace: an `invoke_agent mistral-vibe` span over its
+`chat <model>` and `execute_tool <tool>` spans, with the prompts, answers, tool
+arguments and results, as `service.name = mistral-vibe`. On the target runtime,
+a subagent's Turns join the trace of the root Turn whose spawn started them; on
+the local runtime, each subagent Turn starts its own trace linked to its parent
+via `mistral.conversation.parent.id`.
+
+One app server process owns a single isolated OTLP pipeline configured once at
+startup from process-level config (user config, `config.d`, environment
+variables, local managed config, and cached admin config); project-level
+`otel_endpoint` overrides are ignored. Per-Turn export is gated on each
+Session's effective `enable_telemetry`, `enable_otel`, and `otel_redaction`
+settings (including live admin policy and config overrides), so turning either
+setting off stops export from the next Turn. Enabling tracing
+(`enable_telemetry` and `enable_otel`) after startup or changing
+`otel_endpoint`, `otel_redaction`, or credentials requires restarting Vibe; if a
+Session's effective `otel_endpoint` differs from the process destination, Vibe
+logs a warning once and continues exporting to the process destination until
+restart, and if a Session requests a stricter `otel_redaction` than the process
+pipeline, Vibe logs a warning once and skips export until restart.
+In Vibe Desktop (`--multiplex`), the app server never exports to the default
+Mistral telemetry endpoint using ambient CLI credentials (an explicit
+`otel_endpoint` is required) and disables OTel if a cached admin config exists
+whose key cannot be resolved at startup.
 
 `otel_redaction` controls client-side span attribute redaction: `default`
 redacts sensitive values, `strict` redacts sensitive attributes entirely, and
@@ -324,9 +339,11 @@ env_http_headers = { "x-project-id" = "MISTRAL_PROJECT_ID" }  # optional headers
 emits_finish_reason = false  # set false for OpenAI-compatible endpoints that end
                              # streams without a finish reason; avoids spurious
                              # "incomplete stream" errors and retries (default true)
-tool_result_images = true  # set true for OpenAI-compatible endpoints that take
-                           # images in a tool message; off, tool results send
-                           # `[Image]` instead of each image (default false)
+tool_result_images = true  # whether tool messages carry images (default on);
+                           # a model that reads no images gets `[Image]`; set
+                           # or default, an endpoint that refuses any image in
+                           # a tool message gets `[Image]` from then on; false
+                           # always sends `[Image]` instead of each image
 
 [[providers]]
 name = "gateway"
@@ -533,6 +550,17 @@ prompt for user permission before running the command.
 `cat link`) asks for that path, even when the command is allowlisted or the
 shell is `permission = "always"`; `outside_workdir = "deny"` refuses it instead.
 `/dev/null` and the standard streams do not count.
+
+**Passwords:** under every approval policy, auto-approve included, Vibe refuses
+a shell command where `sudo` reads its password from standard input (`sudo -S`,
+`--stdin`), even behind a wrapper Vibe cannot read; a command or background
+start that sets `SUDO_ASKPASS`; and the start of a background process, or a
+command typed into one, that would wait at a `sudo`, `doas`, `su`, `pkexec` or
+`run0` password prompt only the agent could answer. `sudo -n`, `doas -n`,
+`pkexec --disable-internal-agent`, `run0 --no-ask-password`, `sudo -A` with the
+user's own `SUDO_ASKPASS`, and a plain foreground `sudo` command are not refused: they ask like any sensitive
+command, and under auto-approve they run, succeeding only where no password is
+needed or the user types it.
 
 #### File Tool Permission Resolution
 
@@ -791,11 +819,9 @@ or automatically when the local callback port cannot be bound; set
 long-lived API key. Existing API-key setups (keys saved in
 the OS keyring or `$VIBE_HOME/.env`, or an explicit `MISTRAL_API_KEY` shell
 variable), third-party providers, and custom/on-prem consoles continue using
-their existing authentication unchanged; set `VIBE_CLI_OIDC_ENABLED=0` (or
-`false`/`no`/`off`) to revert default Mistral sign-in to the legacy API-key
-browser flow. Interactive CLI and `vibe-acp` setup also allows choosing
-**Use an API key** directly as a fallback even while OIDC is enabled,
-persisting `api_key` in `$VIBE_HOME/auth_mechanism.json`. Every explicit OIDC sign-in (through `vibe --setup`, soft
+their existing authentication unchanged. Interactive CLI and `vibe-acp` setup also allows choosing
+**Use an API key** directly as a fallback,
+persisting `api_key` in `$VIBE_HOME/auth_mechanism.json`. Every explicit OIDC sign-in (through `vibe --setup`, `/login`, in-app recovery, soft
 migration, or ACP) records `ignore_shell_api_key: true` in
 `$VIBE_HOME/auth_mechanism.json` so interactive `vibe` and `vibe-acp` stay on
 OIDC even if `MISTRAL_API_KEY` is exported in the shell now or added later for
@@ -1303,14 +1329,17 @@ Every session runs one agent and one approval policy, chosen independently:
 ### Approval policies
 
 - **ask**: Requests approval for tool executions
-- **accept-edits**: Default policy; auto-approves file edits but asks for other tools
+- **accept-edits**: Default policy; auto-approves file edits but asks for other tools.
+  Edits of files that decide what runs later, such as `.vibe/config.toml` or
+  `.vibe/hooks.toml`, still ask every time.
 - **smart-approve**: A classifier auto-runs the calls it judges safe and asks for
   the risky ones (shown once your account has it, or when chosen explicitly)
   On its prompt, "Allow for remainder of this session" remembers the class of
   call it names, e.g. reading files under a folder or commands starting with
   `grep`. Risky calls, such as writes to protected files and force pushes,
   still ask every time.
-- **auto-approve**: Auto-approves all tool calls
+- **auto-approve**: Auto-approves all tool calls, except those handing sudo a
+  password
 
 On an approval prompt, an edit inside the workspace can be allowed for the
 session only, never saved: use accept-edits to auto-approve edits.
@@ -1645,10 +1674,6 @@ of matching user-invocable skills, with the same scope prefix.
   workers from starting. Non-musl interpreters ignore the variable, including
   invalid values. Set it in the launching environment: values loaded later from
   `$VIBE_HOME/.env` do not control this policy. No `config.toml` setting or CLI flag.
-- `VIBE_CLI_OIDC_ENABLED` - Enable OIDC sign-in for default Mistral CLI and
-  `vibe-acp` authentication (enabled by default when unset or empty). Set to
-  `0`, `false`, `no`, or `off` (case-insensitive) to disable OIDC and fall back
-  to the legacy API-key browser sign-in flow.
 - `VIBE_AUTH_MECHANISM` - Set to `api_key` for a one-off API-key override on
   that invocation without changing `$VIBE_HOME/auth_mechanism.json` (useful
   when explicit OIDC sign-in ignores an exported shell `MISTRAL_API_KEY`).
@@ -1658,10 +1683,12 @@ of matching user-invocable skills, with the same scope prefix.
   discarded when it exits). When unset (default), Vibe
   uses the OS keyring when a usable backend is available and falls back to the
   `file` store on headless hosts, on Linux when Secret Service fails at runtime
-  during OIDC writes (a locked Linux keyring still fails closed until unlocked
-  or overridden with `VIBE_TOKEN_STORE=file` / `memory`), and on macOS over SSH
-  when the macOS Keychain is locked or unavailable for OIDC writes (local GUI
-  macOS sessions and explicit `VIBE_TOKEN_STORE=keyring` stay fail-closed). On
+  during OIDC writes or when the Linux keyring is locked in a headless or SSH
+  session (local GUI desktop Linux sessions with a locked keyring stay
+  fail-closed until unlocked or overridden with `VIBE_TOKEN_STORE=file` /
+  `memory`), and on macOS over SSH when the macOS Keychain is locked or
+  unavailable for OIDC writes (local GUI macOS sessions and explicit
+  `VIBE_TOKEN_STORE=keyring` stay fail-closed). On
   Windows, the keyring holds only a key for OIDC tokens; the tokens themselves
   are encrypted in `$VIBE_HOME/oidc_tokens.sealed.json`, so each `VIBE_HOME`
   has its own sign-in.

@@ -12,7 +12,7 @@ pub(crate) mod testing;
 pub(crate) use self::assembly::RESERVED_TOOL_NAMESPACES;
 use self::contracts::{ToolContracts, validate_model_input};
 use self::program::ResolvedProgramTools;
-pub(crate) use self::program::offers_discovery;
+pub(crate) use self::program::{offers_discovery, skill_listing_tool_groups};
 use crate::core::config::{HarnessConfig, ToolGroupMetadata};
 use crate::core::error::CoreError;
 use crate::core::features::large_output;
@@ -74,7 +74,7 @@ pub(crate) struct ResolvedTools {
 impl ResolvedTools {
     pub(crate) fn compile(config: &HarnessConfig) -> Result<Self, CoreError> {
         validate_tool_groups(config)?;
-        if config.settings.tools.skills.is_disabled() && config.skills().next().is_some() {
+        if config.settings.tools.skills.is_disabled() && config.all_skills().next().is_some() {
             return Err(CoreError::invalid_configuration(
                 "settings.tools.skills",
                 "skills require settings.tools.skills to be enabled",
@@ -88,7 +88,7 @@ impl ResolvedTools {
             direct_routes: assembly::direct_routes(config),
             programmatic_settings: config.settings.tools.programmatic.clone(),
             large_output_policy: config.settings.tools.large_output.clone(),
-            skills: config.skills().cloned().collect(),
+            skills: loadable_skills(config),
             contracts: ToolContracts::compile(config),
         })
     }
@@ -235,6 +235,22 @@ impl ResolvedTools {
     }
 }
 
+/// The skills `skill` loads: the catalog's, and those of the tool groups whose skills
+/// `search_tool_functions` lists. A skill no list shows is not offered, even by its exact name.
+fn loadable_skills(config: &HarnessConfig) -> Vec<SkillDefinition> {
+    let listed_groups = skill_listing_tool_groups(config);
+    config
+        .skills()
+        .chain(
+            config
+                .tool_groups()
+                .filter(|group| listed_groups.contains(&group.name))
+                .flat_map(|group| group.skills.iter()),
+        )
+        .cloned()
+        .collect()
+}
+
 fn validate_tool_groups(config: &HarnessConfig) -> Result<(), CoreError> {
     let mut group_names = HashSet::new();
     let mut qualified_names = HashSet::new();
@@ -274,6 +290,16 @@ fn validate_tool_groups(config: &HarnessConfig) -> Result<(), CoreError> {
                 "tool_groups",
                 format!(
                     "connector tool group {:?} requires programmatic tool calling",
+                    group.name
+                ),
+            ));
+        }
+        // Only `search_tool_functions` lists the skills of a tool group.
+        if !config.settings.tools.programmatic.is_enabled() && !group.skills.is_empty() {
+            return Err(CoreError::invalid_configuration(
+                "tool_groups",
+                format!(
+                    "skills of tool group {:?} require programmatic tool calling",
                     group.name
                 ),
             ));
@@ -605,6 +631,7 @@ mod tests {
             description: "Calendar tools".to_string(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![ProvidedToolDefinition {
                 name: "list_events".to_string(),
                 description: "List events".to_string(),
@@ -684,6 +711,7 @@ mod tests {
                 connector_id: "connector-mail".to_string(),
             }),
             icon_url: None,
+            skills: Vec::new(),
             tools: Vec::new(),
         }];
 
@@ -725,6 +753,7 @@ mod tests {
             description: "Request structured participation from the connected client.".to_string(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![ProvidedToolDefinition {
                 name: "askUser".to_string(),
                 description: "Ask the user to choose one of a bounded set of options.".to_string(),
@@ -801,6 +830,7 @@ mod tests {
             description: String::new(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![ProvidedToolDefinition {
                 name: "delete_item".to_string(),
                 description: "Delete an item".to_string(),
@@ -917,6 +947,7 @@ mod tests {
             description: "Request structured participation from the connected client.".to_string(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![ProvidedToolDefinition {
                 name: "askUser".to_string(),
                 description: "Ask the user to choose one of a bounded set of options.".to_string(),

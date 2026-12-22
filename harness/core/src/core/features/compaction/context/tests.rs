@@ -1234,13 +1234,13 @@ fn omitted_only_user_message_falls_back_to_unfiltered_blocks_and_stays_in_contex
         canonical[0].clone(),
         canonical[1].clone(),
         canonical[2].clone(),
-        prompt_message(""),
+        prompt_message(None, ""),
     ]);
     let short_size = size(&[
         canonical[0].clone(),
         user("Only omitted text"),
         canonical[2].clone(),
-        prompt_message(""),
+        prompt_message(None, ""),
     ]);
     let threshold = short_size + (full_size - short_size) / 2;
     let fit = CompactionProjection::initial(
@@ -1835,4 +1835,19 @@ fn a_carried_input_replaced_by_a_rejection_note_keeps_the_summary() {
 
     // Assert
     assert_eq!(found, Some(4));
+}
+
+#[test]
+fn prompt_requires_an_injected_nonempty_user_message() {
+    assert!(validate_prompt(&[user("ordinary user input")]).is_err());
+    assert!(validate_prompt(&[system("wrong role")]).is_err());
+    assert!(validate_prompt(&[prompt_message(Some("  "), "")]).is_err());
+    let prompt = prompt_message(
+        Some("Mention <extra_compaction_instructions> here"),
+        "keep this",
+    );
+    assert_eq!(
+        prompt_extra_instructions(&[prompt]).unwrap().as_deref(),
+        Some("keep this")
+    );
 }

@@ -370,6 +370,56 @@ async fn stop_says_a_server_too_busy_to_check_it_did_not_stop_and_ends_nothing()
     );
 }
 
+const CHECK_FAILED: &str = r#"{"vibeHello":1,"ok":false,"error":"check_failed"}"#;
+
+#[tokio::test]
+async fn status_says_a_server_whose_check_failed_has_a_bug_not_a_refusal() {
+    let fixture = Fixture::new();
+    let lock = fixture.register("a", 5151, 0);
+    let check_failed: Value = serde_json::from_str(CHECK_FAILED).unwrap();
+    let mut out = Vec::new();
+
+    let (shown, _) = tokio::join!(
+        status(&fixture.scope, &mut out),
+        answer_each(fixture.listen("a"), vec![check_failed], lock)
+    );
+
+    assert!(shown.unwrap());
+    assert_eq!(
+        printed(out),
+        "Shared app server 3.2.0+r.abc (pid 5151) failed while checking this CLI, a bug in the \
+         server (see vibe.log).\n"
+    );
+}
+
+#[tokio::test]
+async fn stop_says_a_server_whose_check_failed_did_not_stop_and_ends_nothing() {
+    let fixture = Fixture::new();
+    let lock = fixture.register("a", 5151, 0);
+    let check_failed: Value = serde_json::from_str(CHECK_FAILED).unwrap();
+
+    // It answered: even `--force` leaves it running.
+    let (stopped, out, heard, asked) = run_stop(
+        &fixture,
+        StopOptions {
+            yes: true,
+            force: true,
+        },
+        true,
+        answer_each(fixture.listen("a"), vec![check_failed], lock),
+    )
+    .await;
+
+    assert!(!stopped);
+    assert_eq!(asked, 0);
+    assert_eq!(heard.len(), 1);
+    assert_eq!(
+        out,
+        "Shared app server 3.2.0+r.abc (pid 5151) failed while checking this CLI, a bug in the \
+         server (see vibe.log), so it did not stop.\n"
+    );
+}
+
 #[tokio::test]
 async fn stop_asks_again_a_server_that_binds_its_socket_while_waited_for() {
     let fixture = Fixture::new();

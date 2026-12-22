@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 from types import SimpleNamespace
 from typing import IO, Any, cast
 
@@ -18,6 +19,7 @@ from tests.conftest import build_test_vibe_config
 from vibe._experimental_harness import ExperimentalHarnessUnavailableError
 import vibe.acp.entrypoint as entrypoint
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config.layer import LayerImplementationError
 from vibe.observability.sentry import _close_sentry
 from vibe.utils.platform import is_windows
 
@@ -304,6 +306,40 @@ def test_acp_exits_before_startup_when_not_launched_over_stdio_pipes(
 
 
 @_POSIX_ONLY
+def test_acp_exits_before_startup_when_its_folder_was_deleted(
+    pipe: tuple[IO[str], IO[str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    project.rmdir()
+    reader, writer = pipe
+
+    with pytest.raises(SystemExit) as exit_info:
+        _start_acp(monkeypatch, reader, writer)
+
+    assert exit_info.value.code == 1
+    assert "no longer exists" in capsys.readouterr().err
+
+
+@_POSIX_ONLY
+def test_acp_defers_other_folder_errors_to_normal_startup(
+    pipe: tuple[IO[str], IO[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_getcwd() -> str:
+        raise PermissionError("synthetic folder access failure")
+
+    monkeypatch.setattr(entrypoint.os, "getcwd", fail_getcwd)
+    reader, writer = pipe
+
+    with pytest.raises(AssertionError, match="ACP startup ran"):
+        _start_acp(monkeypatch, reader, writer)
+
+
+@_POSIX_ONLY
 def test_acp_starts_over_stdio_pipes(
     pipe: tuple[IO[str], IO[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -515,6 +551,63 @@ def test_a_config_error_is_held_without_the_values_it_quotes(
     )
     assert secret.encode() not in held
     assert b"ValidationError: command missing" in held
+
+
+def _layer_error(layer: str, cause: Exception) -> LayerImplementationError:
+    try:
+        try:
+            raise cause
+        except Exception as e:
+            raise LayerImplementationError(layer, "_build_config_snapshot") from e
+    except LayerImplementationError as error:
+        return error
+
+
+@_POSIX_ONLY
+def test_a_config_the_user_can_fix_is_not_reported(
+    pipe: tuple[IO[str], IO[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _capture_events(monkeypatch)
+    invalid_toml = tomllib.TOMLDecodeError("Unclosed array", "a = [", 4)
+
+    _launch_until_the_harness_check(
+        monkeypatch,
+        pipe,
+        config=None,
+        config_error=_layer_error("user-toml", invalid_toml),
+    )
+
+    held = [
+        path.read_bytes()
+        for path in entrypoint._held_crash_reports_dir().glob("*.envelope")
+    ]
+    assert len(held) == 1
+    assert b"no harness" in held[0]
+
+
+@_POSIX_ONLY
+def test_a_config_load_failure_is_held_with_its_layer_and_causes(
+    pipe: tuple[IO[str], IO[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "ghp_" + "FAKESECRET0123"
+    monkeypatch.chdir(tmp_path)
+    _capture_events(monkeypatch)
+
+    _launch_until_the_harness_check(
+        monkeypatch,
+        pipe,
+        config=None,
+        config_error=_layer_error("environment", KeyError(secret)),
+    )
+
+    held = b"".join(
+        path.read_bytes()
+        for path in entrypoint._held_crash_reports_dir().glob("*.envelope")
+    )
+    assert secret.encode() not in held
+    assert b"LayerImplementationError: Layer 'environment'" in held
+    assert b'"value":"KeyError"' in held
 
 
 @_POSIX_ONLY

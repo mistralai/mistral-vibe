@@ -20,6 +20,7 @@ from .known_models import (
     KnownModelRow,
     default_max_images,
     find_known_model,
+    instruction_bundle,
     mistral_api_max_images,
 )
 from .reasoning import (
@@ -201,9 +202,16 @@ def compile_profile(
         structured_output=adapter.structured_output,
         picks_own_sampling=picks_own_sampling,
     )
+    bundle = instruction_bundle(entry.name) if entry.name else None
+    if bundle is None:
+        bundle = instruction_bundle(model) if named is None else "default"
     return CompiledProfile(
         profile=CompletionProfile(
-            model=model, facts=facts, format=provider_format, sources=sources
+            model=model,
+            facts=facts,
+            format=provider_format,
+            sources=sources,
+            instruction_bundle=bundle,
         ),
         warnings=tuple(warnings),
     )

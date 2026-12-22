@@ -698,6 +698,7 @@ fn customer_config(binding_ids: &[&str]) -> HarnessConfig {
         description: "Customer records".to_string(),
         metadata: None,
         icon_url: None,
+        skills: Vec::new(),
         tools: vec![ProvidedToolDefinition {
             name: "get_customer".to_string(),
             description: "Return one customer".to_string(),

@@ -738,8 +738,11 @@ async def test_a_turn_that_ends_while_its_channel_closes_is_told(
             )
         return errors
 
+    async def no_work_left(_server: AppServer) -> bool:
+        return False
+
     monkeypatch.setattr(AppServer, "_stop_background_tasks", ending_meanwhile)
-    monkeypatch.setattr(AppServer, "_park_running_session", lambda _server: False)
+    monkeypatch.setattr(AppServer, "_park_running_session", no_work_left)
     await _connect(desktop, "1", listens=False)
     await _connect(desktop, "2")
     await _blocked(desktop, "1", "run it")

@@ -85,7 +85,7 @@ def held_session_ids(
     wanted = (
         None
         if only is None
-        else [item for item in dict.fromkeys(only) if _is_session_id(item)]
+        else [item for item in dict.fromkeys(only) if is_session_id(item)]
     )
     try:
         with _registry_lock(directory, create=False):
@@ -94,7 +94,7 @@ def held_session_ids(
         return frozenset(_existing_leases(directory, wanted))
 
 
-def _is_session_id(name: str) -> bool:
+def is_session_id(name: str) -> bool:
     return _SESSION_ID_PATTERN.fullmatch(name) is not None
 
 
@@ -107,7 +107,7 @@ def _lease_names(directory: str) -> list[str]:
         name.removesuffix(_LEASE_SUFFIX)
         for name in names
         if name.endswith(_LEASE_SUFFIX)
-        and _is_session_id(name.removesuffix(_LEASE_SUFFIX))
+        and is_session_id(name.removesuffix(_LEASE_SUFFIX))
     ]
 
 
@@ -166,7 +166,7 @@ class SessionLease:
     """
 
     def __init__(self, root: Path, session_id: str) -> None:
-        if not _is_session_id(session_id):
+        if not is_session_id(session_id):
             raise ValueError(f"invalid session ID: {session_id!r}")
         self._root = root
         self._path = root / _LEASES_DIR / f"{session_id}{_LEASE_SUFFIX}"
@@ -201,10 +201,9 @@ class SessionLease:
                 ) from exc
             try:
                 diagnostic = {
-                    "acquired_at": datetime
-                    .now(UTC)
-                    .isoformat(timespec="milliseconds")
-                    .replace("+00:00", "Z"),
+                    "acquired_at": (
+                        datetime.now(UTC).isoformat(timespec="milliseconds")
+                    ).replace("+00:00", "Z"),
                     "lease_version": 1,
                     "process_id": os.getpid(),
                     "session_id": self._session_id,
@@ -303,7 +302,7 @@ def _lease_file_session_id(name: str) -> str | None:
     for suffix in (_DIAGNOSTIC_SUFFIX, _LEASE_SUFFIX):
         if name.endswith(suffix):
             session_id = name.removesuffix(suffix)
-            return session_id if _is_session_id(session_id) else None
+            return session_id if is_session_id(session_id) else None
     return None
 
 
@@ -343,6 +342,7 @@ __all__ = [
     "SessionLease",
     "SessionLeaseBusy",
     "held_session_ids",
+    "is_session_id",
     "lease_directory_lock",
     "sweep_session_leases",
 ]

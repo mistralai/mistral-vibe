@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack
-import gc
+from contextlib import AsyncExitStack, suppress
+from dataclasses import dataclass
 import json
 from pathlib import Path
 from typing import Any
+from weakref import ReferenceType, ref
 
 from mistralai.vibe.harness.core import protocol as core_protocol
 from mistralai.vibe.harness.runtime.observability import (
@@ -28,11 +29,13 @@ from mistralai_vibe_local_harness.vibe import (
     _session_api_transport as tr,
 )
 from tests.app_server import _session_api_harness as sah
+from tests.stubs.subagent_programs import spawn_only
 from vibe.app_server import (
     _process_services,
     _session_api_commands as cmds,
     _session_api_path as sap,
     _session_api_projection as sproj,
+    _session_api_session as ss,
     _session_api_streams as sm,
     _session_hosts,
     _target_observations as tobs,
@@ -188,11 +191,6 @@ def _ts_call(action: Any, cid: str, code: str) -> Any:
         id=cid, name="run_typescript", arguments_json=json.dumps({"code": code})
     )
     return sah.model_answer(action, [part], finish_reason="tool_call")
-
-
-def _live_proj() -> int:
-    gc.collect()
-    return sum(isinstance(o, sproj.ApiHistoryProjection) for o in gc.get_objects())
 
 
 @pytest.mark.asyncio
@@ -366,14 +364,68 @@ def test_target_telemetry_facts_tracks_pending_compaction() -> None:
     assert c and c.context_tokens_before == 500 and not f.has_unreported_for("c1")
 
 
+@dataclass
+class _EvictionTarget:
+    host: sah.ApiAdapter
+    spy: _SpyTransport
+    adapter: bm.UnifiedHarnessBackendAdapter
+    seen: list[BackendEvent]
+    path: sap.SessionApiPath
+    observations: tobs.TargetObservations
+    target_stack: AsyncExitStack
+    tasks_before: set[asyncio.Task[Any]]
+    seq: int = 0
+
+    def push(self, session_id: str, *items: Any) -> None:
+        assert self.path._streams is not None
+        self.seq += 1
+        events = tuple(
+            x
+            if isinstance(x, am.Event | ext.VibeExtensionEvent)
+            else am.Event(
+                event_id=f"p-{self.seq}-{i}",
+                emitted_at=1,
+                session_id=session_id,
+                payload=x,
+            )
+            for i, x in enumerate(items)
+        )
+        self.path._streams.add(
+            sm.SessionBatch(session_id, ext.StreamBatch(events=events))
+        )
+
+
+async def _open_eviction_target(
+    stack: AsyncExitStack,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: _process_services.ProcessServices,
+) -> _EvictionTarget:
+    opts = pr.SessionOptions(cwd=str(tmp_path), auto_approve=True, trust_workspace=True)
+    h = await stack.enter_async_context(
+        sah.api_adapter(tmp_path, process_services=process_services, options=opts)
+    )
+    obs, queue = tobs.TargetObservations(), tobs.TargetObservationQueue()
+    obs.follow(h.adapter.session_id, queue, host_context=lambda: {})
+    monkeypatch.setattr(h.adapter._session, "observations", queue, raising=False)
+    monkeypatch.setattr(h.adapter._session, "image_source_roots", (), raising=False)
+    tasks_before = asyncio.all_tasks()
+    target_stack = await stack.enter_async_context(AsyncExitStack())
+    spy, adapter, seen = await _open_target(target_stack, h, on_target=True)
+    assert adapter._api_path is not None
+    return _EvictionTarget(
+        h, spy, adapter, seen, adapter._api_path, obs, target_stack, tasks_before
+    )
+
+
 @pytest.mark.asyncio
-async def test_live_eviction_goal_reattach_guards_and_races(
+async def test_live_eviction_and_goal_reattach(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     process_services: _process_services.ProcessServices,
 ) -> None:
     monkeypatch.setattr(sap, "CHILD_IDLE_EVICTION_GRACE_S", 0.06)
-    root_n, child_n, seq = 0, 0, 0
+    root_n, child_n = 0, 0
     r4_go, r4_rel = asyncio.Event(), asyncio.Event()
 
     async def complete(action: Any, *_a: Any, **_kw: Any) -> Any:
@@ -398,35 +450,48 @@ async def test_live_eviction_goal_reattach_guards_and_races(
         return sah.model_answer(action, [hp.RustTextContentBlock(text="ok")])
 
     monkeypatch.setattr(_local_actions, "execute_completion", complete)
-    opts = pr.SessionOptions(cwd=str(tmp_path), auto_approve=True, trust_workspace=True)
     page = pr.PageRequest(limit=50)
     async with AsyncExitStack() as stack:
-        h = await stack.enter_async_context(
-            sah.api_adapter(tmp_path, process_services=process_services, options=opts)
+        target = await _open_eviction_target(
+            stack, tmp_path, monkeypatch, process_services
         )
-        root_id = h.adapter.session_id
-        obs, queue = tobs.TargetObservations(), tobs.TargetObservationQueue()
-        obs.follow(root_id, queue, host_context=lambda: {})
-        monkeypatch.setattr(h.adapter._session, "observations", queue, raising=False)
-        monkeypatch.setattr(h.adapter._session, "image_source_roots", (), raising=False)
-        tasks_before = set(asyncio.all_tasks())
-        t_stack = await stack.enter_async_context(AsyncExitStack())
-        spy, adapter, seen = await _open_target(t_stack, h, on_target=True)
-        assert (api_path := adapter._api_path) is not None
+        h, adapter, seen = target.host, target.adapter, target.seen
+        root_id = adapter.session_id
         rp = pr.SessionReadParams(session_id=root_id, history=page)
 
-        # 1. Spawn zero-token child; evicts after grace and drops its history projection.
-        base_proj = _live_proj()
+        # Spawn zero-token child; evicts after grace and drops its history projection.
+        projections: dict[str, ReferenceType[sproj.ApiHistoryProjection]] = {}
+        commit_child = target.path._commit_child_state_locked
+
+        def record_projection(
+            child_id: str, state: ss.ApiSessionState, *, has_history: bool
+        ) -> md.PublicSession | None:
+            projections.setdefault(child_id, ref(state.history_projection))
+            return commit_child(child_id, state, has_history=has_history)
+
+        # Capture at adoption: the child may already be evicted when the root finishes.
+        monkeypatch.setattr(
+            target.path, "_commit_child_state_locked", record_projection
+        )
         await _turn(adapter, "spawn")
         await sah.until(lambda: _done(seen) >= 1)
         res_id = (await adapter.read(rp)).state.child_sessions[0].id
-        obs.adopt(res_id, root_id)
-        n_open = lambda s=spy: s.open_streams.get(res_id, 0)
-        await sah.until(lambda: n_open() == 0 and _live_proj() == base_proj)
+        target.observations.adopt(res_id, root_id)
+
+        def n_open() -> int:
+            return target.spy.open_streams.get(res_id, 0)
+
+        await sah.until(
+            lambda: (
+                res_id in projections
+                and n_open() == 0
+                and projections[res_id]() is None
+            )
+        )
         cr_p = pr.SessionReadParams(session_id=res_id, history=page)
         assert (await adapter.read(cr_p)).state.history and n_open() == 0
 
-        # 2. Set Goal; two wakes preserve monotonic event_id and exact Goal tokens.
+        # Set Goal; two wakes preserve monotonic event_id and exact Goal tokens.
         async def _goal_tok() -> int:
             g = (await adapter.read(rp)).state.session.goal
             assert g is not None
@@ -447,23 +512,83 @@ async def test_live_eviction_goal_reattach_guards_and_races(
             assert await _goal_tok() == exp_tok
             assert (await adapter.read(cr_p)).last_event_id >= prev_ev
 
-        # 3. Adapter guards: process, facts, compaction drain + callback, timer resets, close.
-        def _push(sid: str, *items: Any) -> None:
-            nonlocal seq
-            assert api_path._streams is not None
-            seq += 1
-            evs = tuple(
-                x
-                if isinstance(x, am.Event | ext.VibeExtensionEvent)
-                else am.Event(
-                    event_id=f"p-{seq}-{i}", emitted_at=1, session_id=sid, payload=x
-                )
-                for i, x in enumerate(items)
+        # Publish the matching tool call, then let its follower evict before the result.
+        wake_root = _WAKE_JSON.replace("__CID__", root_id).replace("../", "/root/")
+        wake_call = am.Event.model_validate_json(wake_root)
+        streams = target.path._streams
+        assert streams is not None
+        target.push(root_id, wake_call)
+        await sah.until(lambda: streams.is_observed(root_id, wake_call.event_id))
+        await sah.until(lambda: res_id not in target.path._states and n_open() == 0)
+
+        # The child finishes before the tool result reattaches its follower.
+        try:
+            await _turn(adapter, "wake-delayed")
+            await r4_go.wait()
+            msg = await h.host._host.message_idle_child(root_id, res_id, "fast")
+            child = h.host._host.live_child(root_id, res_id)
+            assert msg.outcome == "started" and child is not None
+            await sah.until(lambda: child_n >= 4 and child.active_turn_id is None)
+            assert n_open() == 0
+            before = len(seen)
+            wk_m = {
+                "generation_status": "complete",
+                "created_at": 1,
+                "updated_at": 1,
+                "tool_call_id": "w1",
+                "name": "agents.send_message",
+            }
+            wk_r = am.ToolResultHistoryEntry(
+                id="wr1", index=80, result={"ok": True}, **wk_m
             )
-            api_path._streams.add(sm.SessionBatch(sid, ext.StreamBatch(events=evs)))
+            target.push(root_id, am.HistoryEntryCompletedEvent(entry=wk_r))
+            await sah.until(
+                lambda: _summary_hit(seen[before:], res_id) and n_open() == 0
+            )
+            evs4 = _cevs(seen[before:], res_id)
+            assert evs4 and evs4[0].event_id is not None and evs4[0].event_id > prev_ev
+            assert await _goal_tok() == 105
+        finally:
+            r4_rel.set()
+        await sah.until(lambda: _done(seen) >= 4)
+        assert await _goal_tok() >= 120
+
+
+@pytest.mark.asyncio
+async def test_live_eviction_guards_and_compaction_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: _process_services.ProcessServices,
+) -> None:
+    monkeypatch.setattr(sap, "CHILD_IDLE_EVICTION_GRACE_S", 0.06)
+    spawned = False
+
+    async def complete(action: Any, *_a: Any, **_kw: Any) -> Any:
+        nonlocal spawned
+        if not spawned and not (action.turn_id and action.turn_id.startswith("child-")):
+            spawned = True
+            return _ts_call(action, "spawn", spawn_only("researcher", "hi"))
+        return sah.model_answer(action, [hp.RustTextContentBlock(text="ok")])
+
+    monkeypatch.setattr(_local_actions, "execute_completion", complete)
+    async with AsyncExitStack() as stack:
+        target = await _open_eviction_target(
+            stack, tmp_path, monkeypatch, process_services
+        )
+        spy, adapter, obs = target.spy, target.adapter, target.observations
+        root_id = adapter.session_id
+        rp = pr.SessionReadParams(session_id=root_id, history=pr.PageRequest(limit=50))
+        await _turn(adapter, "spawn")
+        await sah.until(lambda: _done(target.seen) >= 1)
+        res_id = (await adapter.read(rp)).state.child_sessions[0].id
+        await target.host.host._host.wait_for_children_settled(root_id)
+        obs.adopt(res_id, root_id)
+
+        def n_open() -> int:
+            return spy.open_streams.get(res_id, 0)
 
         async def _wake() -> None:
-            await api_path.wake_child(res_id)
+            await target.path.wake_child(res_id)
             await sah.until(lambda: n_open() == 1)
 
         async def _stay(delay: float = 0.09) -> None:
@@ -476,7 +601,7 @@ async def test_live_eviction_goal_reattach_guards_and_races(
         )
         done_p = proc.model_copy(update={"status": "completed", "exit_code": 0})
         await _wake()
-        _push(res_id, am.BackgroundProcessesUpdatedEvent(processes=[proc]))
+        target.push(res_id, am.BackgroundProcessesUpdatedEvent(processes=[proc]))
         await _stay()
         obs.remember_turn(res_id, "t-obs")
         ok = ToolOperationCompleted(result=core_protocol.ToolSuccessResult())
@@ -500,7 +625,7 @@ async def test_live_eviction_goal_reattach_guards_and_races(
         _emit_tool("c-ts", "run_typescript", True)
         _emit_tool("c-sp", "agents.spawn")
         _emit_tool("c-rd")
-        _push(res_id, am.BackgroundProcessesUpdatedEvent(processes=[done_p]))
+        target.push(res_id, am.BackgroundProcessesUpdatedEvent(processes=[done_p]))
         await _stay(0.08)
         m: dict[str, Any] = {
             "generation_status": "complete",
@@ -512,7 +637,7 @@ async def test_live_eviction_goal_reattach_guards_and_races(
             id="rc1", index=50, tool_kind="builtin", arguments={"path": "a.py"}, **rd
         )
         tr_e = am.ToolResultHistoryEntry(id="rr1", index=51, result={"ok": True}, **rd)
-        _push(
+        target.push(
             res_id,
             am.HistoryEntryAddedEvent(entry=tc),
             am.HistoryEntryCompletedEvent(entry=tr_e),
@@ -523,7 +648,7 @@ async def test_live_eviction_goal_reattach_guards_and_races(
         _emit_tool("c-rd")
         assert facts.has_unreported_for(res_id)
         tr2 = tr_e.model_copy(update={"result": {"ok": 2}})
-        _push(res_id, am.HistoryEntryCompletedEvent(entry=tr2))
+        target.push(res_id, am.HistoryEntryCompletedEvent(entry=tr2))
         await sah.until(lambda: not facts.has_unreported_for(res_id))
         assert n_open() == 1
         _emit_tool("c-orphan")
@@ -538,63 +663,49 @@ async def test_live_eviction_goal_reattach_guards_and_races(
         cmp_t = asyncio.create_task(
             adapter.compact(pr.SessionCompactParams(session_id=root_id))
         )
-        await c_go.wait()
-        sub_ev = ext.VibeExtensionEvent(
-            event_id="e-sub",
-            emitted_at=1,
-            session_id=root_id,
-            type=ext.SUBAGENT_REGISTERED,
-            data={"sessionId": "pending-child"},
-        )
-        _push(root_id, sub_ev)
-        _push(res_id, am.CallbackOpenedEvent(callback=cb))
-        await asyncio.sleep(0.02)
-        c_rel.set()
-        with pytest.raises((RuntimeError, bm.SessionBackendError)):
-            await cmp_t
-        await _stay()
-        d_gate.set()
+        try:
+            await c_go.wait()
+            sub_ev = ext.VibeExtensionEvent(
+                event_id="e-sub",
+                emitted_at=1,
+                session_id=root_id,
+                type=ext.SUBAGENT_REGISTERED,
+                data={"sessionId": "pending-child"},
+            )
+            target.push(root_id, sub_ev)
+            target.push(res_id, am.CallbackOpenedEvent(callback=cb))
+            await asyncio.sleep(0.02)
+            c_rel.set()
+            with pytest.raises((RuntimeError, bm.SessionBackendError)):
+                await cmp_t
+            await _stay()
+        finally:
+            c_rel.set()
+            d_gate.set()
+            if not cmp_t.done():
+                cmp_t.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cmp_t
         await _stay()
         monkeypatch.setattr(sap, "CHILD_IDLE_EVICTION_GRACE_S", 0.08)
-        _push(res_id, am.CallbackResolvedEvent(callback_id="cb-h"))
+        target.push(res_id, am.CallbackResolvedEvent(callback_id="cb-h"))
 
         # Activity and wake tool-call each reset the grace timer before eviction; clean close.
         await asyncio.sleep(0.05)
-        _push(res_id, am.BackgroundProcessesUpdatedEvent(processes=[done_p]))
+        target.push(res_id, am.BackgroundProcessesUpdatedEvent(processes=[done_p]))
         await _stay(0.05)
         wake_root = _WAKE_JSON.replace("__CID__", root_id).replace("../", "/root/")
-        _push(root_id, am.Event.model_validate_json(wake_root))
+        target.push(root_id, am.Event.model_validate_json(wake_root))
         await _stay(0.05)
         await sah.until(lambda: n_open() == 0)
 
-        # Delayed wake: evicted child finishes fast turn, re-adopts on ToolResultHistoryEntry.
-        await _turn(adapter, "wake-delayed")
-        await r4_go.wait()
-        msg = await h.host._host.message_idle_child(root_id, res_id, "fast")
-        child = h.host._host.live_child(root_id, res_id)
-        assert msg.outcome == "started" and child is not None
-        await sah.until(lambda: child_n >= 4 and child.active_turn_id is None)
-        assert n_open() == 0
-        before = len(seen)
-        wk_m = {**m, "tool_call_id": "w1", "name": "agents.send_message"}
-        wk_r = am.ToolResultHistoryEntry(
-            id="wr1", index=80, result={"ok": True}, **wk_m
-        )
-        _push(root_id, am.HistoryEntryCompletedEvent(entry=wk_r))
-        await sah.until(lambda: _summary_hit(seen[before:], res_id) and n_open() == 0)
-        evs4 = _cevs(seen[before:], res_id)
-        assert evs4 and evs4[0].event_id is not None and evs4[0].event_id > prev_ev
-        assert await _goal_tok() == 105
-        r4_rel.set()
-        await sah.until(lambda: _done(seen) >= 4)
-        assert await _goal_tok() >= 120
-
         await _wake()
-        await t_stack.aclose()
+        # Check before host shutdown can end any leaked followers.
+        await target.target_stack.aclose()
         pfx = ("session-api-child-evict-", "session-api-stream-")
         leaked = [
             t
-            for t in asyncio.all_tasks() - tasks_before
+            for t in asyncio.all_tasks() - target.tasks_before
             if not t.done() and t.get_name().startswith(pfx)
         ]
         assert not any(spy.open_streams.values()) and not leaked

@@ -2,7 +2,7 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use vibe_rs::ui::markdown::{
     guttered, screen_links, Link, LinkKind, LinkedLines, MarkdownCache, Sc,
@@ -113,11 +113,23 @@ fn hovering_a_wrapped_link_highlights_every_row() {
     let lines = prepare("aaaa [bb cc dd](https://x.io)", 14);
     let link = &links(&lines)[0];
     let mut buffer = Buffer::empty(rect(14, 3));
-    link.paint_hover(&mut buffer);
-    let hover = theme::link_hover_style().bg;
     for &(y, x, width) in link.rows() {
         for x in x..x + width {
-            assert_eq!(Some(buffer[(x, y)].bg), hover, "cell ({x}, {y})");
+            buffer[(x, y)].set_fg(theme::md_link());
+        }
+    }
+    link.paint_hover(&mut buffer);
+    let hover = theme::link_hover_bg(Color::Reset, theme::md_link());
+    for &(y, x, width) in link.rows() {
+        for x in x..x + width {
+            let cell = &buffer[(x, y)];
+            assert_eq!(cell.fg, theme::md_link(), "cell ({x}, {y})");
+            assert_eq!(cell.bg, hover, "cell ({x}, {y})");
+            assert!(
+                cell.modifier
+                    .contains(Modifier::BOLD | Modifier::UNDERLINED),
+                "cell ({x}, {y})"
+            );
         }
     }
 }

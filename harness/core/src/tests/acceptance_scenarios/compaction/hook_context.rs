@@ -735,12 +735,7 @@ fn a_reply_after_a_rejected_request_reads_the_summary_before_it() {
         .only_action();
     let rejection = completion_failed(&rejected, "completion_rejected", "unreadable image");
     let error = rejection["error"].clone();
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     let completion = runtime
         .apply(
             user_message(next_turn_id, "say hello", "queue"),

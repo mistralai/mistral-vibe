@@ -26,9 +26,11 @@ from tests.stubs.fake_client import FakeClient
 from vibe.acp.agent import VibeAcpAgent
 from vibe.acp.exceptions import (
     INVALID_PARAMS,
+    CompactionError,
     InternalError,
     InvalidRequestError,
     UsageLimitError,
+    VibeHomeAccessDeniedError,
 )
 from vibe.app_server._background_worker import BackgroundWorkerDiedError
 from vibe.app_server.events import AppServerEvent
@@ -48,6 +50,7 @@ from vibe.app_server.session import AppServerSession
 from vibe.core.utils.remote_cache import RemoteFetchFailedError
 from vibe.observability.sentry import capture_sentry_exception
 from vibe.setup.auth.onboarding_context import OnboardingContext
+from vibe.utils.vibe_home import get_vibe_home
 
 
 async def _onboarding_context() -> OnboardingContext:
@@ -251,6 +254,45 @@ async def test_a_mapped_turn_failure_is_not_reported(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "code", ["compaction_replacement_too_large", "compaction_request_too_large"]
+)
+async def test_a_conversation_too_long_to_compact_is_answered_but_not_reported(
+    sentry_events: list[dict[str, Any]], code: str
+) -> None:
+    reply = await _prompt_failing_with(
+        PublicError(
+            code=code,
+            message="compaction summary and required continuation context cannot "
+            "fit the configured token threshold",
+        )
+    )
+
+    assert isinstance(reply, CompactionError)
+    assert reply.data == {"reason": code}
+    assert "Start a new session" in str(reply)
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_compaction_summary_is_answered_but_not_reported(
+    sentry_events: list[dict[str, Any]],
+) -> None:
+    reply = await _prompt_failing_with(
+        PublicError(
+            code="invalid_compaction_summary",
+            message="compaction response contained malformed <summary> delimiters",
+            details={"reason": "malformed_delimiters"},
+        )
+    )
+
+    assert isinstance(reply, CompactionError)
+    assert reply.data == {"reason": "invalid_compaction_summary"}
+    assert "Send your message again" in str(reply)
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("message", "exception_type"),
     [
         ("[Errno -3] Temporary failure in name resolution", "ConnectError"),
@@ -260,9 +302,23 @@ async def test_a_mapped_turn_failure_is_not_reported(
             "ConnectTimeout",
         ),
         ("The model request failed (ReadError).", "ReadError"),
+        ("Server disconnected without sending a response.", "RemoteProtocolError"),
+        (
+            "peer closed connection without sending complete message body "
+            "(incomplete chunked read)",
+            "RemoteProtocolError",
+        ),
+        (
+            "Model stream ended with the error finish reason.",
+            "IncompleteProviderStream",
+        ),
+        (
+            "Model stream from basalt (nano) ended with the error finish reason.",
+            "IncompleteProviderStream",
+        ),
     ],
 )
-async def test_a_turn_that_cannot_reach_the_model_api_is_answered_but_not_reported(
+async def test_a_turn_cut_off_from_the_model_api_is_answered_but_not_reported(
     sentry_events: list[dict[str, Any]], message: str, exception_type: str
 ) -> None:
     reply = await _prompt_failing_with(
@@ -278,21 +334,127 @@ async def test_a_turn_that_cannot_reach_the_model_api_is_answered_but_not_report
     assert sentry_events == []
 
 
+def _journal_denied(path: Path) -> PublicError:
+    # The app server answers a turn's unhandled OSError with its type and `str`.
+    return PublicError(
+        code="PermissionError", message=f"[Errno 13] Permission denied: {str(path)!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_turn_denied_its_journal_in_the_vibe_home_on_windows_is_named_not_reported(
+    sentry_events: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("vibe.acp.exceptions.is_windows", lambda: True)
+    journal = get_vibe_home() / "logs" / "session" / "unified" / "s1" / "journal"
+    segment = journal / "0000000000000001.jsonl"
+
+    reply = await _prompt_failing_with(_journal_denied(segment))
+
+    assert isinstance(reply, VibeHomeAccessDeniedError)
+    assert reply.data == {
+        "reason": "vibe_home_access_denied",
+        "path": str(segment),
+        "vibeHome": str(get_vibe_home()),
+    }
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("windows", [True, False])
+async def test_a_turn_denied_a_file_is_still_reported_unless_it_is_the_windows_vibe_home(
+    sentry_events: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    windows: bool,
+) -> None:
+    monkeypatch.setattr("vibe.acp.exceptions.is_windows", lambda: windows)
+    path = (tmp_path / "elsewhere.txt") if windows else get_vibe_home() / "x.jsonl"
+
+    reply = await _prompt_failing_with(_journal_denied(path))
+
+    assert isinstance(reply, InternalError)
+    assert len(sentry_events) == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "details",
+    "message",
     [
-        {"exceptionType": "HTTPStatusError", "httpStatus": 504},
-        {"exceptionType": "RemoteProtocolError"},
-        {"exceptionType": "ReadTimeout"},
+        "[Errno 28] No space left on device",
+        "[WinError 112] There is not enough space on the disk",
+    ],
+)
+async def test_a_turn_on_a_full_disk_is_answered_but_not_reported(
+    sentry_events: list[dict[str, Any]], message: str
+) -> None:
+    reply = await _prompt_failing_with(PublicError(code="OSError", message=message))
+
+    assert isinstance(reply, InternalError)
+    assert str(reply) == message
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "[Errno 30] Read-only file system: '/home/me/.vibe/.registry'",
+        "[WinError 19] The media is write protected",
+        "[Errno 13] Permission denied: '/home/me/.vibe/config.toml'",
+    ],
+)
+async def test_a_turn_failing_on_another_os_error_is_answered_and_reported(
+    sentry_events: list[dict[str, Any]], message: str
+) -> None:
+    reply = await _prompt_failing_with(PublicError(code="OSError", message=message))
+
+    assert isinstance(reply, InternalError)
+    assert str(reply) == message
+    assert _tags(sentry_events, "vibe_boundary", "turn_error_code") == [
+        {"vibe_boundary": "acp_turn", "turn_error_code": "OSError"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "message", "details"),
+    [
+        (
+            TurnErrorCode.BACKEND_ERROR,
+            "failed",
+            {"exceptionType": "HTTPStatusError", "httpStatus": 504},
+        ),
+        (TurnErrorCode.BACKEND_ERROR, "failed", {"exceptionType": "ReadTimeout"}),
+        (
+            TurnErrorCode.BACKEND_ERROR,
+            "Illegal header value b' x'",
+            {"exceptionType": "RemoteProtocolError"},
+        ),
+        (
+            TurnErrorCode.BACKEND_ERROR,
+            "Model stream from basalt (nano) ended without a finish reason.",
+            {"exceptionType": "IncompleteProviderStream"},
+        ),
+        (
+            TurnErrorCode.BACKEND_ERROR,
+            "Model stream from basalt (nano) produced no chunks.",
+            {"exceptionType": "IncompleteProviderStream"},
+        ),
+        (
+            TurnErrorCode.INCOMPLETE_STREAM,
+            "model stream ended without a finished item",
+            None,
+        ),
     ],
 )
 async def test_a_turn_failing_on_the_backend_is_still_reported(
-    sentry_events: list[dict[str, Any]], details: dict[str, Any]
+    sentry_events: list[dict[str, Any]],
+    code: TurnErrorCode,
+    message: str,
+    details: dict[str, Any] | None,
 ) -> None:
-    await _prompt_failing_with(
-        PublicError(code=TurnErrorCode.BACKEND_ERROR, message="failed", details=details)
-    )
+    await _prompt_failing_with(PublicError(code=code, message=message, details=details))
 
     assert len(sentry_events) == 1
 

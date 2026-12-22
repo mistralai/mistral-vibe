@@ -107,6 +107,29 @@ pub(crate) enum CandidateDiscardCause {
     Interrupt,
 }
 
+/// How the input a `pre_agent_turn` hook held ends.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum TurnInputOutcome {
+    /// The hook passed the input on, as received or rewritten: Core keeps it, and the
+    /// steering taken while the hook held it, from now on.
+    Committed,
+    /// The Turn ended while the hook held the input, so no model call read it.
+    Discarded { cause: TurnInputDiscardCause },
+}
+
+/// Why a Turn ended while its `pre_agent_turn` hook held its input.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnInputDiscardCause {
+    /// The hook skipped the Turn.
+    Skipped,
+    /// The hook failed, or the Runtime failed the Turn.
+    Failure,
+    /// The Turn was interrupted.
+    Interrupt,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ActionAbandonedCause {
@@ -167,6 +190,19 @@ pub(crate) enum Observation {
         /// Omitted for a user's message.
         #[serde(default, skip_serializing_if = "TurnInputKind::is_user")]
         input_kind: TurnInputKind,
+    },
+    /// How the input the Turn's `pre_agent_turn` hook held ends, said once. Only a Turn that
+    /// started with that hook's Action has it: committed when the hook passes the input on,
+    /// or discarded, right before the Turn's end, when the Turn ends while the hook holds it.
+    TurnInputSettled {
+        turn_id: String,
+        outcome: TurnInputOutcome,
+        /// The Turn's message as the hook received it: empty for a Turn started by context.
+        content: Vec<ContentBlock>,
+        /// Each steer the hook held with the message, in the order Core took them. Omitted
+        /// when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steering: Vec<Vec<ContentBlock>>,
     },
     TurnSteeringReceived {
         turn_id: String,

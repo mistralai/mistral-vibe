@@ -18,7 +18,6 @@ pub(crate) fn locked_and_keyring_disabled() -> std::sync::MutexGuard<'static, ()
     std::env::set_var("VIBE_HOME", dir.path());
     std::env::set_var("LOCALAPPDATA", dir.path().join("localappdata"));
     std::env::remove_var("VIBE_TOKEN_STORE");
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     guard
 }
 
@@ -66,11 +65,6 @@ fn stored_oidc_session_files_read_positive_and_respect_token_store() {
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("VIBE_HOME", home.path());
     assert!(!default_key_present());
-
-    // Enabling the rollout flag without a stored session still reads negative.
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "1");
-    assert!(!default_key_present());
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
 
     // Persisted auth_mechanism=oidc reads positive without hitting keyring.
     std::fs::write(

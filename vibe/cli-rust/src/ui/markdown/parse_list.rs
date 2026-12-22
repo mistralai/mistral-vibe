@@ -9,6 +9,7 @@ enum Frame {
         items: Vec<Item>,
     },
     Item {
+        checked: Option<bool>,
         inline: Vec<Sc>,
         children: Vec<Block>,
         /// The lead paragraph ended or a child block opened: later text becomes child paragraphs.
@@ -32,11 +33,18 @@ impl Lists {
 
     pub fn open_item(&mut self, quote_depth: usize) {
         self.0.push(Frame::Item {
+            checked: None,
             inline: Vec::new(),
             children: Vec::new(),
             led: false,
             quote_depth,
         });
+    }
+
+    pub fn task(&mut self, done: bool) {
+        if let Some(Frame::Item { checked, .. }) = self.0.last_mut() {
+            *checked = Some(done);
+        }
     }
 
     /// The blockquote depth the innermost open item opened at, when an item is innermost.
@@ -98,11 +106,18 @@ impl Lists {
     pub fn close_item(&mut self, text: &mut Vec<Sc>) {
         self.flush_text(text);
         if let Some(Frame::Item {
-            inline, children, ..
+            checked,
+            inline,
+            children,
+            ..
         }) = self.0.pop()
         {
             if let Some(Frame::List { items, .. }) = self.0.last_mut() {
-                items.push(Item { inline, children });
+                items.push(Item {
+                    checked,
+                    inline,
+                    children,
+                });
             }
         }
     }

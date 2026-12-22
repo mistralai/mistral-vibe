@@ -283,6 +283,32 @@ def test_on_the_session_model_the_classifier_samples_as_the_session() -> None:
     assert (request.route.temperature, request.route.top_p) == (0.7, 0.9)
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["mistral-5-0-flash", "mistral-5-flash", "mistral-5-0-nano", "mistral-5-nano"],
+)
+def test_on_mistral_5_the_classifier_leaves_sampling_to_the_model(name: str) -> None:
+    """*Prepare*: A classifier on Mistral 5 Flash or Nano, which refuse any
+        temperature or top_p other than 1.0 (HTTP 400, code 3051).
+    *Do*: Classify.
+    *Assert*: The route picks its own sampling, so the Mistral adapter sends no
+        temperature and no top_p.
+    """
+
+    async def scenario(monkeypatch: pytest.MonkeyPatch) -> UtilityCompletionRequest:
+        completion = FakeUtilityCompletion(_SAFE).install(monkeypatch)
+        model = ModelConfig(name=name, provider="mistral", alias="m5")
+        route = _route(model=model)
+        await ModelClassifier(lambda: route, _Reports()).classify(_request())
+        [request] = completion.requests
+        return request
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        request = asyncio.run(scenario(monkeypatch))
+
+    assert request.route.picks_own_sampling is True
+
+
 def test_the_request_carries_vibe_s_user_agent_and_the_cache_affinity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

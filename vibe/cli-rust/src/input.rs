@@ -105,7 +105,7 @@ pub(crate) fn handle_copy_key(app: &mut App, key: &KeyEvent) -> bool {
         // Region and bottom-bar text are cached at paint time so the copy
         // works regardless of the autocopy setting.
         clipboard::copy_to_clipboard(&text);
-        let source = crate::code_preview::telemetry::note_copy(app);
+        let source = crate::telemetry::note_copy_source(app);
         crate::telemetry::user_copied_text(app, &text, source);
         crate::ui::selection::flash(app);
         return true;

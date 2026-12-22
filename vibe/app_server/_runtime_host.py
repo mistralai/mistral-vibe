@@ -18,7 +18,13 @@ from mistralai_vibe_local_harness.session_protocol import (
     SessionReadParams as HarnessSessionReadParams,
     SessionStartParams as HarnessSessionStartParams,
 )
-from mistralai_vibe_local_harness.vibe import HarnessReplayDivergenceError
+from mistralai_vibe_local_harness.vibe import (
+    HarnessReplayDivergenceError,
+    HarnessSessionListItem,
+)
+from mistralai_vibe_local_harness.vibe._projection import with_session_preview
+from mistralai_vibe_local_harness.vibe._recovery_attempts import recovery_exhausted
+from mistralai_vibe_local_harness.vibe._storage import UnifiedSessionStore
 from vibe.app_server._harness_errors import harness_call
 from vibe.app_server._runtime_host_port import (
     TARGET_JOURNAL,
@@ -221,6 +227,67 @@ class LocalRuntimeHost:
             delete_session(LocalSessionApiHost(self.host), session_id)
         )
         return deleted.tree_session_ids
+
+    @staticmethod
+    def read_interrupted(store: Path, session_id: str) -> HarnessSessionListItem | None:
+        """Inspect the saved tree before a closed read settles exhausted turns
+        to idle. As in the interrupted catalogue, one exhausted member rules
+        out the entire root, even if another member could still recover.
+        """
+        pending = [session_id]
+        seen: set[str] = set()
+        root = None
+        interrupted = False
+        while pending:
+            member = pending.pop()
+            if member in seen:
+                continue
+            seen.add(member)
+            source = UnifiedSessionStore(store, member)
+            if not source.exists:
+                continue
+            tail = source.read_projection_tail(0)
+            if tail is None or (
+                member == session_id
+                and not tail.projection_state.snapshot.session.preview
+                and tail.before is not None
+            ):
+                saved = source.load()
+                if saved.is_log:
+                    continue
+                state = saved.projection_state.snapshot
+                metadata = saved.runtime_state.session_metadata
+                subagents = saved.runtime_state.subagents
+            else:
+                if tail.is_log:
+                    continue
+                state = tail.projection_state.snapshot
+                metadata = tail.session_metadata
+                subagents = tail.subagents
+            if member == session_id:
+                if metadata.parent_session_id is not None:
+                    return None
+                root = HarnessSessionListItem(
+                    session=with_session_preview(state).session,
+                    cwd=metadata.cwd,
+                    started_by_session_id=metadata.started_by_session_id,
+                )
+            turn = state.latest_turn
+            if (
+                state.session.status.type in {"running", "blocked"}
+                and turn is not None
+                and turn.status == "in_progress"
+            ):
+                if recovery_exhausted(source.session_root, turn.id):
+                    return None
+                interrupted = True
+            if subagents is not None:
+                pending.extend(
+                    child.child_session_id
+                    for child in subagents.children.values()
+                    if child.state.type == "running"
+                )
+        return root if interrupted else None
 
     async def read_closed(
         self,

@@ -26,7 +26,9 @@ KEYS = {
     "⇥": r"\<Tab>",
 }
 
+# The composer draws tabs every 4 columns (`ui/tab_cells.rs`), which `j` and `k` aim by.
 SCRIPT = """\
+set tabstop=4
 call cursor({line}, {col})
 call feedkeys("{keys}\\<Esc>", 'xt')
 let s:out = {{'text': join(getline(1, '$'), "\\n"), 'line': line('.'), 'col': col('.')}}

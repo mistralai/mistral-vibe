@@ -8,8 +8,9 @@ vibe --prompt "Refactor the main function in cli/main.py to be more modular."
 
 By default, it uses your configured `default_agent` (`default` unless changed)
 and `default_approval_policy` (`accept-edits` unless changed).
-To approve all tool calls without prompting, pass `--auto-approve` or `--yolo`
-(also available for interactive sessions):
+To approve all tool calls without prompting, except those handing sudo a
+password, pass `--auto-approve` or `--yolo` (also available for interactive
+sessions):
 
 ```bash
 vibe --prompt "Refactor the main function in cli/main.py to be more modular." --auto-approve
@@ -46,7 +47,7 @@ When using `--prompt`, you can specify additional options:
 - **`--model ALIAS`**: Use this model alias for the run instead of `active_model`, without saving it as the default. Only for a new session; an unknown alias is a usage error.
 - **`--session-id UUID`**: Start the run's new session under this ID, a hyphenated UUID in any case, so the caller can continue it later with `--resume UUID`. A saved session with that ID makes the run a usage error (exit 1); a session open elsewhere under it, which may close, an infrastructure failure (exit 2). Not with `-c` or `--resume`.
 - **`--thinking LEVEL`**: Run the model (`--model` or `active_model`) at this thinking level (`off`, `low`, `medium`, `high`, `xhigh`, `max`, or a level the model lists; any other word is sent to the provider as written), without saving it. Only for a new session; a level an agent profile or the admin config fixes for the model is a usage error.
-- **`--auto-approve`, `--yolo`**: Approves all tool calls without prompting, including in interactive sessions. A new or resumed session runs in the `auto-approve` policy, whatever its agent, which Shift+Tab can leave; a resumed session saves it in place of its previous policy. The flag is ignored when `enable_auto_approve` is `false`.
+- **`--auto-approve`, `--yolo`**: Approves all tool calls without prompting, except those handing sudo a password, including in interactive sessions. A new or resumed session runs in the `auto-approve` policy, whatever its agent, which Shift+Tab can leave; a resumed session saves it in place of its previous policy. The flag is ignored when `enable_auto_approve` is `false`.
 - **`--enabled-tools TOOL`**: Enable specific tools. In programmatic mode, this disables all other tools. Can be specified multiple times. Supports exact names, glob patterns (e.g., `bash*`), or regex with `re:` prefix (e.g., `re:^serena_.*$`).
 - **`--disabled-tools TOOL`**: Disable specific tools after `--enabled-tools` filtering. Can be specified multiple times. Supports exact names, glob patterns (e.g., `bash*`), or regex with `re:` prefix (e.g., `re:^serena_.*$`).
 - **`--output FORMAT`**: Set the output format. Options:
@@ -364,12 +365,17 @@ Two settings apply to a whole app-server process, so to each of its runs. It
 takes them from the server's own `config.toml` when its first run starts. A run
 whose `config` sets `enable_system_trust_store` otherwise ends as a
 `config_error`. A run whose `config` sets another `log_level` goes on at the
-app-server's level, with a warning in its `warnings` and in the log. A run on
-the target runtime that exports OpenTelemetry spans (`enable_telemetry` and
-`enable_otel`) sends them to the destination of the first such run of the
-app-server: a run whose `otel_endpoint` or `otel_redaction` differs, or, without
-`otel_endpoint`, whose Mistral server or API key differs, exports nothing, so no
-run's API key serves another run's traces.
+app-server's level, with a warning in its `warnings` and in the log.
+OpenTelemetry trace export (`enable_telemetry` and `enable_otel`) is also
+process-scoped: the app-server configures one isolated OTLP pipeline once at
+startup from its process-level config (ignoring project `otel_endpoint`). Each
+run (on both the local and target runtimes) gates its Turns on its effective
+`enable_telemetry`, `enable_otel`, and `otel_redaction` settings: a run whose
+effective `otel_endpoint` differs from the process destination logs a warning
+once and continues exporting to the process destination until the server
+restarts, a run requesting stricter `otel_redaction` than the process pipeline
+logs a warning once and skips export until restart, and enabling tracing after
+startup requires a restart.
 
 Each app-server starts with `MALLOC_ARENA_MAX=2` unless the server's
 environment sets it. Its runs use many threads, and on Linux with glibc's

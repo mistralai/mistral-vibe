@@ -167,11 +167,13 @@ fn notices_carry_the_cost_after_the_tokens() {
         notice("completed", "", priced.clone()),
         "Goal complete · 12.5K tokens · $1.42 · 1h05m"
     );
-    for (event, title) in [
-        ("blocked", "Goal blocked"),
-        ("budget_limited", "Goal stopped: budget reached"),
-        ("usage_limited", "Goal stopped: no credit left"),
+    for (vibe_plan, event, title) in [
+        (true, "blocked", "Goal blocked"),
+        (true, "budget_limited", "Goal stopped: budget reached"),
+        (true, "usage_limited", "Goal stopped: out of usage"),
+        (false, "usage_limited", "Goal stopped: no credit left"),
     ] {
+        vibe_rs::usage_limit::set_vibe_plan(vibe_plan);
         assert_eq!(
             notice(event, title, priced.clone()),
             format!("{title} · 12.5K / 50K tokens · $1.42 · 1h05m")
@@ -207,6 +209,49 @@ fn a_stop_reason_is_the_server_text_past_the_title() {
     );
     assert_eq!(reason("budget_limited", "Goal budget reached"), None);
     assert_eq!(reason("completed", "Goal complete: Ship it"), None);
+}
+
+#[test]
+fn a_goal_billing_stopped_is_out_of_usage_on_a_vibe_plan_only() {
+    assert_eq!(
+        vibe_rs::usage_limit::goal_stop_title_for(true),
+        "Goal stopped: out of usage"
+    );
+    assert_eq!(
+        vibe_rs::usage_limit::goal_stop_title_for(false),
+        "Goal stopped: no credit left"
+    );
+}
+
+#[test]
+fn a_usage_stop_keeps_only_its_reason_under_either_title() {
+    for vibe_plan in [true, false] {
+        vibe_rs::usage_limit::set_vibe_plan(vibe_plan);
+        for title in ["Goal stopped: out of usage", "Goal stopped: no credit left"] {
+            assert_eq!(reason("usage_limited", title), None);
+            assert_eq!(
+                reason(
+                    "usage_limited",
+                    &format!("{title}: the turn failed: 402. Run /goal resume to try again.")
+                )
+                .as_deref(),
+                Some("The turn failed: 402. Run /goal resume to try again.")
+            );
+        }
+    }
+    assert_eq!(
+        reason(
+            "usage_limited",
+            "Goal stopped: no credit left: the turn failed: 402. Run /goal resume to try again."
+        )
+        .as_deref(),
+        Some("The turn failed: 402. Run /goal resume to try again.")
+    );
+    assert_eq!(
+        reason("blocked", "Goal stopped: no credit left").as_deref(),
+        Some("Goal stopped: no credit left"),
+        "only a usage stop reads the old title"
+    );
 }
 
 #[test]

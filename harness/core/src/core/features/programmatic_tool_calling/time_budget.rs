@@ -16,9 +16,9 @@
 
 use serde_json::{Value, json};
 
+use crate::core::hooks::hook_failure_tool_result;
 use crate::core::tools::external::{ExternalTool, ExternalToolCall, RuntimeBuiltinToolName};
-use crate::core::wire::content::text_content;
-use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult};
+use crate::core::wire::tool::{ProtocolError, ToolResult};
 
 pub(super) const BUDGET_EXCEEDED: &str = "ProgramBudgetExceeded";
 
@@ -181,17 +181,12 @@ pub(super) fn shortened_sleep_result(budget_ms: u64, used_ms: u64) -> ToolResult
         "This sleep ended early because run_typescript used its {} time budget. The program stops before its next tool call.",
         format_seconds(budget_ms)
     );
-    ToolResult::Failure {
-        content: text_content(message.clone()),
-        structured_content: StructuredContent::Absent,
-        meta: None,
-        error: ProtocolError {
-            code: BUDGET_EXCEEDED.to_string(),
-            message,
-            retryable: false,
-            details: json!({"budget_ms": budget_ms, "used_ms": used_ms}),
-        },
-    }
+    hook_failure_tool_result(ProtocolError {
+        code: BUDGET_EXCEEDED.to_string(),
+        message,
+        retryable: false,
+        details: json!({"budget_ms": budget_ms, "used_ms": used_ms}),
+    })
 }
 
 pub(super) fn format_seconds(milliseconds: u64) -> String {

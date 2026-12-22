@@ -1058,7 +1058,6 @@ class TestCliOidcSource:
             write_persisted_auth_mechanism,
         )
 
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
 
@@ -1278,7 +1277,6 @@ class TestCliOidcStoredSession:
         for name in list(os.environ):
             if name.startswith("VIBE_CLI_OIDC_"):
                 monkeypatch.delenv(name)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
@@ -1438,7 +1436,6 @@ class TestWireModel:
         )
 
         monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         clear_auth_mechanism_cache()
         backend = FakeKeyring()
         backend.store[_OIDC_SLOT] = _stored_session()

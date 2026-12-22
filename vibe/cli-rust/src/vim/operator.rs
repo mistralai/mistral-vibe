@@ -12,7 +12,7 @@ use super::plan::Land;
 use super::{insert, Plan, Vim};
 use crate::app::ChatInput;
 use crate::utils::input_edit::line_bounds;
-pub(super) use lines::{change_lines, delete_lines, lines, whole_lines};
+pub(super) use lines::{change_lines, delete_lines, lines, vertical, whole_lines};
 use lines::{toward_indent, yank};
 
 /// The motion Backspace stands for after `d`, `c` or `y`.
@@ -23,8 +23,10 @@ pub(super) const BACKSPACE: char = '\u{8}';
 pub enum Pending {
     /// A count, typed before its command.
     Count,
-    /// Motion-taking operator (`d`, `c`, `y`) or prefix (`g`).
+    /// Motion-taking operator (`d`, `c`, `y`) or the first `g` of `gg`.
     Operator(char),
+    /// `g` after the operator (`d`, `c`, `y`) it moves for, waiting for the second `g` of `gg`.
+    Prefix(char),
     /// Literal-character command (`r`).
     Char(char),
     /// `f`, `F`, `t` or `T` waiting for the character it finds, after the operator (`d`, `c`, `y`) it moves for.
@@ -61,6 +63,12 @@ pub(super) fn operator(
     match (op, motion) {
         ('g', 'g') => return Plan::caret(first_non_blank_caret(input, line_start(input, n))),
         ('d', 'd') | ('c', 'c') | ('y', 'y') => return lines(vim, op, chat, n),
+        ('c' | 'd' | 'y', 'j' | 'k' | 'G') => return vertical(vim, op, motion, chat, count),
+        ('c' | 'd' | 'y', 'g') => {
+            vim.pending = Some(Pending::Prefix(op));
+            vim.op_count = count;
+            return Plan::default();
+        }
         ('c' | 'd' | 'y', 'f' | 'F' | 't' | 'T') => {
             vim.pending = Some(Pending::Find(Some(op), motion));
             vim.op_count = count;

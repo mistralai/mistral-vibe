@@ -30,9 +30,11 @@ Vibe application codes:
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime
 import errno
 from http import HTTPStatus
+from pathlib import Path
 import re
 from typing import Any
 
@@ -40,6 +42,8 @@ from acp import RequestError
 
 from vibe.app_server.models import PublicError, TurnErrorCode
 from vibe.app_server.protocol import ProtocolError, ProtocolErrorCode
+from vibe.utils.platform import is_windows
+from vibe.utils.vibe_home import get_vibe_home
 
 # JSON-RPC 2.0 standard codes
 UNAUTHENTICATED = -32000
@@ -66,6 +70,8 @@ VIBE_HOME_ACCESS_DENIED = -31014
 MODEL_REQUIRES_UPGRADE_REASON = "model_requires_upgrade"
 # The app server's `harnessCode` for a Vibe home its account cannot open.
 VIBE_HOME_ACCESS_DENIED_REASON = "vibe_home_access_denied"
+# The harness's `reason` when the provider still refuses after compaction.
+AFTER_COMPACTION_REASON = "after_compaction"
 
 
 class VibeRequestError(RequestError):
@@ -144,18 +150,33 @@ def is_session_busy(error: ProtocolError) -> bool:
 
 
 _OSERROR_PREFIX = re.compile(r"\[(Errno|WinError) (\d+)\]")
-_UNWRITABLE_DISK_CODES = {
-    "Errno": frozenset({errno.ENOSPC, errno.EROFS}),
-    # ERROR_WRITE_PROTECT, ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
-    "WinError": frozenset({19, 39, 112}),
+_FULL_DISK_CODES = {
+    "Errno": frozenset({errno.ENOSPC}),
+    # ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+    "WinError": frozenset({39, 112}),
+}
+_READ_ONLY_DISK_CODES = {
+    "Errno": frozenset({errno.EROFS}),
+    # ERROR_WRITE_PROTECT
+    "WinError": frozenset({19}),
 }
 
 
-def is_disk_unwritable(error: ProtocolError) -> bool:
+def _has_oserror_code(
+    error: ProtocolError | PublicError, codes: dict[str, frozenset[int]]
+) -> bool:
     # The app server answers an unhandled OSError with its `str`: `[Errno N] ...`,
     # or `[WinError N] ...` on Windows.
     match = _OSERROR_PREFIX.match(error.message)
-    return match is not None and int(match[2]) in _UNWRITABLE_DISK_CODES[match[1]]
+    return match is not None and int(match[2]) in codes[match[1]]
+
+
+def is_disk_full(error: ProtocolError | PublicError) -> bool:
+    return _has_oserror_code(error, _FULL_DISK_CODES)
+
+
+def is_disk_read_only(error: ProtocolError | PublicError) -> bool:
+    return _has_oserror_code(error, _READ_ONLY_DISK_CODES)
 
 
 # The app server's PromptPreparationError messages: the user's prompt is refused.
@@ -209,9 +230,16 @@ class UsageLimitError(VibeRequestError):
     code = RATE_LIMITED
 
     def __init__(
-        self, provider: str | None, model: str | None, reset_at: str | None
+        self,
+        provider: str | None,
+        model: str | None,
+        reset_at: str | None,
+        budget_denial: str | None = None,
     ) -> None:
         data = _model_data(provider, model) | {"reason": "usage_limit"}
+        if budget_denial is not None:
+            super().__init__(message=budget_denial, data=data)
+            return
         message = "You're out of Vibe allowance."
         if (reset := _parse_reset_at(reset_at)) is not None:
             data["resetAt"] = reset.isoformat()
@@ -222,11 +250,24 @@ class UsageLimitError(VibeRequestError):
 class ContextTooLongError(VibeRequestError):
     code = CONTEXT_TOO_LONG
 
-    def __init__(self, provider: str, model: str) -> None:
+    def __init__(
+        self,
+        provider: str | None = None,
+        model: str | None = None,
+        *,
+        after_compaction: str | None = None,
+    ) -> None:
+        if after_compaction is not None:
+            # Compaction already ran, so the /compact advice would not help.
+            super().__init__(
+                message=after_compaction, data={"reason": AFTER_COMPACTION_REASON}
+            )
+            return
+        target = f" for {provider} (model: {model})" if provider and model else ""
         super().__init__(
-            message=f"Context too long for {provider} (model: {model}). "
+            message=f"Context too long{target}. "
             "Run /compact to summarize the conversation, or start a new session.",
-            data={"provider": provider, "model": model},
+            data=_model_data(provider, model),
         )
 
 
@@ -359,6 +400,33 @@ def is_usage_limit(error: PublicError) -> bool:
     return error.code in _USAGE_LIMIT_CODES
 
 
+# Billing's sentences for a spent budget before they named its window, amount
+# and reset time.
+_UNNAMED_BUDGET_DENIALS = frozenset({"Vibe budget exhausted.", "API budget exhausted."})
+# The API gateway's error types for Billing's refusals all start with it: a spent
+# budget, a spending limit an admin set, a failed payment.
+_BILLING_REASON_PREFIX = "billing_"
+
+
+def budget_denial_message(error: PublicError) -> str | None:
+    """Billing's own sentence for a refusal: what ran out, and what to do.
+
+    ``None`` for a refusal without one, and for a spent budget from a Billing whose
+    sentence names neither the window nor its reset: the month's reset date is
+    then the best answer.
+    """
+    if not is_usage_limit(error) or not isinstance(error.details, dict):
+        return None
+    reason = error.details.get("reason")
+    message = error.details.get("message")
+    if not isinstance(reason, str) or not reason.startswith(_BILLING_REASON_PREFIX):
+        return None
+    if not isinstance(message, str):
+        return None
+    message = message.strip()
+    return message if message and message not in _UNNAMED_BUDGET_DENIALS else None
+
+
 # HTTPX errors of a model call that could not reach the API: DNS, refused or reset.
 _NETWORK_FAILURE_TYPES = frozenset({
     "ConnectError",
@@ -366,13 +434,36 @@ _NETWORK_FAILURE_TYPES = frozenset({
     "ReadError",
     "WriteError",
 })
+# HTTPX's RemoteProtocolError messages for a dropped connection; a malformed
+# response raises it too, and stays reported.
+_DROPPED_CONNECTION = re.compile(
+    r"Server disconnected without sending a response|"
+    r"peer closed connection without sending complete message body"
+)
+# The local runtime's adapters, when the provider itself aborts the stream.
+_ABORTED_MODEL_STREAM = re.compile(
+    r"Model stream (from .+ )?ended with the error finish reason\.\Z"
+)
+
+
+def _backend_exception_type(error: PublicError) -> object:
+    if error.code != TurnErrorCode.BACKEND_ERROR or not isinstance(error.details, dict):
+        return None
+    return error.details.get("exceptionType")
 
 
 def is_network_failure(error: PublicError) -> bool:
-    details = error.details if isinstance(error.details, dict) else {}
+    exception_type = _backend_exception_type(error)
+    return exception_type in _NETWORK_FAILURE_TYPES or (
+        exception_type == "RemoteProtocolError"
+        and _DROPPED_CONNECTION.match(error.message) is not None
+    )
+
+
+def is_aborted_model_stream(error: PublicError) -> bool:
     return (
-        error.code == TurnErrorCode.BACKEND_ERROR
-        and details.get("exceptionType") in _NETWORK_FAILURE_TYPES
+        _backend_exception_type(error) == "IncompleteProviderStream"
+        and _ABORTED_MODEL_STREAM.match(error.message) is not None
     )
 
 
@@ -393,6 +484,43 @@ def _is_forbidden_turn_error(details: dict[str, Any]) -> bool:
     )
 
 
+_PERMISSION_DENIED = re.compile(r"\[Errno 13\] Permission denied: (.+)\Z")
+
+
+def _vibe_home_access_denied(error: PublicError) -> VibeHomeAccessDeniedError | None:
+    # A turn's unhandled PermissionError reaches ACP as its `str`, which quotes
+    # the path with `repr`. On Windows, a denied Vibe home fails every session.
+    if error.code != "PermissionError" or not is_windows():
+        return None
+    match = _PERMISSION_DENIED.match(error.message)
+    if match is None:
+        return None
+    try:
+        path = ast.literal_eval(match[1])
+    except (ValueError, SyntaxError):
+        return None
+    vibe_home = get_vibe_home()
+    if not isinstance(path, str) or not Path(path).is_relative_to(vibe_home):
+        return None
+    return VibeHomeAccessDeniedError(path, str(vibe_home))
+
+
+_TOO_LONG_TO_COMPACT = (
+    "This conversation is too long to compact into the model's context. "
+    "Start a new session to continue."
+)
+# Harness codes the app server passes through as is.
+_HARNESS_COMPACTION_MESSAGES = {
+    "compaction_replacement_too_large": _TOO_LONG_TO_COMPACT,
+    "compaction_request_too_large": _TOO_LONG_TO_COMPACT,
+    "invalid_compaction_summary": (
+        "The model returned an unusable summary while compacting this "
+        "conversation. Send your message again, or start a new session if "
+        "it keeps failing."
+    ),
+}
+
+
 def from_public_error(
     error: PublicError, reset_at: str | None = None
 ) -> VibeRequestError:
@@ -405,14 +533,18 @@ def from_public_error(
     match error.code:
         case _ if is_usage_limit(error):
             mapped: VibeRequestError = UsageLimitError(
-                provider_name, model_name, reset_at
+                provider_name, model_name, reset_at, budget_denial_message(error)
             )
         case TurnErrorCode.RATE_LIMIT:
             mapped = RateLimitError(provider_name, model_name)
-        case TurnErrorCode.CONTEXT_TOO_LONG if isinstance(provider, str) and isinstance(
-            model, str
-        ):
-            mapped = ContextTooLongError(provider, model)
+        case TurnErrorCode.CONTEXT_TOO_LONG:
+            mapped = ContextTooLongError(
+                provider_name,
+                model_name,
+                after_compaction=error.message
+                if reason == AFTER_COMPACTION_REASON
+                else None,
+            )
         case TurnErrorCode.RESPONSE_TOO_LONG:
             mapped = ConversationLimitError(error.message)
         case TurnErrorCode.REFUSAL if isinstance(provider, str) and isinstance(
@@ -434,6 +566,10 @@ def from_public_error(
             mapped = ImagesNotSupportedError(model)
         case TurnErrorCode.COMPACTION_FAILED if isinstance(reason, str):
             mapped = CompactionError(reason, error.message)
+        case str() as code if (
+            message := _HARNESS_COMPACTION_MESSAGES.get(code)
+        ) is not None:
+            mapped = CompactionError(code, message)
         case TurnErrorCode.INVALID_API_KEY if _is_forbidden_turn_error(details):
             mapped = ConfigurationError(error.message)
         case TurnErrorCode.INVALID_API_KEY | TurnErrorCode.SIGN_IN_EXPIRED:
@@ -442,6 +578,8 @@ def from_public_error(
             mapped = CredentialUnavailableError(error.message)
         case TurnErrorCode.INVALID_MODEL:
             mapped = ConfigurationError(error.message)
+        case _ if (denied := _vibe_home_access_denied(error)) is not None:
+            mapped = denied
         case _:
             mapped = InternalError(error.message)
     return mapped

@@ -17,6 +17,9 @@ from mistralai.vibe.harness.app_server.session.models.state import (
     TurnState,
 )
 from mistralai.vibe.harness.core import protocol as core_protocol
+from mistralai.vibe.harness.runtime.session.background_processes import (
+    ProcessControlError,
+)
 import pytest
 
 from vibe.app_server._session_backend_port import SessionBackendError
@@ -94,13 +97,14 @@ def _make_execution(
     turns: list[TurnState],
     seed_messages: list[core_protocol.ConversationMessage],
     active_turn_id: str | None = None,
+    background_processes: list[Any] | None = None,
 ) -> tuple[Any, MagicMock]:
     session_meta = MagicMock()
     session_meta.model_copy.side_effect = lambda **kw: session_meta
     state = MagicMock(spec=SessionState)
     state.active_turn_id = active_turn_id
     state.active_callbacks = []
-    state.background_processes = []
+    state.background_processes = list(background_processes or ())
     state.history = _Page(entries)
     state.turns = _Page(turns)
     state.session = session_meta
@@ -154,6 +158,7 @@ def _make_execution(
         rewindable=True,
         retry_publications=AsyncMock(),
         wait_until_rewindable=AsyncMock(),
+        stop_background_processes=AsyncMock(return_value=[]),
         export_for_fork=AsyncMock(return_value=(seed, ())),
         _transaction=tx,
         _input_lock=asyncio.Lock(),
@@ -750,3 +755,96 @@ async def test_summarize_checks_the_session_again_once_it_holds_the_input_lock(
     # Assert
     assert error.value.code == ProtocolErrorCode.CONFLICT
     execution.record.save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_summarize_refusal_omits_stopped_processes_and_checks_active_work_first() -> (
+    None
+):
+    entries, turns, seed_messages = _two_turns()
+    execution, _ = _make_execution(
+        entries=entries,
+        turns=turns,
+        seed_messages=seed_messages,
+        background_processes=[
+            SimpleNamespace(process_id="p0", command="echo done", status="stopped"),
+            SimpleNamespace(process_id="p1", command="sleep 30", status="running"),
+        ],
+    )
+    with pytest.raises(SessionBackendError) as refused:
+        await check_summarizable(execution, "u2", scope="from_here")
+    assert refused.value.code == ProtocolErrorCode.CONFLICT
+    assert refused.value.data == {
+        "harnessCode": "background_processes_running",
+        "reason": "background_processes_running",
+        "details": {
+            "reason": "background_processes_running",
+            "processes": [{"process_id": "p1", "command": "sleep 30"}],
+        },
+    }
+    execution.record.state.active_turn_id = "t2"
+    with pytest.raises(SessionBackendError) as busy_err:
+        await check_summarizable(execution, "u2", scope="from_here")
+    assert busy_err.value.code == ProtocolErrorCode.CONFLICT
+    assert busy_err.value.data is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expected_last_entry_id", "stop_result", "expected_code", "expected_data"),
+    [
+        ("stale", [], ProtocolErrorCode.CONFLICT, {"reason": "summary_conflict"}),
+        ("a2", None, ProtocolErrorCode.CONFLICT, {"reason": "summary_conflict"}),
+        (
+            "a2",
+            ProcessControlError("process_not_found", "gone", process_id="p1"),
+            ProtocolErrorCode.NOT_FOUND,
+            None,
+        ),
+        (
+            "a2",
+            ProcessControlError("process_unavailable", "down", process_id="p1"),
+            ProtocolErrorCode.INTERNAL_ERROR,
+            {"harnessCode": "process_unavailable", "details": {"process_id": "p1"}},
+        ),
+    ],
+    ids=["stale_history", "session_busy", "process_not_found", "process_unavailable"],
+)
+async def test_summarize_stop_refusals_and_process_control_errors(
+    expected_last_entry_id: str,
+    stop_result: list[Any] | Exception | None,
+    expected_code: ProtocolErrorCode,
+    expected_data: dict[str, Any] | None,
+) -> None:
+    entries, turns, seed_messages = _two_turns()
+    execution, _ = _make_execution(
+        entries=entries,
+        turns=turns,
+        seed_messages=seed_messages,
+        background_processes=[
+            SimpleNamespace(process_id="p1", command="sleep 30", status="running")
+        ],
+    )
+    stop_mock = execution._runtime.stop_background_processes
+    if isinstance(stop_result, Exception):
+        stop_mock.side_effect = stop_result
+    else:
+        stop_mock.return_value = stop_result
+    orig_history = execution.record.state.history
+
+    with pytest.raises(SessionBackendError) as err:
+        await summarize(
+            execution,
+            "u2",
+            scope="from_here",
+            summary="Tail",
+            message="Tail msg",
+            expected_last_entry_id=expected_last_entry_id,
+            running_processes="stop",
+        )
+    assert (err.value.code, err.value.data) == (expected_code, expected_data)
+    assert execution.record.state.history is orig_history
+    if expected_last_entry_id == "stale":
+        stop_mock.assert_not_awaited()
+    else:
+        stop_mock.assert_awaited_once()

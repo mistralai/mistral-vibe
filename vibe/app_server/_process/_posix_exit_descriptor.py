@@ -2,7 +2,8 @@
 
 Opens a selectable file descriptor that becomes readable when ``pid`` exits:
 - Linux: ``os.pidfd_open`` (with an opt-in raw ``syscall(2)`` fallback for
-  python-build-standalone 3.14 builds missing ``os.pidfd_open``).
+  CPython builds compiled against kernel headers without the pidfd syscalls,
+  such as some python-build-standalone builds, which lack ``os.pidfd_open``).
 - macOS / BSD: ``select.kqueue`` with ``EVFILT_PROC`` / ``NOTE_EXIT``.
 
 Returns ``None`` on unsupported platforms (such as Windows). Propagates

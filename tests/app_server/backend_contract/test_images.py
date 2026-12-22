@@ -10,13 +10,13 @@ import httpx
 import pytest
 import respx
 
-from mistralai_vibe_local_harness.vibe import UtilityReply
 from tests.mock.utils import utility_reply
 from vibe.app_server import _vision
 from vibe.app_server.models import FileImageSource, ImageAttachment
 from vibe.app_server.protocol import SessionOptions
 from vibe.app_server.session import AppServerSession
 from vibe.core.config import ModelConfig
+from vibe.core.llm.completion import UtilityReply
 from vibe.core.types import LLMMessage
 
 pytestmark = pytest.mark.both_paths

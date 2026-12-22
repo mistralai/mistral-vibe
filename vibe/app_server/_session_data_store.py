@@ -71,7 +71,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from vibe.core.session.artifacts import sanitize_artifacts_in_raw_metadata
 from vibe.core.session.session_loader import METADATA_FILENAME
-from vibe.core.types import SessionMetadata
+from vibe.core.types import RunningTurnAgent, SessionMetadata
 from vibe.observability.logging import logger
 from vibe.utils.file_lock import exclusive_file_lock
 from vibe.utils.io import atomic_write_bytes, file_write_lock, read_safe
@@ -275,6 +275,33 @@ class SessionDataStore:
         """
         async with file_write_lock(self.metadata_path):
             return await asyncio.to_thread(self._patch_sync, dict(fields))
+
+    def read_running_turn_agent(self) -> tuple[tuple[str, str] | None, bool]:
+        """Read ``running_turn_agent`` from ``meta.json`` without dropping malformed
+        values silently. Returns ``(value, unreadable)``.
+        """
+        try:
+            raw = json.loads(read_safe(self.metadata_path).text)
+        except FileNotFoundError:
+            return None, False
+        except (OSError, ValueError):
+            return None, True
+        if not isinstance(raw, dict):
+            return None, True
+        if "running_turn_agent" not in raw:
+            return None, False
+        try:
+            parsed = RunningTurnAgent.model_validate(raw["running_turn_agent"])
+        except ValidationError:
+            return None, True
+        return (parsed.turn_id, parsed.agent), False
+
+    async def persist_running_turn_agent(self, value: tuple[str, str] | None) -> bool:
+        """Set or remove ``running_turn_agent`` in ``meta.json`` without touching
+        other fields (or writing ``null`` when cleared).
+        """
+        async with file_write_lock(self.metadata_path):
+            return await asyncio.to_thread(self._persist_running_turn_agent_sync, value)
 
     async def append_tool_call(
         self, session_id: str, tool_call_id: str, data: Mapping[str, JsonValue]
@@ -496,6 +523,38 @@ class SessionDataStore:
             self._write_raw({**raw, **fields})
             return True
 
+    def _persist_running_turn_agent_sync(self, value: tuple[str, str] | None) -> bool:
+        if not self.metadata_path.is_file():
+            return False
+        with self._locked():
+            try:
+                text = read_safe(self.metadata_path).text
+            except FileNotFoundError:
+                return False
+            try:
+                raw: object = json.loads(text)
+            except ValueError:
+                raw = _UNPARSABLE
+            current, _ = (
+                _lenient_metadata(raw, session_dir=self._session_dir)
+                if isinstance(raw, dict)
+                else (None, frozenset[str]())
+            )
+            if not isinstance(raw, dict) or current is None:
+                raise ValueError(f"Session metadata is unusable: {self.metadata_path}")
+            updated = dict(raw)
+            if value is None:
+                if "running_turn_agent" not in updated:
+                    return False
+                updated.pop("running_turn_agent", None)
+            else:
+                encoded = {"turn_id": value[0], "agent": value[1]}
+                if updated.get("running_turn_agent") == encoded:
+                    return False
+                updated["running_turn_agent"] = encoded
+            self._write_raw(updated)
+            return True
+
     def _append_sync(self, path: Path, lines: str, *, mode: int | None = None) -> None:
         with self._locked():
             if mode is not None:
@@ -676,7 +735,7 @@ def _merged_raw(
     }
     changed = (_changed_values(current, updated) | newly_set) - set(keep)
     merged = {**on_disk, **{name: dumped[name] for name in changed if name in dumped}}
-    for name in ("token_usage", "context_usage"):
+    for name in ("token_usage", "context_usage", "running_turn_agent"):
         if name in changed and getattr(updated, name) is None:
             merged.pop(name, None)
     return merged
@@ -695,7 +754,7 @@ def _changed_values(before: SessionMetadata | None, after: SessionMetadata) -> s
     }
     changed.update(
         name
-        for name in ("token_usage", "context_usage")
+        for name in ("token_usage", "context_usage", "running_turn_agent")
         if name in after.model_fields_set
         and getattr(before, name) is not None
         and getattr(after, name) is None

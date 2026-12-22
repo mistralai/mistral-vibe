@@ -44,7 +44,14 @@ fn the_row_detail_follows_the_status() {
         format::row_detail(&goal("budget_limited")),
         "budget reached"
     );
-    assert_eq!(format::row_detail(&goal("usage_limited")), "usage limit");
+    vibe_rs::usage_limit::set_vibe_plan(true);
+    assert_eq!(format::row_detail(&goal("usage_limited")), "out of usage");
+    vibe_rs::usage_limit::set_vibe_plan(false);
+    assert_eq!(
+        format::row_detail(&goal("usage_limited")),
+        "no credit left",
+        "an API-key account, or one not read yet"
+    );
     assert_eq!(
         format::row_detail(&goal("complete")),
         "complete · 12.5K · 4m"

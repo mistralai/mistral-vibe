@@ -1,6 +1,6 @@
 //! What `vibe status` and `vibe stop` print about a shared app server and its sessions.
 
-use super::hello::{HelloAnswer, HelloFailure, SharedSession, OVERLOADED};
+use super::hello::{HelloAnswer, HelloFailure, SharedSession, CHECK_FAILED, OVERLOADED};
 use super::registry::{SharedServerEntry, Unreadable};
 
 /// `Shared app server <build> (pid N)`.
@@ -69,6 +69,11 @@ pub fn refusal(answer: &HelloAnswer) -> String {
 /// Whether the server was too busy to check this CLI: not a refusal of it.
 pub fn too_busy(answer: &HelloAnswer) -> bool {
     !answer.ok && answer.error.as_deref() == Some(OVERLOADED)
+}
+
+/// Whether the server failed while checking this CLI, a bug in it: not a refusal of it.
+pub fn check_failed(answer: &HelloAnswer) -> bool {
+    !answer.ok && answer.error.as_deref() == Some(CHECK_FAILED)
 }
 
 /// A server whose process is alive but that gave no answer.

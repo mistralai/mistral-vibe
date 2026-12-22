@@ -104,14 +104,10 @@ const COMMANDS: &[Command] = &[
     cmd(&["/log"], "Show path to current interaction log file", true),
     cmd(&["/log-level"], "Change the log level for this terminal, or save it in config.toml for new terminals.", true).after_jobs(),
     cmd(&["/debug"], "Toggle debug console", true),
-    cmd(
-        &["/stress"],
-        "Repeat renderable history entries to load-test rendering. Optional arg: entries (default 100).",
-        true,
-    )
-    .args("[entries]"),
+    cmd(&["/stress"], "Repeat renderable history entries to load-test rendering. Optional arg: entries (default 100).", true).args("[entries]"),
     cmd(&["/compact"], "Compact conversation history by summarizing. Optionally pass instructions to guide the summary", false).args("[instructions]").drops_queue(),
     cmd(&["/exit", ":q", ":quit", "exit", "quit"], "Exit the application", true),
+    cmd(&["/login"], "Sign in to Mistral Vibe with your Mistral account", false),
     cmd(&["/logout"], "Sign out of Mistral Vibe and clear stored credentials", false).drops_queue(),
     cmd(&["/status"], "Display agent statistics and model and provider details", true),
     cmd(&["/btw"], "Ask a side question without interrupting the agent or adding to the conversation", true).args("[question]"),

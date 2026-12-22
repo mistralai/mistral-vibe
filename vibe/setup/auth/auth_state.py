@@ -6,10 +6,7 @@ from enum import StrEnum, auto
 import os
 
 from vibe.core.config import DEFAULT_MISTRAL_API_ENV_KEY, ProviderConfig
-from vibe.core.config._defaults import (
-    DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
-    DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
-)
+from vibe.core.config._defaults import DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL
 from vibe.core.types import Backend
 from vibe.setup.auth.onboarding_context import resolve_browser_auth_urls
 from vibe.utils.api_keys import ApiKeySource, api_key_sources, env_file_value
@@ -64,6 +61,43 @@ def _auth_state(
     )
 
 
+def is_default_mistral_browser_auth_urls(
+    browser_auth_base_url: str, browser_auth_api_base_url: str | None
+) -> bool:
+    """Whether browser auth URLs target the unsplit default public Mistral
+    console (``https://console.mistral.ai`` + ``/api``), normalized for case
+    and default port ``:443``.
+    """
+    from urllib.parse import urlsplit
+
+    from vibe.setup.auth._oidc_config import normalized_origin
+
+    base_url, api_base_url = resolve_browser_auth_urls(
+        browser_auth_base_url, browser_auth_api_base_url
+    )
+    default_origin = normalized_origin(DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL)
+    if normalized_origin(base_url) != default_origin:
+        return False
+    parsed_api = urlsplit(api_base_url)
+    return (
+        normalized_origin(api_base_url, bare_origin=False) == default_origin
+        and parsed_api.path.rstrip("/") == "/api"
+        and not parsed_api.query
+        and not parsed_api.fragment
+    )
+
+
+def targets_default_mistral_console(provider: ProviderConfig) -> bool:
+    """Whether ``provider`` targets the unsplit default public Mistral console."""
+    return (
+        not provider.browser_auth_allow_origin_rewrite
+        and provider.browser_auth_base_url is not None
+        and is_default_mistral_browser_auth_urls(
+            provider.browser_auth_base_url, provider.browser_auth_api_base_url
+        )
+    )
+
+
 def _has_cli_oidc_provider_shape(provider: ProviderConfig) -> bool:
     """Whether ``provider`` is a first-party Mistral provider using the default
     API key variable and default Mistral console URLs.
@@ -76,12 +110,8 @@ def _has_cli_oidc_provider_shape(provider: ProviderConfig) -> bool:
         return False
     return not (
         provider.browser_auth_base_url
-        and resolve_browser_auth_urls(
+        and not is_default_mistral_browser_auth_urls(
             provider.browser_auth_base_url, provider.browser_auth_api_base_url
-        )
-        != (
-            DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
-            DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
         )
     )
 
@@ -97,26 +127,22 @@ def supports_cli_oidc_provider(provider: ProviderConfig) -> bool:
     from vibe.setup.auth._oidc_config import OidcConfig, OidcError
 
     try:
-        return destination_allowed(
-            OidcConfig.from_env(require_flag=False), provider.api_base
-        )
+        return destination_allowed(OidcConfig.from_env(), provider.api_base)
     except (OidcError, ValueError):
         return False
 
 
 def is_persisted_cli_oidc_provider(provider: ProviderConfig) -> bool:
     """Whether ``provider`` is an OIDC-supported Mistral platform provider
-    whose persisted CLI auth mechanism is OIDC and CLI OIDC is enabled.
+    whose persisted CLI auth mechanism is OIDC.
     """
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         read_persisted_auth_mechanism,
     )
-    from vibe.setup.auth._oidc_config import oidc_enabled
 
     return (
         provider.uses_mistral_connection
-        and oidc_enabled()
         and read_persisted_auth_mechanism() is AuthMechanism.OIDC
         and supports_cli_oidc_provider(provider)
     )
@@ -156,11 +182,9 @@ def _is_persisted_default_cli_oidc_provider(provider: ProviderConfig) -> bool:
         AuthMechanism,
         read_persisted_auth_mechanism,
     )
-    from vibe.setup.auth._oidc_config import oidc_enabled
 
     return (
         provider.uses_mistral_connection
-        and oidc_enabled()
         and read_persisted_auth_mechanism() is AuthMechanism.OIDC
         and _has_cli_oidc_provider_shape(provider)
         and _targets_default_cli_oidc_destination(provider)
@@ -205,7 +229,7 @@ def require_cli_oidc_tokens(
             ) from exc
         config_invalid = False
         try:
-            OidcConfig.from_env(require_flag=False)
+            OidcConfig.from_env()
         except OidcError:
             config_invalid = True
         if config_invalid and _is_persisted_default_cli_oidc_provider(provider):
@@ -287,7 +311,9 @@ __all__ = [
     "AuthState",
     "AuthStateKind",
     "assess_auth_state",
+    "is_default_mistral_browser_auth_urls",
     "is_persisted_cli_oidc_provider",
     "require_cli_oidc_tokens",
     "supports_cli_oidc_provider",
+    "targets_default_mistral_console",
 ]

@@ -70,7 +70,7 @@ const CONFIRMATION_SECS: u64 = 4;
 
 /// Copy `text` and surface the copy notice.
 pub fn copied(app: &mut App, text: &str) {
-    let source = crate::code_preview::telemetry::note_copy(app);
+    let source = crate::telemetry::note_copy_source(app);
     crate::telemetry::user_copied_text(app, text, source);
     let verified = clipboard::copy_to_clipboard(text);
     copied_as(app, "Copied to clipboard", "Copied", verified);

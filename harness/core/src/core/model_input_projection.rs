@@ -92,11 +92,7 @@ impl ImageOmission {
         if image_delivery.mode != ImageDeliveryMode::Native {
             return Self::NONE;
         }
-        let images: usize = messages
-            .iter()
-            .map(|stored| image_count(&stored.message))
-            .sum();
-        let over = images.saturating_sub(max_images.get() as usize);
+        let over = image_total(messages).saturating_sub(max_images.get() as usize);
         let batch = (max_images.get() as usize / 2).max(1);
         Self {
             count: over.div_ceil(batch) * batch,
@@ -220,6 +216,15 @@ pub(crate) fn embedded_image(resource: &ResourceContents) -> Option<(&str, &str,
         }
         _ => None,
     }
+}
+
+/// The images `messages` hold, as `is_image_content` counts them: the count
+/// the image limit of a request applies to.
+pub(crate) fn image_total(messages: &[StoredMessage]) -> usize {
+    messages
+        .iter()
+        .map(|stored| image_count(&stored.message))
+        .sum()
 }
 
 /// The images `message` holds, as `is_image_content` counts them.

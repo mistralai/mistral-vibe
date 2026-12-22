@@ -21,7 +21,13 @@ import time
 from typing import Any
 import uuid
 
-from vibe.app_server._background_worker import BackgroundWorker, BackgroundWorkerError
+from vibe.app_server._background_worker import (
+    BackgroundWorker,
+    BackgroundWorkerClosedError,
+    BackgroundWorkerDiedError,
+    BackgroundWorkerError,
+    BackgroundWorkerOutdatedError,
+)
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server._storage_usage import cleanup, deletion, files, live
 from vibe.app_server._storage_usage.compat import parse_snapshot
@@ -163,7 +169,7 @@ class StorageUsageService:
         self._refresh_lock = asyncio.Lock()
         self._clean_lock = asyncio.Lock()
         self._clean_runs: dict[tuple[int, str], _CleanRun] = {}
-        self._inflight_chunk: Future[dict[str, Any]] | None = None
+        self._inflight_chunk: Future[Any] | None = None
         self._closed = False
         # Names this service's scans in the shared scanning marker.
         self._owner = uuid.uuid4().hex
@@ -402,7 +408,18 @@ class StorageUsageService:
     def _make_chunk_runner(
         self, run: _CleanRun
     ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        skip_close_walk_id: str | None = None
+
         def run_chunk(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal skip_close_walk_id
+            if args.get("action") == "close":
+                walk_id = args.get("walkId")
+                if not isinstance(walk_id, str) or not walk_id:
+                    return {"status": "closed"}
+                if walk_id == skip_close_walk_id:
+                    return {"status": "closed"}
+                self._close_walk_handle(walk_id)
+                return {"status": "closed"}
             if run.cancel.is_set():
                 raise cleanup.FreshnessCancelledError
             prev = self._inflight_chunk
@@ -411,16 +428,82 @@ class StorageUsageService:
                     raise cleanup.FreshnessCancelledError
                 if self._inflight_chunk is prev and prev.done():
                     self._inflight_chunk = None
+            raw_walk_id = args.get("walkId")
+            sent_walk_id = (
+                raw_walk_id if isinstance(raw_walk_id, str) and raw_walk_id else None
+            )
             future = self._worker.submit(cleanup.FRESHNESS_CHUNK_JOB, args)
             self._inflight_chunk = future
-            ok, result = run.wait_future(future)
+            if not run.wait_done(future):
+                if sent_walk_id is not None:
+                    skip_close_walk_id = sent_walk_id
+                self._close_walk_after(future, sent_walk_id)
+                raise cleanup.FreshnessCancelledError
             if self._inflight_chunk is future and future.done():
                 self._inflight_chunk = None
-            if not ok:
-                raise cleanup.FreshnessCancelledError
-            return result
+            try:
+                return future.result()
+            except _WORKER_GONE_ERRORS:
+                # The worker process (and its in-memory handles) is already gone;
+                # skip closing so we do not respawn a worker for a dead handle.
+                if sent_walk_id is not None:
+                    skip_close_walk_id = sent_walk_id
+                raise
 
         return run_chunk
+
+    def _close_walk_after(
+        self, future: Future[dict[str, Any]], sent_walk_id: str | None
+    ) -> None:
+        """Close any handle left open once an abandoned in-flight chunk ends."""
+        done: Future[None] = Future()
+        self._inflight_chunk = done
+
+        def _finish(fut: Future[Any]) -> None:
+            with suppress(BaseException):
+                fut.exception()
+            if not done.done():
+                done.set_result(None)
+            if self._inflight_chunk is done:
+                self._inflight_chunk = None
+
+        def _on_chunk_done(chunk_future: Future[dict[str, Any]]) -> None:
+            walk_id = _walk_id_to_close(chunk_future, sent_walk_id)
+            if walk_id is None:
+                _finish(chunk_future)
+                return
+            try:
+                close_fut = self._worker.submit(
+                    cleanup.FRESHNESS_CHUNK_JOB, {"action": "close", "walkId": walk_id}
+                )
+            except Exception:
+                logger.debug("Failed to submit freshness walk close", exc_info=True)
+                _finish(chunk_future)
+                return
+            close_fut.add_done_callback(_finish)
+
+        future.add_done_callback(_on_chunk_done)
+
+    def _close_walk_handle(self, walk_id: str) -> None:
+        """Best-effort close when no chunk is blocked in flight."""
+        try:
+            close_fut = self._worker.submit(
+                cleanup.FRESHNESS_CHUNK_JOB, {"action": "close", "walkId": walk_id}
+            )
+        except Exception:
+            logger.debug("Failed to submit freshness walk close", exc_info=True)
+            return
+        self._inflight_chunk = close_fut
+
+        def _clear(fut: Future[Any]) -> None:
+            with suppress(BaseException):
+                fut.exception()
+            if self._inflight_chunk is fut:
+                self._inflight_chunk = None
+
+        close_fut.add_done_callback(_clear)
+        with suppress(Exception):
+            close_fut.result(timeout=1.0)
 
     def _release_or_handoff_clean_lock(
         self,
@@ -934,11 +1017,33 @@ class _CleanRun:
                 self._wait_cond.wait()
         return not self.cancel.is_set()
 
-    def wait_future(self, future: Future[Any]) -> tuple[bool, Any]:
-        """Wait for ``future`` or cancellation without busy-waiting."""
-        if not self.wait_done(future):
-            return False, None
-        return True, future.result()
+
+_WORKER_GONE_ERRORS = (
+    BackgroundWorkerDiedError,
+    BackgroundWorkerClosedError,
+    BackgroundWorkerOutdatedError,
+)
+
+
+def _walk_id_to_close(
+    chunk_future: Future[dict[str, Any]], sent_walk_id: str | None
+) -> str | None:
+    if chunk_future.cancelled():
+        return sent_walk_id
+    exc = chunk_future.exception()
+    if exc is not None:
+        return None if isinstance(exc, _WORKER_GONE_ERRORS) else sent_walk_id
+    result = chunk_future.result()
+    if isinstance(result, dict):
+        status = result.get("status")
+        if status == "more":
+            returned = result.get("walkId")
+            if isinstance(returned, str) and returned:
+                return returned
+            return sent_walk_id
+        if status in {"changed", "unchanged"}:
+            return None
+    return sent_walk_id
 
 
 class _CleanProgressRelay:

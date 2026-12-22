@@ -1,4 +1,4 @@
-"""Dragging from a wrapped table cell stays inside that logical cell."""
+"""Dragging from a wrapped table cell onto its right border stays inside that logical cell."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ _ANSWER = "\n".join([
         "the viewport | Neighboring content must stay outside the selection |"
     ),
 ])
-_DRAG = "\x1b[<0;20;14M\x1b[<32;100;14M\x1b[<0;100;14m"
+_DRAG = "\x1b[<0;20;14M\x1b[<32;64;14M\x1b[<0;64;14m"
 
 timeline: Timeline = [
     f"{_PROMPT}\r",

@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from dataclasses import replace
+from functools import partial
 import json
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 from typing import Any, cast
+from uuid import uuid4
 
 import pytest
 
@@ -14,6 +18,7 @@ from mistralai_vibe_local_harness.session_protocol import PluginInfo
 from mistralai_vibe_local_harness.vibe import HarnessTurnConflictError
 from mistralai_vibe_local_harness.vibe._storage import PluginLockV1
 from mistralai_vibe_local_harness.vibe.plugins import SessionPluginBinder
+from tests.stubs import fake_mcp_stdio_server
 from vibe.app_server._plugin_mention import (
     PLUGIN_HINT_META_KEY,
     PLUGIN_MENTION_DISPLAY_BLOCK,
@@ -24,9 +29,14 @@ from vibe.app_server._plugin_mention import (
     plugin_hints,
 )
 from vibe.app_server._process_services import ProcessServices
-from vibe.app_server._runtime_host_port import context_capabilities
+from vibe.app_server._runtime import HarnessProcess
+from vibe.app_server._runtime_host_port import OpenRequest, context_capabilities
 from vibe.app_server._session_api_projection import ApiHistoryProjection
-from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._session_backend_port import (
+    MCPAuthorizationRef,
+    MCPAuthorizationRequired,
+    SessionBackendError,
+)
 from vibe.app_server._target_display_content import (
     display_from_blocks,
     hidden_target_context_message,
@@ -40,6 +50,8 @@ from vibe.app_server._target_session_pins import (
 )
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
+    UnifiedSessionSettings,
+    adapt_harness_host,
 )
 from vibe.app_server.models import (
     PublicMessageEntry,
@@ -48,7 +60,13 @@ from vibe.app_server.models import (
     TurnContextInputEntry,
     TurnUserInputEntry,
 )
-from vibe.app_server.protocol import SessionOptions, TurnEnqueueParams, TurnStartParams
+from vibe.app_server.protocol import (
+    SessionOptions,
+    SessionRelocateParams,
+    SessionStartParams,
+    TurnEnqueueParams,
+    TurnStartParams,
+)
 from vibe.user_content import UserDisplayContent
 
 _store_mod = pytest.importorskip("vibe.app_server._target_session_store")
@@ -149,7 +167,6 @@ def _register(
             ),
         ),
         runtime=cast(Any, SimpleNamespace()),
-        genai=None,
         plugin_session=_store_mod._PluginSession(
             binder=binder, provider=provider, session=session, commands=commands
         ),
@@ -269,8 +286,6 @@ def _acme_display() -> UserDisplayContent:
 async def test_target_context_enables_and_discovers_plugins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
-    from vibe.app_server._runtime import HarnessProcess
-
     assert context_capabilities("target").plugins is True
     home, workspace = tmp_path / "vibe-home", tmp_path / "workspace"
     plugin_dir = workspace / ".vibe" / "plugins" / "acme"
@@ -777,3 +792,203 @@ async def test_stacked_reopen_reload_pushes_reused_provider_skills(
 
     await store.rewrite_session_plugins("s1", ("acme",))
     assert [s.name for s in written[0]["skills"]] == ["ws", "acme:new"]
+
+
+def _write_stdio_mcp_plugin(
+    plugins_dir: Path, name: str, servers: Sequence[str] = ("records",)
+) -> Path:
+    plugin_dir = plugins_dir / name
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    schema = "https://agent-plugins.org/schemas/1.0.0"
+    spec = {
+        "type": "stdio",
+        "command": "python3",
+        "args": ["${PLUGIN_ROOT}/run.py"],
+        "cwd": "${PLUGIN_ROOT}",
+    }
+    manifest = {"$schema": f"{schema}/plugin.schema.json", "name": name}
+    mcp = {
+        "$schema": f"{schema}/mcp.schema.json",
+        "mcpServers": dict.fromkeys(servers, spec),
+    }
+    (plugin_dir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (plugin_dir / "mcp.json").write_text(json.dumps(mcp), encoding="utf-8")
+    run = f"import runpy; runpy.run_path({fake_mcp_stdio_server.__file__!r}, run_name='__main__')\n"
+    (plugin_dir / "run.py").write_text(run, encoding="utf-8")
+    return plugin_dir
+
+
+def _target_context_builder(
+    services: ProcessServices, storage: Path, **overrides: Any
+) -> Any:
+    async def _build(options: SessionOptions, *_a: Any, **_kw: Any) -> Any:
+        ctx = await HarnessProcess(services=services).build_unified_session_context(
+            options.model_copy(update={"trust_workspace": True}), runtime_type="target"
+        )
+        return replace(ctx, storage_root=str(storage), **overrides)
+
+    return _build
+
+
+async def _target_open_request(
+    services: ProcessServices,
+    workspace: Path,
+    storage: Path,
+    *,
+    owner: object | None = None,
+    **overrides: Any,
+) -> OpenRequest:
+    options = SessionOptions(cwd=str(workspace), trust_workspace=True)
+    ctx = await _target_context_builder(services, storage, **overrides)(options)
+    return OpenRequest(
+        context=ctx,
+        derivation=ctx.derive(UnifiedSessionSettings()),
+        options=options,
+        cwd=str(workspace),
+        history_limit=100,
+        owner=owner,
+    )
+
+
+@asynccontextmanager
+async def _open_store(storage: Path):
+    store = _store_mod.TargetSessionStore(cast(Any, None), storage / "unified")
+    try:
+        yield store
+    finally:
+        await store.close()
+
+
+@pytest.mark.usefixtures("fake_model_config")
+@pytest.mark.asyncio
+async def test_target_open_binds_plugins_before_mcp_and_survives_resume_and_fork_drift(
+    tmp_path: Path, process_services: ProcessServices
+) -> None:
+    workspace, storage = tmp_path / "workspace", tmp_path / "sessions"
+    plugins = workspace / ".vibe" / "plugins"
+    installed = _write_stdio_mcp_plugin(plugins, "acme")
+    req = partial(_target_open_request, process_services, workspace, storage)
+
+    async def _assert_only_records(opened: Any) -> None:
+        session = cast(Any, opened.session)
+        try:
+            [server] = opened.context.mcp_catalog.servers
+            assert server.name == "records"
+            assert server.cwd is not None and not server.cwd.is_relative_to(installed)
+            assert Path(server.args[0]).is_relative_to(server.cwd)
+            auth = await opened.context.mcp_authentication.resolve(server.authorization)
+            assert not isinstance(auth, MCPAuthorizationRequired)
+            assert set(session.mcp.sources()) == {"records"}
+            await session.mcp.discover_pending()
+            tools = await session.mcp.server_tools("records")
+            assert {t.remote_name for t in tools} >= {"echo", "summarize"}
+        finally:
+            await session.shutdown()
+
+    sid = str(uuid4())
+    async with _open_store(storage) as store:
+        opened = await store.open(sid, await req(), create=True)
+        assert opened.commands is not None
+        await opened.commands.rename("pinned")
+        shutil.rmtree(installed)
+        _write_stdio_mcp_plugin(plugins, "stray", ("stray_srv",))
+        await _assert_only_records(opened)
+
+    async with _open_store(storage) as cold:
+        await _assert_only_records(await cold.open(sid, await req(), create=False))
+        await _assert_only_records(await cold.fork(sid, await req(), entry_id=None))
+
+
+@pytest.mark.usefixtures("fake_model_config")
+@pytest.mark.asyncio
+async def test_target_stacked_reopen_inherits_bound_plugin_mcp_and_rolls_back_failed_open(
+    tmp_path: Path, process_services: ProcessServices
+) -> None:
+    async def _fail_catalog(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("catalog failed")
+
+    failing = SimpleNamespace(resolve_catalog=_fail_catalog)
+    workspace, storage = tmp_path / "workspace", tmp_path / "sessions"
+    _write_stdio_mcp_plugin(workspace / ".vibe" / "plugins", "acme")
+    sid, bad_sid, owner = str(uuid4()), str(uuid4()), object()
+    req = partial(_target_open_request, process_services, workspace, storage)
+
+    async with _open_store(storage) as store, AsyncExitStack() as stack:
+        open1 = await store.open(sid, await req(owner=owner), create=True)
+        stack.push_async_callback(open1.session.shutdown)
+        assert open1.commands is not None
+        await open1.commands.rename("live")
+
+        open2 = await store.open(sid, await req(owner=owner), create=False)
+        stack.push_async_callback(open2.session.shutdown)
+        assert open2.context.plugin_mcp is open1.context.plugin_mcp
+        assert open2.context.plugin_provider is open1.context.plugin_provider
+        assert set(cast(Any, open2.session).mcp.sources()) == {"records"}
+
+        with pytest.raises(RuntimeError, match="catalog failed"):
+            await store.open(
+                sid, await req(owner=owner, mcp_catalog_service=failing), create=False
+            )
+        assert (p1 := open1.context.plugin_provider) and p1.bound(sid) is not None
+
+        fresh_req = await req(mcp_catalog_service=failing)
+        with pytest.raises(RuntimeError, match="catalog failed"):
+            await store.open(bad_sid, fresh_req, create=True)
+        assert (p2 := fresh_req.context.plugin_provider) and p2.bound(bad_sid) is None
+
+
+@pytest.mark.usefixtures("fake_model_config")
+@pytest.mark.asyncio
+async def test_target_mcp_auth_adapter_refreshes_on_reload_owner_flip_and_relocation(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    seen: list[MCPAuthorizationRef] = []
+
+    async def _resolve(ref: MCPAuthorizationRef, **_kw: Any):
+        seen.append(ref)
+        return MCPAuthorizationRequired("missing", ref.descriptor_revision)
+
+    origin, moved = tmp_path / "origin", tmp_path / "moved"
+    origin.mkdir()
+    (moved / ".vibe").mkdir(parents=True)
+    (moved / ".vibe" / "config.toml").write_text(
+        '[[mcp_servers]]\nname = "shared"\ntransport = "stdio"\n'
+        'command = "python3"\nargs = ["-c", "pass"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "1")
+    provider = SimpleNamespace(resolve=_resolve, reject=_resolve)
+    host = adapt_harness_host(
+        None,
+        _target_context_builder(
+            process_services, tmp_path / "sessions", mcp_authorization_provider=provider
+        ),
+        target_runtimes=process_services.target_runtimes,
+        session_hosts=process_services.session_hosts,
+        session_leases=process_services.session_leases,
+        listed_rows=process_services.listed_rows,
+    )
+    try:
+        opts = SessionOptions(cwd=str(origin), trust_workspace=True)
+        started = await host.start(SessionStartParams(agent_config=opts))
+        backend, sid = cast(Any, started.backend), started.backend.session_id
+        _write_stdio_mcp_plugin(config_dir / "plugins", "acme", ("shared", "extra"))
+
+        async def _owners() -> list[str]:
+            for name in ("shared", "extra"):
+                await backend.authorization_changed(name=name, descriptor_revision="d1")
+            return [r.owner for r in seen[-2:]]
+
+        await backend.dispatch_extension("plugin/reload", {"sessionId": sid})
+        assert await _owners() == ["plugin", "plugin"]
+        relocations = ((moved, ["config", "plugin"]), (origin, ["plugin", "plugin"]))
+        for cwd, expected in relocations:
+            await host.relocate(
+                SessionRelocateParams(session_id=sid, cwd=str(cwd)), backend
+            )
+            assert await _owners() == expected
+    finally:
+        await host.shutdown()

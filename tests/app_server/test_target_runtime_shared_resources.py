@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 from mistralai.vibe.harness.app_server.session.local_store import FileSessionLock
@@ -26,12 +27,20 @@ from vibe.app_server.client import AppServerClient, AppServerResponseError
 from vibe.app_server.models import TextContentBlock
 from vibe.app_server.protocol import (
     AgentConfig,
+    ConfigReloadParams,
+    ConfigWriteResponse,
+    ModelConfigWriteParams,
     ProtocolErrorCode,
+    RuntimeMutationStatus,
     SessionContinueParams,
     SessionDeleteParams,
+    SessionHistoryClearParams,
+    SessionHistoryClearResponse,
     SessionReadParams,
     SessionReadResponse,
     SessionResumeParams,
+    SessionRewindParams,
+    SessionRewindResponse,
     SessionRewindSummarizeParams,
     SessionRewindSummarizeResponse,
     SessionStartParams,
@@ -49,6 +58,22 @@ class _RecordedRequest:
     path: str
     headers: dict[str, str]
     body: dict[str, Any]
+    conn_id: int = 0
+    header_values: dict[str, list[str]] = field(default_factory=dict)
+
+
+_OPENAI_RESPONSES_OK_SSE = (
+    b'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+    b'data: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+)
+
+_ANTHROPIC_OK_SSE = (
+    b'data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+    b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+    b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
+    b'data: {"type":"content_block_stop","index":0}\n\n'
+    b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+)
 
 
 @dataclass
@@ -56,38 +81,77 @@ class _FakeOpenAIServer:
     """Minimal localhost OpenAI-compatible SSE server usable by both local (httpx2) and target (httpx)."""
 
     responder: Callable[[_RecordedRequest], tuple[str, int, int]] | None = None
+    keep_alive: bool = False
     requests: list[_RecordedRequest] = field(default_factory=list)
     _server: asyncio.Server | None = None
+    _writers: set[asyncio.StreamWriter] = field(default_factory=set)
+    _next_conn_id: int = 0
     port: int = 0
 
     async def start(self) -> int:
-        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
         sock = self._server.sockets[0]
         self.port = sock.getsockname()[1]
         return self.port
 
     async def close(self) -> None:
+        for writer in list(self._writers):
+            writer.close()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
 
-    async def _handle(
+    async def _send(
+        self, writer: asyncio.StreamWriter, content_type: bytes, payload: bytes
+    ) -> None:
+        conn = b"keep-alive" if self.keep_alive else b"close"
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: "
+            + content_type
+            + f"\r\nContent-Length: {len(payload)}\r\nConnection: ".encode("ascii")
+            + conn
+            + b"\r\n\r\n"
+            + payload
+        )
+        await writer.drain()
+
+    async def _accept(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        self._next_conn_id += 1
+        conn_id = self._next_conn_id
+        self._writers.add(writer)
+        try:
+            while await self._handle(reader, writer, conn_id) and self.keep_alive:
+                pass
+        finally:
+            self._writers.discard(writer)
+            writer.close()
+
+    async def _handle(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        conn_id: int = 0,
+    ) -> bool:
         try:
             request_line = await reader.readline()
             if not request_line:
-                return
+                return False
             parts = request_line.decode("latin-1").strip().split(" ")
             path = parts[1] if len(parts) > 1 else "/"
             headers: dict[str, str] = {}
+            header_values: dict[str, list[str]] = {}
             while True:
                 line = await reader.readline()
                 if not line or line in {b"\r\n", b"\n"}:
                     break
                 name, _, value = line.decode("latin-1").partition(":")
-                headers[name.strip().lower()] = value.strip()
+                key = name.strip().lower()
+                val = value.strip()
+                headers[key] = val
+                header_values.setdefault(key, []).append(val)
             length = int(headers.get("content-length", "0"))
             raw_body = await reader.readexactly(length) if length > 0 else b""
             if path.endswith("/models"):
@@ -95,19 +159,34 @@ class _FakeOpenAIServer:
                     "object": "list",
                     "data": [{"id": "fake-model", "max_context_length": 128000}],
                 }).encode("utf-8")
-                writer.write(
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/json\r\n"
-                    + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode(
-                        "ascii"
-                    )
-                    + payload
-                )
-                await writer.drain()
-                return
+                await self._send(writer, b"application/json", payload)
+                return True
             body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-            recorded = _RecordedRequest(path=path, headers=headers, body=body)
+            recorded = _RecordedRequest(
+                path=path,
+                headers=headers,
+                body=body,
+                conn_id=conn_id,
+                header_values=header_values,
+            )
             self.requests.append(recorded)
+            if path.startswith("/v1/models/"):
+                model_id = path.rsplit("/", 1)[-1]
+                cat = (
+                    {"id": model_id, "max_input_tokens": 200000, "max_tokens": 8192}
+                    if model_id.startswith("claude-")
+                    else {"id": model_id, "max_context_length": 128000}
+                )
+                await self._send(
+                    writer, b"application/json", json.dumps(cat).encode("utf-8")
+                )
+                return True
+            if path.endswith("/messages"):
+                await self._send(writer, b"text/event-stream", _ANTHROPIC_OK_SSE)
+                return True
+            if path.endswith("/responses"):
+                await self._send(writer, b"text/event-stream", _OPENAI_RESPONSES_OK_SSE)
+                return True
             if self.responder is not None:
                 text, prompt_tokens, completion_tokens = self.responder(recorded)
             else:
@@ -143,27 +222,26 @@ class _FakeOpenAIServer:
                 "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
                 + "data: [DONE]\n\n"
             ).encode("utf-8")
-            writer.write(
-                b"HTTP/1.1 200 OK\r\n"
-                b"Content-Type: text/event-stream\r\n"
-                + f"Content-Length: {len(sse)}\r\nConnection: close\r\n\r\n".encode(
-                    "ascii"
-                )
-                + sse
-            )
-            await writer.drain()
-        finally:
-            writer.close()
+            await self._send(writer, b"text/event-stream", sse)
+            return True
+        except (asyncio.IncompleteReadError, ConnectionError):
+            return False
 
 
 def _write_config(
-    config_dir: Path, sessions_dir: Path, *, port: int, target_runtime: bool = True
+    config_dir: Path,
+    sessions_dir: Path,
+    *,
+    port: int,
+    target_runtime: bool = True,
+    active_model: str = "test-model",
+    providers_toml: str | None = None,
 ) -> None:
     config_dir.mkdir(parents=True, exist_ok=True)
     sessions_dir.mkdir(parents=True, exist_ok=True)
     target_flag = "true" if target_runtime else "false"
-    config = (
-        'active_model = "test-model"\n'
+    header = (
+        f'active_model = "{active_model}"\n'
         f"experimental_target_runtime = {target_flag}\n"
         "enable_telemetry = false\n"
         "enable_otel = false\n"
@@ -173,6 +251,8 @@ def _write_config(
         f'save_dir = "{sessions_dir.as_posix()}"\n'
         "generate_titles = false\n"
         "\n"
+    )
+    body = providers_toml or (
         "[[providers]]\n"
         'name = "mistral"\n'
         f'api_base = "http://127.0.0.1:{port}/v1"\n'
@@ -187,7 +267,7 @@ def _write_config(
         "input_price = 1.0\n"
         "output_price = 2.0\n"
     )
-    (config_dir / "config.toml").write_text(config, encoding="utf-8")
+    (config_dir / "config.toml").write_text(header + body, encoding="utf-8")
 
 
 @asynccontextmanager
@@ -498,6 +578,955 @@ async def test_an_open_target_session_holds_vibes_lease_until_it_closes(
 
     assert sid in held_while_open
     assert sid not in held_after_close
+
+
+async def _switch_by_resume(
+    client: AppServerClient, session_id: str, workdir: Path, stored_id: str
+) -> str:
+    del session_id
+    resumed = await client.request(
+        "session/resume",
+        SessionResumeParams(
+            session_id=stored_id, agent_config=AgentConfig(cwd=str(workdir))
+        ),
+    )
+    return resumed["state"]["session"]["id"]
+
+
+async def _switch_by_start(
+    client: AppServerClient, session_id: str, workdir: Path, stored_id: str
+) -> str:
+    del session_id, stored_id
+    started = SessionStartResponse.model_validate(
+        await client.request(
+            "session/start",
+            SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+        )
+    )
+    return started.state.session.id
+
+
+async def _switch_by_clear(
+    client: AppServerClient, session_id: str, workdir: Path, stored_id: str
+) -> str:
+    del workdir, stored_id
+    cleared = SessionHistoryClearResponse.model_validate(
+        await client.request(
+            "session/history/clear", SessionHistoryClearParams(session_id=session_id)
+        )
+    )
+    return cleared.state.session.id
+
+
+async def _switch_by_rewind(
+    client: AppServerClient, session_id: str, workdir: Path, stored_id: str
+) -> str:
+    del workdir, stored_id
+    read = SessionReadResponse.model_validate(
+        await client.request("session/read", SessionReadParams(session_id=session_id))
+    )
+    user_entry_ids = [
+        entry.id
+        for entry in read.state.history or ()
+        if entry.type == "message" and entry.role == "user"
+    ]
+    assert len(user_entry_ids) == 1, (
+        f"expected one user message to rewind to, got {user_entry_ids}"
+    )
+    rewound = SessionRewindResponse.model_validate(
+        await client.request(
+            "session/rewind",
+            SessionRewindParams(session_id=session_id, entry_id=user_entry_ids[0]),
+        )
+    )
+    return rewound.state.session.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "switch",
+    [
+        pytest.param(_switch_by_resume, id="resume"),
+        pytest.param(_switch_by_start, id="start"),
+        pytest.param(_switch_by_clear, id="clear"),
+        pytest.param(_switch_by_rewind, id="rewind-into-new-session"),
+    ],
+)
+async def test_switching_away_from_a_target_session_lets_another_process_open_it(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+    switch: Callable[[AppServerClient, str, Path, str], Any],
+) -> None:
+    """*Prepare*: A stored target Session B, and a channel that ran a Turn in target Session A.
+    *Do*: Switch the channel away from A, open A in another process while the channel
+        stays open, then switch the channel back to A.
+    *Assert*: The switch releases A's lease at once, the other process resumes A and runs a
+        Turn in it, and the channel then reopens A with that Turn in its history.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        stored = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        stored_id = stored.state.session.id
+        await _run_turn(client, stored_id, "stored")
+        await client.request("session/stop", SessionStopParams(session_id=stored_id))
+
+    other_services = ProcessServices.create()
+    try:
+        async with _open_channel(process_services) as (client, _):
+            started = SessionStartResponse.model_validate(
+                await client.request(
+                    "session/start",
+                    SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+                )
+            )
+            sid = started.state.session.id
+            await _run_turn(client, sid, "first")
+            held_before_switch = held_session_ids(sessions_dir)
+
+            # Do
+            switched_to = await switch(client, sid, workdir, stored_id)
+            held_after_switch = held_session_ids(sessions_dir)
+            async with _open_channel(other_services) as (client_other, _):
+                resumed = await client_other.request(
+                    "session/resume",
+                    SessionResumeParams(
+                        session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                    ),
+                )
+                await _run_turn(client_other, sid, "in the other process")
+                await client_other.request(
+                    "session/stop", SessionStopParams(session_id=sid)
+                )
+            back = await client.request(
+                "session/resume",
+                SessionResumeParams(
+                    session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                ),
+            )
+            held_after_switching_back = held_session_ids(sessions_dir)
+            await _run_turn(client, sid, "back")
+            history = SessionReadResponse.model_validate(
+                await client.request("session/read", SessionReadParams(session_id=sid))
+            ).state.history
+    finally:
+        await other_services.close()
+
+    # Assert
+    assert sid in held_before_switch
+    assert switched_to != sid
+    assert sid not in held_after_switch
+    assert switched_to in held_after_switch
+    assert resumed["state"]["session"]["id"] == sid
+    assert back["state"]["session"]["id"] == sid
+    assert sid in held_after_switching_back
+    assert [
+        block.text
+        for entry in history or ()
+        if entry.type == "message" and entry.role == "user"
+        for block in entry.content
+        if isinstance(block, TextContentBlock)
+    ] == ["first", "in the other process", "back"]
+
+
+@pytest.mark.asyncio
+async def test_switching_away_from_a_target_session_a_follower_keeps_loaded_holds_it_until_it_unloads(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A stored target Session B, and a channel that ran a Turn in target
+        Session A while a follower, such as a subagent, keeps A loaded.
+    *Do*: Switch the channel to B, resume A from another process, end the follower and
+        wait out the deferred unload, then resume A from the other process again.
+    *Assert*: A stays held, and the other process is refused as busy, until the
+        deferred unload; the other process then resumes A and runs a Turn in it.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        stored = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        stored_id = stored.state.session.id
+        await _run_turn(client, stored_id, "stored")
+        await client.request("session/stop", SessionStopParams(session_id=stored_id))
+
+    other_services = ProcessServices.create()
+    try:
+        async with _open_channel(process_services) as (client, _):
+            started = SessionStartResponse.model_validate(
+                await client.request(
+                    "session/start",
+                    SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+                )
+            )
+            sid = started.state.session.id
+            await _run_turn(client, sid, "first")
+            store = process_services.target_runtimes.for_storage_root(
+                str(sessions_dir)
+            )._store
+            assert store is not None
+
+            async with store._manager.following(sid):
+                # Do
+                switched_to = await _switch_by_resume(client, sid, workdir, stored_id)
+                held_while_followed = held_session_ids(sessions_dir)
+                async with _open_channel(other_services) as (client_other, _):
+                    with pytest.raises(AppServerResponseError) as refused:
+                        await client_other.request(
+                            "session/resume",
+                            SessionResumeParams(
+                                session_id=sid,
+                                agent_config=AgentConfig(cwd=str(workdir)),
+                            ),
+                        )
+                deferred_unload = store._deferred_unloads.get(sid)
+                assert deferred_unload is not None
+
+            async with asyncio.timeout(10):
+                await deferred_unload
+            held_after_unload = held_session_ids(sessions_dir)
+            async with _open_channel(other_services) as (client_other, _):
+                resumed = await client_other.request(
+                    "session/resume",
+                    SessionResumeParams(
+                        session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                    ),
+                )
+                await _run_turn(client_other, sid, "in the other process")
+                history = SessionReadResponse.model_validate(
+                    await client_other.request(
+                        "session/read", SessionReadParams(session_id=sid)
+                    )
+                ).state.history
+                await client_other.request(
+                    "session/stop", SessionStopParams(session_id=sid)
+                )
+    finally:
+        await other_services.close()
+
+    # Assert
+    assert switched_to == stored_id
+    assert sid in held_while_followed
+    assert refused.value.error.code is ProtocolErrorCode.CONFLICT
+    # Vibe's lease refuses with its holder's details; the runtime's lock alone
+    # would refuse with the same code but without them.
+    assert refused.value.error.data == {
+        "harnessCode": "session_busy",
+        "details": {"session_id": sid, "process_id": os.getpid()},
+    }
+    assert sid not in held_after_unload
+    assert resumed["state"]["session"]["id"] == sid
+    assert [
+        block.text
+        for entry in history or ()
+        if entry.type == "message" and entry.role == "user"
+        for block in entry.content
+        if isinstance(block, TextContentBlock)
+    ] == ["first", "in the other process"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "params", "saved"),
+    [
+        ("session/pin", {"pinned": True}, "pinnedAt"),
+        ("session/archive", {"archived": True}, "archivedAt"),
+        # Refused unless saved: an answer means it was.
+        ("session/markAsUnseen", {}, None),
+        ("session/move", {"project": {"kind": "none"}}, None),
+    ],
+    ids=["pin", "archive", "mark-unseen", "move"],
+)
+async def test_changing_a_switched_away_target_session_a_follower_keeps_loaded_uses_its_lease(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+    method: str,
+    params: dict[str, Any],
+    saved: str | None,
+) -> None:
+    """*Prepare*: A stored target Session B, and a channel that ran a Turn in target
+        Session A while a follower keeps A loaded.
+    *Do*: Switch the channel to B, pin, archive, mark as unseen or move A from
+        the same process, then resume A from another process.
+    *Assert*: The change is saved rather than refused as open elsewhere; A stays
+        held and the other process is still refused as busy.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        stored = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        stored_id = stored.state.session.id
+        await _run_turn(client, stored_id, "stored")
+        await client.request("session/stop", SessionStopParams(session_id=stored_id))
+
+    other_services = ProcessServices.create()
+    try:
+        async with _open_channel(process_services) as (client, _):
+            started = SessionStartResponse.model_validate(
+                await client.request(
+                    "session/start",
+                    SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+                )
+            )
+            sid = started.state.session.id
+            await _run_turn(client, sid, "first")
+            store = process_services.target_runtimes.for_storage_root(
+                str(sessions_dir)
+            )._store
+            assert store is not None
+
+            async with store._manager.following(sid):
+                # Do
+                await _switch_by_resume(client, sid, workdir, stored_id)
+                changed = await client.request(method, {"sessionId": sid, **params})
+                held_after_change = held_session_ids(sessions_dir)
+                async with _open_channel(other_services) as (client_other, _):
+                    with pytest.raises(AppServerResponseError) as refused:
+                        await client_other.request(
+                            "session/resume",
+                            SessionResumeParams(
+                                session_id=sid,
+                                agent_config=AgentConfig(cwd=str(workdir)),
+                            ),
+                        )
+    finally:
+        await other_services.close()
+
+    # Assert
+    assert saved is None or changed[saved] is not None
+    assert sid in held_after_change
+    assert refused.value.error.code is ProtocolErrorCode.CONFLICT
+    assert refused.value.error.data == {
+        "harnessCode": "session_busy",
+        "details": {"session_id": sid, "process_id": os.getpid()},
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_idle_only_archive_refuses_a_switched_away_target_session_a_follower_keeps_loaded(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A stored target Session B, and a channel that ran a Turn in target
+        Session A while a follower keeps A loaded.
+    *Do*: Switch the channel to B, then archive A with ``requireIdle`` from the
+        same process.
+    *Assert*: The archive is refused as busy, and A stays unarchived and held.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        stored_id, store = await _start_target_session(
+            client, process_services, sessions_dir, workdir
+        )
+        await client.request("session/stop", SessionStopParams(session_id=stored_id))
+
+    async with _open_channel(process_services) as (client, _):
+        sid, store = await _start_target_session(
+            client, process_services, sessions_dir, workdir
+        )
+        async with store._manager.following(sid):
+            await _switch_by_resume(client, sid, workdir, stored_id)
+            # Do
+            with pytest.raises(AppServerResponseError) as refused:
+                await client.request(
+                    "session/archive",
+                    {"sessionId": sid, "archived": True, "requireIdle": True},
+                )
+            held_after_refusal = held_session_ids(sessions_dir)
+            listed = await client.request("session/list", {"includeArchived": True})
+
+    # Assert
+    assert refused.value.error.code is ProtocolErrorCode.CONFLICT
+    refusal = refused.value.error.data
+    assert isinstance(refusal, dict)
+    assert refusal["refusal"] == "busy"
+    assert sid in held_after_refusal
+    assert [
+        item.get("archivedAt") for item in listed["items"] if item["id"] == sid
+    ] == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_lent_target_session_lease_outlasts_the_deferred_unload_until_given_back(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A target Session a channel has open while a follower keeps it
+        loaded.
+    *Do*: Borrow its lease while the channel has it open; stop it and borrow the
+        lease for a write to its files; end the follower and wait out the deferred
+        unload; resume it from another process; give the lease back.
+    *Assert*: The lease of an open Session is not lent. The lent lease keeps the
+        Session held, and refuses the other process, after the unload; once given
+        back, the Session is no longer held.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    other_services = ProcessServices.create()
+    try:
+        async with _open_channel(process_services) as (client, _):
+            started = SessionStartResponse.model_validate(
+                await client.request(
+                    "session/start",
+                    SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+                )
+            )
+            sid = started.state.session.id
+            await _run_turn(client, sid, "first")
+            store = process_services.target_runtimes.for_storage_root(
+                str(sessions_dir)
+            )._store
+            assert store is not None
+
+            async with store._manager.following(sid):
+                # Do
+                lent_while_open = await store.borrow_lease(sid)
+                await client.request("session/stop", SessionStopParams(session_id=sid))
+                lent = await store.borrow_lease(sid)
+                deferred_unload = store._deferred_unloads.get(sid)
+                assert deferred_unload is not None
+        async with asyncio.timeout(10):
+            await deferred_unload
+        held_while_lent = held_session_ids(sessions_dir)
+        async with _open_channel(other_services) as (client_other, _):
+            with pytest.raises(AppServerResponseError) as refused:
+                await client_other.request(
+                    "session/resume",
+                    SessionResumeParams(
+                        session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                    ),
+                )
+        await store.return_lease(sid)
+        held_after_return = held_session_ids(sessions_dir)
+    finally:
+        await other_services.close()
+
+    # Assert
+    assert not lent_while_open
+    assert lent
+    assert sid in held_while_lent
+    assert refused.value.error.code is ProtocolErrorCode.CONFLICT
+    assert sid not in held_after_return
+
+
+@pytest.mark.asyncio
+async def test_an_open_here_waits_for_a_write_that_borrowed_the_target_session_lease(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A closed target Session a follower keeps loaded, whose lease the
+        store lent for a write to its files.
+    *Do*: Resume it from this process, then give the lease back.
+    *Assert*: The resume waits for the lease to be given back, then opens the
+        Session.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        started = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        sid = started.state.session.id
+        await _run_turn(client, sid, "first")
+        store = process_services.target_runtimes.for_storage_root(
+            str(sessions_dir)
+        )._store
+        assert store is not None
+
+        async with store._manager.following(sid):
+            await client.request("session/stop", SessionStopParams(session_id=sid))
+            assert await store.borrow_lease(sid)
+            async with _open_channel(process_services) as (client_again, _):
+                # Do
+                resume = asyncio.create_task(
+                    client_again.request(
+                        "session/resume",
+                        SessionResumeParams(
+                            session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                        ),
+                    )
+                )
+                await asyncio.sleep(0.5)
+                waited = not resume.done()
+                await store.return_lease(sid)
+                # Under the bounded wait: giving the lease back wakes the open.
+                async with asyncio.timeout(2):
+                    resumed = await resume
+
+    # Assert
+    assert waited
+    assert resumed["state"]["session"]["id"] == sid
+
+
+@pytest.mark.asyncio
+async def test_an_open_here_is_refused_when_a_write_keeps_the_borrowed_lease_past_the_wait(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A closed target Session a follower keeps loaded, whose lease the
+        store lent for a write to its files, and a short bound on the wait.
+    *Do*: Resume it from this process without giving the lease back.
+    *Assert*: The resume is refused as busy, naming this process.
+    """
+    monkeypatch.setattr(_target_session_store, "_MAINTENANCE_WAIT_SECONDS", 0.2)
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        started = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        sid = started.state.session.id
+        await _run_turn(client, sid, "first")
+        store = process_services.target_runtimes.for_storage_root(
+            str(sessions_dir)
+        )._store
+        assert store is not None
+
+        async with store._manager.following(sid):
+            await client.request("session/stop", SessionStopParams(session_id=sid))
+            assert await store.borrow_lease(sid)
+            try:
+                async with _open_channel(process_services) as (client_again, _):
+                    # Do
+                    with pytest.raises(AppServerResponseError) as refused:
+                        await client_again.request(
+                            "session/resume",
+                            SessionResumeParams(
+                                session_id=sid,
+                                agent_config=AgentConfig(cwd=str(workdir)),
+                            ),
+                        )
+            finally:
+                await store.return_lease(sid)
+
+    # Assert
+    assert refused.value.error.code is ProtocolErrorCode.CONFLICT
+    assert refused.value.error.data == {
+        "harnessCode": "session_busy",
+        "details": {"session_id": sid, "process_id": os.getpid()},
+    }
+
+
+async def _start_target_session(
+    client: AppServerClient,
+    process_services: ProcessServices,
+    sessions_dir: Path,
+    workdir: Path,
+) -> tuple[str, _target_session_store.TargetSessionStore]:
+    """Start a target Session, run a Turn in it, and return it with its store."""
+    started = SessionStartResponse.model_validate(
+        await client.request(
+            "session/start",
+            SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+        )
+    )
+    sid = started.state.session.id
+    await _run_turn(client, sid, "first")
+    store = process_services.target_runtimes.for_storage_root(str(sessions_dir))._store
+    assert store is not None
+    return sid, store
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_unload_that_fails_gives_up_the_target_session_lease(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session stopped while a follower keeps it loaded, and an
+        unload that fails.
+    *Do*: End the follower and wait out the deferred unload.
+    *Assert*: The deferred unload fails, and the Session is no longer held.
+    """
+    _, sessions_dir, workdir, _ = target_env
+
+    async def fail_unload(session_id: str) -> bool:
+        raise RuntimeError(f"unload of {session_id} failed")
+
+    async with _open_channel(process_services) as (client, _):
+        sid, store = await _start_target_session(
+            client, process_services, sessions_dir, workdir
+        )
+        with monkeypatch.context() as patch:
+            async with store._manager.following(sid):
+                await client.request("session/stop", SessionStopParams(session_id=sid))
+                held_while_followed = held_session_ids(sessions_dir)
+                deferred_unload = store._deferred_unloads.get(sid)
+                assert deferred_unload is not None
+                patch.setattr(store, "_unload_session", fail_unload)
+            # Do
+            with pytest.raises(RuntimeError, match="failed"):
+                async with asyncio.timeout(10):
+                    await deferred_unload
+        held_after_failure = held_session_ids(sessions_dir)
+
+    # Assert
+    assert sid in held_while_followed
+    assert sid not in held_after_failure
+
+
+@pytest.mark.asyncio
+async def test_closing_the_target_store_waits_for_a_lease_release_a_deferred_unload_started(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target Session stopped while a follower keeps it loaded, and a
+        lease release that blocks until let go.
+    *Do*: End the follower so the deferred unload starts releasing the lease,
+        close the store, then let the release go.
+    *Assert*: The close waits for the release it cancelled, and the Session is
+        no longer held once the close returns.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    releasing = threading.Event()
+    let_go = threading.Event()
+    release = _target_session_store.SessionLease.release
+
+    def blocked_release(lease: _target_session_store.SessionLease) -> None:
+        releasing.set()
+        let_go.wait(10)
+        release(lease)
+
+    async with _open_channel(process_services) as (client, _):
+        sid, store = await _start_target_session(
+            client, process_services, sessions_dir, workdir
+        )
+        async with store._manager.following(sid):
+            await client.request("session/stop", SessionStopParams(session_id=sid))
+            monkeypatch.setattr(
+                _target_session_store.SessionLease, "release", blocked_release
+            )
+    try:
+        assert await asyncio.to_thread(releasing.wait, 10)
+        # Do
+        closing = asyncio.create_task(store.close())
+        done, _ = await asyncio.wait({closing}, timeout=1)
+        closed_before_release = bool(done)
+    finally:
+        let_go.set()
+    async with asyncio.timeout(10):
+        await closing
+    held_after_close = held_session_ids(sessions_dir)
+
+    # Assert
+    assert not closed_before_release
+    assert sid not in held_after_close
+
+
+@pytest.mark.asyncio
+async def test_a_target_open_that_fails_after_loading_keeps_the_lease_until_the_deferred_unload(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A stored target Session, and a resume that fails after loading
+        it, once a follower keeps it loaded.
+    *Do*: Resume it, resume it from another process, end the follower and wait
+        out the deferred unload, then resume it from the other process again.
+    *Assert*: The Session stays held, and the other process is refused as busy,
+        until the deferred unload; the other process then resumes it.
+    """
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendHostAdapter,
+    )
+
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        sid, store = await _start_target_session(
+            client, process_services, sessions_dir, workdir
+        )
+        await client.request("session/stop", SessionStopParams(session_id=sid))
+
+    other_services = ProcessServices.create()
+    try:
+        async with AsyncExitStack() as follower:
+
+            async def fail_prepare(
+                _self: object, _backend: object, restore_coro: Any, **_kwargs: object
+            ) -> None:
+                restore_coro.close()
+                await follower.enter_async_context(store._manager.following(sid))
+                raise RuntimeError("prepare failed")
+
+            async with _open_channel(process_services) as (client, _):
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        UnifiedHarnessBackendHostAdapter,
+                        "_prepare_opened_backend",
+                        fail_prepare,
+                    )
+                    # Do
+                    with pytest.raises(AppServerResponseError):
+                        await client.request(
+                            "session/resume",
+                            SessionResumeParams(
+                                session_id=sid,
+                                agent_config=AgentConfig(cwd=str(workdir)),
+                            ),
+                        )
+            held_after_failure = held_session_ids(sessions_dir)
+            async with _open_channel(other_services) as (client_other, _):
+                with pytest.raises(AppServerResponseError) as refused:
+                    await client_other.request(
+                        "session/resume",
+                        SessionResumeParams(
+                            session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                        ),
+                    )
+            deferred_unload = store._deferred_unloads.get(sid)
+            assert deferred_unload is not None
+        async with asyncio.timeout(10):
+            await deferred_unload
+        held_after_unload = held_session_ids(sessions_dir)
+        async with _open_channel(other_services) as (client_other, _):
+            resumed = await client_other.request(
+                "session/resume",
+                SessionResumeParams(
+                    session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                ),
+            )
+            await client_other.request(
+                "session/stop", SessionStopParams(session_id=sid)
+            )
+    finally:
+        await other_services.close()
+
+    # Assert
+    assert sid in held_after_failure
+    assert refused.value.error.data == {
+        "harnessCode": "session_busy",
+        "details": {"session_id": sid, "process_id": os.getpid()},
+    }
+    assert sid not in held_after_unload
+    assert resumed["state"]["session"]["id"] == sid
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_target_session_a_follower_keeps_loaded_gives_up_its_lease(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A target Session stopped while a follower keeps it loaded.
+    *Do*: Delete it from another channel while the follower still keeps it
+        loaded.
+    *Assert*: The deferred unload is cancelled, and the Session is no longer
+        held.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        sid, store = await _start_target_session(
+            client, process_services, sessions_dir, workdir
+        )
+        async with store._manager.following(sid):
+            await client.request("session/stop", SessionStopParams(session_id=sid))
+            held_while_followed = held_session_ids(sessions_dir)
+            deferred_unload = store._deferred_unloads.get(sid)
+            assert deferred_unload is not None
+            async with _open_channel(process_services) as (client_again, _):
+                # Do
+                await client_again.request(
+                    "session/delete", SessionDeleteParams(session_id=sid)
+                )
+            held_after_delete = held_session_ids(sessions_dir)
+
+    # Assert
+    assert sid in held_while_followed
+    assert deferred_unload.cancelled()
+    assert sid not in held_after_delete
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_target_session_keeps_a_lent_lease_until_given_back(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A target Session stopped while a follower keeps it loaded, whose
+        lease the store lent for a write to its files, and unloaded since.
+    *Do*: Delete it from another channel, then give the lease back.
+    *Assert*: The Session stays held until the lease is given back.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        sid, store = await _start_target_session(
+            client, process_services, sessions_dir, workdir
+        )
+        async with store._manager.following(sid):
+            await client.request("session/stop", SessionStopParams(session_id=sid))
+            assert await store.borrow_lease(sid)
+            deferred_unload = store._deferred_unloads.get(sid)
+            assert deferred_unload is not None
+        async with asyncio.timeout(10):
+            await deferred_unload
+        async with _open_channel(process_services) as (client_again, _):
+            # Do
+            await client_again.request(
+                "session/delete", SessionDeleteParams(session_id=sid)
+            )
+        held_after_delete = held_session_ids(sessions_dir)
+        await store.return_lease(sid)
+        held_after_return = held_session_ids(sessions_dir)
+
+    # Assert
+    assert sid in held_after_delete
+    assert sid not in held_after_return
+
+
+@pytest.mark.asyncio
+async def test_closing_the_target_store_gives_up_a_lent_lease(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A target Session stopped while a follower keeps it loaded, whose
+        lease the store lent for a write to its files.
+    *Do*: Close the store, then give the lease back.
+    *Assert*: The Session is no longer held once the close returns, and giving
+        the lease back afterwards succeeds.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    async with _open_channel(process_services) as (client, _):
+        sid, store = await _start_target_session(
+            client, process_services, sessions_dir, workdir
+        )
+        async with store._manager.following(sid):
+            await client.request("session/stop", SessionStopParams(session_id=sid))
+            assert await store.borrow_lease(sid)
+    # Do
+    await store.close()
+    held_after_close = held_session_ids(sessions_dir)
+    await store.return_lease(sid)
+
+    # Assert
+    assert sid not in held_after_close
+    assert sid not in held_session_ids(sessions_dir)
+
+
+@pytest.mark.asyncio
+async def test_a_closed_target_session_write_waits_for_a_lease_release_under_way_here(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A stopped target Session whose lease file this process holds
+        under the store's lock of the Session, as a close does while it
+        releases the lease.
+    *Do*: Pin it from another channel, then end the release.
+    *Assert*: The pin waits for the release, then is saved rather than refused
+        as open in another process.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    holding = asyncio.Event()
+    let_go = asyncio.Event()
+    async with _open_channel(process_services) as (client, _):
+        sid, store = await _start_target_session(
+            client, process_services, sessions_dir, workdir
+        )
+        await client.request("session/stop", SessionStopParams(session_id=sid))
+        held_after_stop = held_session_ids(sessions_dir)
+
+        async def release_under_way() -> None:
+            async with store._session_lock(sid):
+                lease = _target_session_store.SessionLease(store._sessions.parent, sid)
+                lease.acquire()
+                holding.set()
+                await let_go.wait()
+                lease.release()
+
+        releasing = asyncio.create_task(release_under_way())
+        await holding.wait()
+        async with _open_channel(process_services) as (client_again, _):
+            # Do
+            pin = asyncio.create_task(
+                client_again.request("session/pin", {"sessionId": sid, "pinned": True})
+            )
+            await asyncio.sleep(0.3)
+            waited = not pin.done()
+            let_go.set()
+            await releasing
+            async with asyncio.timeout(5):
+                pinned = await pin
+
+    # Assert
+    assert sid not in held_after_stop
+    assert waited
+    assert pinned["pinnedAt"] is not None
+
+
+@pytest.mark.asyncio
+async def test_resuming_the_target_session_a_channel_has_open_keeps_its_lease(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A channel that ran a Turn in target Session A.
+    *Do*: Resume A on the same channel, then resume A from another process.
+    *Assert*: The reopen keeps A's lease while the old adapter closes, so the other
+        process is refused as busy, and the channel runs a Turn in A after the reopen.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    other_services = ProcessServices.create()
+    try:
+        async with _open_channel(process_services) as (client, _):
+            started = SessionStartResponse.model_validate(
+                await client.request(
+                    "session/start",
+                    SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+                )
+            )
+            sid = started.state.session.id
+            await _run_turn(client, sid, "first")
+
+            # Do
+            reopened = await client.request(
+                "session/resume",
+                SessionResumeParams(
+                    session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                ),
+            )
+            held_after_reopen = held_session_ids(sessions_dir)
+            async with _open_channel(other_services) as (client_other, _):
+                with pytest.raises(AppServerResponseError) as refused:
+                    await client_other.request(
+                        "session/resume",
+                        SessionResumeParams(
+                            session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                        ),
+                    )
+            await _run_turn(client, sid, "after the reopen")
+            history = SessionReadResponse.model_validate(
+                await client.request("session/read", SessionReadParams(session_id=sid))
+            ).state.history
+    finally:
+        await other_services.close()
+
+    # Assert
+    assert reopened["state"]["session"]["id"] == sid
+    assert sid in held_after_reopen
+    assert refused.value.error.code is ProtocolErrorCode.CONFLICT
+    assert refused.value.error.data == {
+        "harnessCode": "session_busy",
+        "details": {"session_id": sid, "process_id": os.getpid()},
+    }
+    assert [
+        block.text
+        for entry in history or ()
+        if entry.type == "message" and entry.role == "user"
+        for block in entry.content
+        if isinstance(block, TextContentBlock)
+    ] == ["first", "after the reopen"]
 
 
 @pytest.mark.asyncio
@@ -1656,46 +2685,6 @@ async def test_lazy_host_configure_storage_failure_leaves_host_uninitialized(
 
 
 @pytest.mark.asyncio
-async def test_failed_same_owner_reopen_restores_genai_spans_destination(
-    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
-    process_services: ProcessServices,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed same-owner reopen must restore the live session's TargetGenAISpans destination."""
-    from unittest.mock import MagicMock
-
-    _, sessions_dir, workdir, _ = target_env
-
-    async with _open_channel(process_services) as (client, _):
-        started = SessionStartResponse.model_validate(
-            await client.request(
-                "session/start",
-                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
-            )
-        )
-        sid = started.state.session.id
-        await _run_turn(client, sid, "seed genai spans")
-
-        host = process_services.target_runtimes.for_storage_root(str(sessions_dir))
-        assert host._store is not None
-        sentinel = MagicMock()
-        host._store._genai_spans._destinations[sid] = sentinel  # type: ignore[assignment]
-
-        async def fail_learn_left_turn(*_args: object, **_kwargs: object) -> None:
-            raise RuntimeError("reopen boom")
-
-        monkeypatch.setattr(host._store, "_learn_left_turn", fail_learn_left_turn)
-        with pytest.raises(AppServerResponseError):
-            await client.request(
-                "session/resume",
-                SessionResumeParams(
-                    session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
-                ),
-            )
-        assert host._store._genai_spans._destinations.get(sid) is sentinel
-
-
-@pytest.mark.asyncio
 async def test_close_while_followed_keeps_credentials_and_budget_until_unload(
     target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
     process_services: ProcessServices,
@@ -2332,9 +3321,10 @@ async def test_deferred_unload_releases_lock_automatically_when_external_followe
 
         assert sid in manager._sessions.records
 
-    # Exiting follower_stack releases the follower; deferred unload must evict without manual unload.
+    # Exiting follower_stack releases the follower; deferred unload must evict
+    # without manual unload, then release Vibe's lease.
     async with asyncio.timeout(2.0):
-        while sid in manager._sessions.records:
+        while sid in manager._sessions.records or sid in held_session_ids(sessions_dir):
             await asyncio.sleep(0.01)
 
     assert sid not in host._store._runtime
@@ -2536,7 +3526,6 @@ async def test_failed_post_open_same_owner_reopen_restores_live_session_bindings
         store = host._store
         prior_open = store._open[sid]
         prior_runtime = store._runtime[sid]
-        prior_genai = store._genai_spans.snapshot(sid)
 
         async def fail_seat(*_args: object, **_kwargs: object) -> None:
             raise RuntimeError("seat_terminal boom on same-owner reopen")
@@ -2553,7 +3542,6 @@ async def test_failed_post_open_same_owner_reopen_restores_live_session_bindings
         assert adapter._adapters[sid] is first.backend
         assert store._open[sid] is prior_open
         assert store._runtime[sid] is prior_runtime
-        assert store._genai_spans.snapshot(sid) == prior_genai
     finally:
         await adapter.shutdown()
         await process.close()
@@ -2744,3 +3732,201 @@ async def test_a_target_session_summarizes_from_a_message_and_goes_on_from_the_s
     assert "third question" in sent
     assert "second question" not in sent
     assert "the summary" in sent
+
+
+@pytest.mark.asyncio
+async def test_shared_target_store_isolates_catalogue_credentials_pool_and_provider_switch(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    from mistralai.vibe.harness.runtime.completion.profile import (
+        PROCESS_CATALOGUE_CACHE,
+    )
+
+    vibe_home, sessions_dir, workdir, server = target_env
+    server.keep_alive = True
+    port = server.port
+    _write_config(
+        vibe_home,
+        sessions_dir,
+        port=port,
+        active_model="gateway-alias",
+        providers_toml=(
+            f'[[providers]]\nname = "gateway"\napi_base = "http://127.0.0.1:{port}/v1"\n'
+            'api_key_env_var = "GATEWAY_API_KEY"\napi_style = "openai"\n\n'
+            f'[[providers]]\nname = "mistral"\napi_base = "http://127.0.0.1:{port}/v1"\n'
+            'api_key_env_var = "MISTRAL_API_KEY"\nbackend = "mistral"\n'
+            'extra_headers = { "x-provider-tag" = "mistral-provider" }\n\n'
+            f'[[providers]]\nname = "anthropic"\napi_base = "http://127.0.0.1:{port}"\n'
+            'api_key_env_var = "ANTHROPIC_API_KEY"\napi_style = "anthropic"\n\n'
+            '[[models]]\nname = "gateway-model"\nprovider = "gateway"\nalias = "gateway-alias"\n\n'
+            '[[models]]\nname = "mistral-cat"\nprovider = "mistral"\nalias = "mistral-alias"\n\n'
+            '[[models]]\nname = "claude-cat"\nprovider = "anthropic"\nalias = "anthropic-alias"\n'
+        ),
+    )
+    monkeypatch.setenv("GATEWAY_API_KEY", "server-gw")
+    monkeypatch.setenv("MISTRAL_API_KEY", "server-mistral")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "server-anthropic")
+    PROCESS_CATALOGUE_CACHE.clear()
+    creds_a = {
+        "GATEWAY_API_KEY": "gw-a",
+        "MISTRAL_API_KEY": "mistral-a",
+        "ANTHROPIC_API_KEY": "anthropic-a",
+    }
+    creds_b = {"MISTRAL_API_KEY": "mistral-b", "ANTHROPIC_API_KEY": "anthropic-b"}
+    try:
+        async with (
+            _open_channel(process_services, credentials=creds_a) as (client_a, _),
+            _open_channel(process_services, credentials=creds_b) as (client_b, _),
+        ):
+
+            async def _start(client: AppServerClient, model: str | None = None) -> str:
+                params = SessionStartParams(
+                    agent_config=AgentConfig(cwd=str(workdir)),
+                    model=model,
+                    session_only=model is not None,
+                )
+                sid = SessionStartResponse.model_validate(
+                    await client.request("session/start", params)
+                ).state.session.id
+                await _run_turn(client, sid, "ping")
+                return sid
+
+            sid = await _start(client_a)
+            assert not [r for r in server.requests if r.path.startswith("/v1/models/")]
+            for alias in ("mistral-alias", "anthropic-alias"):
+                params = ModelConfigWriteParams(
+                    session_id=sid, model_alias=alias, session_only=True
+                )
+                res = await client_a.request("config/model/write", params)
+                assert (
+                    ConfigWriteResponse.model_validate(res).status
+                    == RuntimeMutationStatus.APPLIED
+                )
+            for client, alias in (
+                (client_b, "mistral-alias"),
+                (client_b, "anthropic-alias"),
+                (client_a, "mistral-alias"),
+                (client_b, "anthropic-alias"),
+            ):
+                await _start(client, alias)
+    finally:
+        PROCESS_CATALOGUE_CACHE.clear()
+
+    cat_reqs = [r for r in server.requests if r.path.startswith("/v1/models/")]
+    assert [
+        (
+            r.path,
+            r.headers.get("authorization"),
+            r.headers.get("x-provider-tag"),
+            r.headers.get("x-api-key"),
+        )
+        for r in cat_reqs
+    ] == [
+        ("/v1/models/mistral-cat", "Bearer mistral-a", "mistral-provider", None),
+        ("/v1/models/claude-cat", None, None, "anthropic-a"),
+        ("/v1/models/mistral-cat", "Bearer mistral-b", "mistral-provider", None),
+        ("/v1/models/claude-cat", None, None, "anthropic-b"),
+    ]
+    assert len({r.conn_id for r in cat_reqs}) < len(cat_reqs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_style", "completion_path"),
+    [
+        ("openai", "/v1/chat/completions"),
+        ("openai-responses", "/v1/responses"),
+        ("anthropic", "/v1/messages"),
+    ],
+)
+@pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+async def test_non_mistral_target_provider_forwards_headers_keyless_and_reloads(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    api_style: str,
+    completion_path: str,
+    keyed: bool,
+) -> None:
+    from mistralai.vibe.harness.runtime.completion.profile import (
+        PROCESS_CATALOGUE_CACHE,
+    )
+
+    vibe_home, sessions_dir, workdir, server = target_env
+    is_anthropic = api_style == "anthropic"
+    model_name = "claude-custom" if is_anthropic else "gpt-custom"
+    base_suffix = "" if is_anthropic else "/v1"
+
+    def _write(static_value: str) -> None:
+        _write_config(
+            vibe_home,
+            sessions_dir,
+            port=server.port,
+            active_model="gateway-alias",
+            providers_toml=(
+                "[[providers]]\n"
+                'name = "gateway"\n'
+                f'api_base = "http://127.0.0.1:{server.port}{base_suffix}"\n'
+                f'api_key_env_var = "{"PROV_API_KEY" if keyed else ""}"\n'
+                f'api_style = "{api_style}"\n'
+                f'extra_headers = {{ "X-Static" = "{static_value}", '
+                '"X-Project-Id" = "static-fallback", '
+                '"X-Invalid" = "keep-invalid" }\n'
+                'env_http_headers = { "x-project-id" = "CLIENT_PROJECT_ID", '
+                '"x-unset" = "UNSET_HEADER_VAR", '
+                '"x-invalid" = "BAD_HEADER_VAR" }\n\n'
+                "[[models]]\n"
+                f'name = "{model_name}"\n'
+                'provider = "gateway"\n'
+                'alias = "gateway-alias"\n'
+            ),
+        )
+
+    _write("initial")
+    monkeypatch.setenv("PROV_API_KEY", "ambient-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-anthropic")
+    monkeypatch.setenv("CLIENT_PROJECT_ID", "env-project")
+    monkeypatch.setenv("BAD_HEADER_VAR", "bad\r\nvalue")
+    monkeypatch.delenv("UNSET_HEADER_VAR", raising=False)
+    PROCESS_CATALOGUE_CACHE.clear()
+    try:
+        creds = {"PROV_API_KEY": "client-key"} if keyed else None
+        async with _open_channel(process_services, credentials=creds) as (client, _):
+            sid = SessionStartResponse.model_validate(
+                await client.request(
+                    "session/start",
+                    SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+                )
+            ).state.session.id
+            await _run_turn(client, sid, "hi")
+            _write("reloaded")
+            await client.request("config/reload", ConfigReloadParams(session_id=sid))
+            await _run_turn(client, sid, "again")
+    finally:
+        PROCESS_CATALOGUE_CACHE.clear()
+
+    assert (sessions_dir / "unified" / sid / TARGET_JOURNAL).exists()
+    completions = [r for r in server.requests if r.path == completion_path]
+    assert len(completions) == 2
+    cat_reqs = [r for r in server.requests if r.path == f"/v1/models/{model_name}"]
+    assert len(cat_reqs) == (1 if is_anthropic else 0)
+    auth_header, auth_prefix = (
+        ("x-api-key", "") if is_anthropic else ("authorization", "Bearer ")
+    )
+    for req in (*completions, *cat_reqs):
+        if keyed:
+            assert req.headers.get(auth_header) == f"{auth_prefix}client-key"
+        else:
+            assert "authorization" not in req.headers
+            assert "x-api-key" not in req.headers
+        assert req.header_values.get("x-project-id") == ["env-project"]
+        assert req.headers.get("x-invalid") == "keep-invalid"
+        assert "x-unset" not in req.headers
+    assert [r.headers.get("x-static") for r in (*cat_reqs, *completions)] == [
+        *(["initial"] if cat_reqs else []),
+        "initial",
+        "reloaded",
+    ]

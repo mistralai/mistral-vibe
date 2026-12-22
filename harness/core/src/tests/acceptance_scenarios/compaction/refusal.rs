@@ -479,16 +479,12 @@ fn a_provider_error_other_than_context_overflow_is_an_ordinary_failure() {
         "details": null,
     });
 
-    runtime.apply(
-        completion_failed(
-            &agent,
-            "context_window_exceeded",
-            "provider rejected context",
-        ),
-        failed(turn_id, error.clone())
-            .observe(failed_candidate(turn_id, &agent, error.clone()))
-            .observe(turn_failed(turn_id, error)),
+    let rejection = completion_failed(
+        &agent,
+        "context_window_exceeded",
+        "provider rejected context",
     );
+    apply_agent_completion_failure(&mut runtime, &agent, rejection, turn_id, error);
 }
 
 fn refuse_as_too_long(action: &Value) -> Value {

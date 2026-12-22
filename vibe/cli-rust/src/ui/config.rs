@@ -50,20 +50,98 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let inner = Rect::new(area.x + 2, area.y + 1, area.width - 4, area.height - 2);
     app.config_screen.single_pane = inner.width < TWO_PANES_MIN;
     draw_search(app, f, Rect::new(inner.x, inner.y, inner.width, 1));
-    let help = help(app, inner.width);
-    let footer = match app.config_screen.status {
-        Some(_) => 1,
-        None => super::hint_line::height(&help, inner.width),
+    // The details are measured in the layout the scroll hint leaves them, so the hint shows from the first frame.
+    let with = help(app, inner.width, true);
+    let hints = match details_scroll(app, body_area(app, inner, &with)) {
+        true => with,
+        false => help(app, inner.width, false),
     };
-    let footer_y = inner.bottom().saturating_sub(footer);
-    let top = inner.y + 2;
-    let body = Rect::new(inner.x, top, inner.width, footer_y.saturating_sub(top + 1));
+    let body = body_area(app, inner, &hints);
     draw_body(app, f, body);
-    let footer_area = Rect::new(inner.x, footer_y, inner.width, footer);
+    let footer = footer_height(app, inner.width, &hints);
+    let footer_area = Rect::new(
+        inner.x,
+        inner.bottom().saturating_sub(footer),
+        inner.width,
+        footer,
+    );
     match &mut app.config_screen.status {
         Some(status) => draw_status(f, footer_area, status),
-        None => super::hint_line::draw(f, footer_area, &help),
+        None => super::hint_line::draw(f, footer_area, &hints),
     }
+}
+
+/// The footer's rows: the status notice, else the `hints` wrapped to `width`.
+fn footer_height(app: &App, width: u16, hints: &[Hint]) -> u16 {
+    match app.config_screen.status {
+        Some(_) => 1,
+        None => super::hint_line::height(hints, width),
+    }
+}
+
+/// The panes' area between the search row and a footer showing `hints`.
+fn body_area(app: &App, inner: Rect, hints: &[Hint]) -> Rect {
+    let footer_y = inner
+        .bottom()
+        .saturating_sub(footer_height(app, inner.width, hints));
+    let top = inner.y + 2;
+    Rect::new(inner.x, top, inner.width, footer_y.saturating_sub(top + 1))
+}
+
+/// Whether the highlighted setting's details overflow their pane in `body`, so they scroll.
+fn details_scroll(app: &App, body: Rect) -> bool {
+    if app.config_screen.edit.is_some() {
+        return false;
+    }
+    let fields = config::filtered(app);
+    let Some(field) = fields.get(app.config_screen.list.selected()) else {
+        return false;
+    };
+    let Some((area, side)) = settings_pane(app, body).and_then(details_area) else {
+        return false;
+    };
+    config_details::overflows(field, side, area)
+}
+
+/// The settings pane in `body`: beside the groups, alone when focused on a narrow screen, else hidden.
+fn settings_pane(app: &App, body: Rect) -> Option<Rect> {
+    if app.config_screen.single_pane {
+        return (config::pane(app) == Pane::Settings).then_some(body);
+    }
+    let x = body.x + groups_width(app, body.width) + 3;
+    Some(Rect::new(
+        x,
+        body.y,
+        body.right().saturating_sub(x),
+        body.height,
+    ))
+}
+
+/// The settings pane's rows under the group's title.
+fn settings_rows(area: Rect) -> Rect {
+    Rect::new(
+        area.x,
+        area.y + 2,
+        area.width,
+        area.height.saturating_sub(2),
+    )
+}
+
+/// The details in a settings pane: a side column (`true`), a strip under the list, or none when too short.
+fn details_area(area: Rect) -> Option<(Rect, bool)> {
+    let rows = settings_rows(area);
+    if rows.width >= SIDE_DETAILS_MIN {
+        let side = details_width(rows.width);
+        let column = Rect::new(rows.right() - side, rows.y, side, rows.height);
+        return Some((column, true));
+    }
+    let strip = match rows.height {
+        14.. => 5,
+        9.. => 3,
+        _ => return None,
+    };
+    let strip_area = Rect::new(rows.x, rows.bottom() - strip, rows.width, strip);
+    Some((strip_area, false))
 }
 
 /// The settings pane's width inside an `inner`-wide page.
@@ -93,22 +171,15 @@ fn editor_width(app: &App, inner: u16) -> u16 {
 
 /// Both panes with a rule between them, or the focused one alone on a narrow screen.
 fn draw_body(app: &mut App, f: &mut Frame, body: Rect) {
-    if app.config_screen.single_pane {
-        match config::pane(app) {
-            Pane::Groups => config_groups::draw(app, f, body, true),
-            Pane::Settings => draw_settings(app, f, body),
-        }
-        return;
+    if !app.config_screen.single_pane {
+        let side = groups_width(app, body.width);
+        config_groups::draw(app, f, Rect::new(body.x, body.y, side, body.height), false);
+        super::pane_rule::vertical(f, body.x + side + 1, body.y, body.height);
     }
-    let side = groups_width(app, body.width);
-    config_groups::draw(app, f, Rect::new(body.x, body.y, side, body.height), false);
-    super::pane_rule::vertical(f, body.x + side + 1, body.y, body.height);
-    let x = body.x + side + 3;
-    draw_settings(
-        app,
-        f,
-        Rect::new(x, body.y, body.right().saturating_sub(x), body.height),
-    );
+    match settings_pane(app, body) {
+        Some(settings) => draw_settings(app, f, settings),
+        None => config_groups::draw(app, f, body, true),
+    }
 }
 
 /// The open group's title, its settings and the highlighted setting's details.
@@ -121,46 +192,29 @@ fn draw_settings(app: &mut App, f: &mut Frame, area: Rect) {
     }
     f.buffer_mut()
         .set_line(area.x, area.y, &title(app), area.width);
-    let rows = Rect::new(
-        area.x,
-        area.y + 2,
-        area.width,
-        area.height.saturating_sub(2),
-    );
+    let rows = settings_rows(area);
+    let Some((details, side)) = details_area(area) else {
+        config_options::draw(app, f, rows);
+        return;
+    };
     let field = config::filtered(app)
         .get(app.config_screen.list.selected())
         .map(|field| (*field).clone());
-    if rows.width >= SIDE_DETAILS_MIN {
-        let side = details_width(rows.width);
-        let list = Rect::new(rows.x, rows.y, rows.width - side - 3, rows.height);
+    if side {
+        let list = Rect::new(rows.x, rows.y, details.x - rows.x - 3, rows.height);
         config_options::draw(app, f, list);
-        super::pane_rule::vertical(f, rows.right() - side - 2, rows.y, rows.height);
-        let details = Rect::new(rows.right() - side, rows.y, side, rows.height);
+        super::pane_rule::vertical(f, details.x - 2, rows.y, rows.height);
         if editing {
             config_edit::draw(app, f, details, None);
             return;
         }
-        if let Some(field) = field {
-            config_details::draw(app, f, details, &field, true);
-        }
-        return;
+    } else {
+        let list = Rect::new(rows.x, rows.y, rows.width, details.y - rows.y - 1);
+        config_options::draw(app, f, list);
+        super::pane_rule::horizontal(f, rows.x, details.y - 1, rows.width);
     }
-    let strip = match rows.height {
-        14.. => 5,
-        9.. => 3,
-        _ => 0,
-    };
-    let list_height = rows
-        .height
-        .saturating_sub(if strip > 0 { strip + 1 } else { 0 });
-    config_options::draw(app, f, Rect::new(rows.x, rows.y, rows.width, list_height));
-    if strip == 0 {
-        return;
-    }
-    super::pane_rule::horizontal(f, rows.x, rows.y + list_height, rows.width);
     if let Some(field) = field {
-        let details = Rect::new(rows.x, rows.y + list_height + 1, rows.width, strip);
-        config_details::draw(app, f, details, &field, false);
+        config_details::draw(app, f, details, &field, side);
     }
 }
 
@@ -194,7 +248,8 @@ fn crumb(app: &App) -> String {
     }
 }
 
-fn help(app: &App, inner: u16) -> Vec<Hint> {
+/// The footer's hints; `scroll` adds the details' scroll hint.
+fn help(app: &App, inner: u16, scroll: bool) -> Vec<Hint> {
     if app.config_screen.edit.is_some() {
         return config_edit::hints(app, editor_width(app, inner));
     }
@@ -213,8 +268,7 @@ fn help(app: &App, inner: u16) -> Vec<Hint> {
     if pane == Pane::Settings {
         list.push((key::CTRL_R, action::RESET));
     }
-    let details = &screen.details;
-    if details.lines > details.visible {
+    if scroll {
         list.push((key::SHIFT_ARROWS, action::SCROLL_DETAILS));
     }
     list.push(

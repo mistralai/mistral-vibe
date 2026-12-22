@@ -157,7 +157,7 @@ mod tests {
             "agent system prompt",
         ))];
         messages.extend(history);
-        messages.push(prompt_message(extra));
+        messages.push(prompt_message(None, extra));
         messages
     }
 

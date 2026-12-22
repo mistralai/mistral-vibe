@@ -34,8 +34,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         Some(confirm) => list::lay_out_confirm(confirm, width),
         None => list::lay_out(&app.hooks, width),
     });
-    let details_width = area.width.saturating_sub(6) as usize;
-    let details = list::lay_out_details(&app.hooks, details_width);
+    let details_width = area.width.saturating_sub(browser_box::GUTTER) as usize;
     let detail_rows = match list::details_height(&app.hooks, details_width) {
         0 => 0,
         tallest => tallest.min(max_visible / 2) as u16 + 1,
@@ -45,7 +44,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let help = help(app);
     let height = visible + detail_rows + error + browser_box::chrome(true, area.width, &help);
     super::bottom_app::draw(app, f, area, height, kind, |app, f, area| {
-        draw_list(app, f, area, &lines, &details, detail_rows, &help)
+        draw_list(app, f, area, &lines, detail_rows, &help)
     });
 }
 
@@ -81,7 +80,6 @@ fn draw_list(
     f: &mut Frame,
     area: Rect,
     lines: &[VisualLine],
-    details: &[VisualLine],
     detail_rows: u16,
     help: &[Hint],
 ) {
@@ -104,7 +102,21 @@ fn draw_list(
     let detail_rows = detail_rows.min(body.saturating_sub(3));
     if detail_rows > 0 {
         let pane = browser_box::pane(area, true, 0, detail_rows - 1);
-        browser_box::draw_lines(app, f, area, pane, details, 0, MouseTarget::BottomApp);
+        let rows = pane.height.into();
+        let details = browser_box::fit(area.width, rows, |width| {
+            list::lay_out_details(&app.hooks, width)
+        });
+        let offset = details_offset(app, details.len(), pane.height);
+        crate::mouse::register_region(app, pane, MouseTarget::HooksDetails);
+        browser_box::draw_lines(
+            app,
+            f,
+            area,
+            pane,
+            &details,
+            offset,
+            MouseTarget::HooksDetails,
+        );
         let rule = browser_box::pane(area, true, detail_rows - 1, 1);
         let style = theme::on_bg::border();
         let width = usize::from(rule.width.saturating_sub(4));
@@ -117,6 +129,14 @@ fn draw_list(
     browser_box::draw_list(app, f, area, list_area, lines, target);
     draw_error(app, f, area, help);
     browser_box::draw_help(f, area, help);
+}
+
+/// The details pane's scroll over `lines` in `height` rows; a newly highlighted hook starts at the top.
+fn details_offset(app: &mut App, lines: usize, height: u16) -> usize {
+    let shown = rows::highlighted(&app.hooks)
+        .map(|(file, hook)| format!("{}\n{}", file.path, hook.name))
+        .unwrap_or_default();
+    app.hooks.details.show(&shown, lines, usize::from(height)).0
 }
 
 fn draw_form(app: &mut App, f: &mut Frame, area: Rect, help: &[Hint]) {

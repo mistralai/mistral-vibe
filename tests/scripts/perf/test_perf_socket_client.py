@@ -253,16 +253,6 @@ def test_the_shared_transport_refuses_more_than_one_process() -> None:
         sessions.SessionsSpec(transport="shared-socket", processes=2)
 
 
-@pytest.mark.asyncio
-async def test_the_shared_transport_refuses_the_target_runtime(tmp_path: Path) -> None:
-    launcher = Launcher(Variant(".", "target"), tmp_path, "0" * 40)
-
-    with pytest.raises(ValueError, match="local runtime"):
-        await sessions.shared_socket(
-            launcher, tmp_path / "home", tmp_path, tmp_path / "err"
-        )
-
-
 @dataclass(frozen=True)
 class _StubLauncher(Launcher):
     """A variant whose environment carries the server's private variables, with a fixed build."""
@@ -307,12 +297,15 @@ class _RecordedServer:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("host_platform")
+@pytest.mark.parametrize(
+    ("runtime", "target_env"), [("local", "false"), ("target", "true")]
+)
 async def test_the_shared_transport_sends_the_environment_without_the_server_s_variables(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: str, target_env: str
 ) -> None:
     _RecordedServer.made = []
     monkeypatch.setattr(sessions, "SocketAppServer", _RecordedServer)
-    launcher = _StubLauncher(Variant(str(tmp_path)), tmp_path, "0" * 40)
+    launcher = _StubLauncher(Variant(str(tmp_path), runtime), tmp_path, "0" * 40)
 
     await sessions.shared_socket(
         launcher, tmp_path / "home", tmp_path, tmp_path / "err"
@@ -330,6 +323,7 @@ async def test_the_shared_transport_sends_the_environment_without_the_server_s_v
     assert not [k for k in sent if k.startswith(("VIBE_SHARED_", "VIBE_APP_SERVER_"))]
     assert sent["VIBE_TEST_DISABLE_KEYRING"] == "1"
     assert sent["PERF_FAKE_API_KEY"] == "perf"
+    assert sent["VIBE_EXPERIMENTAL_TARGET_RUNTIME"] == target_env
     assert fields["command"][-5:] == [
         "--shared",
         "--build",

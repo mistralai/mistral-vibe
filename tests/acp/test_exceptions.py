@@ -12,6 +12,7 @@ from vibe.acp.exceptions import (
     UNAUTHENTICATED,
     CompactionError,
     ConfigurationError,
+    ContextTooLongError,
     CredentialUnavailableError,
     ImagesNotSupportedError,
     UnauthenticatedError,
@@ -148,6 +149,39 @@ def test_context_too_long_points_to_commands_acp_has() -> None:
     assert "/rewind" not in str(error)
     assert "/compact" in str(error)
     assert "new session" in str(error)
+
+
+def test_context_too_long_after_compaction_keeps_its_code_and_message() -> None:
+    # The harness names no provider or model when compacting could not help.
+    message = (
+        "The provider refused the request as too long even after compaction. "
+        "Check the model's context window."
+    )
+    error = from_public_error(
+        PublicError(
+            code=TurnErrorCode.CONTEXT_TOO_LONG,
+            message=message,
+            details={
+                "reason": "after_compaction",
+                "provider_message": "Prompt contains 140000 tokens, too large",
+                "provider_details": {},
+            },
+        )
+    )
+
+    assert isinstance(error, ContextTooLongError)
+    assert error.code == CONTEXT_TOO_LONG
+    assert str(error) == message
+    assert error.data == {"reason": "after_compaction"}
+
+
+def test_context_too_long_without_details_maps_to_context_too_long() -> None:
+    error = from_public_error(
+        PublicError(code=TurnErrorCode.CONTEXT_TOO_LONG, message="Context too long")
+    )
+
+    assert error.code == CONTEXT_TOO_LONG
+    assert "/compact" in str(error)
 
 
 def test_invalid_api_key_maps_to_unauthenticated() -> None:

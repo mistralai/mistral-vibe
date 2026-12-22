@@ -119,7 +119,6 @@ impl PtySetup {
             .env("NO_COLOR", "1")
             .env_remove("MISTRAL_API_KEY")
             .env_remove("VIBE_ACTIVE_MODEL")
-            .env_remove("VIBE_CLI_OIDC_ENABLED")
             .env_remove("VIBE_APP_SERVER_BIN")
             .env_remove("VIBE_APP_SERVER_CWD")
             .env_remove("VIBE_REPLAY_FIXTURE")

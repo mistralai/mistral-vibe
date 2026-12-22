@@ -295,7 +295,17 @@ fn hello_refusals_report_a_closed_set_of_reasons() {
     assert_eq!(code("started_by_a_session"), "started_by_a_session");
     assert_eq!(code("build_mismatch"), "build_mismatch");
     assert_eq!(code("overloaded"), "overloaded");
+    assert_eq!(code("check_failed"), "check_failed");
     assert_eq!(code("something /secret/path"), "not_allowed");
+}
+
+#[test]
+fn a_check_that_failed_says_so_rather_than_refusing_this_cli() {
+    assert_eq!(
+        FallbackReason::HelloRefused("check_failed".into()).line(),
+        "Using a private app server: the shared app server failed while checking this CLI (see \
+         vibe.log)."
+    );
 }
 
 #[test]

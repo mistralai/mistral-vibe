@@ -168,7 +168,8 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, panes: &Panes) {
     let intro = panes.intro.len().min(room) as u16;
     if intro > 0 {
         let pane = browser_box::pane(area, search, 0, intro);
-        browser_box::draw_lines(app, f, area, pane, &panes.intro, 0, MouseTarget::Skills);
+        let shown = &panes.intro[..usize::from(intro)];
+        browser_box::draw_lines(app, f, area, pane, shown, 0, MouseTarget::Skills);
     }
     let shown_rows = panes
         .shown_rows

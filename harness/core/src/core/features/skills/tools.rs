@@ -6,30 +6,29 @@
 use schemars::JsonSchema;
 use serde_json::Value;
 
-use crate::core::features::catalogs::CatalogPlacement;
+use crate::core::config::HarnessConfig;
 use crate::core::tools::external::RuntimeBuiltinToolName;
 use crate::core::tools::schema::ToolSchema;
 
-use super::SkillDefinition;
+use super::SkillListing;
 
-/// The `skill` tool description, naming where the skills catalog is.
-macro_rules! description {
-    ($catalog:literal) => {
-        concat!(
-            "Load a specialized skill that provides domain-specific instructions and workflows. ",
-            "When a task matches one of the available skills listed in ",
-            $catalog,
-            ", call this tool with the exact skill name to load the full skill instructions. ",
-            "Only listed names are valid. Call exactly with {\"name\":\"<exact name>\"}; ",
-            "no other argument keys are accepted."
-        )
-    };
+/// The `skill` tool description, naming where skills are listed: `location` follows
+/// "listed in".
+fn description(location: &str) -> String {
+    format!(
+        "Load a specialized skill that provides domain-specific instructions and workflows. \
+         When a task matches one of the available skills listed in {location}, call this tool \
+         with the exact skill name to load the full skill instructions. Only listed names are \
+         valid. Call exactly with {{\"name\":\"<exact name>\"}}; no other argument keys are \
+         accepted."
+    )
 }
 
-const DESCRIPTION: &str = description!("your system prompt");
+/// Where skills are listed with catalogs in the system prompt.
+const SYSTEM_PROMPT_LOCATION: &str = "your system prompt";
 
-/// [`DESCRIPTION`] for a Session whose catalogs are instructions.
-const INSTRUCTIONS_CATALOG_DESCRIPTION: &str = description!("`## Skill catalog`");
+/// [`SYSTEM_PROMPT_LOCATION`] for a Session whose catalogs are instructions.
+const INSTRUCTIONS_CATALOG_LOCATION: &str = "`## Skill catalog`";
 
 #[derive(JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -70,41 +69,48 @@ impl ToolName {
 
 pub(crate) struct ToolSpec {
     pub(crate) name: ToolName,
-    pub(crate) description: &'static str,
+    pub(crate) description: String,
     pub(crate) input_schema: Value,
     pub(crate) output_schema: Value,
 }
 
 pub(crate) struct DirectToolSpec {
     pub(crate) name: ToolName,
-    pub(crate) description: &'static str,
+    pub(crate) description: String,
     pub(crate) input_schema: Value,
 }
 
 pub(crate) fn tool() -> ToolSpec {
     ToolSpec {
         name: ToolName::Read,
-        description: DESCRIPTION,
+        description: description(SYSTEM_PROMPT_LOCATION),
         input_schema: SkillReadArguments::tool_schema(),
         output_schema: SkillReadResult::tool_schema(),
     }
 }
 
-/// The model-facing `skill` tool, whose description says where the catalog is.
-pub(crate) fn direct_tool<'a>(
-    mode: super::Mode,
-    skills: impl IntoIterator<Item = &'a SkillDefinition>,
-    catalogs: CatalogPlacement,
-) -> Option<DirectToolSpec> {
-    if !mode.exposes(skills) {
+/// The model-facing `skill` tool, whose description says where the skills are listed. With
+/// catalogs as instructions and a catalog skill, it names the catalog alone, as the system
+/// prompt's name rule does: the `core.skills` note names connector skills.
+pub(crate) fn direct_tool(config: &HarnessConfig) -> Option<DirectToolSpec> {
+    if !super::exposed(config) {
         return None;
     }
+    let listing = SkillListing::of(config);
+    let prompts = &config.settings.prompts.skills;
+    let location = match (
+        listing.names_connector_skills,
+        listing.cataloged,
+        config.settings.context.catalogs.is_system_prompt(),
+    ) {
+        (true, false, _) => prompts.tool_description_location_without_catalog.as_str(),
+        (true, true, true) => prompts.tool_description_location.as_str(),
+        (_, _, true) => SYSTEM_PROMPT_LOCATION,
+        (_, _, false) => INSTRUCTIONS_CATALOG_LOCATION,
+    };
     Some(DirectToolSpec {
         name: ToolName::Read,
-        description: match catalogs {
-            CatalogPlacement::SystemPrompt => DESCRIPTION,
-            CatalogPlacement::Instructions => INSTRUCTIONS_CATALOG_DESCRIPTION,
-        },
+        description: description(location),
         input_schema: SkillReadArguments::tool_schema(),
     })
 }

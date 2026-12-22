@@ -1,9 +1,11 @@
 """What another session's message and a handed task look like to the model,
 and how public history shows them.
 
-The model reads who sent a message from a ``<session_message/>`` block ahead
-of it; clients read the same from a ``vibe.session_message`` display marker,
-and public history drops the block. A task one session hands another carries a
+The model reads who sent a message from the ``<session_message>`` block
+opening it and where it ends from the ``</session_message>`` block closing it,
+so a prompt the user types next is not read as part of it; clients read the
+sender from a ``vibe.session_message`` display marker, and public history drops
+both blocks. A task one session hands another carries a
 ``<started_by_session>`` block telling the model its final reply goes back to
 the session that started it; public history and the session preview drop it.
 The adapter marks a handed task as a message from the session that started it,
@@ -40,8 +42,9 @@ type ReplyDropReason = Literal["archived", "gone", "refused"]
 
 _SESSION_MESSAGE_HEADER = re.compile(
     r'<session_message from_session_id="[^"]*"(?: from_title="[^"]*")?'
-    r'(?: awaiting_answer="true")?(?: report="true")?/>'
+    r'(?: awaiting_answer="true")?(?: report="true")?/?>'
 )
+SESSION_MESSAGE_END: Final = "</session_message>"
 _HANDED_TASK = re.compile(
     r'<started_by_session session_id="[^"]*">\n.*\n</started_by_session>', re.DOTALL
 )
@@ -71,7 +74,7 @@ def session_message_header(
     reported = ' report="true"' if report else ""
     return (
         f'<session_message from_session_id="{escape(sender.session_id)}"'
-        f"{title}{question}{reported}/>"
+        f"{title}{question}{reported}>"
     )
 
 
@@ -223,6 +226,8 @@ def project_session_message_preview(preview: str) -> str:
     """
     if header := _SESSION_MESSAGE_HEADER.match(preview):
         preview = preview[header.end() :].lstrip()
+        if not header.group().endswith("/>"):
+            preview = _without_message_end(preview)
     elif preview.startswith(_SESSION_MESSAGE_HEADER_START):
         return ""
     for prefix in _HIDDEN_PREVIEW_PREFIXES:
@@ -239,6 +244,20 @@ def project_session_message_preview(preview: str) -> str:
                 prefix.startswith(tail) for prefix in _HIDDEN_PREVIEW_PREFIXES
             ):
                 preview = preview[:tail_start].rstrip()
+    return preview
+
+
+def _without_message_end(preview: str) -> str:
+    """The message without the closing block ending it, or the start of that
+    block a cut preview ends on. Text the sender wrote before it stays.
+    """
+    if preview.endswith(f" {SESSION_MESSAGE_END}"):
+        return preview[: -len(SESSION_MESSAGE_END)].rstrip()
+    if preview.endswith("…"):
+        tail_start = preview.rfind(" <")
+        tail = preview[tail_start + 1 : -1]
+        if tail_start != -1 and len(tail) > 1 and SESSION_MESSAGE_END.startswith(tail):
+            return preview[:tail_start].rstrip() + "…"
     return preview
 
 

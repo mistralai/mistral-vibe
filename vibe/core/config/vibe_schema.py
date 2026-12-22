@@ -1485,7 +1485,11 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         description=(
             "Create new Sessions on the target runtime. Experimental: such a"
             " Session refuses capabilities it does not support yet (such as"
-            " plugins, hooks, and MCP Apps)."
+            " plugins, hooks, and MCP Apps). Only your user config (config.toml"
+            " or config.d), your organization's config, or"
+            " VIBE_EXPERIMENTAL_TARGET_RUNTIME sets it — or, when none of those"
+            " does, the vibe_cli_target_runtime_migration GrowthBook rollout (a"
+            " project config or agent profile is ignored, with a warning)."
         ),
     )
 

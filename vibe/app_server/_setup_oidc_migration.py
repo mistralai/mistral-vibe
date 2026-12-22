@@ -344,7 +344,7 @@ async def clear_mismatched_oidc_session(
             clear_session = getattr(service, "clear_session", None)
             if callable(clear_session):
                 await cast(Callable[..., Awaitable[bool]], clear_session)(
-                    require_flag=False, cancel_attempt=False
+                    cancel_attempt=False
                 )
                 return
             bump_oidc_slot_generation()

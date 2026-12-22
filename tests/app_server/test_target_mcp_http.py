@@ -44,6 +44,7 @@ def _srv(
     transport: Literal["http", "streamable-http", "stdio"] = "http",
     prompt: str | None = None,
     disabled: bool = False,
+    disabled_tools: frozenset[str] = frozenset(),
 ) -> port.ResolvedMCPServerConfig:
     auth = port.MCPAuthorizationRef(name, fp or f"fp-{name}", kind, "d1", owner=owner)
     return port.ResolvedMCPServerConfig(
@@ -60,7 +61,7 @@ def _srv(
         30.0,
         False,
         disabled,
-        frozenset(),
+        disabled_tools,
     )
 
 
@@ -95,7 +96,7 @@ def _cat(*names, instructions=None):
 
 class _FakeAuth(port.MCPAuthorizationProvider):
     def __init__(self, resolves=None, rejects=None, *, on_resolve=None):
-        self.resolves = list(resolves or [AuthSnap({}, "r1", "d1")])
+        self.resolves = list(resolves or [])
         self.rejects = list(rejects or [])
         self.resolve_calls, self.reject_calls, self._on = [], [], on_resolve
 
@@ -103,6 +104,8 @@ class _FakeAuth(port.MCPAuthorizationProvider):
         self.resolve_calls.append(reference)
         if self._on:
             self._on()
+        if not self.resolves:
+            return AuthSnap({}, "r1", reference.descriptor_revision)
         return self.resolves.pop(0) if len(self.resolves) > 1 else self.resolves[0]
 
     async def reject(self, reference, *, observed_connection_revision, reason):
@@ -142,37 +145,50 @@ class _Pool(HttpTransportPool):
         yield self._transport
 
 
-def _host(servers, prov=None, client=None, **kw):
+def _host(servers, prov=None, client=None, *, allowed_tools=None, **kw):
     sigs: list[Any] = []
     kw.setdefault("authorization_provider", prov or _FakeAuth())
     h = mod.TargetHttpMcpHost(on_auth_required=sigs.append, client=client, **kw)
-    h.configure(servers)
+    h.configure(servers, allowed_tools=allowed_tools)
     return h, sigs
 
 
-def _wire(token, rec):
+def _wire(token=None, rec=None, *, tools=("echo",), resources=None):
+    rec = {} if rec is None else rec
+
     def handler(req):
-        if req.headers.get("authorization") != f"Bearer {token}":
+        if token is not None and req.headers.get("authorization") != f"Bearer {token}":
             rec["unauth"] = rec.get("unauth", 0) + 1
             return MCP_HTTP.Response(401)
         body = json.loads(req.content)
         if "id" not in body:
             return MCP_HTTP.Response(202)
         p_, m_ = body.get("params") or {}, body["method"]
+        rec.setdefault("methods", []).append(m_)
         if m_ == "initialize":
             h = req.headers
             rec["ua"], rec["ae"] = h.get("user-agent"), h.get("accept-encoding")
             rec["ci"] = p_.get("clientInfo")
             res: Any = {
                 "protocolVersion": p_["protocolVersion"],
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "w", "version": "1"},
                 "instructions": "remote",
             }
         elif m_ == "tools/list":
-            res = {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+            res = {
+                "tools": [
+                    n
+                    if isinstance(n, dict)
+                    else {"name": n, "inputSchema": {"type": "object"}}
+                    for n in tools
+                ]
+            }
+        elif m_ == "resources/read":
+            u = p_["uri"]
+            res = (resources or {}).get(u, {"contents": [{"uri": u, "text": f"r:{u}"}]})
         else:
-            msg = p_.get("arguments", {}).get("msg", "")
+            msg = p_.get("arguments", {}).get("msg", p_.get("name", ""))
             res = {"content": [{"type": "text", "text": f"echo:{msg}"}]}
         rpc = {"jsonrpc": "2.0", "id": body["id"], "result": res}
         return MCP_HTTP.Response(200, json=rpc)
@@ -379,7 +395,67 @@ async def test_wire_http_pool_policy_and_401_replay():
     assert res.content == [TextContentBlock(text="echo:hello")]
 
 
+@pytest.mark.asyncio
+async def test_allowed_tools_callback_and_suspend():
+    all_t, s = ["read-p", "del-p", "sec-k", "off"], "my-docs"
+    d, prov, cli = _src(s), _FakeAuth(), _FakeClient([_cat(*all_t)])
+    srvs = [_srv(s, disabled_tools=frozenset({"off"})), _srv("keep")]
+    seen: list[tuple[str, list[str]]] = []
+
+    def allow(server: str, names: Any) -> set[str]:
+        seen.append((server, list(names)))
+        return {n for n in names if server == s and n in {"read-p", "off"}}
+
+    h, _ = _host(srvs, prov, cli, allowed_tools=allow)
+    assert [t.name for t in (await h.list_unfiltered_tools(d)).tools] == all_t
+    assert [t.name for t in (await h.list_tools(d)).tools] == ["read-p"]
+    assert seen[-1] == (s, all_t)
+    assert (await h.list_tools(_src("keep"))).tools == []
+    await h.call_tool(_call(s, "read-p"))
+    n0 = (len(cli.call_reqs), len(prov.resolve_calls))
+    for pair in ((s, "del-p"), (s, "sec-k"), (s, "off"), ("keep", "read-p")):
+        with pytest.raises(UnavailErr):
+            await h.call_tool(_call(*pair))
+    assert (len(cli.call_reqs), len(prov.resolve_calls)) == n0
+    h.configure([_srv(s), _srv("keep")])
+    h.suspend(s, "del-p")
+    assert [t.name for t in (await h.list_tools(d)).tools] == ["read-p", "sec-k", "off"]
+    with pytest.raises(UnavailErr):
+        await h.call_tool(_call(s, "del-p"))
+    h.suspend(s)
+    n_list = len(cli.list_reqs)
+    assert await h.list_tools(d) == m.McpToolCatalog()
+    assert await h.list_unfiltered_tools(d) == m.McpToolCatalog()
+    assert len(cli.list_reqs) == n_list
+    await h.call_tool(_call("keep", "read-p"))
+    h.configure([_srv(s)])
+    assert [t.name for t in (await h.list_tools(d)).tools] == all_t
+    h.configure([_srv(s)], allowed_tools=lambda _s, _ns: set())
+    assert (await h.list_tools(d)).tools == []
+    with pytest.raises(UnavailErr):
+        await h.call_tool(_call(s, "read-p"))
+
+
+@pytest.mark.asyncio
+async def test_read_resource_and_suspend():
+    rec: dict[str, Any] = {}
+    body = {"contents": [{"uri": "ui://d", "text": "ok"}], "_meta": {"v": 1}}
+    pool = _Pool(_wire(rec=rec, resources={"ui://d": body}))
+    h, _ = _host([_srv("demo", "none")], http_transport_pool=pool)
+    res = await h.read_resource(_src("demo"), "ui://d")
+    assert res.contents == body["contents"] and res.meta == {"v": 1}
+    assert "mcp" in pool.borrowed
+    with pytest.raises(UnavailErr, match="URL mismatch"):
+        await h.read_resource(_src("demo", "https://other.test/mcp"), "ui://d")
+    h.suspend("demo")
+    with pytest.raises(UnavailErr, match="unavailable"):
+        await h.read_resource(_src("demo"), "ui://d")
+    assert rec["methods"].count("resources/read") == 1
+
+
 def test_module_import_boundaries():
+    assert mod.TargetMcpAuthRequiredSignal is _mcp_naming.TargetMcpAuthRequiredSignal
+
     def imports(mod_obj):
         tree = ast.parse(Path(mod_obj.__file__).read_text(encoding="utf-8"))
         roots: set[str] = set()

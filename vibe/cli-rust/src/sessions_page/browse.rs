@@ -23,6 +23,8 @@ pub struct Browse {
     pub folders: OptionList<SingleAction>,
     /// The highlighted row and the scroll.
     pub list: OptionList<MultiAction>,
+    /// The list's first row held a pinned group header when last drawn.
+    pub pinned: bool,
     pub search: Search,
     pub sort: Sort,
     pub folder_only: bool,

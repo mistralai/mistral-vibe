@@ -181,7 +181,7 @@ fn headings_inside_quotes_keep_the_heading_style() {
 #[test]
 fn tables_split_headers_from_rows() {
     let blocks = parse("| a | b |\n| --- | --- |\n| 1 | 2 |");
-    let Block::Table { headers, rows } = &blocks[0] else {
+    let Block::Table { headers, rows, .. } = &blocks[0] else {
         panic!("expected a table");
     };
     assert_eq!(headers.len(), 2);
@@ -199,7 +199,7 @@ fn tables_inside_list_items_keep_their_cells() {
         panic!("expected a list");
     };
     assert_eq!(text(&items[0].inline), "intro");
-    let Block::Table { headers, rows } = &items[0].children[0] else {
+    let Block::Table { headers, rows, .. } = &items[0].children[0] else {
         panic!("expected a nested table");
     };
     assert_eq!(text(&headers[1]), "b");
@@ -292,16 +292,23 @@ fn degenerate_widths_render_no_rule_cells() {
 }
 
 #[test]
-fn task_list_markers_stay_literal_item_text() {
-    let blocks = parse("- [ ] todo\n- [x] done\n- [X] upper");
+fn task_list_markers_are_separate_from_item_text() {
+    let blocks = parse("- [ ] todo\n- [x] done\n- [X] upper\n- [x]ordinary\n- \\[x] literal");
     let Block::List { start, items } = &blocks[0] else {
         panic!("expected a list");
     };
     assert_eq!(*start, None);
-    assert_eq!(items.len(), 3);
-    assert_eq!(text(&items[0].inline), "[ ] todo");
-    assert_eq!(text(&items[1].inline), "[x] done");
-    assert_eq!(text(&items[2].inline), "[X] upper");
+    assert_eq!(items.len(), 5);
+    for (item, (checked, label)) in items.iter().zip([
+        (Some(false), "todo"),
+        (Some(true), "done"),
+        (Some(true), "upper"),
+        (None, "[x]ordinary"),
+        (None, "[x] literal"),
+    ]) {
+        assert_eq!(item.checked, checked);
+        assert_eq!(text(&item.inline), label);
+    }
 }
 
 #[test]

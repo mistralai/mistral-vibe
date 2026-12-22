@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from pydantic import JsonValue
 
+from vibe.app_server._mcp_naming import mcp_tool_config_name
 from vibe.app_server._mcp_results import (
     StructuredContentNotObjectError,
     mcp_app_tool_result,
@@ -289,8 +290,6 @@ class McpAppRequests:
         whatever its ``readOnlyHint``. What Work has no counterpart for still
         refuses: a ``never`` rule or the user's tool filters.
         """
-        from mistralai_vibe_local_harness.vibe._mcp_naming import mcp_tool_config_name
-
         # Under the name a model call's route resolves to, so the same config
         # key answers; an app-only tool has no route but follows the scheme.
         if tool.user_disabled or (

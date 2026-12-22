@@ -56,7 +56,6 @@ def credentials(monkeypatch, tmp_path):
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "organization-a")
     monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "workspace-a")
     monkeypatch.setenv("MISTRAL_API_KEY", "ignored-api-key")
@@ -512,7 +511,10 @@ async def test_no_oidc_tokens_never_reads_connector_cache_or_uses_api_key(
     )
     fetch = AsyncMock(side_effect=AssertionError("must not fetch"))
     service = _connector_service(tmp_path / "connectors.json", fetch)
-    assert await service.resolve_catalog(orchestrator) is None
+    with pytest.raises(
+        connector_catalog.ConnectorCatalogUnavailableError, match="sign-in has expired"
+    ):
+        await service.resolve_catalog(orchestrator)
     assert await service.read_cached_catalog(orchestrator) is None
     assert (await service.read_catalog(orchestrator)).catalog is None
     fetch.assert_not_awaited()
@@ -662,8 +664,7 @@ async def test_disabled_remote_features_do_not_discover_oidc_tenant(
     discover.assert_not_awaited()
 
 
-def test_disabled_oidc_preserves_api_key_cache_keys(credentials, monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+def test_api_key_mode_preserves_api_key_cache_keys(credentials, monkeypatch):
     monkeypatch.setenv("MISTRAL_API_KEY", "api-key")
     monkeypatch.setattr(
         OidcCredentialStore, "_load", lambda self: pytest.fail("OIDC read")

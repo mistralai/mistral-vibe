@@ -80,7 +80,6 @@ from vibe.setup.auth.whoami import WhoAmICache
 @pytest.fixture
 def oidc_credentials(monkeypatch):
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
     monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
     config = OidcConfig.from_env()

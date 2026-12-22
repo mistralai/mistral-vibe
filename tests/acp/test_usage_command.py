@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -14,6 +15,7 @@ from vibe.acp.commands.registry import AcpCommandRegistry
 from vibe.acp.session import AcpSession
 from vibe.app_server.models import (
     AccountBudgetView,
+    AccountBudgetWindowView,
     AccountPlanKind,
     AccountPlanView,
     AccountStatus,
@@ -107,6 +109,98 @@ async def test_usage_is_advertised_as_a_builtin_command(dollar_skills: bool) -> 
     ],
 )
 async def test_usage_shows_plan_usage_and_reset(
+    budget: AccountBudgetView, expected: str
+) -> None:
+    account = AccountView(
+        status=AccountStatus.READY,
+        plan=AccountPlanView(kind=AccountPlanKind.CHAT, name="PRO"),
+        budget=budget,
+    )
+
+    assert await _usage_reply(account) == expected
+
+
+# The week resets at a time of day, so its reset reads in the machine's own time zone.
+_MONDAY_9AM = datetime(2026, 12, 14, 9, 0).astimezone().isoformat()
+
+
+def _windows(week_used: float) -> list[AccountBudgetWindowView]:
+    return [
+        AccountBudgetWindowView(
+            name="week", usage_percentage=week_used, resets_at=_MONDAY_9AM
+        ),
+        # A window /usage does not know is left out.
+        AccountBudgetWindowView(name="day", usage_percentage=100, resets_at=None),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budget", "expected"),
+    [
+        (
+            AccountBudgetView(
+                usage_percentage=42.4,
+                reset_at="2027-01-01T00:00:00Z",
+                windows=_windows(70.2),
+            ),
+            "Vibe plan: 42% used, resets on 1 Jan 2027.\n"
+            "- Week: 70% used, resets Mon 14 Dec 09:00.",
+        ),
+        # Rounded down: Billing still serves 99.6%, so the week is not paused.
+        (
+            AccountBudgetView(
+                usage_percentage=42.4,
+                reset_at="2027-01-01T00:00:00Z",
+                windows=_windows(99.6),
+            ),
+            "Vibe plan: 42% used, resets on 1 Jan 2027.\n"
+            "- Week: 99% used, resets Mon 14 Dec 09:00.",
+        ),
+        (
+            AccountBudgetView(
+                usage_percentage=60,
+                reset_at="2027-01-01T00:00:00Z",
+                windows=_windows(100),
+            ),
+            "Vibe plan: 60% used, resets on 1 Jan 2027.\n"
+            "- Week: 100% used, resets Mon 14 Dec 09:00. "
+            "Vibe Code is paused until it resets.",
+        ),
+        (
+            AccountBudgetView(
+                usage_percentage=60,
+                reset_at="2027-01-01T00:00:00Z",
+                payg_enabled=True,
+                windows=_windows(100),
+            ),
+            "Vibe plan: 60% used, resets on 1 Jan 2027. "
+            "Pay-as-you-go is on: usage past 100% is billed.\n"
+            "- Week: 100% used, resets Mon 14 Dec 09:00.",
+        ),
+        # A used window without a reset time has started, whatever its reset.
+        (
+            AccountBudgetView(
+                usage_percentage=60,
+                reset_at="2027-01-01T00:00:00Z",
+                windows=[AccountBudgetWindowView(name="week", usage_percentage=100)],
+            ),
+            "Vibe plan: 60% used, resets on 1 Jan 2027.\n"
+            "- Week: 100% used. Vibe Code is paused until it resets.",
+        ),
+        # A week that has not started yet.
+        (
+            AccountBudgetView(
+                usage_percentage=0,
+                reset_at="2027-01-01T00:00:00Z",
+                windows=[AccountBudgetWindowView(name="week", usage_percentage=0)],
+            ),
+            "Vibe plan: 0% used, resets on 1 Jan 2027.\n"
+            "- Week: starts with your next request.",
+        ),
+    ],
+)
+async def test_usage_shows_the_week_with_its_reset(
     budget: AccountBudgetView, expected: str
 ) -> None:
     account = AccountView(

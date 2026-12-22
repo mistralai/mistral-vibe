@@ -35,12 +35,15 @@ from mistralai_vibe_local_harness.protocol import (
 from mistralai_vibe_local_harness.vibe import (
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
-    UtilityCompletionError,
     _completion,
 )
 from tests.stubs.fake_utility_completion import FakeUtilityCompletion
 from vibe.app_server._provider_credentials import ProviderCredentialService
-from vibe.core.llm.completion import CompletionTransport, complete_once
+from vibe.core.llm.completion import (
+    CompletionTransport,
+    UtilityCompletionError,
+    complete_once,
+)
 
 _TIER_REFUSAL = "This model is not available in your subscription tier"
 _PROVIDER = ProviderConfig(

@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from vibe.acp.commands.registry import AcpCommandRegistry
-from vibe.acp.exceptions import TurnAlreadyRunningError, is_disk_unwritable
+from vibe.acp.exceptions import TurnAlreadyRunningError, is_disk_full, is_disk_read_only
 from vibe.app_server.client import AppServerConnectionClosed
 from vibe.app_server.protocol import AppServerResponseError
 from vibe.app_server.session import AppServerSession
@@ -120,7 +120,7 @@ class AcpSession:
         except AppServerConnectionClosed:
             logger.debug("Cancel ignored: the session's connection is closed")
         except AppServerResponseError as exc:
-            if not is_disk_unwritable(exc.error):
+            if not (is_disk_full(exc.error) or is_disk_read_only(exc.error)):
                 raise
             logger.warning("Cancel failed: the disk is full or read-only: %s", exc)
 

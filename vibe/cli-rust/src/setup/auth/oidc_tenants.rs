@@ -188,6 +188,15 @@ pub(super) async fn start_for_run(
             .map_err(OidcFailure::from_setup_error)?;
             Ok((fallback, false))
         }
+        Err(err)
+            if (err.code.as_str() == Some("invalid_params")
+                || err.code.as_i64() == Some(-32602))
+                && !err.message.is_empty() =>
+        {
+            Err(OidcFailure::from_setup_error(SetupError::Failed(
+                err.message,
+            )))
+        }
         Err(err) => Err(OidcFailure::from_setup_error(into_setup_error(err))),
     }
 }

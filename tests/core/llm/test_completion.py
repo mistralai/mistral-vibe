@@ -21,7 +21,6 @@ from mistralai_vibe_local_harness.vibe import (
     ProviderCredentialResult,
     ProviderCredentialSnapshot,
     ProviderRejectionReason,
-    UtilityCompletionError,
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import WireFormat
 from tests.constants import (
@@ -40,6 +39,7 @@ from vibe.core.config import ModelConfig, ProviderConfig
 from vibe.core.llm.completion import (
     CompletionTransport,
     ImageReadError,
+    UtilityCompletionError,
     _encode_file,
     complete_once,
 )
@@ -54,7 +54,7 @@ from vibe.core.types import (
 from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 if TYPE_CHECKING:
-    from mistralai_vibe_local_harness.vibe import UtilityReply
+    from vibe.core.llm.completion import UtilityReply
 
 _PROVIDER = ProviderConfig(
     name="mistral",

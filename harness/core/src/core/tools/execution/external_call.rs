@@ -1,6 +1,6 @@
 use crate::core::action_id;
 use crate::core::error::CoreError;
-use crate::core::features::permissions::GrantKey;
+use crate::core::features::permissions::{GrantKey, PublicArguments};
 use crate::core::features::programmatic_tool_calling::ProgrammaticName;
 use crate::core::hooks::{
     HookCall, HookPoint, hook_action_id, invalid_pre_tool_call_arguments, post_tool_call_warning,
@@ -122,20 +122,25 @@ impl PendingExternalCall {
                 approval_action_id,
                 grant_key,
                 name,
-            } => Action::approval(
-                approval_action_id.clone(),
-                turn_id,
-                grant_key,
-                &self.call,
-                match name {
+            } => {
+                let display_name = match name {
                     ApprovalName::Direct => self
                         .call
                         .call
                         .direct_model_name()
                         .expect("direct approval call has a model-visible name"),
                     ApprovalName::Programmatic(name) => name.display_name(),
-                },
-            ),
+                };
+                Action::Approval {
+                    effect_id: approval_action_id.clone(),
+                    turn_id: turn_id.to_string(),
+                    call_id: self.call.call_id.clone(),
+                    grant_key: grant_key.as_str().to_string(),
+                    tool_id: self.call.hook_tool_key().qualified_name,
+                    display_name,
+                    input: PublicArguments::from_call(&self.call).to_value(),
+                }
+            }
             ExternalCallStage::Pending { .. } => Action::external_tool(&self.call, turn_id),
             ExternalCallStage::AwaitingPostHook {
                 hook_action_id,

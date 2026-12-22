@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1166,8 +1167,31 @@ def test_a_collect_only_request_reports_the_garbage_it_freed_and_walks_nothing(
         assert payload["gc_unreachable"] >= 1000
         assert payload["gc_objects"] > 0
         assert "class_counts" not in payload
+        assert isinstance(payload["heap_trimmed"], bool)
         """.replace("CONTROL", repr(str(tmp_path / "control"))),
     )
+
+
+def test_the_free_heap_goes_back_through_malloc_trim_where_the_c_library_has_it() -> (
+    None
+):
+    pads: list[int] = []
+    glibc = SimpleNamespace(malloc_trim=pads.append)
+
+    released = shared_probe.release_free_heap(lambda: glibc)
+
+    assert released is True
+    assert pads == [0]
+
+
+def test_giving_the_free_heap_back_is_a_no_op_where_the_c_library_cannot() -> None:
+    def no_glibc() -> Any:
+        raise OSError("libc.so.6: cannot open shared object file")
+
+    no_trim = SimpleNamespace()  # a C library with no malloc_trim (musl, macOS)
+
+    assert shared_probe.release_free_heap(no_glibc) is False
+    assert shared_probe.release_free_heap(lambda: no_trim) is False
 
 
 @pytest.mark.timeout(60)

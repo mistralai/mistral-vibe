@@ -29,7 +29,7 @@ from functools import partial
 import json
 import logging
 import os
-from typing import TYPE_CHECKING, Any, Protocol, assert_never, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, assert_never, cast
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -42,6 +42,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     CallbackResult as ApiCallbackResult,
     ContentBlock,
     EmbeddedResourceContentBlock,
+    HookDefinition,
     ImageContentBlock,
     MaterializedSkillDefinition,
     McpSourceConfiguration,
@@ -278,6 +279,16 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
             return None
         return cast("TargetRuntimeSession", self._session).image_source_roots
 
+    async def _push_target_capabilities(self) -> None:
+        await self._session.push_mcp_capabilities()
+        await self._session.push_connector_capabilities()
+        push_hooks = cast(
+            "Callable[[], Awaitable[None]] | None",
+            getattr(self._session, "push_hook_capabilities", None),
+        )
+        if push_hooks is not None:
+            await push_hooks()
+
     @property
     def on_target(self) -> bool:
         """Whether the Session runs on the target runtime."""
@@ -467,8 +478,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         async with self._admitting_first_turn():
             await self.ensure_open()
             if self._on_target:
-                await self._session.push_mcp_capabilities()
-                await self._session.push_connector_capabilities()
+                await self._push_target_capabilities()
             async with self.refusals(self._active_turn_id):
                 self._check_runtime_generation(params.expected_runtime_generation)
                 response = await self.transport.request(
@@ -512,8 +522,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
             params.user_display_content,
         )
         await self.ensure_open()
-        await self._session.push_mcp_capabilities()
-        await self._session.push_connector_capabilities()
+        await self._push_target_capabilities()
         transport = cast("TargetSessionApiTransport", self.transport)
         async with self.refusals(self._active_turn_id):
             self._check_runtime_generation(params.expected_runtime_generation)
@@ -676,7 +685,11 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
             )
 
     async def rewind(
-        self, before_message_entry_id: str, *, idempotency_key: str | None = None
+        self,
+        before_message_entry_id: str,
+        *,
+        idempotency_key: str | None = None,
+        running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> ApiRewindResponse:
         await self.ensure_open()
         async with self.refusals(self._active_turn_id):
@@ -686,6 +699,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
                     idempotency_key=idempotency_key,
                     session_id=self._session.session_id,
                     before_message_entry_id=before_message_entry_id,
+                    running_processes=running_processes,
                 ),
                 ApiRewindResponse,
             )
@@ -885,6 +899,19 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
                 lambda current: current.model_copy(update={"connectors": coerced}),
                 admission=self._target_admission,
                 force=coerced is not None,
+            )
+
+    async def write_hooks(self, hooks: Sequence[Any]) -> None:
+        coerced = [
+            h
+            if isinstance(h, HookDefinition)
+            else HookDefinition.model_validate(h.model_dump(mode="json", by_alias=True))
+            for h in hooks
+        ]
+        async with self.refusals(self._active_turn_id):
+            await self._config.update(
+                lambda current: current.model_copy(update={"hooks": coerced}),
+                admission=self._target_admission,
             )
 
     async def write_plugins(
@@ -1301,6 +1328,7 @@ def _is_model_switch(
         completion_metadata=config.local.completion_metadata,
         request_sent_sink=config.local.request_sent_sink,
         model_request_sink=config.local.model_request_sink,
+        genai_span_sink=config.local.genai_span_sink,
         # Each derivation builds its own Smart Approve policy, and every one
         # reads the Session's counters and adopted classifier route from the
         # context: the running one decides as the new one would.
@@ -1329,9 +1357,16 @@ def _without_model(core: RustHarnessConfig) -> dict[str, Any]:
 _TARGET_MODEL_SETTINGS = COMPLETION_FIELDS_APPLIED | {"thinking"}
 """The ``completion`` keys a target Session's model switch writes: the local
 runtime's, and Anthropic's thinking level, which the target also applies."""
-_PROVIDER_KEYS = frozenset({"type", "base_url", "api_key_env_var"})
+_PROVIDER_KEYS = frozenset({
+    "type",
+    "base_url",
+    "api_key_env_var",
+    "project_id",
+    "region",
+})
 """The ``completion`` keys that name a provider, which a model of another
-provider replaces."""
+provider replaces: its type, endpoint and key, or a Vertex AI project and
+region."""
 
 
 def _is_kept_by_switch(

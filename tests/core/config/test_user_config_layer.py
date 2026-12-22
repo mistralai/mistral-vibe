@@ -884,6 +884,30 @@ async def test_migrate_config_layers_warns_when_it_gives_up_on_conflicts(
     assert path.read_text() == original
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        'tools = ["bash"]\n',
+        '[[tools]]\nname = "bash"\n',
+        '[[tools.bash]]\nallowlist = ["ls"]\n',
+        '[tools]\nbash = ["ls"]\n',
+        '[tools.bash]\nallowlist = "ls"\n',
+        "[tools.bash]\nallowlist = [1]\n",
+        'applied_migrations = 5\n[tools.bash]\nallowlist = ["find"]\n',
+    ],
+)
+@pytest.mark.asyncio
+async def test_migrate_config_layers_leaves_a_misshapen_shell_section_to_the_merge(
+    tmp_working_directory: Path, content: str
+) -> None:
+    path = tmp_working_directory / random_config_file_name()
+    path.write_text(content)
+
+    await migrate_config_layers([UserConfigLayer(path=path)])
+
+    assert path.read_text() == content
+
+
 @pytest.mark.asyncio
 async def test_migrate_config_layers_removes_tool_paths(
     tmp_working_directory: Path,

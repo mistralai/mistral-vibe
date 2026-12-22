@@ -9,6 +9,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 import contextlib
 import json
+import logging
 import os
 from pathlib import Path
 import socket
@@ -553,17 +554,16 @@ class _BrokenChecks:
         return await self._fail() if self._when == "for_intent" else None
 
 
-@pytest.mark.parametrize("how", ["raises", "hangs"])
 @pytest.mark.parametrize(
     ("when", "reason"),
     [("before_hello", "started_by_a_session"), ("for_intent", "not_vibe_cli")],
 )
 @pytest.mark.asyncio
-async def test_a_check_that_fails_or_hangs_refuses_with_its_own_reason(
-    in_process_setup: SharedServerSetup, when: str, reason: str, how: str
+async def test_a_check_that_hangs_refuses_with_its_own_reason(
+    in_process_setup: SharedServerSetup, when: str, reason: str
 ) -> None:
     host = EchoHost()
-    checks = _BrokenChecks(when=when, how=how)
+    checks = _BrokenChecks(when=when, how="hangs")
     started = time.monotonic()
     async with _listening(
         in_process_setup, host, peer_checks=checks, hello_timeout_s=0.2
@@ -577,6 +577,29 @@ async def test_a_check_that_fails_or_hangs_refuses_with_its_own_reason(
     ]
     assert time.monotonic() - started < 5
     assert host.channel_ids == []
+
+
+@pytest.mark.parametrize("when", ["before_hello", "for_intent"])
+@pytest.mark.asyncio
+async def test_a_check_that_raises_refuses_as_check_failed(
+    in_process_setup: SharedServerSetup, when: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A bug in the server, not a reason about who the peer is."""
+    host = EchoHost()
+    checks = _BrokenChecks(when=when, how="raises")
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        async with _listening(in_process_setup, host, peer_checks=checks):
+            answers = await _exchange(
+                in_process_setup.endpoint.socket,
+                hello_line(IN_PROCESS_BUILD, "connect"),
+            )
+
+    assert answers == [{"vibeHello": 1, "ok": False, "error": "check_failed"}]
+    assert host.channel_ids == []
+    # Logged once, as a bug: not again as a refusal.
+    [crash] = [r for r in caplog.records if "check_failed" in r.getMessage()]
+    assert crash.levelno == logging.ERROR
+    assert crash.exc_info is not None
 
 
 @pytest.mark.parametrize("when", ["before_hello", "for_intent"])
@@ -598,6 +621,17 @@ async def test_a_check_that_cannot_start_in_time_refuses_as_overloaded(
 
 def _session(session_id: str, state: Any) -> SharedSession:
     return SharedSession(id=session_id, title=None, cwd="/w", state=state, held=True)
+
+
+_CLOSING_ON_STOP = {
+    "jsonrpc": "2.0",
+    "method": "server/closing",
+    "params": {"reason": "stop"},
+}
+
+
+def _lines(data: bytes) -> list[Any]:
+    return [json.loads(line) for line in data.splitlines()]
 
 
 @pytest.mark.asyncio
@@ -641,8 +675,8 @@ async def test_status_counts_connected_clients_and_stop_waits_for_turns(
     assert [session["id"] for session in busy["sessions"]] == ["working", "asking"]
     assert stopping["stopping"] is True
     assert [session["id"] for session in stopping["sessions"]] == ["working", "asking"]
-    # The connected client's channel ended with the server.
-    assert ended == b""
+    # The connected client's channel ended with the server, which said why.
+    assert _lines(ended) == [_CLOSING_ON_STOP]
     assert host.ended == ["1"]
 
 
@@ -787,7 +821,7 @@ async def test_a_connect_sent_with_its_first_request_reads_the_ok_then_the_answe
 
     assert ok["ok"] is True
     assert echo == {"channel": "1", "echo": initialize | {"params": _CLIENT_INFO}}
-    assert rest == b""
+    assert _lines(rest) == [_CLOSING_ON_STOP]
 
 
 @pytest.mark.parametrize(

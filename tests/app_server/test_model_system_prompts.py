@@ -1138,3 +1138,26 @@ async def test_the_process_end_wake_line_comes_only_with_its_switch(
     assert (
         "So do not call `wait` for a background process" in instructions
     ) is process_end_wake
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_images", [True, False])
+async def test_screenshot_guidance_follows_whether_the_model_sees_images(
+    tmp_path: Path, supports_images: bool
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.vibe import IMAGE_GUIDANCE
+
+    config = await _config_with_growthbook(
+        {}, overrides={"system_prompt_id": "cli_ml4_2026-10_v2"}
+    )
+    model = config.get_active_model().model_copy(
+        update={"supports_images": supports_images}
+    )
+    harness_files = HarnessFilesManager(sources=()).for_session(tmp_path)
+
+    instructions = runtime_module._build_unified_system_instructions(
+        config, harness_files, cwd=tmp_path, surface="cli", model=model
+    )
+
+    assert (IMAGE_GUIDANCE in instructions) is supports_images

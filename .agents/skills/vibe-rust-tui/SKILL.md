@@ -37,6 +37,12 @@ UI conventions for `vibe/cli-rust/`. Every screen follows them so the TUI reads 
 
 - A scrolling list is an `OptionList`: its renderer calls `layout(lines, area)` (the option on each line, `None` for headers) or `layout_rows(len, area)`, which keeps the highlight in view through `ui/list_scroll.rs` `follow` and records the click hit map; never write its own `scroll = selected` reconciliation. It moves the viewport the least and brings the option's non-selectable neighbours along: its section header above it, the list's leading lines for the first option, the trailing lines for the last one. Wrapping from the bottom back to the top therefore always shows the very top of the list.
 - The wheel and the scrollbar (`wheel`, `detach_at`) free the viewport until the next keyboard move (`step`, `select`); a freed viewport only clamps its offset. `highlight` moves the highlight without reattaching it.
+- A displayed scrollbar always works: dragging its thumb and clicking its track scroll what it belongs to, on every screen.
+  - Paint it only through `ui/scrollbar.rs` (`column`, `draw`, `draw_large`): it registers the bar as its own mouse region on top, so the owner's regions never need to cover the bar's column.
+  - Give its `MouseTarget` an arm in `mouse/scrollbar/position.rs` `apply` that sets the offset the renderer reads. An `OptionList` target goes in its first arm, which scrolls what `mouse::option_list` returns, so it must be listed there too. The match has no catch-all, so a new target must choose an arm.
+  - A modal drawn over a screen registers a region over everything it blocks once the screen behind it has painted, so the scrollbars behind it stop taking presses: the modal's own target when it routes its clicks (the `/sessions` rename modal), `MouseTarget::Blocked` when it takes none.
+  - Never paint a scrollbar over a pane that cannot scroll. Give the pane a `ScrollPane` (`src/scroll_pane.rs`), its own `MouseTarget`, wheel and drag (like `LoopsDetails` and `HooksDetails`), or cut its lines to the rows it has.
+  - A new scrollbar gets a `client-e2e` drag scenario (`*_scrollbar_drag`) that checks the content moved.
 
 ## Mouse
 

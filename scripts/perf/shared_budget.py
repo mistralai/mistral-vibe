@@ -157,9 +157,10 @@ HEADER = """\
 # raises a held or peak reading by that much at most. Main's worst report stays at least 7.3 MiB
 # under each lowered limit (attach peaks 59.3 and 158.7 against 67 and 166, turn peak 436.5
 # against 471, held 222.5 and 222.9 against 241 to 242 and 235) and each kept held limit has
-# more room. The two attach held rows sit above their peak rows (67 and 166) and so fail nothing
-# today: the peak rows guard attach until main reports of this meter can lower them. The 12-turn
-# reopen peak keeps 75, the 96-turn one 272.
+# more room. The two attach held rows sat above their peak rows (67 and 166) and so failed
+# nothing: the peak rows guarded attach until main reports of this meter lowered the 12-turn one
+# (below); the 96-turn row keeps 172, still above its peak row. The 12-turn reopen peak keeps 75,
+# the 96-turn one 272.
 # `[target/empty] peak_open_fds` was raised for the background worker's stderr pipe (VIBE-7476):
 # one file descriptor while a worker runs, measured 23 on dashboard-prs build 500179.
 # Lowered with Harness 0.1.49 (#105665: shared HTTP pool, MCP loaded lazily) and HAR-1784 (#105360):
@@ -173,6 +174,10 @@ HEADER = """\
 # 12-turn close, reopen and reopen_close held rows (single repeats reach 105 MiB when no
 # collection has run yet), and the attach held rows (above). The six rows `lower` would add for
 # the target `resident` scenario are left out.
+# `t12_attach_held_mib` was lowered to 62 from 126 main lane reports of memory meter 3, under its
+# peak row (README, "18 Dec: the 12-turn attach held limit comes down").
+# Memory meter 4 (held levels after the free heap is given back): the absolute peak and held rows
+# were set again from 3 lane reports of one head (README, "18 Dec: memory meter 4").
 """
 
 

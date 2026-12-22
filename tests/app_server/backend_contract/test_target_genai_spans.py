@@ -1,26 +1,26 @@
-"""The GenAI spans a target runtime Session exports when the user turns them on."""
+"""The GenAI spans a target runtime Session exports through ProcessOtel."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
-import time
 import tomllib
 from typing import Any, cast
 
 import httpx
-from mistralai.observability.otel import observability
 from mistralai.vibe.harness.runtime.genai import (
     AgentOperationFinished,
     AgentOperationStarted,
     ModelOperationFinished,
 )
-from opentelemetry.exporter.otlp.proto.http import trace_exporter
 from opentelemetry.sdk.trace import ReadableSpan
-from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 import pytest
 import pytest_asyncio
 import respx
@@ -30,7 +30,8 @@ from tests.app_server.backend_contract.conftest import (
     connect_backend_contract_client,
     until_idle,
 )
-from vibe.app_server import _target_genai_spans, _target_session_store
+from tests.stubs.process_services import FakeOrgConfigServer
+from vibe.app_server import _otel, _target_genai_spans, _target_session_store
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.models import TextContentBlock
@@ -41,12 +42,14 @@ from vibe.app_server.protocol import (
     ConfigWriteParams,
     SessionDeleteParams,
     SessionOptions,
-    SessionResumeParams,
     SessionStartParams,
     SessionStartResponse,
     TurnStartParams,
     TurnStartResponse,
 )
+from vibe.core.config import OtelRedactionMode
+from vibe.core.config.otel import OtelConfig
+from vibe.core.tracing import DEFAULT_OTEL_ENDPOINT
 
 pytestmark = pytest.mark.one_path
 
@@ -55,54 +58,40 @@ _COMMAND = "echo secret-output > note.txt"
 _EMAIL = "alice@example.com"
 
 
-class _Collector(SpanExporter):
-    """Stands in for the OTLP exporter: keeps what it would send."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        self.kwargs = kwargs
-        self.spans: list[ReadableSpan] = []
-
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        self.spans.extend(spans)
-        return SpanExportResult.SUCCESS
-
-    def shutdown(self) -> None:
-        return None
-
-
-@pytest.fixture(autouse=True)
-def _new_process(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """A span pipeline not built yet, as in a new app server process."""
-    monkeypatch.setattr(
-        _target_genai_spans, "_PROCESS", _target_genai_spans._ProcessSpans()
-    )
-    yield
-    observability.shutdown()
-
-
-@pytest.fixture(autouse=True)
-def collectors(monkeypatch: pytest.MonkeyPatch) -> list[_Collector]:
-    """Each OTLP span exporter Vibe builds from now on.
-
-    Autouse: a real exporter retries the unreachable ``_ENDPOINT`` with backoff
-    until the teardown's shutdown, which then eats most of the test's timeout.
-    """
-    built: list[_Collector] = []
-
-    def build(**kwargs: Any) -> _Collector:
-        collector = _Collector(**kwargs)
-        built.append(collector)
-        return collector
-
-    monkeypatch.setattr(trace_exporter, "OTLPSpanExporter", build)
-    return built
-
-
 def _set_config(config_dir: Path, **settings: Any) -> None:
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
     config.update(settings)
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+def _configure_otel(
+    process_services: ProcessServices,
+    *,
+    enable_telemetry: bool = True,
+    enable_otel: bool = True,
+    endpoint: str = _ENDPOINT,
+    redaction: OtelRedactionMode = OtelRedactionMode.DEFAULT,
+) -> InMemorySpanExporter:
+    exporter = InMemorySpanExporter()
+    process_services.otel.configure(
+        OtelConfig(
+            enable_telemetry=enable_telemetry,
+            enable_otel=enable_otel,
+            otel_endpoint=endpoint,
+            otel_redaction=redaction,
+        ),
+        span_exporter=exporter,
+    )
+    return exporter
+
+
+def _exported(
+    process_services: ProcessServices, exporter: InMemorySpanExporter
+) -> list[ReadableSpan]:
+    if (facade := process_services.otel.facade) is not None:
+        facade.flush()
+    return list(exporter.get_finished_spans())
 
 
 @pytest.fixture(autouse=True)
@@ -188,36 +177,56 @@ def bash_then_done(
     return script
 
 
-def _exported(collectors: list[_Collector]) -> list[ReadableSpan]:
-    observability.flush()
-    return [span for collector in collectors for span in collector.spans]
-
-
 def _attribute_text(spans: Sequence[ReadableSpan]) -> str:
     return " ".join(
         str(value) for span in spans for value in (span.attributes or {}).values()
     )
 
 
+def test_disabled_target_genai_spans_imports_no_otel_modules(tmp_path: Path) -> None:
+    code = (
+        "import sys\n"
+        "from mistralai.vibe.harness.runtime.genai import AgentOperationStarted\n"
+        "from vibe.app_server._otel import ProcessOtel\n"
+        "from vibe.app_server._target_genai_spans import TargetGenAISpans\n"
+        "from vibe.core.config import VibeConfigSchema\n"
+        "from vibe.core.config.harness_files import init_harness_files_manager\n"
+        "from vibe.core.config.otel import OtelConfig\n"
+        "init_harness_files_manager('user')\n"
+        "for enable_tel, enable_otel in ((True, False), (False, True)):\n"
+        "    otel = ProcessOtel()\n"
+        "    otel.configure(OtelConfig(enable_telemetry=enable_tel, enable_otel=enable_otel, otel_endpoint='http://collector.test:4318'))\n"
+        "    cfg = VibeConfigSchema(enable_telemetry=enable_tel, enable_otel=enable_otel)\n"
+        "    spans = TargetGenAISpans(lambda _sid: cfg, otel=otel)\n"
+        "    assert spans.trace_parent(session_id='s', turn_id='t', agent_config=None) is None\n"
+        "    spans.emit(AgentOperationStarted.model_construct(session_id='s', turn_id='t'))\n"
+        "    otel.shutdown()\n"
+        "loaded = [m for m in sys.modules if m.startswith(("
+        "'opentelemetry.sdk', 'opentelemetry.exporter', 'mistralai.observability', "
+        "'mistralai.vibe.harness.runtime.genai_telemetry_sink'))]\n"
+        "assert not loaded, loaded\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "VIBE_HOME": str(tmp_path)},
+    )
+    assert res.returncode == 0, res.stderr
+
+
 @pytest.mark.asyncio
 async def test_each_turn_is_one_trace_of_agent_model_and_tool_spans(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     bash_then_done: Callable[[], None],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    """*Prepare*: Both settings on, a custom ``otel_endpoint``, no redaction,
-        and a model that runs ``bash`` then answers, then answers at once.
-    *Do*: Run two Turns in one target Session.
-    *Assert*: The spans go to the endpoint, as ``mistral-vibe``; each Turn is
-        one trace whose ``invoke_agent mistral-vibe`` span parents its ``chat``
-        and ``execute_tool`` spans, which carry the prompt, an email address in
-        it as written, the command and the answer.
-    """
-    # Prepare
+    """Both ``enable_telemetry`` and ``enable_otel`` export one trace per Turn."""
+    exporter = _configure_otel(process_services, redaction=OtelRedactionMode.NONE)
     _set_config(
         config_dir,
         enable_telemetry=True,
@@ -229,16 +238,11 @@ async def test_each_turn_is_one_trace_of_agent_model_and_tool_spans(
     session_id = await _start_session(client, tmp_path / "workspace")
     bash_then_done()
 
-    # Do
     first = await _run_turn(client, session_id, f"secret-prompt {_EMAIL}")
     target_model.mock(return_value=backend_contract_mistral_response("Again"))
     second = await _run_turn(client, session_id, "second-prompt")
 
-    # Assert
-    spans = _exported(collectors)
-    assert [collector.kwargs["endpoint"] for collector in collectors] == [
-        f"{_ENDPOINT}/v1/traces"
-    ]
+    spans = _exported(process_services, exporter)
     traces: dict[int, list[ReadableSpan]] = {}
     for span in spans:
         assert span.context is not None
@@ -277,45 +281,37 @@ async def test_each_turn_is_one_trace_of_agent_model_and_tool_spans(
 @pytest.mark.parametrize(
     ("redaction", "kept", "removed"),
     [
-        ("none", ["mail", _EMAIL], []),
-        ("default", ["mail"], [_EMAIL]),
-        ("strict", [], ["mail", _EMAIL]),
+        (OtelRedactionMode.NONE, ["mail", _EMAIL], []),
+        (OtelRedactionMode.DEFAULT, ["mail"], [_EMAIL]),
+        (OtelRedactionMode.STRICT, [], ["mail", _EMAIL]),
     ],
 )
 async def test_otel_redaction_applies_to_what_is_exported(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     bash_then_done: Callable[..., None],
-    redaction: str,
+    redaction: OtelRedactionMode,
     kept: list[str],
     removed: list[str],
 ) -> None:
-    """*Prepare*: Both settings on, with ``otel_redaction`` set.
-    *Do*: Run a Turn whose prompt holds an email address, and whose ``bash``
-        call echoes it, so the tool's arguments and result hold it too.
-    *Assert*: ``none`` keeps both, in every span and in the ``execute_tool``
-        span on its own; ``default`` removes the address and keeps the words;
-        ``strict`` removes the prompt, the command and its output.
-    """
-    # Prepare
+    """Process-level redaction covers prompts, tool args/results, and system instructions."""
+    exporter = _configure_otel(process_services, redaction=redaction)
     _set_config(
         config_dir,
         enable_telemetry=True,
         enable_otel=True,
         otel_endpoint=_ENDPOINT,
-        otel_redaction=redaction,
+        otel_redaction=redaction.value,
     )
     client = await connect()
     session_id = await _start_session(client, tmp_path / "workspace")
     bash_then_done(f"echo mail {_EMAIL}")
 
-    # Do
     await _run_turn(client, session_id, f"mail {_EMAIL}")
 
-    # Assert
-    spans = _exported(collectors)
+    spans = _exported(process_services, exporter)
     assert {span.name for span in spans} == {
         "invoke_agent mistral-vibe",
         "chat mistral-vibe-cli-latest",
@@ -327,56 +323,79 @@ async def test_otel_redaction_applies_to_what_is_exported(
             assert word in text
         for word in removed:
             assert word not in text
+    chat_spans = [span for span in spans if span.name.startswith("chat ")]
+    sys_instructions = [
+        (span.attributes or {}).get("gen_ai.system_instructions")
+        for span in chat_spans
+        if "gen_ai.system_instructions" in (span.attributes or {})
+    ]
+    assert sys_instructions
+    if redaction is OtelRedactionMode.STRICT:
+        assert all(value == "[REDACTED]" for value in sys_instructions)
+    else:
+        assert all(value != "[REDACTED]" for value in sys_instructions)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "settings",
+    ("user_enable_telemetry", "user_enable_otel", "admin_toml"),
     [
-        {"enable_telemetry": False, "enable_otel": True},
-        {"enable_telemetry": True, "enable_otel": False},
+        (False, True, None),
+        (True, False, None),
+        (True, True, "enable_otel = false\n"),
+        (True, True, "enable_telemetry = false\n"),
     ],
-    ids=["telemetry_off", "otel_off"],
+    ids=[
+        "user_telemetry_off",
+        "user_otel_off",
+        "live_admin_otel_off",
+        "live_admin_telemetry_off",
+    ],
 )
-async def test_nothing_is_exported_with_either_setting_off(
+async def test_nothing_is_exported_when_session_disables_otel(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
+    org_server: FakeOrgConfigServer,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
+    monkeypatch: pytest.MonkeyPatch,
     bash_then_done: Callable[[], None],
-    settings: dict[str, bool],
+    user_enable_telemetry: bool,
+    user_enable_otel: bool,
+    admin_toml: str | None,
 ) -> None:
-    """*Prepare*: One of ``enable_telemetry`` and ``enable_otel`` off.
-    *Do*: Run a Turn that calls a tool.
-    *Assert*: No exporter is built, so nothing leaves the process.
-    """
-    # Prepare
-    _set_config(config_dir, otel_endpoint=_ENDPOINT, **settings)
+    """Per-Session gating blocks export when user config or live admin turns either setting off."""
+    exporter = _configure_otel(process_services)
+    _set_config(
+        config_dir,
+        enable_telemetry=user_enable_telemetry,
+        enable_otel=user_enable_otel,
+        otel_endpoint=_ENDPOINT,
+    )
+    if admin_toml is not None:
+        monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+        org_server.serve(admin_toml)
     client = await connect()
     session_id = await _start_session(client, tmp_path / "workspace")
     bash_then_done()
 
-    # Do
     await _run_turn(client, session_id, "secret-prompt")
 
-    # Assert
-    assert collectors == []
+    assert _exported(process_services, exporter) == []
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("setting_path", ["/enable_otel", "/enable_telemetry"])
 async def test_turning_otel_off_during_a_session_stops_its_export(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
+    setting_path: str,
 ) -> None:
-    """*Prepare*: A target Session with both settings on that ran one Turn.
-    *Do*: Turn ``enable_otel`` off in the Session's config, then run a Turn.
-    *Assert*: Only the first Turn is exported.
-    """
-    # Prepare
+    exporter = _configure_otel(process_services)
     _set_config(
         config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
     )
@@ -385,22 +404,20 @@ async def test_turning_otel_off_during_a_session_stops_its_export(
     target_model.mock(return_value=backend_contract_mistral_response("Done"))
     first = await _run_turn(client, session_id, "first-prompt")
 
-    # Do
     await client.request(
         "config/write",
         ConfigWriteParams(
             session_id=session_id,
             ops=[
                 ConfigWriteOpWire(
-                    op="set", path="/enable_otel", value=False, target_layer="overrides"
+                    op="set", path=setting_path, value=False, target_layer="overrides"
                 )
             ],
         ),
     )
     await _run_turn(client, session_id, "second-prompt")
 
-    # Assert
-    spans = _exported(collectors)
+    spans = _exported(process_services, exporter)
     assert {str((span.attributes or {})["mistral.turn.id"]) for span in spans} == {
         first
     }
@@ -410,20 +427,12 @@ async def test_turning_otel_off_during_a_session_stops_its_export(
 @pytest.mark.asyncio
 async def test_events_of_a_traced_turn_are_dropped_once_its_session_stops_exporting(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     monkeypatch: pytest.MonkeyPatch,
     bash_then_done: Callable[[], None],
 ) -> None:
-    """*Prepare*: A target Session with both settings on that ran a traced Turn,
-        whose span events were recorded, then turned ``enable_otel`` off.
-    *Do*: Deliver the recorded events again, as a Turn traced before the
-        change, such as one a stopped process left running, delivers its last
-        ones.
-    *Assert*: None of them is exported.
-    """
-    # Prepare
     delivered: list[tuple[_target_genai_spans.TargetGenAISpans, Any]] = []
     emit = _target_genai_spans.TargetGenAISpans.emit
 
@@ -432,6 +441,7 @@ async def test_events_of_a_traced_turn_are_dropped_once_its_session_stops_export
         emit(self, event)
 
     monkeypatch.setattr(_target_genai_spans.TargetGenAISpans, "emit", recording)
+    exporter = _configure_otel(process_services)
     _set_config(
         config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
     )
@@ -439,7 +449,7 @@ async def test_events_of_a_traced_turn_are_dropped_once_its_session_stops_export
     session_id = await _start_session(client, tmp_path / "workspace")
     bash_then_done()
     await _run_turn(client, session_id, "first-prompt")
-    exported = len(_exported(collectors))
+    exported = len(_exported(process_services, exporter))
     await client.request(
         "config/write",
         ConfigWriteParams(
@@ -452,33 +462,22 @@ async def test_events_of_a_traced_turn_are_dropped_once_its_session_stops_export
         ),
     )
 
-    # Do
     for spans, event in list(delivered):
         emit(spans, event)
 
-    # Assert
     assert exported == 4
-    assert len(_exported(collectors)) == exported
+    assert len(_exported(process_services, exporter)) == exported
 
 
 @pytest.mark.asyncio
 async def test_a_model_call_ending_after_otel_is_turned_off_is_not_exported(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     monkeypatch: pytest.MonkeyPatch,
     bash_then_done: Callable[[], None],
 ) -> None:
-    """*Prepare*: A target Session with both settings on, whose model calls'
-        ends are held back during a Turn, so they are still in flight when it
-        turns ``enable_otel`` off.
-    *Do*: Deliver the held ends.
-    *Assert*: Their ``chat`` spans, which would carry the prompt and the
-        answer, are not exported, and the sink no longer holds them; the
-        Turn's tool and agent spans were exported.
-    """
-    # Prepare
     held: list[tuple[_target_genai_spans.TargetGenAISpans, Any]] = []
     emit = _target_genai_spans.TargetGenAISpans.emit
 
@@ -489,6 +488,7 @@ async def test_a_model_call_ending_after_otel_is_turned_off_is_not_exported(
         emit(self, event)
 
     monkeypatch.setattr(_target_genai_spans.TargetGenAISpans, "emit", holding)
+    exporter = _configure_otel(process_services)
     _set_config(
         config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
     )
@@ -508,17 +508,15 @@ async def test_a_model_call_ending_after_otel_is_turned_off_is_not_exported(
         ),
     )
 
-    # Do
     for spans, event in held:
         emit(spans, event)
 
-    # Assert
     assert len(held) == 2
-    assert sorted(span.name for span in _exported(collectors)) == [
+    assert sorted(span.name for span in _exported(process_services, exporter)) == [
         "execute_tool file_system.bash",
         "invoke_agent mistral-vibe",
     ]
-    sink = _target_genai_spans._PROCESS.built
+    sink = held[0][0]._sink
     assert sink is not None
     assert sink._model_spans == {}
 
@@ -526,21 +524,12 @@ async def test_a_model_call_ending_after_otel_is_turned_off_is_not_exported(
 @pytest.mark.asyncio
 async def test_a_turn_still_running_when_its_session_leaves_keeps_exporting(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     monkeypatch: pytest.MonkeyPatch,
     bash_then_done: Callable[..., None],
 ) -> None:
-    """*Prepare*: A target Session with both settings on, whose model calls'
-        ends and agent span end are held back during a Turn, so the Turn is
-        still running.
-    *Do*: The store forgets the Session, as when its view shuts down while the
-        target manager carries on the Turn; then deliver the held ends.
-    *Assert*: The Turn's ``chat`` and agent spans are exported with its tool
-        span, and the Session's destination goes once the Turn has ended.
-    """
-    # Prepare
     stores: list[_target_session_store.TargetSessionStore] = []
     init = _target_session_store.TargetSessionStore.__init__
 
@@ -563,6 +552,7 @@ async def test_a_turn_still_running_when_its_session_leaves_keeps_exporting(
         emit(self, event)
 
     monkeypatch.setattr(_target_genai_spans.TargetGenAISpans, "emit", holding)
+    exporter = _configure_otel(process_services)
     _set_config(
         config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
     )
@@ -572,39 +562,29 @@ async def test_a_turn_still_running_when_its_session_leaves_keeps_exporting(
     await _run_turn(client, session_id, "secret-prompt")
     [store] = stores
 
-    # Do
     store._forget(session_id)
     for spans, event in held:
         emit(spans, event)
 
-    # Assert
     assert len(held) == 3
-    assert sorted(span.name for span in _exported(collectors)) == [
+    assert sorted(span.name for span in _exported(process_services, exporter)) == [
         "chat mistral-vibe-cli-latest",
         "chat mistral-vibe-cli-latest",
         "execute_tool file_system.bash",
         "invoke_agent mistral-vibe",
     ]
-    assert session_id not in held[0][0]._destinations
+    assert session_id not in held[0][0]._left
 
 
 @pytest.mark.asyncio
 async def test_a_turn_started_before_its_session_leaves_keeps_exporting(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     monkeypatch: pytest.MonkeyPatch,
     bash_then_done: Callable[..., None],
 ) -> None:
-    """*Prepare*: A target Session with both settings on, whose Turn's span
-        events are all held back, so only its start has reached the spans.
-    *Do*: The store forgets the Session, as when its view shuts down right
-        after the runtime accepts the Turn; then deliver the held events.
-    *Assert*: The whole Turn is exported: both ``chat`` spans, the tool span
-        and the agent span.
-    """
-    # Prepare
     stores: list[_target_session_store.TargetSessionStore] = []
     init = _target_session_store.TargetSessionStore.__init__
 
@@ -627,6 +607,7 @@ async def test_a_turn_started_before_its_session_leaves_keeps_exporting(
         held.append((self, event))
 
     monkeypatch.setattr(_target_genai_spans.TargetGenAISpans, "emit", holding)
+    exporter = _configure_otel(process_services)
     _set_config(
         config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
     )
@@ -636,13 +617,11 @@ async def test_a_turn_started_before_its_session_leaves_keeps_exporting(
     await _run_turn(client, session_id, "secret-prompt")
     [store] = stores
 
-    # Do
     store._forget(session_id)
     for spans, event in held:
         emit(spans, event)
 
-    # Assert
-    assert sorted(span.name for span in _exported(collectors)) == [
+    assert sorted(span.name for span in _exported(process_services, exporter)) == [
         "chat mistral-vibe-cli-latest",
         "chat mistral-vibe-cli-latest",
         "execute_tool file_system.bash",
@@ -653,19 +632,13 @@ async def test_a_turn_started_before_its_session_leaves_keeps_exporting(
 @pytest.mark.asyncio
 async def test_a_turn_the_runtime_never_ran_does_not_keep_its_session(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    """*Prepare*: A target Session with both settings on that ran a Turn, and
-        a trace parent given for another Turn that never runs, as for a
-        ``turn/start`` the runtime refuses.
-    *Do*: The store forgets the Session.
-    *Assert*: Its destination goes at once: no Turn of it is running.
-    """
-    # Prepare
     stores: list[_target_session_store.TargetSessionStore] = []
     init = _target_session_store.TargetSessionStore.__init__
 
@@ -678,6 +651,7 @@ async def test_a_turn_the_runtime_never_ran_does_not_keep_its_session(
     monkeypatch.setattr(
         _target_session_store.TargetSessionStore, "__init__", recording_init
     )
+    _configure_otel(process_services)
     _set_config(
         config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
     )
@@ -694,74 +668,21 @@ async def test_a_turn_the_runtime_never_ran_does_not_keep_its_session(
         is not None
     )
 
-    # Do
     store._forget(session_id)
 
-    # Assert
-    assert session_id not in spans._destinations
     assert session_id not in spans._left
+    assert session_id not in spans._running
 
 
 @pytest.mark.asyncio
 async def test_a_deleted_session_leaves_no_model_span_in_the_sink(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     bash_then_done: Callable[[], None],
 ) -> None:
-    """*Prepare*: A target Session with both settings on, whose model calls'
-        ends are held back during a Turn, as if they never arrive.
-    *Do*: Delete the Session.
-    *Assert*: The sink no longer holds the calls' ``chat`` spans, nor their
-        prompts.
-    """
-    # Prepare
-    held: list[Any] = []
-    emit = _target_genai_spans.TargetGenAISpans.emit
-
-    def holding(self: _target_genai_spans.TargetGenAISpans, event: Any) -> None:
-        if isinstance(event, ModelOperationFinished):
-            held.append(event)
-            return
-        emit(self, event)
-
-    monkeypatch.setattr(_target_genai_spans.TargetGenAISpans, "emit", holding)
-    _set_config(
-        config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
-    )
-    client = await connect()
-    session_id = await _start_session(client, tmp_path / "workspace")
-    bash_then_done()
-    await _run_turn(client, session_id, "secret-prompt")
-    sink = _target_genai_spans._PROCESS.built
-    assert sink is not None
-    assert len(sink._model_spans) == len(held) == 2
-
-    # Do
-    await client.request("session/delete", SessionDeleteParams(session_id=session_id))
-
-    # Assert
-    assert sink._model_spans == {}
-
-
-@pytest.mark.asyncio
-async def test_a_reopen_keeps_exporting_the_turn_its_earlier_open_left_running(
-    connect: Callable[[], Any],
-    config_dir: Path,
-    tmp_path: Path,
-    collectors: list[_Collector],
-    monkeypatch: pytest.MonkeyPatch,
-    bash_then_done: Callable[[], None],
-) -> None:
-    """*Prepare*: A target Session with both settings on, whose model calls'
-        ends are held back during a Turn, as if still in flight.
-    *Do*: Resume the Session from the same client, delivering the held ends
-        while the reopen reads its destination (off the event loop).
-    *Assert*: The Turn's ``chat`` spans are exported with its tool and agent
-        spans: the settings did not change.
-    """
-    # Prepare
     held: list[tuple[_target_genai_spans.TargetGenAISpans, Any]] = []
     emit = _target_genai_spans.TargetGenAISpans.emit
 
@@ -772,6 +693,7 @@ async def test_a_reopen_keeps_exporting_the_turn_its_earlier_open_left_running(
         emit(self, event)
 
     monkeypatch.setattr(_target_genai_spans.TargetGenAISpans, "emit", holding)
+    _configure_otel(process_services)
     _set_config(
         config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
     )
@@ -779,258 +701,319 @@ async def test_a_reopen_keeps_exporting_the_turn_its_earlier_open_left_running(
     session_id = await _start_session(client, tmp_path / "workspace")
     bash_then_done()
     await _run_turn(client, session_id, "secret-prompt")
-    admit = _target_genai_spans._ProcessSpans.admit
+    sink = held[0][0]._sink
+    assert sink is not None
+    assert len(sink._model_spans) == len(held) == 2
 
-    def admit_while_running(self: _target_genai_spans._ProcessSpans, *args: Any) -> Any:
-        for spans, event in held:
-            emit(spans, event)
-        return admit(self, *args)
+    await client.request("session/delete", SessionDeleteParams(session_id=session_id))
 
-    monkeypatch.setattr(_target_genai_spans._ProcessSpans, "admit", admit_while_running)
-
-    # Do
-    await client.request("session/resume", SessionResumeParams(session_id=session_id))
-
-    # Assert
-    assert len(held) == 2
-    assert sorted(span.name for span in _exported(collectors)) == [
-        "chat mistral-vibe-cli-latest",
-        "chat mistral-vibe-cli-latest",
-        "execute_tool file_system.bash",
-        "invoke_agent mistral-vibe",
-    ]
+    assert sink._model_spans == {}
 
 
 @pytest.mark.asyncio
-async def test_a_provider_change_keeps_a_custom_collector_exporting(
+@pytest.mark.parametrize(
+    ("session_endpoint", "expected_desired"),
+    [
+        ("http://other-collector.test:4318", "http://other-collector.test:4318"),
+        ("", DEFAULT_OTEL_ENDPOINT),
+    ],
+    ids=["custom_to_custom", "custom_to_default"],
+)
+async def test_endpoint_mismatch_warns_once_and_exports_to_process_destination(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
-    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    session_endpoint: str,
+    expected_desired: str,
 ) -> None:
-    """*Prepare*: A target Session exporting to ``otel_endpoint``.
-    *Do*: Change the Mistral provider's API key variable in its config, then
-        run a Turn.
-    *Assert*: The Turn is exported: a custom collector does not use the
-        provider.
-    """
-    # Prepare
-    monkeypatch.setenv("OTHER_MISTRAL_API_KEY", "other-key")
+    """Effective ``otel_endpoint`` differing from ``ProcessOtel`` warns once and still exports."""
+    exporter = _configure_otel(process_services, endpoint=_ENDPOINT)
     _set_config(
-        config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
+        config_dir,
+        enable_telemetry=True,
+        enable_otel=True,
+        otel_endpoint=session_endpoint,
     )
     client = await connect()
     session_id = await _start_session(client, tmp_path / "workspace")
     target_model.mock(return_value=backend_contract_mistral_response("Done"))
 
-    # Do
-    await client.request(
-        "config/write",
-        ConfigWriteParams(
-            session_id=session_id,
-            ops=[
-                ConfigWriteOpWire(
-                    op="set",
-                    path="/providers",
-                    value=[
-                        {
-                            "name": "mistral",
-                            "api_base": "https://api.mistral.ai/v1",
-                            "api_key_env_var": "OTHER_MISTRAL_API_KEY",
-                            "backend": "mistral",
-                        }
-                    ],
-                    target_layer="overrides",
-                )
-            ],
-        ),
-    )
-    turn = await _run_turn(client, session_id, "after-the-change")
+    with caplog.at_level("WARNING", logger="vibe"):
+        first = await _run_turn(client, session_id, "first-prompt")
+        second = await _run_turn(client, session_id, "second-prompt")
 
-    # Assert
-    spans = _exported(collectors)
-    assert {str((span.attributes or {})["mistral.turn.id"]) for span in spans} == {turn}
+    spans = _exported(process_services, exporter)
+    assert {str((span.attributes or {})["mistral.turn.id"]) for span in spans} == {
+        first,
+        second,
+    }
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if session_id in record.getMessage()
+        and expected_desired in record.getMessage()
+        and _ENDPOINT in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "restart" in warnings[0].lower()
 
 
 @pytest.mark.asyncio
-async def test_a_session_whose_destination_differs_from_the_first_is_not_exported(
+@pytest.mark.parametrize(
+    ("process_redaction", "session_redaction"),
+    [
+        (OtelRedactionMode.NONE, OtelRedactionMode.DEFAULT),
+        (OtelRedactionMode.DEFAULT, OtelRedactionMode.STRICT),
+    ],
+    ids=["none_to_default", "default_to_strict"],
+)
+async def test_stricter_session_redaction_warns_once_and_skips_export(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
+    caplog: pytest.LogCaptureFixture,
+    process_redaction: OtelRedactionMode,
+    session_redaction: OtelRedactionMode,
 ) -> None:
-    """*Prepare*: A target Session exporting with ``otel_redaction = "none"``.
-    *Do*: Open a second Session whose config asks for ``strict`` redaction to
-        another endpoint, and run a Turn in it.
-    *Assert*: The process exports only the first Session's Turn, through the
-        one exporter its config named: the second's prompt never leaves.
-    """
-    # Prepare
+    """A Session requesting stricter ``otel_redaction`` than ``ProcessOtel`` warns once and does not export."""
+    exporter = _configure_otel(
+        process_services, endpoint=_ENDPOINT, redaction=process_redaction
+    )
     _set_config(
         config_dir,
         enable_telemetry=True,
         enable_otel=True,
         otel_endpoint=_ENDPOINT,
-        otel_redaction="none",
+        otel_redaction=session_redaction.value,
     )
-    first_client = await connect()
-    first = await _start_session(first_client, tmp_path / "first")
+    client = await connect()
+    session_id = await _start_session(client, tmp_path / "workspace")
     target_model.mock(return_value=backend_contract_mistral_response("Done"))
-    await _run_turn(first_client, first, "first-prompt")
 
-    # Do
-    _set_config(
-        config_dir,
-        otel_endpoint="http://other-collector.test:4318",
-        otel_redaction="strict",
-    )
-    second_client = await connect()
-    second = await _start_session(second_client, tmp_path / "second")
-    await _run_turn(second_client, second, "second-prompt")
+    with caplog.at_level("WARNING", logger="vibe"):
+        await _run_turn(client, session_id, f"secret {_EMAIL}")
+        await _run_turn(client, session_id, "second-prompt")
 
-    # Assert
-    spans = _exported(collectors)
-    assert [collector.kwargs["endpoint"] for collector in collectors] == [
-        f"{_ENDPOINT}/v1/traces"
+    assert _exported(process_services, exporter) == []
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if session_id in record.getMessage()
+        and "otel_redaction" in record.getMessage()
+        and session_redaction.value in record.getMessage()
+        and process_redaction.value in record.getMessage()
     ]
-    assert {
-        str((span.attributes or {})["gen_ai.conversation.id"]) for span in spans
-    } == {first}
-    assert "second-prompt" not in _attribute_text(spans)
+    assert len(warnings) == 1
+    assert "restart" in warnings[0].lower()
 
 
 @pytest.mark.asyncio
-async def test_sessions_after_a_failed_export_setup_say_why_they_are_not_traced(
+async def test_looser_session_redaction_warns_once_and_exports_with_process_redaction(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A Session requesting looser ``otel_redaction`` warns once without masking endpoint warnings and exports under process redaction."""
+    other_endpoint = "http://other-collector.test:4318"
+    exporter = _configure_otel(
+        process_services, endpoint=_ENDPOINT, redaction=OtelRedactionMode.DEFAULT
+    )
+    _set_config(
+        config_dir,
+        enable_telemetry=True,
+        enable_otel=True,
+        otel_endpoint=other_endpoint,
+        otel_redaction=OtelRedactionMode.NONE.value,
+    )
+    client = await connect()
+    session_id = await _start_session(client, tmp_path / "workspace")
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+
+    with caplog.at_level("WARNING", logger="vibe"):
+        first = await _run_turn(client, session_id, f"mail {_EMAIL}")
+        second = await _run_turn(client, session_id, "second-prompt")
+
+    spans = _exported(process_services, exporter)
+    assert {str((span.attributes or {})["mistral.turn.id"]) for span in spans} == {
+        first,
+        second,
+    }
+    text = _attribute_text(spans)
+    assert "mail" in text
+    assert _EMAIL not in text
+    redaction_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if session_id in record.getMessage()
+        and "otel_redaction" in record.getMessage()
+        and "none" in record.getMessage()
+        and "default" in record.getMessage()
+    ]
+    endpoint_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if session_id in record.getMessage()
+        and other_endpoint in record.getMessage()
+        and _ENDPOINT in record.getMessage()
+    ]
+    assert len(redaction_warnings) == 1
+    assert "restart" in redaction_warnings[0].lower()
+    assert len(endpoint_warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_turn_during_in_flight_configure_does_not_warn_or_poison_warned(
+    connect: Callable[[], Any],
+    process_services: ProcessServices,
+    config_dir: Path,
+    tmp_path: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """*Prepare*: Both settings on, and an OpenTelemetry pipeline whose build
-        fails for the first target Session.
-    *Do*: Open a second target Session.
-    *Assert*: The log names the second Session as not exported, with why.
+    """A Turn starting while ``ProcessOtel._configure`` is in flight emits no false
+    restart warning and does not poison ``_warned`` for subsequent real mismatches.
     """
+    other_endpoint = "http://other-collector.test:4318"
+    exporter = InMemorySpanExporter()
+    entered, release = threading.Event(), threading.Event()
+    orig_create = _otel._create_observability
 
-    # Prepare
-    def failing_build(*args: object) -> object:
-        raise RuntimeError("no exporter")
+    def gated_create(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(timeout=10.0)
+        return orig_create(*args, **kwargs)
 
-    monkeypatch.setattr(_target_genai_spans, "_build_sink", failing_build)
+    monkeypatch.setattr(_otel, "_create_observability", gated_create)
     _set_config(
-        config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
+        config_dir,
+        enable_telemetry=True,
+        enable_otel=True,
+        otel_endpoint=other_endpoint,
     )
     client = await connect()
-    await _start_session(client, tmp_path / "first")
+    session_id = await _start_session(client, tmp_path / "workspace")
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
 
-    # Do
-    with caplog.at_level("WARNING", logger="vibe"):
-        second = await _start_session(client, tmp_path / "second")
-
-    # Assert
-    assert any(
-        second in record.getMessage()
-        and "setting up OpenTelemetry export failed earlier" in record.getMessage()
-        for record in caplog.records
+    cfg_task = asyncio.create_task(
+        asyncio.to_thread(
+            process_services.otel.configure,
+            OtelConfig(
+                enable_otel=True,
+                otel_endpoint=_ENDPOINT,
+                otel_redaction=OtelRedactionMode.DEFAULT,
+            ),
+            span_exporter=exporter,
+        )
     )
+    try:
+        assert await asyncio.to_thread(entered.wait, 10.0)
+        assert not process_services.otel.configured
 
+        with caplog.at_level("WARNING", logger="vibe"):
+            await _run_turn(client, session_id, "in-flight-prompt")
+            assert not [
+                record for record in caplog.records if session_id in record.getMessage()
+            ]
+            assert _exported(process_services, exporter) == []
 
-class _Failing(_Collector):
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        raise ConnectionError("collector down")
+            release.set()
+            await cfg_task
+            assert process_services.otel.configured and process_services.otel.enabled
 
+            second = await _run_turn(client, session_id, "post-configure-prompt")
+            third = await _run_turn(client, session_id, "third-prompt")
+    finally:
+        release.set()
+        if not cfg_task.done():
+            await cfg_task
 
-class _Stuck(_Collector):
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.release = threading.Event()
-
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        self.release.wait(timeout=30)
-        return SpanExportResult.FAILURE
+    spans = _exported(process_services, exporter)
+    assert {str((span.attributes or {})["mistral.turn.id"]) for span in spans} == {
+        second,
+        third,
+    }
+    mismatch_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if session_id in record.getMessage()
+        and other_endpoint in record.getMessage()
+        and _ENDPOINT in record.getMessage()
+    ]
+    assert len(mismatch_warnings) == 1
+    assert "restart" in mismatch_warnings[0].lower()
+    assert not [
+        record
+        for record in caplog.records
+        if "disabled at process startup" in record.getMessage()
+    ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exporter", [_Failing, _Stuck], ids=["failing", "stuck"])
-async def test_a_failing_or_stuck_exporter_never_affects_the_session(
+@pytest.mark.parametrize(
+    ("startup_telemetry", "startup_otel"),
+    [(True, False), (False, True)],
+    ids=["otel_off", "telemetry_off"],
+)
+async def test_startup_off_warns_once_when_session_enables_otel(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    bash_then_done: Callable[[], None],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
-    exporter: type[_Collector],
+    caplog: pytest.LogCaptureFixture,
+    startup_telemetry: bool,
+    startup_otel: bool,
 ) -> None:
-    """*Prepare*: Both settings on, an exporter that raises or never returns,
-        and a Turn that called a tool.
-    *Do*: Flush the spans, as closing the store does, then run another Turn.
-    *Assert*: The flush gives up after its limit, and both Turns answer.
-    """
-    # Prepare
-    built: list[_Collector] = []
-
-    def build(**kwargs: Any) -> _Collector:
-        built.append(exporter(**kwargs))
-        return built[-1]
-
-    monkeypatch.setattr(trace_exporter, "OTLPSpanExporter", build)
-    monkeypatch.setattr(_target_genai_spans, "_FLUSH_TIMEOUT_SECONDS", 0.5)
+    """When OTel was off at startup, a Session enabling tracing warns once."""
+    exporter = _configure_otel(
+        process_services, enable_telemetry=startup_telemetry, enable_otel=startup_otel
+    )
     _set_config(
         config_dir, enable_telemetry=True, enable_otel=True, otel_endpoint=_ENDPOINT
     )
     client = await connect()
-    workspace = tmp_path / "workspace"
-    session_id = await _start_session(client, workspace)
-    bash_then_done()
-    await _run_turn(client, session_id, "secret-prompt")
+    session_id = await _start_session(client, tmp_path / "workspace")
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
 
-    try:
-        # Do
-        started = time.monotonic()
-        await asyncio.to_thread(
-            _target_genai_spans.TargetGenAISpans(lambda _session_id: None).flush
-        )
-        flush_seconds = time.monotonic() - started
-        target_model.mock(return_value=backend_contract_mistral_response("Again"))
-        started = time.monotonic()
+    with caplog.at_level("WARNING", logger="vibe"):
+        await _run_turn(client, session_id, "first-prompt")
         await _run_turn(client, session_id, "second-prompt")
-        turn_seconds = time.monotonic() - started
 
-        # Assert
-        assert len(built) == 1
-        assert flush_seconds < 5
-        assert turn_seconds < 5
-        assert target_model.call_count == 3
-        assert (workspace / "note.txt").read_text().strip() == "secret-output"
-    finally:
-        for stuck in built:
-            if isinstance(stuck, _Stuck):
-                stuck.release.set()
+    assert _exported(process_services, exporter) == []
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if session_id in record.getMessage()
+        and "disabled at process startup" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "restart" in warnings[0].lower()
 
 
 @pytest.mark.asyncio
 async def test_a_subagents_turn_joins_the_trace_of_the_spawn_that_started_it(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    """*Prepare*: Both settings on, and a model whose root program spawns a
-        subagent that answers ``child-answer``.
-    *Do*: Run the root's Turn and wait for the subagent.
-    *Assert*: The subagent's agent and ``chat`` spans are exported in the
-        root Turn's trace, under the root's conversation.
-    """
-    # Prepare
+    exporter = _configure_otel(process_services, redaction=OtelRedactionMode.NONE)
     _set_config(
         config_dir,
         enable_telemetry=True,
@@ -1067,15 +1050,13 @@ async def test_a_subagents_turn_joins_the_trace_of_the_spawn_that_started_it(
 
     target_model.mock(side_effect=answer)
 
-    # Do
     await _run_turn(client, session_id, "delegate")
     waited = await client.request(
         "session/subagents/wait", {"sessionId": session_id, "timeoutMs": 10_000}
     )
 
-    # Assert
     assert waited["settled"] is True
-    spans = _exported(collectors)
+    spans = _exported(process_services, exporter)
     agents = [span for span in spans if span.name.startswith("invoke_agent")]
     assert len(agents) == 2
     assert len({span.context.trace_id for span in agents if span.context}) == 1
@@ -1085,22 +1066,14 @@ async def test_a_subagents_turn_joins_the_trace_of_the_spawn_that_started_it(
 @pytest.mark.asyncio
 async def test_a_subagents_turn_running_when_its_root_leaves_keeps_exporting(
     connect: Callable[[], Any],
+    process_services: ProcessServices,
     config_dir: Path,
     tmp_path: Path,
-    collectors: list[_Collector],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     backend_contract_gated_mistral_response: Callable[..., httpx.Response],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """*Prepare*: Both settings on, and a root whose program spawns a
-        subagent whose model call is held back.
-    *Do*: The store forgets the root while the subagent's Turn runs, then the
-        subagent's model call ends.
-    *Assert*: The subagent's agent span is exported in the root's trace, and
-        the root's export state goes once that Turn has ended.
-    """
-    # Prepare
     stores: list[_target_session_store.TargetSessionStore] = []
     init = _target_session_store.TargetSessionStore.__init__
 
@@ -1113,6 +1086,7 @@ async def test_a_subagents_turn_running_when_its_root_leaves_keeps_exporting(
     monkeypatch.setattr(
         _target_session_store.TargetSessionStore, "__init__", recording_init
     )
+    exporter = _configure_otel(process_services, redaction=OtelRedactionMode.NONE)
     _set_config(
         config_dir,
         enable_telemetry=True,
@@ -1156,15 +1130,13 @@ async def test_a_subagents_turn_running_when_its_root_leaves_keeps_exporting(
     [store] = stores
     spans = store._genai_spans
 
-    # Do
     store._forget(session_id)
     child_release.set()
     async with asyncio.timeout(10):
         while session_id in spans._running:
             await asyncio.sleep(0.05)
 
-    # Assert
-    exported = _exported(collectors)
+    exported = _exported(process_services, exporter)
     agents = [span for span in exported if span.name.startswith("invoke_agent")]
     assert len(agents) == 2
     assert len({span.context.trace_id for span in agents if span.context}) == 1

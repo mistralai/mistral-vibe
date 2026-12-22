@@ -155,6 +155,7 @@ __all__ = [
     "compile_route_profile",
     "default_model_facts",
     "generic_wire",
+    "is_public_mistral_api",
     "rust_input_modalities",
     "rust_model_facts",
 ]

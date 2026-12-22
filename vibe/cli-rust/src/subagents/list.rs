@@ -231,6 +231,12 @@ pub fn focus_first(app: &mut App) -> bool {
 /// A list row was selected: view that child, or go back to Main.
 pub fn select(app: &mut App, session_id: Option<String>) {
     if session_id == app.subagents.viewed_subagent_id {
+        // Main from the main conversation closes the list back to the input, as picking another row does;
+        // a child view keeps its list, which only Esc leaves.
+        if session_id.is_none() {
+            crate::rail::leave(app);
+            leave_list(app);
+        }
         return;
     }
     match session_id {

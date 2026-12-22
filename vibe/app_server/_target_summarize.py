@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-from typing import Any
+from typing import Any, Literal
 
 from mistralai.vibe.harness.app_server.session.local_execution import (
     LocalSessionExecution,
@@ -43,8 +43,10 @@ from vibe.app_server._conversation_summary import (
     _PREVIOUS_USER_MESSAGES_PREAMBLE,
     _SUMMARY_PREAMBLE,
 )
+from vibe.app_server._harness_errors import background_processes_running_error
 from vibe.app_server._session_api_commands import AGENT_INSTRUCTIONS_KEY
 from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._target_session_errors import process_control_refusals
 from vibe.app_server._time import now_ms
 from vibe.app_server._vibe_annotations import CHECKPOINT_KIND
 from vibe.app_server.protocol import ProtocolErrorCode
@@ -103,18 +105,25 @@ async def _locate_seed_anchor(
     return anchor, replaced
 
 
-def _require_quiescent(execution: LocalSessionExecution) -> tuple[Any, Any]:
+def _summary_conflict() -> SessionBackendError:
+    return SessionBackendError(
+        ProtocolErrorCode.CONFLICT,
+        "The conversation changed while summarizing. Try again.",
+        {"reason": "summary_conflict"},
+    )
+
+
+def _require_quiescent(
+    execution: LocalSessionExecution,
+    *,
+    running_processes: Literal["refuse", "stop"] = "refuse",
+) -> tuple[Any, Any]:
     runtime = execution._runtime
     if runtime is None:
         raise SessionBackendError(
             ProtocolErrorCode.NOT_FOUND, "Session runtime is not open."
         )
     state = execution.record._require_state()
-    if any(p.status == "running" for p in state.background_processes):
-        raise SessionBackendError(
-            ProtocolErrorCode.CONFLICT,
-            "Cannot summarize while background processes are running.",
-        )
     if any((
         execution._rewind_running,
         state.active_turn_id is not None,
@@ -127,15 +136,34 @@ def _require_quiescent(execution: LocalSessionExecution) -> tuple[Any, Any]:
             ProtocolErrorCode.CONFLICT,
             "The Session cannot summarize while it has work in progress.",
         )
+    if running_processes == "refuse" and (
+        running := [
+            (p.process_id, p.command)
+            for p in state.background_processes
+            if p.status == "running"
+        ]
+    ):
+        raise background_processes_running_error(
+            "Cannot summarize while background processes are running.", running
+        )
     return runtime, state
 
 
-async def _settle(execution: LocalSessionExecution) -> tuple[Any, Any]:
-    runtime, _ = _require_quiescent(execution)
+async def _settle(
+    execution: LocalSessionExecution,
+    *,
+    running_processes: Literal["refuse", "stop"] = "refuse",
+) -> tuple[Any, Any]:
+    runtime, _ = _require_quiescent(execution, running_processes=running_processes)
     await runtime.retry_publications()
     with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(runtime.wait_until_rewindable(), timeout=_SETTLE_SECONDS)
-    return _require_quiescent(execution)
+        await asyncio.wait_for(
+            runtime.wait_until_rewindable(
+                ignore_running_processes=running_processes == "stop"
+            ),
+            timeout=_SETTLE_SECONDS,
+        )
+    return _require_quiescent(execution, running_processes=running_processes)
 
 
 def _plan_anchor(
@@ -188,8 +216,12 @@ async def _commit_summary(
         update={"action_id_namespace": epoch}
     )
     draft.config = draft.config.model_copy(update={"action_id_namespace": epoch})
+    # Older supported harness releases predate route-specific prompts.
+    core_json = getattr(draft.config, "core_json", None)
     candidate_core = HarnessSession.create(
-        draft.config.model_dump_json(exclude_none=True),
+        core_json()
+        if core_json is not None
+        else draft.config.model_dump_json(exclude_none=True),
         "[]",
         new_seed.model_dump_json(by_alias=True),
     )
@@ -380,9 +412,13 @@ def _matches_prior_summary(
 
 
 async def check_summarizable(
-    execution: LocalSessionExecution, entry_id: str, *, scope: SummaryScope
+    execution: LocalSessionExecution,
+    entry_id: str,
+    *,
+    scope: SummaryScope,
+    running_processes: Literal["refuse", "stop"] = "refuse",
 ) -> SummaryCheck:
-    runtime, state = await _settle(execution)
+    runtime, state = await _settle(execution, running_processes=running_processes)
     entries, public_anchor, plan = _plan_anchor(execution, state, entry_id)
     seed, _keys = await runtime.export_for_fork()
     _seed_anchor, replaced = await _locate_seed_anchor(seed, plan, scope)
@@ -404,6 +440,25 @@ async def check_summarizable(
     )
 
 
+async def _prepare_summary_cut(
+    execution: LocalSessionExecution,
+    entry_id: str,
+    *,
+    scope: SummaryScope,
+    expected_last_entry_id: str | None,
+    running_processes: Literal["refuse", "stop"] = "refuse",
+) -> tuple[list[HistoryEntry], int, core_protocol.ConversationSeed, int]:
+    runtime, state = _require_quiescent(execution, running_processes=running_processes)
+    entries, public_anchor, plan = _plan_anchor(execution, state, entry_id)
+    if (entries[-1].id if entries else None) != expected_last_entry_id:
+        raise _summary_conflict()
+    seed = runtime._transaction.export_conversation(
+        ForkedContext(mode="forked", turns="all")
+    )
+    seed_anchor, _replaced = await _locate_seed_anchor(seed, plan, scope)
+    return entries, public_anchor, seed, seed_anchor
+
+
 async def summarize(
     execution: LocalSessionExecution,
     entry_id: str,
@@ -412,31 +467,36 @@ async def summarize(
     summary: str,
     message: str,
     expected_last_entry_id: str | None,
+    running_processes: Literal["refuse", "stop"] = "refuse",
 ) -> None:
-    runtime, _state = await _settle(execution)
+    runtime, state = await _settle(execution, running_processes=running_processes)
+    if running_processes == "stop" and any(
+        p.status == "running" for p in state.background_processes
+    ):
+        # Validate the cut under ``_input_lock`` before stopping processes outside it.
+        async with runtime._input_lock:
+            await _prepare_summary_cut(
+                execution,
+                entry_id,
+                scope=scope,
+                expected_last_entry_id=expected_last_entry_id,
+                running_processes="stop",
+            )
+        with process_control_refusals():
+            stopped = await runtime.stop_background_processes()
+        if stopped is None:
+            raise _summary_conflict()
     # Checked before the lock, which `rewindable` counts as work. Quiescence is checked again
     # under the lock, for what starts while the lock is waited for.
     if not runtime.rewindable:
-        raise SessionBackendError(
-            ProtocolErrorCode.CONFLICT,
-            "The conversation changed while summarizing. Try again.",
-            {"reason": "summary_conflict"},
-        )
+        raise _summary_conflict()
     async with runtime._input_lock:
-        _require_quiescent(execution)
-        entries, public_anchor, plan = _plan_anchor(
-            execution, execution.record._require_state(), entry_id
+        entries, public_anchor, seed, seed_anchor = await _prepare_summary_cut(
+            execution,
+            entry_id,
+            scope=scope,
+            expected_last_entry_id=expected_last_entry_id,
         )
-        if (entries[-1].id if entries else None) != expected_last_entry_id:
-            raise SessionBackendError(
-                ProtocolErrorCode.CONFLICT,
-                "The conversation changed while summarizing. Try again.",
-                {"reason": "summary_conflict"},
-            )
-        seed = runtime._transaction.export_conversation(
-            ForkedContext(mode="forked", turns="all")
-        )
-        seed_anchor, _replaced = await _locate_seed_anchor(seed, plan, scope)
         summary_msg = core_protocol.ConversationMessage(
             source="injection",
             message=core_protocol.UserMessage(

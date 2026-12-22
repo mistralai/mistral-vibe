@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
@@ -136,7 +137,8 @@ class TargetHookEnv:
     session_id: str
     cwd: Path
     is_main: bool
-    agent_name: str = "default"
+    agent_name: str | Callable[[], str] = "default"
+    turn_agent_name: Callable[[str | None], str] | None = None
     session_root: Path | None = None
     parent_session_id: str | None = None
     emit_notice: HookNoticeEmitter | None = None
@@ -148,16 +150,28 @@ class TargetHookEnv:
     # environment.
     base_env: Callable[[], Mapping[str, str]] = this_process_environment
 
-    def run_context(self, turn_id: str | None) -> HookRunContext:
+    def resolved_agent_name(self, turn_id: str | None = None) -> str:
+        if self.turn_agent_name is not None:
+            return self.turn_agent_name(turn_id or None)
+        return self.agent_name() if callable(self.agent_name) else self.agent_name
+
+    def run_context(
+        self, turn_id: str | None, *, agent_name: str | None = None
+    ) -> HookRunContext:
         active_model = (
             self.active_model() if callable(self.active_model) else self.active_model
         )
         normalized_turn_id = turn_id or None
+        resolved_agent = (
+            self.resolved_agent_name(normalized_turn_id)
+            if agent_name is None
+            else agent_name
+        )
         return HookRunContext(
             session_id=self.session_id,
             turn_id=normalized_turn_id,
             cwd=self.cwd,
-            agent_name=self.agent_name,
+            agent_name=resolved_agent,
             is_main=self.is_main,
             session_root=self.session_root,
             parent_session_id=self.parent_session_id,
@@ -190,25 +204,23 @@ def _wrap_pre_tool(
         if not selects_tool(predicate, qname):
             return caps.PreToolCallHookContinue(effective_arguments=args)
         ctx = env.run_context(inv.turn_id)
-        if isinstance(spec, ClientHookSpec):
-            assert client_runner is not None
-            d = await run_client_pre_tool_hook(
-                spec,
-                client_runner,
-                ctx,
-                qualified_name=qname,
-                call_id=inv.tool_call.call_id,
-                arguments=args,
-                on_outcome=on_outcome,
-            )
-        else:
-            d = await run_pre_tool_hook(
-                spec,
-                ctx,
-                qualified_name=qname,
-                call_id=inv.tool_call.call_id,
-                arguments=args,
-            )
+        call_id = inv.tool_call.call_id
+        async with _hook_run(ctx, "pre_tool", call_id):
+            if isinstance(spec, ClientHookSpec):
+                assert client_runner is not None
+                d = await run_client_pre_tool_hook(
+                    spec,
+                    client_runner,
+                    ctx,
+                    qualified_name=qname,
+                    call_id=call_id,
+                    arguments=args,
+                    on_outcome=on_outcome,
+                )
+            else:
+                d = await run_pre_tool_hook(
+                    spec, ctx, qualified_name=qname, call_id=call_id, arguments=args
+                )
         if d.kind == "skip":
             return caps.PreToolCallHookSkip(reason=[_text_block(d.reason)])
         return caps.PreToolCallHookContinue(
@@ -246,13 +258,14 @@ def _wrap_post_tool(
             duration_ms=getattr(inv, "duration_ms", None),
         )
         ctx = env.run_context(inv.turn_id)
-        if isinstance(spec, ClientHookSpec):
-            assert client_runner is not None
-            d = await run_client_post_tool_hook(
-                spec, client_runner, ctx, post_input, on_outcome=on_outcome
-            )
-        else:
-            d = await run_post_tool_hook(spec, ctx, post_input)
+        async with _hook_run(ctx, "post_tool", inv.tool_call.call_id):
+            if isinstance(spec, ClientHookSpec):
+                assert client_runner is not None
+                d = await run_client_post_tool_hook(
+                    spec, client_runner, ctx, post_input, on_outcome=on_outcome
+                )
+            else:
+                d = await run_post_tool_hook(spec, ctx, post_input)
         if d.kind == "clear":
             update: dict[str, Any] = {"content": [], "structured_content": None}
             if isinstance(spec, ClientHookSpec) and is_failure:
@@ -300,7 +313,8 @@ def _wrap_pre_agent(
     on_outcome: ClientHookOutcomeRecorder | None = None,
 ) -> Callable[[caps.PreAgentTurnHookInvocation], Awaitable[Any]]:
     async def run(inv: caps.PreAgentTurnHookInvocation) -> Any:
-        if not selects_agent(spec.match, env.agent_name, main=env.is_main):
+        agent_name = env.resolved_agent_name(inv.turn_id)
+        if not selects_agent(spec.match, agent_name, main=env.is_main):
             return caps.PreAgentTurnHookContinue(user_content=inv.user_content)
         content = list(inv.user_content)
         idx = _typed_text_index(content)
@@ -320,28 +334,29 @@ def _wrap_pre_agent(
             if idx is not None
             else ""
         )
-        ctx = env.run_context(inv.turn_id)
-        if isinstance(spec, ClientHookSpec):
-            assert client_runner is not None
-            d = await run_client_pre_agent_hook(
-                spec,
-                client_runner,
-                ctx,
-                input_kind=input_kind,
-                has_typed_text=idx is not None,
-                typed_text=typed_text,
-                context_text=context_text,
-                on_outcome=on_outcome,
-            )
-        else:
-            d = await run_pre_agent_hook(
-                spec,
-                ctx,
-                input_kind=input_kind,
-                has_typed_text=idx is not None,
-                typed_text=typed_text,
-                context_text=context_text,
-            )
+        ctx = env.run_context(inv.turn_id, agent_name=agent_name)
+        async with _hook_run(ctx, "pre_agent"):
+            if isinstance(spec, ClientHookSpec):
+                assert client_runner is not None
+                d = await run_client_pre_agent_hook(
+                    spec,
+                    client_runner,
+                    ctx,
+                    input_kind=input_kind,
+                    has_typed_text=idx is not None,
+                    typed_text=typed_text,
+                    context_text=context_text,
+                    on_outcome=on_outcome,
+                )
+            else:
+                d = await run_pre_agent_hook(
+                    spec,
+                    ctx,
+                    input_kind=input_kind,
+                    has_typed_text=idx is not None,
+                    typed_text=typed_text,
+                    context_text=context_text,
+                )
         if d.kind == "skip":
             return caps.PreAgentTurnHookSkip(reason=[_text_block(d.reason)])
         if d.rewritten_prompt is not None:
@@ -380,16 +395,18 @@ def _wrap_pre_llm(
     on_outcome: ClientHookOutcomeRecorder | None = None,
 ) -> Callable[[caps.PreLlmCallHookInvocation], Awaitable[Any]]:
     async def run(inv: caps.PreLlmCallHookInvocation) -> Any:
-        if not selects_agent(spec.match, env.agent_name, main=env.is_main):
+        agent_name = env.resolved_agent_name(inv.turn_id)
+        if not selects_agent(spec.match, agent_name, main=env.is_main):
             return caps.PreLlmCallHookContinue()
-        ctx = env.run_context(inv.turn_id)
-        if isinstance(spec, ClientHookSpec):
-            assert client_runner is not None
-            d = await run_client_pre_llm_hook(
-                spec, client_runner, ctx, on_outcome=on_outcome
-            )
-        else:
-            d = await run_pre_llm_hook(spec, ctx)
+        ctx = env.run_context(inv.turn_id, agent_name=agent_name)
+        async with _hook_run(ctx, "pre_llm"):
+            if isinstance(spec, ClientHookSpec):
+                assert client_runner is not None
+                d = await run_client_pre_llm_hook(
+                    spec, client_runner, ctx, on_outcome=on_outcome
+                )
+            else:
+                d = await run_pre_llm_hook(spec, ctx)
         if d.kind == "skip":
             return caps.PreLlmCallHookSkip(reason=[_text_block(d.reason)])
         return caps.PreLlmCallHookContinue()
@@ -404,7 +421,8 @@ def _wrap_post_llm(
     on_outcome: ClientHookOutcomeRecorder | None = None,
 ) -> Callable[[caps.PostLlmCallHookInvocation], Awaitable[Any]]:
     async def run(inv: caps.PostLlmCallHookInvocation) -> Any:
-        if not selects_agent(spec.match, env.agent_name, main=env.is_main):
+        agent_name = env.resolved_agent_name(inv.turn_id)
+        if not selects_agent(spec.match, agent_name, main=env.is_main):
             return caps.PostLlmCallHookAccept()
         c = inv.candidate
         response_text = "".join(
@@ -413,7 +431,7 @@ def _wrap_post_llm(
             if isinstance(p, core_protocol.TextContentBlock)
         )
         usage = c.usage.model_dump(mode="json") if c.usage is not None else None
-        ctx = env.run_context(inv.turn_id)
+        ctx = env.run_context(inv.turn_id, agent_name=agent_name)
         tool_calls = [
             tool_call_payload(
                 p.name,
@@ -427,27 +445,28 @@ def _wrap_post_llm(
             for p in c.message.content
             if isinstance(p, core_protocol.ModelToolCallPart)
         ]
-        if isinstance(spec, ClientHookSpec):
-            assert client_runner is not None
-            d = await run_client_post_llm_hook(
-                spec,
-                client_runner,
-                ctx,
-                response_text=response_text,
-                tool_calls=[tool_call_params_from_payload(tc) for tc in tool_calls],
-                finish_reason=c.finish_reason,
-                usage=usage,
-                on_outcome=on_outcome,
-            )
-        else:
-            d = await run_post_llm_hook(
-                spec,
-                ctx,
-                response_text=response_text,
-                tool_calls=tool_calls,
-                finish_reason=c.finish_reason,
-                usage=usage,
-            )
+        async with _hook_run(ctx, "post_llm"):
+            if isinstance(spec, ClientHookSpec):
+                assert client_runner is not None
+                d = await run_client_post_llm_hook(
+                    spec,
+                    client_runner,
+                    ctx,
+                    response_text=response_text,
+                    tool_calls=[tool_call_params_from_payload(tc) for tc in tool_calls],
+                    finish_reason=c.finish_reason,
+                    usage=usage,
+                    on_outcome=on_outcome,
+                )
+            else:
+                d = await run_post_llm_hook(
+                    spec,
+                    ctx,
+                    response_text=response_text,
+                    tool_calls=tool_calls,
+                    finish_reason=c.finish_reason,
+                    usage=usage,
+                )
         if d.kind == "retry":
             return caps.PostLlmCallHookRetry(
                 feedback=[_text_block(d.feedback, {INJECTED_META_KEY: True})]
@@ -466,25 +485,27 @@ def _wrap_post_agent(
     on_outcome: ClientHookOutcomeRecorder | None = None,
 ) -> Callable[[caps.PostAgentTurnHookInvocation], Awaitable[Any]]:
     async def run(inv: caps.PostAgentTurnHookInvocation) -> Any:
-        if not selects_agent(spec.match, env.agent_name, main=env.is_main):
+        agent_name = env.resolved_agent_name(inv.turn_id)
+        if not selects_agent(spec.match, agent_name, main=env.is_main):
             return caps.PostAgentTurnHookAccept()
         response_text = "".join(
             p.text
             for p in inv.candidate.message.content
             if isinstance(p, core_protocol.TextContentBlock)
         )
-        ctx = env.run_context(inv.turn_id)
-        if isinstance(spec, ClientHookSpec):
-            assert client_runner is not None
-            d = await run_client_post_agent_hook(
-                spec,
-                client_runner,
-                ctx,
-                response_text=response_text,
-                on_outcome=on_outcome,
-            )
-        else:
-            d = await run_post_agent_hook(spec, ctx, response_text=response_text)
+        ctx = env.run_context(inv.turn_id, agent_name=agent_name)
+        async with _hook_run(ctx, "post_agent"):
+            if isinstance(spec, ClientHookSpec):
+                assert client_runner is not None
+                d = await run_client_post_agent_hook(
+                    spec,
+                    client_runner,
+                    ctx,
+                    response_text=response_text,
+                    on_outcome=on_outcome,
+                )
+            else:
+                d = await run_post_agent_hook(spec, ctx, response_text=response_text)
         if d.kind == "retry":
             return caps.PostAgentTurnHookRetry(
                 feedback=[_text_block(d.feedback, {INJECTED_META_KEY: True})]
@@ -515,40 +536,66 @@ _WRAPPERS: dict[
 }
 
 
-def make_notice_emitter(
-    push_notice: Callable[[dict[str, Any]], None],
-) -> HookNoticeEmitter:
-    async def emit(notice: HookNoticeEvent) -> None:
-        details: dict[str, Any] = {"kind": notice.kind, "scope": notice.scope}
-        if notice.turn_id is not None:
-            details["turnId"] = notice.turn_id
-        if notice.tool_call_id is not None:
-            details["toolCallId"] = notice.tool_call_id
+def _notice_message(notice: HookNoticeEvent) -> str:
+    if notice.kind == "hook_run_started":
+        return "Running hooks"
+    if notice.kind == "hook_run_completed":
+        return "Hooks completed"
+    return notice.content or f"Hook {notice.hook_name} completed"
+
+
+async def persist_hook_notice(notice: HookNoticeEvent) -> None:
+    """Save a hook notice in the history of the Turn whose hook runs now.
+
+    The target runtime streams the saved entry to the Session's clients and
+    gives it the Turn of the hook's action. Outside a hook call it does nothing.
+    The entry has the shape a local Session saves.
+    """
+    details: dict[str, Any] = {"kind": notice.kind, "scope": notice.scope}
+    if notice.tool_call_id is not None:
+        details["toolCallId"] = notice.tool_call_id
+    if notice.kind == "hook_completed":
         details["hookName"] = notice.hook_name
         details["status"] = notice.status
         details["content"] = notice.content
-        level = (
-            "warning"
-            if notice.status == "warning"
-            else "error"
-            if notice.status == "error"
-            else "info"
-        )
-        message = notice.content or (
-            "Running hooks"
-            if notice.kind == "hook_run_started"
-            else notice.hook_name or notice.kind
-        )
-        payload: dict[str, Any] = {
-            "level": level,
-            "message": message,
-            "details": details,
-        }
-        if notice.turn_id is not None:
-            payload["turnId"] = notice.turn_id
-        push_notice(payload)
+    level = (
+        "warning"
+        if notice.status == "warning"
+        else "error"
+        if notice.status == "error"
+        else "info"
+    )
+    await caps.emit_hook_notice(
+        caps.HookNotice(level=level, message=_notice_message(notice), details=details)
+    )
 
-    return emit
+
+@asynccontextmanager
+async def _hook_run(
+    context: HookRunContext, scope: str, tool_call_id: str | None = None
+) -> AsyncIterator[None]:
+    """Bracket one hook's run with the run notices a client groups its line in."""
+    emit = context.emit_notice
+    if emit is None:
+        yield
+        return
+
+    def run_notice(kind: str) -> HookNoticeEvent:
+        return HookNoticeEvent(
+            kind=kind,
+            scope=scope,
+            turn_id=context.turn_id,
+            tool_call_id=tool_call_id,
+            hook_name="",
+            status="",
+            content="",
+        )
+
+    await emit(run_notice("hook_run_started"))
+    try:
+        yield
+    finally:
+        await emit(run_notice("hook_run_completed"))
 
 
 def target_hook_registrations(
@@ -587,6 +634,49 @@ def target_hook_registrations(
             CallableRegistration(reference=defn.binding_reference, callable=fn)
         )
     return caps.CapabilityRegistrationRegistry(registrations)
+
+
+_INVOCATION_POINTS: dict[type[Any], str] = {
+    caps.PreToolCallHookInvocation: "pre_tool_call",
+    caps.PostToolCallHookInvocation: "post_tool_call",
+    caps.PreAgentTurnHookInvocation: "pre_agent_turn",
+    caps.PreLlmCallHookInvocation: "pre_llm_call",
+    caps.PostLlmCallHookInvocation: "post_llm_call",
+    caps.PostAgentTurnHookInvocation: "post_agent_turn",
+}
+
+
+def resolve_target_hook_callable(
+    invocation: Any,
+    name: str,
+    *,
+    hooks: CompiledHooks,
+    env: TargetHookEnv,
+    session_start_contexts: SessionStartContexts,
+    client_hooks: ClientHooks | None = None,
+) -> Callable[[Any], Awaitable[Any]] | None:
+    point = _INVOCATION_POINTS.get(type(invocation))
+    if point is None or not any(
+        b.point == point and b.id == name for b in hooks.bindings
+    ):
+        return None
+    if point == "pre_agent_turn" and name == SESSION_START_CONTEXT_BINDING_ID:
+        return _wrap_session_start_context(session_start_contexts, env)
+    wrapper = _WRAPPERS.get(point)
+    if wrapper is None:
+        return None
+    client_specs = () if client_hooks is None else client_hooks.specs
+    spec: HookSpec | ClientHookSpec | None = next(
+        (s for s in client_specs if s.point == point and s.binding_id == name), None
+    ) or next((s for s in hooks.specs if s.point == point and s.id == name), None)
+    if spec is None:
+        return None
+    return wrapper(
+        spec,
+        env,
+        None if client_hooks is None else client_hooks.runner,
+        None if client_hooks is None else client_hooks.on_outcome,
+    )
 
 
 async def gate_target_mcp_app_tool_call(

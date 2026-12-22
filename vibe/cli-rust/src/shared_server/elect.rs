@@ -1,6 +1,5 @@
 //! Find the shared server, or start it under the spawn lock, within one deadline.
 
-use std::process::Child;
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::BufReader;
@@ -10,7 +9,7 @@ use super::endpoint::{SharedEndpoint, SharedStream};
 use super::hello::{HELLO_TIMEOUT, OVERLOADED};
 use super::outcome::{FallbackReason, Outcome};
 use super::run_dir::{self, Rendezvous, SpawnLock};
-use super::spawn::{self, SpawnParams, EXIT_LOST_ELECTION, EXIT_REFUSED};
+use super::spawn::{self, DetachedChild, SpawnParams, EXIT_LOST_ELECTION, EXIT_REFUSED};
 use crate::clock;
 
 /// How long a CLI waits for a server it started, or that another CLI starts.
@@ -42,7 +41,7 @@ pub struct Election<'a> {
 
 /// The server's own process, while this CLI waits for it.
 struct Started {
-    child: Child,
+    child: DetachedChild,
     at: SystemTime,
 }
 
