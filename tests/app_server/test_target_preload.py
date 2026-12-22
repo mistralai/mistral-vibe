@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import os
 from pathlib import Path
+import subprocess
+import sys
 import time
 from typing import Any
 
@@ -171,3 +174,26 @@ def test_an_unreadable_user_config_counts_as_empty(config_dir: Path) -> None:
     _cache_eval(_TARGET_ON)
 
     assert expects_target_sessions() is True
+
+
+@pytest.mark.timeout(120)
+def test_preload_loads_every_target_runtime_not_eager_module() -> None:
+    script = (
+        "import sys\n"
+        "from vibe.app_server._eager_imports import NOT_EAGER, _TARGET_RUNTIME\n"
+        "from vibe.app_server._target_preload import preload_target_runtime\n"
+        "expected = [n for n, r in NOT_EAGER.items() if r == _TARGET_RUNTIME]\n"
+        "assert expected\n"
+        "preload_target_runtime()\n"
+        "print('\\n'.join(n for n in expected if n not in sys.modules))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "VIBE_TEST_DISABLE_KEYRING": "1"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "", f"Not preloaded:\n{result.stdout}"

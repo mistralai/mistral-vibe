@@ -2015,8 +2015,10 @@ def test_freshness_chunk_walks_across_multiple_chunks_and_detects_change(
     """*Prepare*: An old folder with several subdirectories and files.
     *Do*: Drive ``cleanup.freshness`` via ``cleanup.freshness_chunk`` with a
     tiny chunk budget; then touch a deep file and repeat.
-    *Assert*: The first walk spans multiple chunks and reports progress before
-    returning ``UNCHANGED``; after touching the file, it returns ``CHANGED``.
+    *Assert*: The first walk spans multiple chunks via an opaque ``walkId``
+    without shipping the DFS stack, reports progress before returning
+    ``UNCHANGED``, releases its handle on completion, and after touching the
+    file returns ``CHANGED`` and releases its handle.
     """
     monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
     folder = tree.worktrees_root / "repo-0123456789ab" / ".chunked"
@@ -2026,12 +2028,18 @@ def test_freshness_chunk_walks_across_multiple_chunks_and_detects_change(
     _age_tree(folder, 3600)
 
     chunks_run = 0
+    seen_requests: list[dict[str, Any]] = []
+    seen_responses: list[dict[str, Any]] = []
     progress: list[int] = []
 
     def small_chunk_runner(args: dict[str, Any]) -> dict[str, Any]:
         nonlocal chunks_run
-        chunks_run += 1
-        return cleanup.freshness_chunk({**args, "maxEntries": 4})
+        seen_requests.append(dict(args))
+        if args.get("action") != "close":
+            chunks_run += 1
+        res = cleanup.freshness_chunk({**args, "maxEntries": 4})
+        seen_responses.append(dict(res))
+        return res
 
     result = cleanup.freshness(
         folder,
@@ -2045,12 +2053,23 @@ def test_freshness_chunk_walks_across_multiple_chunks_and_detects_change(
     assert chunks_run >= 3
     assert len(progress) >= 3
     assert progress == sorted(progress)
+    assert seen_requests[0]["action"] == "start"
+    assert all(req["action"] == "next" for req in seen_requests[1:])
+    assert all(
+        "stack" not in req and "pending" not in req and "path" not in req
+        for req in seen_requests[1:]
+    )
+    assert all(set(res) <= {"status", "entries", "walkId"} for res in seen_responses)
+    assert not cleanup._WALK_STATES
+    assert not cleanup._WALK_ACTIVE
 
     (folder / "sub0" / "fresh.txt").write_bytes(b"fresh")
     changed = cleanup.freshness(
         folder, time.time(), chunk_runner=small_chunk_runner, recheck_after_s=9999.0
     )
     assert changed is cleanup.Freshness.CHANGED
+    assert not cleanup._WALK_STATES
+    assert not cleanup._WALK_ACTIVE
 
 
 def test_write_in_already_visited_subfolder_during_slow_walk_is_caught_by_rewalk(
@@ -2078,14 +2097,24 @@ def test_write_in_already_visited_subfolder_during_slow_walk_is_caught_by_rewalk
 
     def chunk_with_midwalk_write(args: dict[str, Any]) -> dict[str, Any]:
         nonlocal wrote_in_visited, visited_subdir
+        before_stack: set[str] = set()
+        walk_id = args.get("walkId")
+        if isinstance(walk_id, str) and walk_id in cleanup._WALK_STATES:
+            before_stack = set(cleanup._WALK_STATES[walk_id].stack)
         result = cleanup.freshness_chunk({**args, "maxEntries": 1})
-        if args.get("stack") is not None and not wrote_in_visited:
-            remaining = set(result.get("stack", []))
+        if args.get("action") == "next" and not wrote_in_visited:
+            after_id = result.get("walkId")
+            remaining = (
+                set(cleanup._WALK_STATES[after_id].stack)
+                if isinstance(after_id, str) and after_id in cleanup._WALK_STATES
+                else set()
+            )
             # Identify whichever of sub_a / sub_b was already popped and visited.
             for candidate in (sub_a, sub_b):
-                if os.fspath(candidate) not in remaining and os.fspath(
-                    candidate
-                ) in set(args["stack"]):
+                if (
+                    os.fspath(candidate) not in remaining
+                    and os.fspath(candidate) in before_stack
+                ):
                     visited_subdir = candidate
                     (candidate / "build_output.o").write_bytes(b"fresh")
                     wrote_in_visited = True
@@ -2107,58 +2136,245 @@ def test_write_in_already_visited_subfolder_during_slow_walk_is_caught_by_rewalk
     assert response.removed == []
     assert _reasons(response) == {"repo-0123456789ab/.build-cache": "in_use"}
     assert folder.is_dir()
+    assert not cleanup._WALK_STATES
 
 
-def test_malformed_more_chunk_without_stack_fails_closed(tree: Tree) -> None:
+def test_malformed_more_chunk_without_walk_id_fails_closed(tree: Tree) -> None:
     """*Prepare*: An old unknown folder and chunk runners returning
-    ``status: "more"`` with an empty stack (and no valid pending cursor) or
-    a malformed pending cursor.
-    *Do*: Check freshness with each chunk runner.
-    *Assert*: Both fail closed as ``Freshness.CHANGED`` so the folder is
-    never deleted without scanning the rest of the tree.
+    ``status: "more"`` with a missing or empty ``walkId``, or malformed
+    requests passed directly to ``freshness_chunk``.
+    *Do*: Check freshness with each chunk runner and call ``freshness_chunk``
+    with invalid/unknown inputs.
+    *Assert*: Every malformed or unrecognized handle fails closed as
+    ``Freshness.CHANGED`` / ``"changed"``, and any prior handle is still closed.
     """
     folder = tree.worktrees_root / "repo-0123456789ab" / ".old"
     write(folder / "a.txt", 10)
     _age_tree(folder, 3600)
 
-    def malformed(_args: dict[str, Any]) -> dict[str, Any]:
-        return {"status": "more", "entries": 5, "device": 1, "stack": []}
+    def missing_walk_id(_args: dict[str, Any]) -> dict[str, Any]:
+        return {"status": "more", "entries": 5}
 
-    def malformed_pending(_args: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "status": "more",
-            "entries": 5,
-            "device": 1,
-            "stack": [],
-            "pending": {"dir": "", "after": None},
-        }
+    def empty_walk_id(_args: dict[str, Any]) -> dict[str, Any]:
+        return {"status": "more", "entries": 5, "walkId": ""}
+
+    closed_ids: list[str] = []
+    calls = 0
+
+    def bad_second_chunk(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal calls
+        if args.get("action") == "close":
+            closed_ids.append(str(args["walkId"]))
+            return {"status": "closed"}
+        calls += 1
+        if calls == 1:
+            return {"status": "more", "entries": 2, "walkId": "w-first"}
+        return {"status": "more", "entries": 2, "walkId": ""}
 
     assert (
-        cleanup.freshness(folder, time.time(), chunk_runner=malformed)
+        cleanup.freshness(folder, time.time(), chunk_runner=missing_walk_id)
         is cleanup.Freshness.CHANGED
     )
     assert (
-        cleanup.freshness(folder, time.time(), chunk_runner=malformed_pending)
+        cleanup.freshness(folder, time.time(), chunk_runner=empty_walk_id)
         is cleanup.Freshness.CHANGED
     )
     assert (
-        cleanup.freshness_chunk({
-            "path": os.fspath(folder),
-            "cutoff": time.time() - 600,
-            "stack": "not-a-list",
-            "pending": None,
-        })["status"]
+        cleanup.freshness(folder, time.time(), chunk_runner=bad_second_chunk)
+        is cleanup.Freshness.CHANGED
+    )
+    assert closed_ids == ["w-first"]
+    assert (
+        cleanup.freshness_chunk({"action": "next", "walkId": "does-not-exist"})[
+            "status"
+        ]
         == "changed"
     )
+    assert cleanup.freshness_chunk({"action": "next", "walkId": ""})["status"] == (
+        "changed"
+    )
+    assert cleanup.freshness_chunk({"action": "unknown"})["status"] == "changed"
+    assert cleanup.freshness_chunk({"action": "start", "path": ""})["status"] == (
+        "changed"
+    )
+    for bad_cutoff in (float("nan"), float("inf"), float("-inf")):
+        assert (
+            cleanup.freshness_chunk({
+                "action": "start",
+                "path": os.fspath(folder),
+                "cutoff": bad_cutoff,
+            })["status"]
+            == "changed"
+        )
     assert (
         cleanup.freshness_chunk({
+            "action": "start",
             "path": os.fspath(folder),
             "cutoff": time.time() - 600,
-            "stack": [],
-            "pending": {"dir": "", "after": None},
+            "maxSeconds": float("nan"),
         })["status"]
         == "changed"
     )
+    assert not cleanup._WALK_STATES
+
+
+def test_freshness_chunk_bounded_lru_evicts_oldest_walk_and_fails_closed(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: ``FRESHNESS_MAX_WALKS = 2`` and three old folders each
+    requiring multiple chunks.
+    *Do*: Start walks 0 and 1, advance walk 0 by one ``"next"`` chunk so walk 0
+    is promoted as most-recently-used and walk 1 becomes least-recently-used,
+    then start walk 2 so walk 1 is evicted.
+    *Assert*: The walk table never exceeds capacity, advancing evicted walk 1
+    fails closed as ``"changed"``, and walks 0 and 2 still complete as
+    ``"unchanged"`` leaving the table empty.
+    """
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    monkeypatch.setattr(cleanup, "FRESHNESS_MAX_WALKS", 2)
+    cutoff = time.time() - 600
+    folders = []
+    for idx in range(3):
+        folder = tree.worktrees_root / "repo-0123456789ab" / f".lru-{idx}"
+        for file_idx in range(8):
+            write(folder / f"f{file_idx}.txt", 10)
+        _age_tree(folder, 3600)
+        folders.append(folder)
+
+    walk_ids: list[str] = []
+    for folder in folders[:2]:
+        res = cleanup.freshness_chunk({
+            "action": "start",
+            "path": os.fspath(folder),
+            "cutoff": cutoff,
+            "maxEntries": 2,
+        })
+        assert res["status"] == "more"
+        walk_ids.append(str(res["walkId"]))
+        assert len(cleanup._WALK_STATES) <= 2
+
+    # Advance walk 0 to promote its recency ahead of walk 1 (true LRU vs FIFO).
+    promoted = cleanup.freshness_chunk({
+        "action": "next",
+        "walkId": walk_ids[0],
+        "maxEntries": 2,
+    })
+    assert promoted["status"] == "more"
+
+    res2 = cleanup.freshness_chunk({
+        "action": "start",
+        "path": os.fspath(folders[2]),
+        "cutoff": cutoff,
+        "maxEntries": 2,
+    })
+    assert res2["status"] == "more"
+    walk_ids.append(str(res2["walkId"]))
+    assert len(cleanup._WALK_STATES) == 2
+
+    # Walk 1 (least recently used) was evicted by walk 2 -> fails closed.
+    assert walk_ids[1] not in cleanup._WALK_STATES
+    assert (
+        cleanup.freshness_chunk({"action": "next", "walkId": walk_ids[1]})["status"]
+        == "changed"
+    )
+
+    # Walks 0 and 2 remain live and complete cleanly.
+    for walk_id in (walk_ids[0], walk_ids[2]):
+        while True:
+            res = cleanup.freshness_chunk({
+                "action": "next",
+                "walkId": walk_id,
+                "maxEntries": 2,
+            })
+            if res["status"] != "more":
+                assert res["status"] == "unchanged"
+                break
+    assert not cleanup._WALK_STATES
+    assert not cleanup._WALK_ACTIVE
+
+
+def test_freshness_walk_releases_handle_on_error_and_concurrent_close(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An old folder needing multiple chunks.
+    *Do*: (1) Raise inside ``on_progress`` after chunk 1; (2) raise inside
+    ``_advance_walk`` during ``next``; (3) call ``close`` while a walk is
+    checked out in ``_WALK_ACTIVE``.
+    *Assert*: In every case the walk handle is removed and neither
+    ``_WALK_STATES`` nor ``_WALK_ACTIVE`` retains state.
+    """
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    folder = tree.worktrees_root / "repo-0123456789ab" / ".err-cleanup"
+    for i in range(10):
+        write(folder / f"sub{i}" / "a.txt", 10)
+    _age_tree(folder, 3600)
+
+    # 1. Exception in on_progress triggers finally -> closes handle.
+    def boom(_entries: int) -> None:
+        raise RuntimeError("progress boom")
+
+    with pytest.raises(RuntimeError, match="progress boom"):
+        cleanup.freshness(
+            folder,
+            time.time(),
+            on_progress=boom,
+            chunk_runner=lambda args: cleanup.freshness_chunk({
+                **args,
+                "maxEntries": 2,
+            }),
+            recheck_after_s=9999.0,
+        )
+    assert not cleanup._WALK_STATES
+    assert not cleanup._WALK_ACTIVE
+
+    # 2. Exception inside _advance_walk during "next" drops handle.
+    cutoff = time.time() - 600
+    started = cleanup.freshness_chunk({
+        "action": "start",
+        "path": os.fspath(folder),
+        "cutoff": cutoff,
+        "maxEntries": 2,
+    })
+    assert started["status"] == "more"
+    walk_id = str(started["walkId"])
+
+    def failing_advance(*_a: Any, **_kw: Any) -> tuple[str, int]:
+        raise RuntimeError("worker boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cleanup, "_advance_walk", failing_advance)
+        with pytest.raises(RuntimeError, match="worker boom"):
+            cleanup.freshness_chunk({"action": "next", "walkId": walk_id})
+    assert not cleanup._WALK_STATES
+    assert not cleanup._WALK_ACTIVE
+
+    # 3. Concurrent close while "next" is executing drops handle and fails closed.
+    started2 = cleanup.freshness_chunk({
+        "action": "start",
+        "path": os.fspath(folder),
+        "cutoff": cutoff,
+        "maxEntries": 2,
+    })
+    assert started2["status"] == "more"
+    walk_id2 = str(started2["walkId"])
+    real_advance = cleanup._advance_walk
+
+    def advance_with_concurrent_close(
+        state: cleanup._WalkState, max_entries: int, deadline: float
+    ) -> tuple[str, int]:
+        cleanup.freshness_chunk({"action": "close", "walkId": walk_id2})
+        return real_advance(state, max_entries, deadline)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cleanup, "_advance_walk", advance_with_concurrent_close)
+        res = cleanup.freshness_chunk({
+            "action": "next",
+            "walkId": walk_id2,
+            "maxEntries": 2,
+        })
+    assert res["status"] == "changed"
+    assert not cleanup._WALK_STATES
+    assert not cleanup._WALK_ACTIVE
 
 
 def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
@@ -2169,11 +2385,12 @@ def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
     *Do*: Run ``cleanup.freshness`` on the old folder (checking entry counts,
     no double-counting, and cached ``os.listdir``), with ``maxSeconds=0.0``,
     with cancellation after two chunks, after touching files in the nested
-    subdir or tail slice, after creating an early-sorting file between chunks,
-    and after swapping the pending dir to a symlink.
+    subdir or tail slice, and after creating an early-sorting file between
+    chunks.
     *Assert*: Every chunk stays within its bound, ``os.listdir`` runs once
-    per pending directory and is evicted on completion, cancellation stops
-    promptly, and every write or symlink swap returns ``CHANGED``.
+    per pending directory, walk handles are released on completion and
+    cancellation, cancellation stops promptly, and every write returns
+    ``CHANGED``.
     """
     monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
     folder = tree.worktrees_root / "repo-0123456789ab" / ".flat"
@@ -2196,7 +2413,8 @@ def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
 
     def bounded_runner(args: dict[str, Any]) -> dict[str, Any]:
         res = cleanup.freshness_chunk({**args, "maxEntries": 5})
-        chunk_sizes.append(int(res["entries"]))
+        if args.get("action") != "close":
+            chunk_sizes.append(int(res["entries"]))
         return res
 
     verdict = cleanup.freshness(
@@ -2207,16 +2425,17 @@ def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
     assert max(chunk_sizes) <= 5
     # 25 files + 1 nested dir + 1 deep file = 27 exact entries (no double-counting).
     assert sum(chunk_sizes) == 27
-    # Sorted directory listing cached across chunks and evicted at the end.
+    # Sorted directory listing cached on the walk handle and freed on completion.
     assert listdir_calls == 1
-    assert not cleanup._PENDING_DIR_CACHE
+    assert not cleanup._WALK_STATES
 
     # maxSeconds=0.0 bounds a large flat dir even when maxEntries is huge.
     timed_chunks = 0
 
     def time_bounded_runner(args: dict[str, Any]) -> dict[str, Any]:
         nonlocal timed_chunks
-        timed_chunks += 1
+        if args.get("action") != "close":
+            timed_chunks += 1
         return cleanup.freshness_chunk({
             **args,
             "maxEntries": 10_000,
@@ -2233,16 +2452,21 @@ def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
         is cleanup.Freshness.UNCHANGED
     )
     assert timed_chunks >= 25
+    assert not cleanup._WALK_STATES
 
-    # Cancellation stops between mid-directory chunks without scanning the rest.
+    # Cancellation stops between mid-directory chunks and closes the handle.
     import threading
 
     cancel = threading.Event()
     cancelled_chunks = 0
+    close_calls = 0
 
     def cancelling_runner(args: dict[str, Any]) -> dict[str, Any]:
-        nonlocal cancelled_chunks
-        cancelled_chunks += 1
+        nonlocal cancelled_chunks, close_calls
+        if args.get("action") == "close":
+            close_calls += 1
+        else:
+            cancelled_chunks += 1
         res = cleanup.freshness_chunk({**args, "maxEntries": 5})
         if cancelled_chunks >= 2:
             cancel.set()
@@ -2257,6 +2481,8 @@ def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
     )
     assert cancelled is cleanup.Freshness.CANCELLED
     assert cancelled_chunks == 2
+    assert close_calls == 1
+    assert not cleanup._WALK_STATES
 
     # Fresh write inside the nested subdir discovered during sorted slices is caught.
     (nested / "deep.txt").write_bytes(b"fresh")
@@ -2266,6 +2492,7 @@ def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
         )
         is cleanup.Freshness.CHANGED
     )
+    assert not cleanup._WALK_STATES
     _age_tree(folder, 3600)
 
     # Fresh write in the last sorted slice of the flat directory is caught.
@@ -2276,6 +2503,7 @@ def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
         )
         is cleanup.Freshness.CHANGED
     )
+    assert not cleanup._WALK_STATES
     _age_tree(folder, 3600)
 
     # Creating a file whose name sorts before the cursor between chunks is caught
@@ -2285,7 +2513,13 @@ def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
     def create_mid_dir_runner(args: dict[str, Any]) -> dict[str, Any]:
         nonlocal created_between
         res = cleanup.freshness_chunk({**args, "maxEntries": 5})
-        if not created_between and res.get("pending") is not None:
+        walk_id = res.get("walkId")
+        if (
+            not created_between
+            and isinstance(walk_id, str)
+            and walk_id in cleanup._WALK_STATES
+            and cleanup._WALK_STATES[walk_id].pending is not None
+        ):
             (folder / "a_new_early_file.txt").write_bytes(b"fresh")
             created_between = True
         return res
@@ -2300,6 +2534,7 @@ def test_freshness_chunk_bounds_a_single_large_directory_and_resumes(
         is cleanup.Freshness.CHANGED
     )
     assert created_between is True
+    assert not cleanup._WALK_STATES
 
 
 def test_freshness_chunk_bounds_empty_subdirs(
@@ -2334,6 +2569,7 @@ def test_freshness_chunk_bounds_empty_subdirs(
     # 12 top-level entries (pending) + 12 empty dirs (>= 3 pops at maxEntries=4).
     assert chunks >= 6
     assert total_entries == 12
+    assert not cleanup._WALK_STATES
 
 
 def test_freshness_chunk_repushes_overflowing_dir_mid_chunk_without_double_counting(
@@ -2366,17 +2602,21 @@ def test_freshness_chunk_repushes_overflowing_dir_mid_chunk_without_double_count
         nonlocal repushed_big, used_pending_big, total_entries
         res = cleanup.freshness_chunk({**args, "maxEntries": 5, "maxSeconds": 60.0})
         total_entries += int(res["entries"])
+        walk_id = res.get("walkId")
+        state = cleanup._WALK_STATES.get(walk_id) if isinstance(walk_id, str) else None
         if (
             res["status"] == "more"
-            and res["pending"] is None
-            and str(big) in res["stack"]
+            and state is not None
+            and state.pending is None
+            and str(big) in state.stack
             and int(res["entries"]) in (2, 4)
         ):
             repushed_big = True
         if (
             res["status"] == "more"
-            and isinstance(res["pending"], dict)
-            and res["pending"].get("dir") == str(big)
+            and state is not None
+            and state.pending is not None
+            and state.pending.directory == str(big)
         ):
             used_pending_big = True
         return res
@@ -2389,3 +2629,4 @@ def test_freshness_chunk_repushes_overflowing_dir_mid_chunk_without_double_count
     assert used_pending_big is True
     # Exact entry count: 2 top-level subdirs + 2 in small + 6 in big = 10.
     assert total_entries == 10
+    assert not cleanup._WALK_STATES

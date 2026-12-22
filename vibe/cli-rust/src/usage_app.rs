@@ -114,6 +114,54 @@ pub fn no_budget_reason(account: &Value) -> &'static str {
     }
 }
 
+/// A Vibe plan window inside the month that the app shows (#96857's `budget.windows`): the week.
+pub struct Window {
+    pub label: String,
+    pub percent: f64,
+    /// When it resets, that it starts with the next included usage, or that it has none.
+    pub note: String,
+    /// When a spent window resets; `None` while not spent or when Billing sends no reset.
+    spent_until: Option<OffsetDateTime>,
+    spent: bool,
+}
+
+/// The windows the app knows, in Billing's order: the week, or none on a plan without one.
+pub fn windows(account: &Value) -> Vec<Window> {
+    let listed = account.pointer("/budget/windows").and_then(Value::as_array);
+    listed.into_iter().flatten().filter_map(window).collect()
+}
+
+fn window(raw: &Value) -> Option<Window> {
+    // Billing's other windows are left out: not shown, and not counted for the pause.
+    let label = match raw.get("name")?.as_str()? {
+        "week" => "Week".to_owned(),
+        _ => return None,
+    };
+    let percent = raw.get("usagePercentage")?.as_f64()?;
+    let resets_at = raw
+        .get("resetsAt")
+        .and_then(Value::as_str)
+        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
+    // Spent only at 100% itself: Billing still serves 99.6%.
+    let spent = percent >= 100.0;
+    let note = match resets_at {
+        Some(at) => format!("Resets {}", reset_time(at)),
+        // Billing sends a window staff set to 0 as spent, with no reset: waiting won't help.
+        None if spent => "No included usage here".to_owned(),
+        // With another limit spent, a request alone doesn't start it.
+        None if percent <= 0.0 => "Starts with your next included usage".to_owned(),
+        // Started, but Billing sent no reset time yet.
+        None => "Reset time not known yet".to_owned(),
+    };
+    Some(Window {
+        label,
+        percent,
+        note,
+        spent_until: resets_at.filter(|_| spent),
+        spent,
+    })
+}
+
 /// The line under the gauge: the reset date, then what happens past the allowance.
 pub fn budget_note(account: &Value) -> String {
     let budget = account.get("budget");
@@ -125,14 +173,21 @@ pub fn budget_note(account: &Value) -> String {
         .and_then(Value::as_str)
         .and_then(reset_date)
         .map(|date| format!("Resets on {date}"));
+    let spent_week = windows(account).into_iter().find(|w| w.spent);
     let past = match field("paygEnabled").and_then(Value::as_bool) == Some(true) {
-        true => "Pay-as-you-go on: usage past 100% is billed",
-        false if used >= 100.0 => "Vibe Code is paused until it resets",
-        false => "Pay-as-you-go off: Vibe Code pauses at 100%",
+        true => "Pay-as-you-go on: usage past 100% is billed".to_owned(),
+        false if used >= 100.0 => "Vibe Code is paused until it resets".to_owned(),
+        // Said once, on the month's note: Vibe Code runs again when the week resets.
+        false if spent_week.is_some() => match spent_week.and_then(|week| week.spent_until) {
+            Some(reset) => format!("Vibe Code is paused until {}", reset_time(reset)),
+            // A spent week with no reset: no date to promise.
+            None => "Vibe Code is paused".to_owned(),
+        },
+        false => "Pay-as-you-go off: Vibe Code pauses at 100%".to_owned(),
     };
     reset
         .into_iter()
-        .chain([past.to_owned()])
+        .chain([past])
         .collect::<Vec<_>>()
         .join(" · ")
 }
@@ -142,4 +197,18 @@ fn reset_date(reset_at: &str) -> Option<String> {
     let reset = OffsetDateTime::parse(reset_at, &Rfc3339).ok()?;
     let month = reset.month().to_string();
     Some(format!("{} {} {}", reset.day(), &month[..3], reset.year()))
+}
+
+/// `Mon 21 Dec, 09:00 UTC`: unlike the month, the week resets at a time of day, in UTC.
+fn reset_time(at: OffsetDateTime) -> String {
+    let at = at.to_offset(time::UtcOffset::UTC);
+    let weekday = at.weekday().to_string();
+    let month = at.month().to_string();
+    let (h, m, _) = at.to_hms();
+    format!(
+        "{} {} {}, {h:02}:{m:02} UTC",
+        &weekday[..3],
+        at.day(),
+        &month[..3],
+    )
 }

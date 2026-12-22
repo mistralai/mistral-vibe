@@ -18,7 +18,9 @@ import httpx2
 
 from vibe.core.platform_auth._api_key import ApiKeyPlatformCredentialProvider
 from vibe.core.platform_auth._credentials_port import (
+    AuthTelemetryProvider,
     CachedPrincipal,
+    KeyringCredential,
     PlatformCredentialFactory,
     PlatformCredentialProvider,
     PlatformCredentialRequired,
@@ -116,6 +118,37 @@ def mistral_credentials(
         # A first-party call is optional: an unreadable credential skips it.
         return None
     return MistralCredentials(provider, selected)
+
+
+def is_cli_oidc_sign_in_expired(
+    config: VibeConfigSchema, credentials: PlatformCredentialFactory | None = None
+) -> bool:
+    """Whether the configured Mistral credential is CLI OIDC with no stored
+    sign-in (``credential_presence() is False``), as after a rejected refresh.
+
+    Returns ``False`` when the keyring is unread/locked/errored (``None``),
+    for API-key credentials, or when no Mistral provider is configured.
+    """
+    try:
+        provider = config.get_mistral_provider()
+        if provider is None:
+            return False
+        selected = (credentials or default_platform_credentials)(
+            provider.api_key_env_var
+        )
+        if not isinstance(selected, AuthTelemetryProvider) or not isinstance(
+            selected, KeyringCredential
+        ):
+            return False
+        telemetry = selected.auth_telemetry()
+        return (
+            telemetry is not None
+            and telemetry.credential_source == "cli_oidc"
+            and telemetry.auth_mechanism_source != "default"
+            and selected.credential_presence() is False
+        )
+    except Exception:
+        return False
 
 
 async def resolve_principal(

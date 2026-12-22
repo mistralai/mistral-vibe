@@ -16,6 +16,7 @@ from vibe.app_server.models import (
     AccountActionKind,
     AccountApiKeyView,
     AccountBudgetView,
+    AccountBudgetWindowView,
     AccountPlanKind,
     AccountPlanView,
     AccountStatus,
@@ -24,6 +25,7 @@ from vibe.app_server.models import (
 )
 from vibe.app_server.provider_auth import ProviderCredentialSourceKind
 from vibe.core.config import DEFAULT_VIBE_BASE_URL, VibeConfigSchema
+from vibe.core.config._self_hosted import skips_console_reads
 from vibe.core.config._vibe_base_url import resolve_vibe_base_url
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.platform_auth import (
@@ -33,6 +35,7 @@ from vibe.core.platform_auth import (
 )
 from vibe.core.platform_auth._mistral import (
     MistralCredentials,
+    is_cli_oidc_sign_in_expired,
     mistral_credentials,
     resolve_snapshot,
 )
@@ -101,6 +104,8 @@ def _client_environ() -> Mapping[str, str] | None:
 
 # How long an account read waits for billing once /whoami has answered.
 _BILLING_GRACE_SECONDS = 2.0
+# The one budget window the clients show; Billing's other windows are left out.
+_WEEK_WINDOW = "week"
 # Vibe keys read the chat plan; billing names the same plans.
 _CHAT_PLAN_TITLES = {
     "FREE": "Free",
@@ -284,6 +289,12 @@ class AccountHost(Protocol):
 
     async def clear_account_whoami(self, *, principal: str | None) -> None: ...
 
+    async def mark_account_without_plan(self) -> None:
+        """Report no plan (``NO_PLAN_DATA``) for a server with no account to
+        read, keeping the user and tenant the session already knows.
+        """
+        ...
+
 
 class AccountController:
     def __init__(
@@ -330,26 +341,19 @@ class AccountController:
             mistral_credentials, runtime_config, self._credentials
         )
         if mistral is None:
+            return None, await self._account_view_without_credentials(
+                runtime_config, vibe_base_url=vibe_base_url
+            )
+        if skips_console_reads(runtime_config, mistral.credentials):
+            # A self-hosted server serves no account or /v1/billing read. No
+            # plan, so no plan UI, and a plan read before the session moved
+            # gives way to none.
+            logger.info("Account and billing not read on a self-hosted server")
             self._agent_loop.record_oidc_recovery_eligibility(
                 principal=None, recovery=None
             )
-            if runtime_config.get_mistral_provider() is None:
-                # No Mistral provider at all — not our user. Expected absence:
-                # stamp NO_PLAN_DATA (distinct from the null "tried but failed"
-                # case) and show no account UI.
-                self._agent_loop.set_user_plan(NO_PLAN_DATA)
-                return None, AccountView(status=AccountStatus.UNAVAILABLE)
-            # A Mistral provider is configured but its key is missing. Do NOT
-            # clobber a user_plan the experiments path may have set; null
-            # already signals the failure. Surface MISSING_KEY only when the
-            # active model is Mistral — otherwise there is no account UI.
-            return None, AccountView(
-                status=(
-                    AccountStatus.MISSING_KEY
-                    if self._agent_loop.config.is_active_model_mistral()
-                    else AccountStatus.UNAVAILABLE
-                )
-            )
+            await self._agent_loop.mark_account_without_plan()
+            return None, AccountView(status=AccountStatus.UNAVAILABLE)
 
         # Do NOT reset user_plan to None before the fetch. The experiments
         # init path may have already set it from a successful /whoami, and a
@@ -614,6 +618,66 @@ class AccountController:
             principal=principal
         )
 
+    async def _account_view_without_credentials(
+        self, runtime_config: VibeConfigSchema, *, vibe_base_url: str
+    ) -> AccountView:
+        self._agent_loop.record_oidc_recovery_eligibility(principal=None, recovery=None)
+        provider = runtime_config.get_mistral_provider()
+        if provider is None:
+            # No Mistral provider at all — not our user. Expected absence:
+            # stamp NO_PLAN_DATA (distinct from the null "tried but failed"
+            # case) and show no account UI.
+            self._agent_loop.set_user_plan(NO_PLAN_DATA)
+            return AccountView(status=AccountStatus.UNAVAILABLE)
+        is_mistral = self._agent_loop.config.is_active_model_mistral()
+        # When the user is in CLI OIDC mode and their stored tokens were
+        # cleared (e.g. refresh rejected with invalid_grant), surface
+        # expired_sign_in recovery immediately on startup/resume instead of
+        # waiting for a failed Mistral model turn.
+        if await asyncio.to_thread(
+            is_cli_oidc_sign_in_expired, runtime_config, self._credentials
+        ):
+            oidc_recovery = self._oidc_recovery_for_expired_cli_sign_in(
+                config=runtime_config, provider=provider
+            )
+            if oidc_recovery is not None and is_mistral:
+                return AccountView(
+                    status=AccountStatus.UNAUTHORIZED,
+                    rate_limit_action=_account_action(
+                        AccountActionKind.UPGRADE_TO_PRO, vibe_base_url
+                    ),
+                    oidc_recovery=oidc_recovery,
+                )
+            if oidc_recovery is not None and runtime_config.enable_connectors:
+                return AccountView(
+                    status=AccountStatus.UNAVAILABLE, oidc_recovery=oidc_recovery
+                )
+        # A Mistral provider is configured but its key is missing. Do NOT
+        # clobber a user_plan the experiments path may have set; null
+        # already signals the failure. Surface MISSING_KEY only when the
+        # active model is Mistral — otherwise there is no account UI.
+        return AccountView(
+            status=(
+                AccountStatus.MISSING_KEY if is_mistral else AccountStatus.UNAVAILABLE
+            )
+        )
+
+    def _oidc_recovery_for_expired_cli_sign_in(
+        self, *, config: VibeConfigSchema, provider: ProviderConfig
+    ) -> OidcRecoveryKind | None:
+        if self._client_entrypoint is None or self._client_entrypoint() != "cli":
+            return None
+        from vibe.setup.auth._oidc_recovery import (
+            evaluate_expired_cli_oidc_recovery_eligibility,
+        )
+
+        return evaluate_expired_cli_oidc_recovery_eligibility(
+            client_entrypoint="cli",
+            config=config,
+            provider=provider,
+            environ=_client_environ(),
+        )
+
     async def _oidc_recovery_for_unauthorized(
         self,
         *,
@@ -667,6 +731,8 @@ class AccountController:
         console_base_url = runtime_config.console_base_url
         if (
             mistral is None
+            # Migration verifies the key against the console's account read.
+            or skips_console_reads(runtime_config, mistral.credentials)
             or await _api_key(mistral.credentials, console_base_url) is None
         ):
             return ineligible
@@ -762,7 +828,7 @@ def _chat_title(name: str, subscription: SubscriptionResult | None) -> str | Non
 
 def _budget_view(reads: BillingRead) -> AccountBudgetView | None:
     detail = reads.budget.vibe_budget if reads.budget else None
-    if detail is None or detail.initial_budget <= 0:
+    if detail is None or not detail.has_allowance:
         return None
     payg = detail.payg_enabled
     if payg is None and reads.subscription is not None:
@@ -771,6 +837,15 @@ def _budget_view(reads: BillingRead) -> AccountBudgetView | None:
         usage_percentage=max(0.0, detail.usage_percentage),
         reset_at=detail.reset_at,
         payg_enabled=bool(payg),
+        windows=[
+            AccountBudgetWindowView(
+                name=window.name,
+                usage_percentage=max(0.0, window.usage_percentage),
+                resets_at=window.resets_at,
+            )
+            for window in detail.windows
+            if window.name == _WEEK_WINDOW
+        ],
     )
 
 

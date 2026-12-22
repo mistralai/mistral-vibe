@@ -20,6 +20,7 @@ from vibe.core.config._self_hosted import (
     log_self_hosted_services,
     normalize_origin,
     self_hosted_host,
+    skips_console_account_reads,
 )
 from vibe.core.types import Backend
 
@@ -312,3 +313,117 @@ def test_is_valid_custom_domain_accepts_valid_urls(value: str) -> None:
 )
 def test_is_valid_custom_domain_rejects_invalid_urls(value: str) -> None:
     assert not is_valid_custom_domain(value)
+
+
+@pytest.mark.parametrize(
+    ("api_base", "console_base_url", "sign_in_api_base", "skipped"),
+    [
+        pytest.param(
+            "https://api.mistral.ai/v1",
+            "https://console.mistral.ai",
+            "https://api.mais.example/v1",
+            True,
+            id="signed-in-on-prem",
+        ),
+        pytest.param(
+            "https://api.mistral.ai/v1",
+            "https://console.mais.example",
+            None,
+            True,
+            id="self-hosted-console",
+        ),
+        pytest.param(
+            "https://api.mistral.ai/v1",
+            "https://console.mistral.ai",
+            "https://api.mistral.ai/v1",
+            False,
+            id="signed-in-saas",
+        ),
+        pytest.param(
+            "https://api.acme.dc.mistral.ai/v1",
+            "https://console.mistral.ai",
+            "https://api.acme.dc.mistral.ai/v1",
+            False,
+            id="connected-private-cloud",
+        ),
+        pytest.param(
+            "https://api.acme.example/v1",
+            "https://console.mistral.ai",
+            None,
+            False,
+            id="vanity-api-base",
+        ),
+        pytest.param(
+            "https://api.mistral.ai/v1",
+            "https://console.mistral.ai",
+            None,
+            False,
+            id="saas",
+        ),
+    ],
+)
+def test_console_account_reads_are_skipped_only_off_mistral_ai(
+    api_base: str,
+    console_base_url: str,
+    sign_in_api_base: str | None,
+    skipped: bool,
+    build_config: ConfigBuilder,
+) -> None:
+    """*Prepare*: A session signed in to a server, or not, with a console on
+    ``mistral.ai`` or off it.
+    *Do*: Ask whether the console's account and billing reads are skipped.
+    *Assert*: Skipped for a sign-in to a server off ``mistral.ai`` and for a
+    self-hosted console. Connected Private Cloud and a tenant under its own
+    API domain still read their plan from ``console.mistral.ai``.
+    """
+    # Prepare
+    config = build_config(
+        console_base_url=console_base_url, providers=[_mistral(api_base)]
+    )
+
+    # Do
+    result = skips_console_account_reads(config, sign_in_api_base)
+
+    # Assert
+    assert result is skipped
+
+
+@pytest.mark.parametrize(
+    ("origin_rewrite", "sign_in_api_base", "skipped"),
+    [
+        pytest.param(True, None, False, id="proxied-console"),
+        pytest.param(False, None, True, id="self-hosted-console"),
+        pytest.param(
+            True,
+            "https://api.mais.example/v1",
+            True,
+            id="proxied-but-signed-in-on-prem",
+        ),
+    ],
+)
+def test_a_split_horizon_console_keeps_its_account_reads(
+    origin_rewrite: bool,
+    sign_in_api_base: str | None,
+    skipped: bool,
+    build_config: ConfigBuilder,
+) -> None:
+    """*Prepare*: A console off ``mistral.ai``, on a provider that rewrites
+    the browser sign-in origin (a split-horizon proxy such as SAP Cloud
+    Connector in front of Mistral's console), or not.
+    *Do*: Ask whether the console's account and billing reads are skipped.
+    *Assert*: The proxy keeps its reads; a console of its own, or a sign-in
+    to an on-prem server, still skips them.
+    """
+    # Prepare
+    provider = _mistral("https://api.mistral.ai/v1").model_copy(
+        update={"browser_auth_allow_origin_rewrite": origin_rewrite}
+    )
+    config = build_config(
+        console_base_url="https://connector.acme.internal:443", providers=[provider]
+    )
+
+    # Do
+    result = skips_console_account_reads(config, sign_in_api_base)
+
+    # Assert
+    assert result is skipped

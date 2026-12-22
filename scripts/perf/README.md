@@ -385,9 +385,14 @@ limits. Per phase and shape:
   `/proc/<pid>/clear_refs` and reads `VmHWM` (peak resident set), together with a 2 ms sampler of
   `VmRSS`, with the server pinned to one CPU (next section). The peak is the higher of the two.
 - `held`: the steady level after the phase over the level before the session was touched, read
-  after a full garbage collection in the server (the shared probe, `shared_probe.py`, answers a
-  `collect_only` request: the collection and a count of live objects, no walk of them; the level
-  before the session is read after one too). Garbage in reference cycles stays resident until a
+  after a full garbage collection in the server and after the allocator gave its free heap back
+  (the shared probe, `shared_probe.py`, answers a `collect_only` request: the collection,
+  glibc's `malloc_trim(0)` where the C library has it, recorded as `heap_trimmed`, and a count
+  of live objects, no walk of them; the level before the session is read after both too). glibc
+  keeps heap the server freed and reuses it later, so without the trim the level after a phase
+  depended on how the freed blocks lay: in 24 CI repeats the 96-turn turn held 111 to 227 MiB
+  after the collection and 82.7 to 84.8 after the trim, which freed 137 to 143 MiB in the three
+  repeats over 220 (VIBE-7342's high group). Garbage in reference cycles stays resident until a
   full collection, which the server's tuned thresholds make rare (`_gc_tuning.py`), so the level
   before one depended on whether it had run yet. Each run records the level before the
   collection: `held_uncollected_mib` per phase and `base_uncollected_mib` for the level before the
@@ -397,8 +402,8 @@ limits. Per phase and shape:
   phase end with a collection, `held_uncollected_mib` holds only the garbage made since the last
   one, not all the garbage a server without the probe would hold. The trade: memory a change
   leaks into reference cycles leaves the held rows, and only the peak rows, which are looser,
-  still read it: `t96_turn_peak_mib` (471, against turn peaks of 404 to 423 MiB in the lane
-  reports of this meter) and `t12_turn_peak_mib` (122, against 100 to 106). The probe also runs
+  still read it: `t96_turn_peak_mib` (276, against turn peaks of 241.8 to 243.3 MiB in the lane
+  reports of meter 4) and `t12_turn_peak_mib` (139, against 104.0 to 118.3). The probe also runs
   in the measured server: a hook that counts HTTP clients, and a thread that sleeps on a pipe
   until the driver writes to it after a request (a probe that looked for requests every 20 ms
   would show in the idle phases' CPU rows, which read 0.0 s). The fd counts leave that pipe out,
@@ -512,7 +517,8 @@ and 235 (reopen, reopen_close). Replayed over the same 85 reports, with 62.5 MiB
 repeat of the higher group (what the collection freed in those two), they fail none (the median
 before the collection, against 246: 4). A turn that holds more is caught more often than before: +20
 MiB fails 1 report (before: 4, all of them the higher group), +30 fails 14 (8), +40 fails 29 (23),
-+60 fails 80 (66).
++60 fails 80 (66). Superseded on main by the 18 Dec VIBE-7342 update below: there the collection
+does not free the higher group.
 
 **18 Dec, VIBE-7342: four 96-turn rows take the lowest repeat.** The high group the collection was
 meant to remove did not go away on `main`. In 47 lane reports since #105206 (17-18 Dec, dashboard-cd),
@@ -534,7 +540,39 @@ blind spot is the one accepted for the 12-turn reopen peak: a change that shows 
 the three repeats passes at any size while one repeat stays low. The root-cause fix — returning
 the retained heap with `malloc_trim` before the held read (`shared_probe._footprint_after_relief`
 already does it for the subagents scenario) — would lower every held reading and so needs every
-held limit re-ratcheted from lane artifacts; that is follow-up work, not this change.
+held limit re-ratcheted from lane artifacts; that was follow-up work, done in memory meter 4 below.
+
+**18 Dec: the 12-turn attach held limit comes down.** Under memory meter 3 the attach held rows sat
+above their peak rows (74 and 172 against 67 and 166). The peak of a phase is at least its held
+level (`peak_mib` has the level before the collection as a floor, and in every attach repeat of the
+reports below the collection did not raise the level), so those held rows could fail nothing. Over
+126 main lane reports of the meter (dashboard-cd, 17 Dec 09:36 to 18 Dec 15:06 UTC), the highest
+12-turn attach held median of a report's 3 repeats is 47.8 MiB (one report; the other 125 read 33.4
+or less, median 32.8). `shared_budget lower` takes the second highest of the 378 pooled repeats
+(48.6) plus headroom and gives 62; every report passes it. The held row adds a catch only while the
+held level is over 62 and the peak stays at or under 67: for example an attach that keeps about 30
+MiB more of what it used to free (medians today: held 32.8, peak 52.5) while its peak stays under
+67. A test keeps this limit under the peak row's. The 96-turn row keeps 172: `lower` gives 167,
+still above its peak row (166), so it would add no check.
+
+**18 Dec: memory meter 4, held levels after the free heap is given back.** The 18 Dec reading was
+right: the higher group is heap glibc keeps after the server freed it. The probe's collection now
+also calls `malloc_trim(0)`, before every held reading and before the level the session is measured
+over. In 3 lane reports of one head (dashboard-prs builds 509039, 509070 and 509109, 9 repeats a
+shape), every held row of a shape spreads over at most 1.6 MiB (the 96-turn turn held 90.6 to 92.2,
+against 111 to 227 MiB after the collection alone in 24 repeats of 18 Dec; trimmed over an untrimmed
+base, those read 82.7 to 84.8), the 12-turn reopen peak reads 60.8 to 68.6 and the 96-turn one 151.7
+to 198.0. `shared_budget update --only` the absolute peak and held rows set them again from those
+reports: the held rows come down (96-turn turn and idle 242 to 109, close 241 to 21, reopen 235 to
+98; 12-turn turn and idle 122 to 41, close 122 to 13, attach 62 to 33). The level before the
+session, now read after a trim too, sits at 268.0 to 269.3 MiB (284 to 288 under meter 3). Two peak
+limits go up: the rule on this meter's 9 repeats gives 78 for the 12-turn attach peak and 139 for
+the 12-turn turn peak (worst median of 3: 63.4 and 118.2), over the old 67 and 122, which their
+highest repeats (63.6 and 118.3) pass by 3.4 and 3.7 MiB only. Two peak rows keep their limits,
+which every repeat passes: the 12-turn reopen peak (75; highest 68.6) and the 96-turn attach peak
+(166; highest 148.8). The 96-turn turn and reopen peaks come down (471 to 276, 272 to 190). The rows
+of `LOWEST_OF_REPEATS` keep that rule until `main` reports of this meter show whether the median
+holds.
 
 `memory_probe.calibrate` runs at the start of every run: a child allocates, touches and frees
 24 MiB, once holding it for 30 ms and five times freeing it at once, and the meter must read
@@ -870,8 +908,9 @@ Limits only go down in a PR that removes memory, and only up in a PR that adds i
    rows again with `shared_budget update --only target_memory:_attach_peak_mib --only
    target_memory:_turn_peak_mib --only target_memory:_reopen_peak_mib --only
    target_memory:_held_mib <reports>` (name the three absolute phases: `_peak_mib` alone would
-   also re-seed the quiet phases' rise rows). Reports carry `memory_meter` (3 since the held
-   levels are read after a full collection; the absolute peaks were 2, under the name
+   also re-seed the quiet phases' rise rows). Reports carry `memory_meter` (4 since the held
+   levels are read after the free heap is given back too, 3 after a full collection only; the
+   absolute peaks were 2, under the name
    `peak_meter`); a report without it or with another value, such as the artifacts of builds
    before it, sets no `*_peak_mib` or `*_held_mib` row in `update`, `update --only` or `lower`,
    and the command says how many it skipped; `check` refuses it. The first build with it is the one that merges the
@@ -918,7 +957,7 @@ up; transports live in `sessions.TRANSPORTS`:
   connection to its socket per session, as each `vibe` CLI connects (`socket_client.py`). The
   server takes connects only from its own build's `vibe-rs`; a source checkout's server also
   takes the program `VIBE_SHARED_APP_SERVER_TEST_CLI` names, which the bench sets to itself, so
-  this transport runs on source checkouts only, with one process and a local runtime.
+  this transport runs on source checkouts only, with one process.
 
 ## Other app-server benchmarks
 

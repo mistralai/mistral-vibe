@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from mistralai_vibe_local_harness.vibe import UtilityCompletionError, UtilityReply
 from tests.mock.utils import utility_reply
 from vibe.core.config import ModelConfig
+from vibe.core.llm.completion import UtilityCompletionError, UtilityReply
 from vibe.core.types import (
     FileImageSource,
     ImageAttachment,

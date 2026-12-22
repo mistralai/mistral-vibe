@@ -558,7 +558,7 @@ def resolve_api_key_with_origin(
         # The CLI's contract refuses every key while the OIDC mechanism is
         # active: a leftover export is a stale credential. The VS Code
         # extension's app-server opts its process out of that refusal via the
-        # env pair its spawn sets (``VIBE_EXTENSION_KEY_FALLBACK``): a console
+        # env var its spawn sets (``VIBE_EXTENSION_KEY_FALLBACK``): a console
         # custom domain's sign-in persists a plain key, which is the
         # credential, not a stale one to refuse.
         if not _extension_key_fallback():

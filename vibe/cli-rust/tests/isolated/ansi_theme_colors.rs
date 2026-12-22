@@ -11,16 +11,17 @@ fn semantic_colors_match_theme_bindings() {
     assert_eq!(theme::chip_background(), Color::Black);
     assert_eq!(theme::selection_bg(), Color::LightBlue);
     assert_eq!(theme::selection_fg(), Color::Black);
-    assert_eq!(theme::link_hover_style().fg, Some(Color::Black));
-    assert_eq!(theme::link_hover_style().bg, Some(Color::LightBlue));
+    assert_eq!(
+        theme::link_hover_bg(Color::Reset, Color::LightBlue),
+        Color::Black
+    );
     assert_eq!(theme::block_hover_bg(Color::Reset), Color::Black);
 
     theme::prepare_active("ansi-light", "ansi-light");
     assert_eq!(theme::chip_background(), Color::Gray);
     assert_eq!(theme::selection_bg(), Color::Cyan);
     assert_eq!(theme::selection_fg(), Color::Black);
-    assert_eq!(theme::link_hover_style().fg, Some(Color::Gray));
-    assert_eq!(theme::link_hover_style().bg, Some(Color::LightBlue));
+    assert_eq!(theme::link_hover_bg(Color::Reset, Color::Blue), Color::Gray);
     assert_eq!(theme::block_hover_bg(Color::Reset), Color::Gray);
 
     theme::prepare_active("textual-dark", "textual-dark");

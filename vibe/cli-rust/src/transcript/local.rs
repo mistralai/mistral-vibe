@@ -150,12 +150,7 @@ pub fn set_prompt(transcript: &mut Transcript, id: &str, text: &str, images: &[I
             let mut content = vec![MessageContent::Text {
                 text: text.to_owned(),
             }];
-            content.extend(
-                images
-                    .iter()
-                    .cloned()
-                    .map(|attachment| MessageContent::Image { attachment }),
-            );
+            content.extend(image_blocks(images));
             message.content = content;
             stored.rev = transcript.next_rev;
         }
@@ -164,6 +159,38 @@ pub fn set_prompt(transcript: &mut Transcript, id: &str, text: &str, images: &[I
     transcript.patch_local(id, |entry| {
         entry["content"] = prompt_content(text, images);
     });
+}
+
+/// Show a sent prompt's prepared attachments; once the server has echoed it, the shown text stays.
+pub fn set_sent_prompt(
+    transcript: &mut Transcript,
+    id: &str,
+    text: &str,
+    images: &[ImageAttachment],
+) {
+    let Some(&index) = transcript.indices.get(id) else {
+        return;
+    };
+    if transcript.entries[index].local {
+        set_prompt(transcript, id, text, images);
+        return;
+    }
+    transcript.next_rev += 1;
+    let stored = &mut transcript.entries[index];
+    if let HistoryEntry::Message(message) = &mut stored.typed {
+        message
+            .content
+            .retain(|block| !matches!(block, MessageContent::Image { .. }));
+        message.content.extend(image_blocks(images));
+        stored.rev = transcript.next_rev;
+    }
+}
+
+fn image_blocks(images: &[ImageAttachment]) -> impl Iterator<Item = MessageContent> + '_ {
+    images
+        .iter()
+        .cloned()
+        .map(|attachment| MessageContent::Image { attachment })
 }
 
 pub fn set_text(transcript: &mut Transcript, id: &str, text: &str) {

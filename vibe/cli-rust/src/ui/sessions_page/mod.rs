@@ -163,6 +163,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             }
         }
     }
+    // The rename modal owns the mouse: its region over the page hides the scrollbars painted behind it.
+    if app.sessions_page.rename.is_some() {
+        register_region(app, area, MouseTarget::SessionsPage);
+    }
     rename::draw(app, f, area);
 }
 

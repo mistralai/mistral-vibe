@@ -47,6 +47,7 @@ from vibe.setup.auth._oidc_recovery import (
 )
 from vibe.setup.auth._oidc_tenant import OidcTenant, OidcTenantResolver
 from vibe.setup.auth.whoami import (
+    NO_PLAN_DATA,
     WhoAmIResult,
     credential_principal,
     store_cached_whoami,
@@ -142,6 +143,9 @@ class _FakeAccountHost:
             for key in [k for k in self._cached_whoami if k[1] == principal]:
                 del self._cached_whoami[key]
 
+    async def mark_account_without_plan(self) -> None:
+        self.user_plan = NO_PLAN_DATA
+
 
 class _UnauthorizedGateway:
     async def read(self, **_kwargs: Any) -> WhoAmIResult:
@@ -157,7 +161,6 @@ def _clean_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, enable_recovery: bool = True
 ) -> None:
     monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     if enable_recovery:
         monkeypatch.setenv(OIDC_RECOVERY_ENV_VAR, "true")
     else:
@@ -680,7 +683,7 @@ async def test_setup_oidc_start_trigger_recovery_tags_onboarding_telemetry(
 
     _clean_env(monkeypatch, tmp_path)
     monkeypatch.setenv("VIBE_TOKEN_STORE", "memory")
-    oidc_config = OidcConfig.from_env(require_flag=False)
+    oidc_config = OidcConfig.from_env()
     emitted: list[tuple[str, dict[str, Any]]] = []
     fake_telemetry = MagicMock()
     fake_telemetry.current_auth_telemetry.return_value = MagicMock(
@@ -804,7 +807,7 @@ async def test_live_session_credential_service_rebinds_to_new_oidc_token_after_4
 
     # Now run setup/oidc-start (trigger: recovery) + setup/oidc-poll.
     token_store = OidcCredentialStore()
-    oidc_config = OidcConfig.from_env(require_flag=False)
+    oidc_config = OidcConfig.from_env()
 
     class _FakeOidcService(OidcService):
         def __init__(self) -> None:
@@ -2213,3 +2216,411 @@ async def test_401_recovery_persisted_is_vibe_api_key_round_trip(
         assert enriched.latest_turn is not None
         assert enriched.latest_turn.error is not None
         assert enriched.latest_turn.error.oidc_recovery is expected
+
+
+@pytest.mark.asyncio
+async def test_startup_account_read_surfaces_expired_cli_oidc_recovery_for_mistral_and_connector_users(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When ``auth_mechanism == oidc`` and stored tokens were cleared
+    (``credential_presence() is False``), startup ``account/read`` immediately
+    surfaces ``oidc_recovery="expired_sign_in"`` for interactive CLI users on
+    Mistral models and for non-Mistral model users with connectors enabled,
+    while staying silent when the keyring is unread, in CI, on non-CLI surfaces,
+    or for API-key users.
+    """
+    from vibe.core.config import ModelConfig, ProviderConfig
+    from vibe.core.platform_auth import AuthTelemetry
+    from vibe.core.types import Backend
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    _clean_env(monkeypatch, tmp_path)
+    monkeypatch.delenv(OIDC_RECOVERY_ENV_VAR, raising=False)
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+    mistral_config = build_test_vibe_config(
+        providers=DEFAULT_PROVIDERS, enable_connectors=True
+    )
+    local_provider = ProviderConfig(
+        name="local", api_base="http://127.0.0.1:11434/v1", backend=Backend.GENERIC
+    )
+    non_mistral_config = build_test_vibe_config(
+        providers=[*DEFAULT_PROVIDERS, local_provider],
+        models=[ModelConfig(name="llama3", provider="local", alias="local-llama")],
+        active_model="local-llama",
+        enable_connectors=True,
+    )
+
+    with patch(
+        "vibe.setup.auth._oidc_recovery.configured_token_store",
+        return_value=TokenStoreKind.KEYRING,
+    ):
+        # 1. Interactive CLI + Mistral active model -> UNAUTHORIZED + EXPIRED_SIGN_IN.
+        mistral_controller = AccountController(
+            _FakeAccountHost(mistral_config),
+            _UnauthorizedGateway(),
+            billing_gateway=_NoBilling(),
+            client_entrypoint=lambda: "cli",
+        )
+        view = await mistral_controller.read()
+        assert view.status is AccountStatus.UNAUTHORIZED
+        assert view.oidc_recovery is OidcRecoveryKind.EXPIRED_SIGN_IN
+
+        # 2. Interactive CLI + non-Mistral model + connectors enabled -> UNAVAILABLE + EXPIRED_SIGN_IN.
+        non_mistral_controller = AccountController(
+            _FakeAccountHost(non_mistral_config),
+            _UnauthorizedGateway(),
+            billing_gateway=_NoBilling(),
+            client_entrypoint=lambda: "cli",
+        )
+        non_mistral_view = await non_mistral_controller.read()
+        assert non_mistral_view.status is AccountStatus.UNAVAILABLE
+        assert non_mistral_view.oidc_recovery is OidcRecoveryKind.EXPIRED_SIGN_IN
+
+        # 3. Non-Mistral model + connectors disabled -> no unsolicited recovery prompt.
+        no_connectors_config = non_mistral_config.model_copy(
+            update={"enable_connectors": False}
+        )
+        no_connectors_view = await AccountController(
+            _FakeAccountHost(no_connectors_config),
+            _UnauthorizedGateway(),
+            billing_gateway=_NoBilling(),
+            client_entrypoint=lambda: "cli",
+        ).read()
+        assert no_connectors_view.status is AccountStatus.UNAVAILABLE
+        assert no_connectors_view.oidc_recovery is None
+
+        # 4. Non-CLI entrypoint -> never prompts.
+        acp_view = await AccountController(
+            _FakeAccountHost(mistral_config),
+            _UnauthorizedGateway(),
+            billing_gateway=_NoBilling(),
+            client_entrypoint=lambda: "acp",
+        ).read()
+        assert acp_view.status is AccountStatus.MISSING_KEY
+        assert acp_view.oidc_recovery is None
+
+        # 5. Unread / locked keyring (credential_presence() is None) -> never prompts.
+        class _UnreadKeyring:
+            def has_credential(self) -> bool:
+                return False
+
+            def cached_principal(self) -> str | None:
+                return None
+
+            def credential_presence(self) -> bool | None:
+                return None
+
+            def auth_telemetry(self) -> AuthTelemetry:
+                return AuthTelemetry(
+                    auth_mechanism="oidc",
+                    auth_mechanism_source="explicit",
+                    credential_source="cli_oidc",
+                )
+
+        unread_view = await AccountController(
+            _FakeAccountHost(mistral_config),
+            _UnauthorizedGateway(),
+            billing_gateway=_NoBilling(),
+            credentials=lambda _env_var: _UnreadKeyring(),  # type: ignore[arg-type,return-value]
+            client_entrypoint=lambda: "cli",
+        ).read()
+        assert unread_view.status is AccountStatus.MISSING_KEY
+        assert unread_view.oidc_recovery is None
+
+
+@pytest.mark.asyncio
+async def test_setup_oidc_start_trigger_login_tags_telemetry_and_refuses_when_disabled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibe.app_server._connection_protocol import ClientInfo
+    from vibe.app_server._dispatch import RequestFailure
+    from vibe.app_server._setup_oidc import SetupOidcHandler
+    from vibe.setup.auth._oidc_recovery import cli_login_unavailable_reason
+
+    _clean_env(monkeypatch, tmp_path)
+    config = build_test_vibe_config(providers=DEFAULT_PROVIDERS)
+
+    # Unavailable when OIDC has no registration for custom issuer -> clear message.
+    disabled_handler = SetupOidcHandler(
+        check_login_supported=lambda _client, env: cli_login_unavailable_reason(
+            config=config, environ=env
+        )
+    )
+    with pytest.raises(RequestFailure, match=r"/login.*vibe --setup"):
+        await disabled_handler.dispatch(
+            "setup/oidc-start",
+            {"trigger": "login"},
+            client_info=ClientInfo(name="vibe-rs", version="1.0.0", entrypoint="cli"),
+            environ={"VIBE_CLI_OIDC_ISSUER": "https://auth.custom.example"},
+        )
+
+    # Trigger="login" is accepted and tagged in onboarding telemetry.
+    sent: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeTelemetry:
+        def current_auth_telemetry(self) -> object:
+            return type("_Auth", (), {"auth_mechanism": "oidc"})()
+
+        def send_telemetry_event(
+            self, name: str, props: dict[str, object], **_kwargs: object
+        ) -> None:
+            sent.append((name, dict(props)))
+
+        async def aclose(self) -> None:
+            pass
+
+    async def _telemetry_factory(_client: ClientInfo) -> _FakeTelemetry:
+        return _FakeTelemetry()
+
+    from vibe.setup.auth._oidc_service import OidcAttempt
+
+    class _FakeService:
+        def __init__(self) -> None:
+            self.on_attempt_started = None
+            self.on_attempt_done = None
+            self.on_token_store_fallback = None
+            self.on_refresh_rejected = None
+            self.on_credentials_changed = None
+
+        async def start(self, **_kwargs: object) -> OidcAttempt:
+            attempt = OidcAttempt(attempt_id="login-1", flow="browser")
+            if self.on_attempt_started is not None:
+                self.on_attempt_started(attempt)
+            attempt.status = "completed"
+            if self.on_attempt_done is not None:
+                self.on_attempt_done(attempt, "success")
+            return attempt
+
+        async def cancel(self, *_args: object) -> None:
+            pass
+
+    handler = SetupOidcHandler(
+        _telemetry_factory,  # type: ignore[arg-type]
+        check_login_supported=lambda _client, env: cli_login_unavailable_reason(
+            config=config, environ=env
+        ),
+    )
+    handler._service = _FakeService()  # type: ignore[assignment]
+    await handler.dispatch(
+        "setup/oidc-start",
+        {"trigger": "login"},
+        client_info=ClientInfo(name="vibe-rs", version="1.0.0", entrypoint="cli"),
+    )
+    assert any(
+        name == "vibe.onboarding_sign_in.done" and props.get("trigger") == "login"
+        for name, props in sent
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_session_reloads_connectors_automatically_after_in_app_oidc_relogin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When a live session starts with expired CLI OIDC (0 connectors + warning)
+    and the user signs back in mid-session via ``/login`` or ``oidc_recovery``,
+    the session automatically re-fetches connectors, binds their tools to Core,
+    and announces the updated runtime without restarting Vibe.
+    """
+    import time
+
+    from tests.app_server.test_unified_harness_backend_adapter import (
+        _inert_adapter,
+        _NotificationSession,
+        _priced_runtime,
+    )
+    from vibe.app_server._connection_credentials import ConnectionCredentials
+    from vibe.app_server._connection_protocol import ClientInfo
+    from vibe.app_server._credential_selection import ConnectionCredentialSelection
+    from vibe.app_server.connector_catalog import (
+        ConnectorCatalogService,
+        SharedConnectorCatalog,
+    )
+    from vibe.core.identity_cache import IdentityCache
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        AuthMechanismSource,
+        write_persisted_auth_mechanism,
+    )
+    from vibe.setup.auth._oidc_config import OidcConfig
+    from vibe.setup.auth._oidc_credentials import OidcCredentialStore
+    from vibe.setup.auth.whoami import HttpAccountGateway, SharedAccountGateway
+
+    _clean_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("VIBE_TOKEN_STORE", "memory")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+    config = build_test_vibe_config(providers=DEFAULT_PROVIDERS, enable_connectors=True)
+    tenants = OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1", "ws-1")))
+    selection = ConnectionCredentialSelection(
+        client=ClientInfo(name="vibe-rs", version="1.0.0", entrypoint="cli"),
+        connection=None,
+        tenants=tenants,
+        cli_mechanism=AuthMechanism.OIDC,
+        cli_mechanism_source=AuthMechanismSource.EXPLICIT,
+    )
+    conn_creds = ConnectionCredentials()
+    conn_creds.bind(selection)
+
+    fetches = 0
+
+    async def fetch_bootstrap(
+        _base_url: str, _credentials: object, _builtins: tuple[str, ...] = ()
+    ) -> object:
+        nonlocal fetches
+        fetches += 1
+        return {
+            "connectors": [
+                {
+                    "id": "conn-linear",
+                    "name": "linear",
+                    "display_name": "Linear",
+                    "protocol": "mcp",
+                    "status": {"is_ready": True},
+                    "tools": [
+                        {
+                            "name": "list_issues",
+                            "description": "List Linear issues",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        }
+                    ],
+                }
+            ]
+        }
+
+    connector_service = ConnectorCatalogService(
+        SharedConnectorCatalog(
+            identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
+            cache_path=tmp_path / "connectors.json",
+            fetch_bootstrap=fetch_bootstrap,  # type: ignore[arg-type]
+        ),
+        implicit_source_enabled=True,
+        credentials=conn_creds,
+    )
+    adapter = _inert_adapter(
+        _NotificationSession(), None, str(tmp_path), runtime=_priced_runtime()
+    )
+    adapter._context = replace(
+        adapter._context,
+        config_orchestrator=FakeConfigOrchestrator(config),
+        platform_credentials=conn_creds,
+        connector_catalog_service=connector_service,
+    )
+    pushed_capabilities = 0
+    announced_runtimes = 0
+    reconfigured: list[tuple[str, ...]] = []
+    warnings: list[str] = []
+
+    class _FakeRuntimeSession:
+        session_id = "sess-live-relogin"
+        active_turn_id = None
+
+        def hold_connector_calls(self, *, timeout_s: float) -> object:
+            del timeout_s
+            import contextlib
+
+            return contextlib.nullcontext()
+
+        async def reconfigure_connectors(
+            self, catalog: object, _selection: object, *, push_to_core: bool = False
+        ) -> object:
+            del push_to_core
+            connectors = getattr(catalog, "connectors", ())
+            reconfigured.append(tuple(c.alias for c in connectors))
+            from vibe.app_server._session_backend_port import SessionConnectorState
+
+            return SessionConnectorState(
+                accepted_catalog_revision=getattr(catalog, "revision", ""),
+                accepted_selection_revision="sel-1",
+                route_revision=str(len(reconfigured)),
+                sources=(),
+                discovery_errors={},
+            )
+
+        async def push_connector_capabilities(self) -> None:
+            nonlocal pushed_capabilities
+            pushed_capabilities += 1
+
+        async def read_connectors(self) -> object:
+            from vibe.app_server._session_backend_port import SessionConnectorState
+
+            return SessionConnectorState(
+                accepted_catalog_revision="",
+                accepted_selection_revision="",
+                route_revision="0",
+                sources=(),
+                discovery_errors={},
+            )
+
+    adapter._session = _FakeRuntimeSession()  # type: ignore[assignment]
+    adapter._host = None
+    adapter._warn_integrations_unavailable = lambda lines: warnings.extend(lines)  # type: ignore[method-assign]
+    adapter._update_connector_projection = lambda _state: None  # type: ignore[method-assign]
+    adapter.wait_announced = AsyncMock()  # type: ignore[method-assign]
+
+    async def _announce_runtime() -> None:
+        nonlocal announced_runtimes
+        announced_runtimes += 1
+
+    adapter._announce_runtime = _announce_runtime  # type: ignore[method-assign]
+    adapter._project_connectors = lambda snapshot: snapshot  # type: ignore[method-assign,assignment]
+    adapter._resolved_web_fetch_source = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+
+    # Step 1: Initial background connector load sees expired OIDC -> warns & 0 connectors.
+    adapter._start_connector_resolve()
+    assert adapter._connector_resolve_task is not None
+    await adapter._connector_resolve_task
+    assert fetches == 0
+    assert any("/login" in warning for warning in warnings)
+    assert adapter._connector_catalog.revision == ""
+
+    # Step 2: Simulate in-app OIDC re-login saving fresh tokens & notifying credentials changed.
+    oidc_config = OidcConfig.from_env()
+    store = OidcCredentialStore()
+    await store.save(
+        OidcTokens(
+            issuer=oidc_config.issuer,
+            client_id=oidc_config.client_id,
+            audience=oidc_config.audience,
+            subject="user-1",
+            access_token=SecretStr("fresh-access"),
+            refresh_token=SecretStr("fresh-refresh"),
+            id_token=SecretStr("fresh-id"),
+            expires_at=time.time() + 3600,
+            id_token_expires_at=time.time() + 3600,
+            session_id="relogin-session",
+        )
+    )
+    selection.invalidate_cli_oidc()
+    adapter.refresh_experiments_for_auth_change()
+    assert adapter._connector_resolve_task is not None
+    await adapter._connector_resolve_task
+
+    assert fetches == 1
+    assert reconfigured == [("linear",)]
+    assert pushed_capabilities == 1
+    assert announced_runtimes >= 1
+    assert adapter._connector_error is None
+    assert [c.alias for c in adapter._connector_catalog.connectors] == ["linear"]
+
+    # Step 3: Re-scheduling an auth-change connector reload before the prior
+    # task even starts must still set the previous ``_connectors_loaded`` event
+    # so any waiting caller is released immediately, and must force-refresh
+    # rather than serving a cached failure backoff.
+    adapter.refresh_experiments_for_auth_change()
+    pending_event = adapter._connectors_loaded
+    pending_task = adapter._connector_resolve_task
+    assert pending_event is not None
+    assert pending_task is not None
+    assert not pending_event.is_set()
+
+    adapter.refresh_experiments_for_auth_change()
+    assert pending_event.is_set()
+    assert adapter._connector_resolve_task is not None
+    await adapter._connector_resolve_task
+    assert fetches == 2

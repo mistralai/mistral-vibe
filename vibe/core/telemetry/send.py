@@ -37,6 +37,7 @@ from vibe.core.telemetry.types import (
     ExperimentAssignment,
     LaunchContext,
     TelemetryCallType,
+    TelemetryRuntime,
 )
 from vibe.core.utils.shell import ManualShellEnvironment
 from vibe.observability.logging import logger
@@ -358,6 +359,7 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
             Callable[[], ExperimentAttributes | None] | None
         ) = None,
         harness_backend: ExperimentSurface | None = None,
+        runtime: TelemetryRuntime | None = None,
         credentials: PlatformCredentialFactory | None = None,
     ) -> None:
         self._config_getter = config_getter
@@ -369,6 +371,7 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         self._user_plan_getter = user_plan_getter
         self._experiment_attributes_getter = experiment_attributes_getter
         self._harness_backend = harness_backend
+        self._runtime: TelemetryRuntime | None = runtime
         self._client: VibeAsyncHTTPClient | None = None
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self.last_correlation_id: str | None = None
@@ -469,6 +472,7 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
                 else None
             ),
             harness_backend=self._harness_backend,
+            runtime=self._runtime,
             auth_mechanism=(
                 auth_telemetry.auth_mechanism if auth_telemetry is not None else None
             ),
@@ -973,3 +977,25 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         if fallback_reason is not None:
             payload["fallback_reason"] = fallback_reason
         self.send_telemetry_event("vibe.oidc_token_store.fallback", payload)
+
+    def send_oidc_refresh_rejected(
+        self,
+        *,
+        error_code: Literal["invalid_grant"] = "invalid_grant",
+        token_store: str,
+        hours_since_last_refresh: float | None = None,
+    ) -> None:
+        """Record an OIDC refresh token permanently rejected by the IdP.
+
+        Carries closed-vocabulary dimensions and rounded hours since the last
+        token refresh only: never tokens, file paths, user identifiers, or raw
+        IdP error strings.
+        """
+        payload: dict[str, Any] = {
+            "error_code": error_code,
+            "token_store": token_store,
+            "metadata": {},
+        }
+        if hours_since_last_refresh is not None:
+            payload["hours_since_last_refresh"] = hours_since_last_refresh
+        self.send_telemetry_event("vibe.oidc_refresh.rejected", payload)

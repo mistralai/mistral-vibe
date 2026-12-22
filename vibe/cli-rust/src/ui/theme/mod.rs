@@ -13,10 +13,11 @@ pub(crate) mod syntax;
 
 pub use context::{context_buffer, context_palette, context_track};
 pub use fixed::{LOADING_GRADIENT, ORANGE};
+pub(crate) use markdown::md_emphasis;
 pub use markdown::{
-    code_plain, md_accent, md_code_inline, md_fence_border, md_heading, md_keyline, md_link,
-    md_table_header, md_widget_code_inline, md_widget_fence_bg, md_widget_marker,
-    md_widget_quote_bar,
+    code_plain, md_accent, md_code_inline, md_fence_border, md_heading, md_heading_sub, md_keyline,
+    md_link, md_list_marker, md_strong, md_table_header, md_widget_code_inline, md_widget_fence_bg,
+    md_widget_marker, md_widget_quote_bar,
 };
 pub use registry::{
     active, active_index, ansi_background, chip_background, resolve, selection_fg, selection_fg_of,
@@ -76,18 +77,18 @@ pub fn placeholder_style() -> Style {
         (false, _) => text(blend(background(), auto_contrast(), 0.35)),
     }
 }
-/// Link cells under the mouse.
-pub fn link_hover_style() -> Style {
-    let style = if is_ansi() {
-        Style::default().fg(ansi_background()).bg(Color::LightBlue)
-    } else {
-        Style::default()
-            .fg(foreground())
-            .bg(active().primary)
-            .add_modifier(Modifier::BOLD)
+/// The background behind a hovered link: a faint tint of the link's own color, the block hover background on ANSI themes.
+pub fn link_hover_bg(base: Color, link: Color) -> Color {
+    if is_ansi() {
+        return block_hover_bg(base);
+    }
+    let base = match base {
+        Color::Rgb(..) => base,
+        _ => background(),
     };
-    style.remove_modifier(Modifier::UNDERLINED)
+    blend(base, link, LINK_HOVER_TINT)
 }
+const LINK_HOVER_TINT: f32 = 0.15;
 /// Default text (banner meta, model, version, logo).
 pub fn foreground() -> Color {
     active().foreground

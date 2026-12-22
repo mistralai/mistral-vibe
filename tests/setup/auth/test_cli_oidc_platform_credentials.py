@@ -148,7 +148,7 @@ async def test_web_origins_and_websocket_audience_are_trusted(tokens):
 
 
 def test_destination_allowed_handles_regional_hosts_and_audience_overrides(monkeypatch):
-    prod_config = OidcConfig.from_env(require_flag=False)
+    prod_config = OidcConfig.from_env()
     for allowed_url in (
         "https://api.eu.mistral.ai",
         "https://api.eu.mistral.ai/",
@@ -188,7 +188,7 @@ def test_destination_allowed_handles_regional_hosts_and_audience_overrides(monke
 
     # Explicit custom VIBE_CLI_OIDC_AUDIENCE must not inherit prod regional or web origins.
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.custom.example")
-    custom_config = OidcConfig.from_env(require_flag=False)
+    custom_config = OidcConfig.from_env()
     assert destination_allowed(custom_config, "https://api.custom.example/v1") is True
     assert destination_allowed(custom_config, "https://api.eu.mistral.ai/v1") is False
     assert destination_allowed(custom_config, "https://api.us.mistral.ai/v1") is False
@@ -198,7 +198,7 @@ def test_destination_allowed_handles_regional_hosts_and_audience_overrides(monke
     # Staging issuer allows staging EU origin and rejects staging US and prod regional origins.
     monkeypatch.delenv("VIBE_CLI_OIDC_AUDIENCE")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.globalaegis.net")
-    staging_config = OidcConfig.from_env(require_flag=False)
+    staging_config = OidcConfig.from_env()
     assert (
         destination_allowed(staging_config, "https://api.eu.globalaegis.net/v1") is True
     )
@@ -419,14 +419,14 @@ async def test_a_refreshed_token_refused_much_later_is_refreshed_again(tokens):
 
 
 @pytest.mark.asyncio
-async def test_refresh_and_resolve_continue_after_rollout_flag_is_disabled(
+async def test_refresh_and_resolve_continue_with_bound_oidc_provider(
     monkeypatch, tokens
 ):
-    """Once OIDC is bound on a connection, turning off ``VIBE_CLI_OIDC_ENABLED``
-    must not break credential resolution or token refresh.
+    """Once OIDC is bound on a connection, credential resolution and token
+    refresh work cleanly even if ``VIBE_AUTH_MECHANISM=api_key`` is set later.
     """
     provider, _ = _provider(tokens, refresh_succeeds=True)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_AUTH_MECHANISM", "api_key")
 
     sent = await provider.resolve(API)
     assert isinstance(sent, PlatformCredentialSnapshot)
@@ -597,7 +597,6 @@ async def test_benign_same_session_refresh_during_discovery_does_not_fail_snapsh
     )
 
     monkeypatch.undo()
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
     monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)

@@ -16,6 +16,9 @@ const MAX_ANSWER_BYTES: u64 = 8 * 1024 * 1024;
 /// The hello error of a server with too many peers to check at once. It says nothing about the
 /// peer: the same hello may get through a moment later.
 pub const OVERLOADED: &str = "overloaded";
+/// The hello error of a server whose access check failed, a bug in the server. It says nothing
+/// about the peer, and its log says why.
+pub const CHECK_FAILED: &str = "check_failed";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,7 +79,8 @@ pub struct SharedSession {
 pub struct HelloAnswer {
     pub vibe_hello: u32,
     pub ok: bool,
-    /// `bad_hello`, `build_mismatch`, `not_allowed`, `overloaded`, `busy`, or a later one.
+    /// `bad_hello`, `build_mismatch`, `not_allowed`, `overloaded`, `check_failed`, `busy`, or a
+    /// later one.
     #[serde(default)]
     pub error: Option<String>,
     /// Why `not_allowed`.

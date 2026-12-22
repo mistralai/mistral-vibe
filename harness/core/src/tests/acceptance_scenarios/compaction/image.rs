@@ -428,3 +428,248 @@ fn restore_budgets_an_in_flight_compaction_under_the_restoring_image_policy() {
         "standalone"
     );
 }
+
+/// The image limit of the scenarios below.
+const IMAGE_LIMIT: u32 = 8;
+
+/// Automatic compaction at 40,000 tokens on a model that takes at most
+/// [`IMAGE_LIMIT`] images per request. An image counts 100 tokens, so images
+/// alone never reach the token threshold: only the image limit can start a
+/// compaction.
+fn image_limited_config() -> HarnessConfig {
+    let mut config = automatic_compaction_config_with_image_cost(40_000, 100);
+    config.settings.context.model_facts.max_images = std::num::NonZeroU32::new(IMAGE_LIMIT);
+    config
+}
+
+fn screenshot() -> Value {
+    json!({"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"})
+}
+
+/// `count` finished exchanges, each a request, a screenshot tool call whose
+/// result holds one image, and a reply. A compaction summarizes these images:
+/// it carries user messages, not tool results.
+fn screenshot_history(count: usize) -> Vec<Message> {
+    (1..=count)
+        .flat_map(|index| {
+            let call_id = format!("call-shot-{index}");
+            [
+                json!({"role": "user", "content": [{"type": "text", "text": format!("take shot {index}")}]}),
+                model_assistant_tool_calls(&[tool_call(&call_id, "screenshot", json!({}))]),
+                json!({
+                    "role": "tool", "tool_call_id": call_id, "name": "screenshot",
+                    "outcome": "success", "content": [screenshot()],
+                }),
+                json!({"role": "assistant", "content": [{"type": "text", "text": format!("shot {index} taken")}]}),
+            ]
+        })
+        .map(|message| serde_json::from_value(message).expect("history message decodes"))
+        .collect()
+}
+
+/// A turn input that holds `images` images and a question.
+fn images_input(images: usize) -> Value {
+    let mut content = vec![screenshot(); images];
+    content.push(json!({"type": "text", "text": "and these?"}));
+    Value::Array(content)
+}
+
+/// Queues a turn with `input` and returns its first Action, which `expected`
+/// describes.
+fn queue_images_turn(
+    runtime: &mut SynchronousRuntime,
+    turn_id: &str,
+    input: &Value,
+    expected: ExpectedTransition,
+) -> Value {
+    runtime
+        .apply(
+            user_message_with_content(turn_id, input.clone()),
+            expected.observe(turn_started_with_content(turn_id, input.clone())),
+        )
+        .only_action()
+}
+
+fn request_blocks(action: &Value) -> impl Iterator<Item = &Value> {
+    action_messages(action)
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+}
+
+fn request_images(action: &Value) -> usize {
+    request_blocks(action)
+        .filter(|block| block["type"] == "image")
+        .count()
+}
+
+fn has_omitted_image_note(action: &Value) -> bool {
+    request_blocks(action).any(|block| {
+        block["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("[Image omitted:"))
+    })
+}
+
+///
+/// *Prepare*: Automatic compaction and a limit of 8 images; history holds 9
+/// tool screenshots.
+/// *Do*: Queue a turn with one more image, then complete the summary.
+/// *Assert*: Core compacts before the agent request, and the compaction
+/// request keeps to the limit too. The agent request after it holds only the
+/// new image, with no omitted-image note: the summary replaced the others.
+///
+#[test]
+fn a_request_over_the_image_limit_compacts_first() {
+    // Prepare
+    let turn_id = "turn-over-image-limit";
+    let input = images_input(1);
+    let mut runtime =
+        SynchronousRuntime::new_with_history(image_limited_config(), screenshot_history(9));
+
+    // Do
+    let compaction = queue_images_turn(
+        &mut runtime,
+        turn_id,
+        &input,
+        running(turn_id).dispatch(compaction_call("automatic", 0, 1)),
+    );
+    let resumed = runtime
+        .apply(
+            summary_completion(&compaction, "nine screenshots taken"),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(context_compacted(
+                    turn_id,
+                    &compaction,
+                    "nine screenshots taken",
+                )),
+        )
+        .only_action();
+
+    // Assert
+    assert!(request_images(&compaction) <= IMAGE_LIMIT as usize);
+    assert_eq!(request_images(&resumed), 1);
+    assert!(!has_omitted_image_note(&resumed));
+}
+
+///
+/// *Prepare*: Automatic compaction and a limit of 8 images; history holds 7
+/// tool screenshots.
+/// *Do*: Queue a turn with one more image.
+/// *Assert*: The request holds exactly 8 images: Core sends it without a
+/// compaction and without a note.
+///
+#[test]
+fn a_request_at_the_image_limit_does_not_compact() {
+    // Prepare
+    let turn_id = "turn-at-image-limit";
+    let input = images_input(1);
+    let mut runtime =
+        SynchronousRuntime::new_with_history(image_limited_config(), screenshot_history(7));
+
+    // Do
+    let request = queue_images_turn(
+        &mut runtime,
+        turn_id,
+        &input,
+        running(turn_id).dispatch(llm_call(0)),
+    );
+
+    // Assert
+    assert_eq!(request_images(&request), 8);
+    assert!(!has_omitted_image_note(&request));
+}
+
+///
+/// *Prepare*: Automatic compaction and a limit of 8 images; history holds 9
+/// tool screenshots.
+/// *Do*: Queue a turn with 9 images.
+/// *Assert*: The turn's own images are over the limit, and a compaction keeps
+/// them, so it cannot meet the limit: Core sends the agent request without
+/// compacting, with the oldest images as notes.
+///
+#[test]
+fn a_turn_over_the_image_limit_on_its_own_keeps_the_notes() {
+    // Prepare
+    let turn_id = "turn-own-images-over-limit";
+    let input = images_input(9);
+    let mut runtime =
+        SynchronousRuntime::new_with_history(image_limited_config(), screenshot_history(9));
+
+    // Do
+    let request = queue_images_turn(
+        &mut runtime,
+        turn_id,
+        &input,
+        running(turn_id).dispatch(llm_call(0)),
+    );
+
+    // Assert
+    assert!(request_images(&request) <= IMAGE_LIMIT as usize);
+    assert!(has_omitted_image_note(&request));
+}
+
+///
+/// *Prepare*: Compaction turned off and a limit of 8 images; history holds 9
+/// tool screenshots.
+/// *Do*: Queue a turn with one more image.
+/// *Assert*: Core sends the agent request, with the oldest images as notes.
+///
+#[test]
+fn without_compaction_a_request_over_the_image_limit_keeps_the_notes() {
+    // Prepare
+    let turn_id = "turn-over-image-limit-no-compaction";
+    let input = images_input(1);
+    let mut config = image_limited_config();
+    config.settings.context.compaction = crate::core::CompactionPolicy::Disabled;
+    let mut runtime = SynchronousRuntime::new_with_history(config, screenshot_history(9));
+
+    // Do
+    let request = queue_images_turn(
+        &mut runtime,
+        turn_id,
+        &input,
+        running(turn_id).dispatch(llm_call(0)),
+    );
+
+    // Assert
+    assert!(request_images(&request) <= IMAGE_LIMIT as usize);
+    assert!(has_omitted_image_note(&request));
+}
+
+///
+/// *Prepare*: A Session with compaction off, whose history is over its window,
+/// and whose estimate correction a refusal grew to 1.5. Its limit is 8 images.
+/// *Do*: Reopen it under the same settings with a limit of 4 images, as a
+/// Runtime does when a provider refuses a request for too many images.
+/// *Assert*: The reopen succeeds and keeps the correction: a new image limit
+/// alone is no model switch, so the context is not checked against the model
+/// again and the measurements stay.
+///
+#[test]
+fn a_new_image_limit_alone_keeps_the_measurements_and_is_no_model_switch() {
+    // Prepare
+    let mut config = image_limited_config();
+    config.settings.context.compaction = crate::core::CompactionPolicy::Disabled;
+    let mut runtime = SynchronousRuntime::new_with_history(
+        config.clone(),
+        vec![
+            Message::user_text(large_text("an earlier request")),
+            assistant_text("an earlier answer"),
+        ],
+    );
+    let mut checkpoint = runtime.checkpoint_value();
+    checkpoint["estimate_correction"] = json!(1.5);
+    runtime.restore_checkpoint_value(checkpoint, config.clone());
+    let mut lowered = config;
+    lowered.settings.context.model_facts.max_images = std::num::NonZeroU32::new(4);
+
+    // Do
+    runtime.reopen_with_config(lowered);
+
+    // Assert
+    assert_eq!(
+        runtime.checkpoint_value()["estimate_correction"],
+        json!(1.5)
+    );
+}

@@ -46,12 +46,7 @@ fn a_rejected_request_after_a_manual_compaction_leaves_the_model_context() {
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     let next = runtime
         .apply(
             user_message(next_turn_id, "say hello", "queue"),
@@ -109,12 +104,7 @@ fn a_rejected_request_after_a_compaction_in_its_turn_removes_only_its_input() {
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     let next = runtime
         .apply(
             user_message(next_turn_id, "say hello", "queue"),
@@ -183,12 +173,7 @@ fn a_rejected_request_keeps_steering_delivered_before_it() {
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     runtime.restart_from_checkpoint();
     let next = runtime
         .apply(
@@ -277,12 +262,7 @@ fn a_rejected_request_whose_input_was_cut_leaves_the_model_context(
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     runtime.restart_from_checkpoint();
     let next = runtime
         .apply(
@@ -361,12 +341,7 @@ fn a_rejected_request_after_a_context_message_still_removes_its_input() {
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     let next = runtime
         .apply(
             user_message(next_turn_id, "say hello", "queue"),
@@ -441,12 +416,7 @@ fn a_rejected_request_after_a_compaction_that_reduced_only_the_earlier_reply_rem
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     let next = runtime
         .apply(
             user_message(next_turn_id, "say hello", "queue"),
@@ -509,12 +479,7 @@ fn a_rejected_request_after_a_compaction_reduced_the_turns_reply_keeps_the_model
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     let next = runtime
         .apply(
             user_message(next_turn_id, "say hello", "queue"),
@@ -589,12 +554,7 @@ fn an_image_refusal_after_a_compaction_reduced_the_turns_reply_replaces_the_pict
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     runtime
         .apply(
             user_message(next_turn_id, "say hello", "queue"),
@@ -677,12 +637,7 @@ fn an_image_refusal_after_a_compaction_left_no_answer_replaces_the_turns_picture
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     runtime
         .apply(
             user_message(next_turn_id, "say hello", "queue"),
@@ -741,12 +696,7 @@ fn a_rejected_request_after_steering_and_a_reduced_turn_reply_keeps_the_model_co
     let error = rejection["error"].clone();
 
     // Do
-    runtime.apply(
-        rejection,
-        failed(rejected_turn_id, error.clone())
-            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
-            .observe(turn_failed(rejected_turn_id, error)),
-    );
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
     let next = runtime
         .apply(
             user_message(next_turn_id, "say hello", "queue"),

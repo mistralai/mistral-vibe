@@ -29,7 +29,12 @@ from vibe.app_server.models import (
     SkippedEffectState,
     TextContentBlock,
 )
-from vibe.core.llm.completion import CompletionTransport, complete_once
+from vibe.core.llm.completion import (
+    CompletionTransport,
+    UtilityCompletionBackend,
+    UtilityCompletionError,
+    complete_once,
+)
 from vibe.core.types import LLMMessage, Role
 
 if TYPE_CHECKING:
@@ -273,6 +278,7 @@ async def write_summary(
     extra_instructions: str,
     metadata: Mapping[str, str],
     credentials: ProviderCredentialProvider | None,
+    completion_backend: UtilityCompletionBackend | None = None,
 ) -> str:
     """The summary of ``entries``, written by the compaction model.
 
@@ -282,9 +288,6 @@ async def write_summary(
     without it, the provider's API key. Raises ``ConversationSummaryError``
     when the model call fails or its reply holds no summary.
     """
-    from mistralai_vibe_local_harness.vibe import UtilityCompletionError
-    from mistralai_vibe_local_harness.vibe.completion_profile import REASONING_LOWEST
-
     model = config.get_compaction_model()
     provider = config.get_provider_for_model(model)
     threshold = (
@@ -305,8 +308,9 @@ async def write_summary(
             max_tokens=config.compaction_max_output_tokens or None,
             metadata=metadata,
             transport=CompletionTransport.from_config(config),
-            request_thinking=REASONING_LOWEST,
+            request_thinking="lowest",
             credentials=credentials,
+            completion_backend=completion_backend,
         )
     except UtilityCompletionError as exc:
         # The provider's own one-line explanation, never its raw failure.

@@ -22,6 +22,8 @@ pub mod status;
 pub mod stop;
 pub mod telemetry;
 pub mod terminate;
+#[cfg(unix)]
+mod unix_detach;
 #[cfg(windows)]
 pub mod win;
 

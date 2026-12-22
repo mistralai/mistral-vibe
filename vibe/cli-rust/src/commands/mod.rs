@@ -11,6 +11,7 @@ pub mod compact_queue;
 mod dispatch;
 pub mod event;
 pub mod gate;
+pub mod login;
 pub mod logout;
 pub mod provider_auth;
 mod raw;

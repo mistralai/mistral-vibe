@@ -71,9 +71,9 @@ pub struct SetupStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc_flow: Option<OidcFlow>,
     /// Whether storing a Mistral API key via `setup/store-credential` is
-    /// permitted under the server's auth mechanism and rollout flag: absent
-    /// when the rollout flag is off or on older servers (where `oidc_enabled`
-    /// decides), `Some(true)`/`Some(false)` otherwise.
+    /// permitted under the server's auth mechanism and OIDC configuration:
+    /// absent when OIDC has no client registration or on older servers (where
+    /// `oidc_enabled` decides), `Some(true)`/`Some(false)` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_mistral_api_key_setup: Option<bool>,
     /// The server-resolved TLS trust flag (ADR 0015): the fully-resolved

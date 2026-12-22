@@ -44,6 +44,7 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     };
     let (scroll, lines_area) = scroll_with_pin(app, &options, rows);
     let pinned = lines_area.y > rows.y;
+    app.sessions_page.browse.pinned = pinned;
     crate::mouse::register_region(app, rows, MouseTarget::SessionsPage);
     let mut chrome = Vec::new();
     let page = &app.sessions_page;
@@ -98,7 +99,7 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 /// The scroll offset and the rows the lines take. A group scrolled past its
 /// header keeps that header pinned on the first row: the lines then start a
 /// row lower, laid out again so the pin hides none of them. When that second
-/// layout lands on a header or a gap, there is nothing to pin.
+/// layout lands on a header or a gap, or no header is above, there is nothing to pin.
 fn scroll_with_pin(app: &mut App, options: &[Option<usize>], rows: Rect) -> (usize, Rect) {
     let starts_a_group = |app: &App, scroll: usize| {
         matches!(
@@ -107,7 +108,9 @@ fn scroll_with_pin(app: &mut App, options: &[Option<usize>], rows: Rect) -> (usi
         )
     };
     let scroll = app.sessions_page.browse.list.layout(options, rows);
-    if scroll == 0 || rows.height < 2 || starts_a_group(app, scroll) {
+    let lines = &app.sessions_page.view.lines;
+    let no_header = header_above(lines, scroll.min(lines.len())).is_none();
+    if no_header || rows.height < 2 || starts_a_group(app, scroll) {
         return (scroll, rows);
     }
     let below = Rect {

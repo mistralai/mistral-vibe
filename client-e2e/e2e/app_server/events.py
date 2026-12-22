@@ -535,7 +535,11 @@ def manual_shell(
 
 
 def bash_failed(
-    command: str, error: str = "command failed", *, entry_id: str | None = None
+    command: str,
+    error: str = "command failed",
+    *,
+    entry_id: str | None = None,
+    code: str | None = None,
 ) -> AppServerEvent:
     """Build a failed bash effect whose result display reports success=False."""
     return _added(
@@ -546,7 +550,7 @@ def bash_failed(
             detail=_bash_detail(command),
             state={
                 "status": "failed",
-                "error": {"message": error, "code": None, "details": None},
+                "error": {"message": error, "code": code, "details": None},
                 "output": None,
                 "outputText": "",
                 "durationMs": 0.0,

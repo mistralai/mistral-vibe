@@ -12,6 +12,7 @@ from vibe.app_server._open_options import (
     load_open_options,
     opens_with_options,
     save_open_options,
+    without_withdrawn_roots,
 )
 from vibe.app_server.protocol import SessionOptions
 from vibe.core.trusted_folders import TrustedFoldersManager
@@ -270,6 +271,96 @@ def test_saved_options_without_cwd_fail_closed_for_trust(
     assert loaded is not None
     assert not loaded.trust_workspace
     assert loaded.access_roots == []
+
+
+def test_a_withdrawn_folder_and_folders_around_it_are_dropped_not_those_inside(
+    session_dir: Path, tmp_path: Path, trust_store: TrustedFoldersManager
+) -> None:
+    # Prepare: a session Desktop saved with its old shared attachments folder,
+    # the folder holding it, its own attachments folder inside it, and an
+    # unrelated folder, as workspace and access roots.
+    cwd, extra = _folders(tmp_path)
+    user_data = (tmp_path / "user-data").resolve()
+    shared = user_data / "code-attachments"
+    own = shared / "session-a"
+    own.mkdir(parents=True)
+    roots = [str(shared), str(user_data), str(own), str(extra)]
+    save_open_options(
+        session_dir,
+        _OWNER,
+        SessionOptions(
+            cwd=str(cwd),
+            workspace_roots=roots,
+            access_roots=roots,
+            trust_workspace=True,
+        ),
+    )
+
+    # Do: the server opens it for a client that withdrew the shared folder,
+    # named as the client spells it.
+    loaded = load_open_options(
+        session_dir, _OWNER, cwd, trust_store, withdrawn=[f"{shared}/."]
+    )
+    unchanged = load_open_options(session_dir, _OWNER, cwd, trust_store)
+
+    # Assert: the shared folder and its parent are gone; the session's own
+    # folder and the unrelated one stay, and nothing else changes.
+    assert loaded is not None
+    assert loaded.workspace_roots == [str(own), str(extra)]
+    assert loaded.access_roots == [str(own), str(extra)]
+    assert loaded.trust_workspace
+    assert unchanged is not None
+    assert unchanged.workspace_roots == roots
+
+
+def test_admissible_roots_ignore_a_withdrawn_folder_that_cannot_be_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cwd, extra = _folders(tmp_path)
+    broken = str(tmp_path / "broken")
+    realpath = os.path.realpath
+
+    def refuse(path: str, *args: object, **kwargs: object) -> str:
+        if path == broken:
+            raise OSError(5, "Input/output error", path)
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr("os.path.realpath", refuse)
+
+    assert admissible_roots([str(extra)], withdrawn=[broken]) == (extra,)
+
+
+def test_admissible_roots_ignore_a_relative_or_empty_withdrawn_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare: the server stands in a folder that holds a saved root.
+    _cwd, extra = _folders(tmp_path)
+    monkeypatch.chdir(extra.parent)
+
+    # Do / Assert: neither "" nor a relative name withdraws it, though both
+    # would resolve to the server's own folder or one inside it.
+    assert admissible_roots([str(extra)], withdrawn=["", ".", extra.name]) == (extra,)
+
+
+def test_a_record_saved_anew_drops_withdrawn_folders_and_keeps_the_rest_as_saved(
+    tmp_path: Path,
+) -> None:
+    # Prepare: options naming the shared folder, a folder inside it, and a
+    # folder that does not exist (yet).
+    shared = (tmp_path / "code-attachments").resolve()
+    own = shared / "session-a"
+    own.mkdir(parents=True)
+    missing = str(tmp_path / "missing")
+    roots = [str(shared), str(own), missing]
+    options = SessionOptions(workspace_roots=roots, access_roots=roots)
+
+    # Do
+    kept = without_withdrawn_roots(options, [str(shared)])
+
+    # Assert: only the shared folder goes; nothing else is checked.
+    assert kept.workspace_roots == [str(own), missing]
+    assert kept.access_roots == [str(own), missing]
+    assert without_withdrawn_roots(options, []) is options
 
 
 def test_save_open_options_writes_for_target_session_and_skips_unsaved(

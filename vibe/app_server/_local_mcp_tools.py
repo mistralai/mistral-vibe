@@ -34,6 +34,15 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from pydantic import Field, JsonValue, ValidationError
 
 from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
+from vibe.app_server._local_mcp_servers import (
+    SERVERS_LIST_METHOD,
+    LocalMCPServerOrigin,
+    LocalMCPServersListParams,
+    LocalMCPServersListResponse,
+    declaring_layer,
+    project_local_mcp_servers,
+    server_origin,
+)
 from vibe.app_server._mcp_results import (
     StructuredContentNotObjectError,
     mcp_app_tool_result,
@@ -62,7 +71,7 @@ if TYPE_CHECKING:
     from vibe.app_server._plugin_mcp import PluginMCPCatalog
     from vibe.app_server._session_backend_port import ResolvedMCPCatalog
     from vibe.app_server.mcp_catalog import MCPCatalogService
-    from vibe.core.config import VibeConfigSchema
+    from vibe.core.config import MCPServer, VibeConfigSchema
     from vibe.core.config.orchestrator import ConfigOrchestrator
     from vibe.core.plugins import PluginMCPServerDefinition
 
@@ -70,7 +79,7 @@ logger = logging.getLogger(__name__)
 
 LIST_METHOD: Final = "mcp_local/tools/list"
 CALL_METHOD: Final = "mcp_local/tools/call"
-LOCAL_MCP_METHODS: Final = frozenset({LIST_METHOD, CALL_METHOD})
+LOCAL_MCP_METHODS: Final = frozenset({LIST_METHOD, CALL_METHOD, SERVERS_LIST_METHOD})
 
 # The stable reason a call is refused, in the error's ``data.code``.
 MCP_DISABLED: Final = "local_mcp_disabled"
@@ -231,6 +240,10 @@ class LocalMCPTools:
                 return await self.call_tool(
                     validate_params(LocalMCPToolsCallParams, raw_params)
                 )
+            case "mcp_local/servers/list":
+                return await self.list_servers(
+                    validate_params(LocalMCPServersListParams, raw_params)
+                )
             case _:
                 raise method_not_found(method)
 
@@ -343,6 +356,62 @@ class LocalMCPTools:
             raise RequestFailure(
                 ProtocolErrorCode.INTERNAL_ERROR, str(exc), {"code": TOOL_FAILED}
             ) from exc
+
+    async def list_servers(
+        self, params: LocalMCPServersListParams
+    ) -> LocalMCPServersListResponse:
+        """Every server ``list_tools`` serves, for a settings screen: the
+        user's configured ones in config order, then their plugins'.
+
+        Without ``wait``, each is in the state this connection's servers were
+        last seen in, and nothing starts: one this connection has not run yet
+        is ``starting``. With it, as ``list_tools`` sees them.
+        """
+        from vibe.app_server._config_introspect import locking_layers
+
+        orchestrator = await self._dependencies.read_config()
+        config = orchestrator.config
+        if not config.enable_mcp:
+            # As ``list_tools``: the servers it ran stop.
+            await self.drop_runtime()
+            return LocalMCPServersListResponse(enabled=False)
+        catalog = await self._catalog(orchestrator)
+        snapshot: MCPRouteSnapshot | None = None
+        if not catalog.servers:
+            await self.drop_runtime()
+        elif params.wait:
+            async with self._using(config) as current:
+                snapshot, _ = await self._configure(
+                    current, catalog, config, always=True
+                )
+        elif self._current is not None:
+            snapshot = self._current.runtime.snapshot
+        writable = orchestrator.writable_layer_name
+        locking = locking_layers(orchestrator)
+        servers: list[tuple[MCPServer, LocalMCPServerOrigin, str | None]] = [
+            (
+                server,
+                server_origin(
+                    declaring_layer(orchestrator.layers, server.name),
+                    writable=writable,
+                    locking=locking,
+                ),
+                None,
+            )
+            for server in config.mcp_servers
+        ]
+        configured = {server.name for server in config.mcp_servers}
+        servers.extend(
+            (source.entry.server, "plugin", source.plugin_name)
+            for source in (
+                () if self._plugin_mcp is None else self._plugin_mcp.sources()
+            )
+            if source.name not in configured
+        )
+        return LocalMCPServersListResponse(
+            enabled=True,
+            servers=project_local_mcp_servers(servers, snapshot, waited=params.wait),
+        )
 
     async def aclose(self) -> None:
         """Closes every runtime now, released ones a request still uses

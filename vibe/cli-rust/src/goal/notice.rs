@@ -25,7 +25,7 @@ pub enum NoticeTone {
 fn stop_title(detail: &crate::server::NoticeDetail) -> Option<&'static str> {
     match detail.event.as_deref()? {
         "blocked" => Some("Goal blocked"),
-        "usage_limited" => Some("Goal stopped: no credit left"),
+        "usage_limited" => Some(crate::usage_limit::goal_stop_title()),
         "budget_limited" => Some(stop_message(detail.reached_budget)),
         _ => None,
     }
@@ -35,7 +35,15 @@ fn stop_title(detail: &crate::server::NoticeDetail) -> Option<&'static str> {
 /// words after its title: `The turn failed: … Run /goal resume to try again.`
 pub fn notice_reason(detail: &crate::server::NoticeDetail, message: &str) -> Option<String> {
     let title = stop_title(detail)?;
-    let reason = match message.strip_prefix(title) {
+    // A usage stop's server text has either title, whichever the account shows.
+    let past_title = if detail.event.as_deref() == Some("usage_limited") {
+        crate::usage_limit::GOAL_STOP_TITLES
+            .iter()
+            .find_map(|stored| message.strip_prefix(stored))
+    } else {
+        message.strip_prefix(title)
+    };
+    let reason = match past_title {
         Some(rest) => rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace()),
         // A budget stop says nothing past its title, whatever the server named it.
         None if detail.event.as_deref() == Some("budget_limited") => "",

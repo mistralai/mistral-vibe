@@ -47,6 +47,7 @@ from vibe.app_server.protocol import (
     MCPToggleParams,
     ProtocolErrorCode,
     SessionOptions,
+    SessionReadyWaitParams,
     SessionStartParams,
     SessionStartResponse,
     SessionStopParams,
@@ -267,6 +268,10 @@ async def test_mcp_catalog_add_login_logout_aliases_and_notification_order(
             await connection.client.request("session/start", SessionStartParams())
         )
         session_id = started.state.session.id
+        await connection.client.request(
+            "session/ready/wait", SessionReadyWaitParams(session_id=session_id)
+        )
+        await wait_for_background_integrations()
 
         canonical_add = MCPAddResponse.model_validate(
             await connection.client.request(
@@ -403,6 +408,8 @@ async def test_mcp_login_for_disabled_source_performs_no_runtime_authorization(
     backend_contract_session: AppServerSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    await backend_contract_session.resources.runtime.wait_until_ready()
+    await wait_for_background_integrations()
     session_id = backend_contract_session.session_id
     resolve_calls: list[str] = []
     original_resolve = MCPAuthenticationService.resolve
@@ -748,7 +755,8 @@ async def test_sessionless_mcp_mutation_conflicts_with_an_active_session(
     backend_contract_connection: BackendContractConnection,
     backend_contract_session: AppServerSession,
 ) -> None:
-    del backend_contract_session
+    await backend_contract_session.resources.runtime.wait_until_ready()
+    await wait_for_background_integrations()
     with pytest.raises(AppServerResponseError) as exc_info:
         await backend_contract_connection.client.request(
             "mcp_catalog/toggle",
@@ -766,6 +774,8 @@ async def test_mcp_convergence_failure_preserves_safe_public_state(
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
+    await backend_contract_session.resources.runtime.wait_until_ready()
+    await wait_for_background_integrations()
     backend_type = _backend_class()
 
     async def fail_convergence(*args: object, **kwargs: object):

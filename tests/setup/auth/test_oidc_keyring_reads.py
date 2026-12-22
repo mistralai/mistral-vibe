@@ -51,9 +51,8 @@ def oidc_env(monkeypatch: pytest.MonkeyPatch) -> OidcConfig:
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    return OidcConfig.from_env(require_flag=False)
+    return OidcConfig.from_env()
 
 
 @pytest.fixture

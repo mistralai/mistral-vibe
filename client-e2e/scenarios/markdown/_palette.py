@@ -12,7 +12,7 @@ _ANSWER = "\n".join([
     "### Heading three",
     "#### Heading four",
     "",
-    "Body with **bold**, *italic*, `inline code` and a [link](https://example.com).",
+    "Body with **bold**, *italic*, <u>underline</u>, ~~deleted~~, `inline code` and a [link](https://example.com).",
     "",
     "> A quoted remark.",
     ">",

@@ -161,6 +161,27 @@ async def test_an_event_stream_that_breaks_is_reported(
     assert _boundaries(sentry_events) == ["acp_unsolicited_events"]
 
 
+@pytest.mark.asyncio
+async def test_an_event_stream_failing_on_a_read_only_disk_is_reported(
+    sentry_events: list[dict[str, Any]],
+) -> None:
+    error = AppServerResponseError(
+        ProtocolError(
+            code=ProtocolErrorCode.INTERNAL_ERROR,
+            message="[Errno 30] Read-only file system: '/home/me/.vibe/.registry'",
+        )
+    )
+    agent, session, _client = _agent(end_with=error)
+
+    await agent._forward_unsolicited_events(session)
+
+    assert _boundaries(sentry_events) == ["acp_unsolicited_events"]
+    assert sentry_events[0]["fingerprint"] == [
+        "acp-read-only-disk",
+        "acp_unsolicited_events",
+    ]
+
+
 class _Update(BaseModel):
     session_id: str
 

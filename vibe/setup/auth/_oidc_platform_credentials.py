@@ -14,7 +14,7 @@ from vibe.core.platform_auth import (
     PlatformCredentialSnapshot,
     PlatformCredentialTarget,
 )
-from vibe.setup.auth._oidc_config import OidcConfig, OidcError, require_oidc_enabled
+from vibe.setup.auth._oidc_config import OidcConfig, OidcError
 from vibe.setup.auth._oidc_credentials import OidcTokens
 
 
@@ -37,7 +37,6 @@ class OidcPlatformCredentialProvider:
     async def resolve(
         self, target: PlatformCredentialTarget
     ) -> PlatformCredentialResult:
-        require_oidc_enabled()
         if target != self.target:
             return PlatformCredentialRequired(reason="invalid")
         try:

@@ -77,7 +77,6 @@ async def test_new_session_succeeds_with_editor_api_key_when_oidc_is_persisted(
     )
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-provided-api-key")
     harness_host = LocalHarnessHost()
 

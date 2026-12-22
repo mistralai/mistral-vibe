@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from vibe.core.config import ModelConfig, ProviderConfig
+    from vibe.core.llm.completion import UtilityCompletionBackend
     from vibe.core.llm.model_availability_port import ModelAvailabilitySource
     from vibe.core.telemetry.types import LaunchContext
 
@@ -90,6 +91,7 @@ class CompletionProbeSource:
         credentials: UtilityCredentials | None = None,
         http_transport_pool: object | None = None,
         launch_context: LaunchContext | None = None,
+        completion_backend: UtilityCompletionBackend | None = None,
     ) -> Mapping[str, bool]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_seconds
@@ -105,6 +107,7 @@ class CompletionProbeSource:
                 credentials=credentials,
                 http_transport_pool=http_transport_pool,
                 launch_context=launch_context,
+                completion_backend=completion_backend,
             )
             if available is None:
                 continue
@@ -188,6 +191,7 @@ class ModelAvailabilityCache:
         credentials: UtilityCredentials | None = None,
         http_transport_pool: object | None = None,
         launch_context: LaunchContext | None = None,
+        completion_backend: UtilityCompletionBackend | None = None,
     ) -> None:
         """Ask about the unknown models (in preference order) ahead of the first available one.
 
@@ -216,6 +220,7 @@ class ModelAvailabilityCache:
                     credentials=credentials,
                     http_transport_pool=http_transport_pool,
                     launch_context=launch_context,
+                    completion_backend=completion_backend,
                 )
             except _SignInRefusedError:
                 return
@@ -287,13 +292,17 @@ async def _probe(
     credentials: UtilityCredentials | None = None,
     http_transport_pool: object | None = None,
     launch_context: LaunchContext | None = None,
+    completion_backend: UtilityCompletionBackend | None = None,
 ) -> bool | None:
     """True if served, False on a client error, None when inconclusive.
 
     Raises ``_SignInRefusedError`` when the connection's sign-in was refused.
     """
-    from mistralai_vibe_local_harness.vibe import UtilityCompletionError
-    from vibe.core.llm.completion import CompletionTransport, complete_once
+    from vibe.core.llm.completion import (
+        CompletionTransport,
+        UtilityCompletionError,
+        complete_once,
+    )
     from vibe.core.telemetry.build_metadata import build_request_metadata
     from vibe.utils.http import client_certificate, system_trust_store_enabled
 
@@ -324,6 +333,7 @@ async def _probe(
                 credentials=None
                 if credentials is None
                 else credentials.for_provider(provider.name),
+                completion_backend=completion_backend,
             )
     except TimeoutError:
         logger.debug(

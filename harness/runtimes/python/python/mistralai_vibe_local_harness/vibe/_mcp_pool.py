@@ -11,6 +11,7 @@ import logging
 import time
 from typing import Final, cast
 
+from mistralai_vibe_local_harness.vibe._cancellation import finish_despite_cancellation
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     JsonObject,
     MCPClientConnection,
@@ -343,6 +344,12 @@ class _PooledConnection:
             if not worker.cancelled():
                 await worker
             return
+        # A cancelled close still runs the bounded stop to its end, not halfway.
+        await finish_despite_cancellation(
+            self._stop_worker(worker), name=f"mcp-stdio-close-{self._server.name}"
+        )
+
+    async def _stop_worker(self, worker: asyncio.Task[None]) -> None:
         await self._requests.put(None)
         _, pending = await asyncio.wait(
             {worker}, timeout=self._policy.shutdown_timeout_s

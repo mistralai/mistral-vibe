@@ -56,6 +56,7 @@ def _stub_probe(
         credentials: Any = None,
         http_transport_pool: Any = None,
         launch_context: Any = None,
+        completion_backend: Any = None,
     ):
         calls.append(model.name)
         return verdicts.pop(0)
@@ -82,6 +83,7 @@ class _RecordingSource:
         credentials: Any = None,
         http_transport_pool: object | None = None,
         launch_context: LaunchContext | None = None,
+        completion_backend: Any = None,
     ):
         self.asked.append([model.name for model in models])
         self.pools.append(http_transport_pool)
@@ -434,6 +436,7 @@ class TestBudget:
             credentials: Any = None,
             http_transport_pool: Any = None,
             launch_context: Any = None,
+            completion_backend: Any = None,
         ):
             given.append(timeout_seconds)
             await asyncio.sleep(0.2)

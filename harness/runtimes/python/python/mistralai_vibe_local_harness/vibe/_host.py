@@ -135,6 +135,7 @@ from mistralai_vibe_local_harness.vibe._file_images import (
 from mistralai_vibe_local_harness.vibe._file_tools import FILE_SYSTEM
 from mistralai_vibe_local_harness.vibe._fork import (
     SessionForkSnapshot,
+    discarded_user_anchor,
     history_for_fork,
     history_user_anchor,
     holds_user_entry,
@@ -144,7 +145,6 @@ from mistralai_vibe_local_harness.vibe._fork import (
     injected_turn_start,
     processes_started_before,
     public_fork_cut,
-    skipped_user_anchor,
     turn_public_start,
 )
 from mistralai_vibe_local_harness.vibe._history import (
@@ -2365,14 +2365,15 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         except ValueError:
             if injected:
                 raise
-            # A message a pre_agent hook blocked is only in the public history,
-            # which this reads whole only then.
-            skipped = skipped_user_anchor(
+            # A message no model call read (a pre_agent hook skipped its Turn, or
+            # the Turn ended before the hook passed it on) is only in the public
+            # history, which this reads whole only then.
+            discarded = discarded_user_anchor(
                 history, entry_id, materialized_history(public.history.entries)
             )
-            if skipped is None:
+            if discarded is None:
                 raise
-            return skipped
+            return discarded
 
     async def _cut_at_user_entry(  # noqa: PLR0914 - one cohesive cut path
         self,
@@ -3431,7 +3432,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
 
     def open_callbacks(self, root_session_id: str) -> tuple[JsonObject, ...]:
         callbacks: list[JsonObject] = []
-        for entry in self._sessions.values():
+        for entry in self._open_entries():
             session = entry.session
             if session.session_id == root_session_id:
                 callbacks.extend(session.open_callbacks())
@@ -6405,7 +6406,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             self._connect_child_events(session)
             identity = session._runtime_for_host().identity
             if not isinstance(identity, SubagentSessionIdentity):
-                for entry in tuple(self._sessions.values()):
+                for entry in self._open_entries():
                     candidate = entry.session
                     if candidate.ephemeral:
                         continue
@@ -6509,6 +6510,12 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         entry = self._sessions.get(session_id)
         return entry.session if entry is not None and entry.state == "open" else None
 
+    def _open_entries(self) -> tuple[_LoadedSessionEntry, ...]:
+        # Skips closing and evicting entries: their Runtime may already be gone.
+        return tuple(
+            entry for entry in self._sessions.values() if entry.state == "open"
+        )
+
     def _require_live_child(
         self, child: ChildSessionHandle
     ) -> UnifiedHarnessSessionBackend:
@@ -6529,9 +6536,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
 
     def _live_listings(self) -> dict[str, _LiveListing]:
         listings: dict[str, _LiveListing] = {}
-        for session_id, entry in self._sessions.items():
-            if entry.state != "open":
-                continue
+        for entry in self._open_entries():
+            session_id = entry.session.session_id
             unsaved = entry.session._unsaved_listing_metadata()
             if entry.session.ephemeral and unsaved is None:
                 continue

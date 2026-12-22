@@ -40,6 +40,7 @@ class _TargetPinsRecord:
     pins: dict[SessionPin, str | None]
     mcp_namespaces: dict[str, str]
     instructions_agent: str | None = None
+    agent_pin_unreadable: bool = False
     mcp_namespaces_unreadable: bool = False
     scalar_only: bool = False
 
@@ -75,6 +76,7 @@ def _store_target_pins_cache(
                 pins=dict(record.pins),
                 mcp_namespaces=dict(record.mcp_namespaces),
                 instructions_agent=record.instructions_agent,
+                agent_pin_unreadable=record.agent_pin_unreadable,
                 mcp_namespaces_unreadable=record.mcp_namespaces_unreadable,
                 scalar_only=record.scalar_only,
             ),
@@ -110,17 +112,26 @@ def _decode_pins_record(raw: str) -> _TargetPinsRecord:
         saved = json.loads(raw)
     except ValueError:
         return _TargetPinsRecord(
-            dict.fromkeys(SessionPin), {}, mcp_namespaces_unreadable=True
+            dict.fromkeys(SessionPin),
+            {},
+            agent_pin_unreadable=True,
+            mcp_namespaces_unreadable=True,
         )
     if not isinstance(saved, dict):
         return _TargetPinsRecord(
-            dict.fromkeys(SessionPin), {}, mcp_namespaces_unreadable=True
+            dict.fromkeys(SessionPin),
+            {},
+            agent_pin_unreadable=True,
+            mcp_namespaces_unreadable=True,
         )
     pins = dict.fromkeys(SessionPin)
+    agent_pin_unreadable = False
     for pin in _KEPT:
         value = saved.get(pin.value)
         if isinstance(value, str):
             pins[pin] = value
+        elif pin is SessionPin.AGENT_NAME and value is not None:
+            agent_pin_unreadable = True
     agent = saved.get(_INSTRUCTIONS_AGENT)
     instructions_agent = agent if isinstance(agent, str) else None
     mcp_namespaces, unreadable = _parse_mcp_namespaces(saved)
@@ -128,6 +139,7 @@ def _decode_pins_record(raw: str) -> _TargetPinsRecord:
         pins=pins,
         mcp_namespaces=mcp_namespaces,
         instructions_agent=instructions_agent,
+        agent_pin_unreadable=agent_pin_unreadable,
         mcp_namespaces_unreadable=unreadable,
     )
 
@@ -142,7 +154,10 @@ def _read_target_pins_record(session_dir: Path) -> _TargetPinsRecord:
         return _TargetPinsRecord(dict.fromkeys(SessionPin), {})
     except OSError:
         return _TargetPinsRecord(
-            dict.fromkeys(SessionPin), {}, mcp_namespaces_unreadable=True
+            dict.fromkeys(SessionPin),
+            {},
+            agent_pin_unreadable=True,
+            mcp_namespaces_unreadable=True,
         )
     sig = FileStat(st.st_dev, st.st_ino, st.st_mode, st.st_mtime_ns, st.st_size)
     with _PINS_CACHE_LOCK:
@@ -152,6 +167,7 @@ def _read_target_pins_record(session_dir: Path) -> _TargetPinsRecord:
                 pins=dict(cached[1].pins),
                 mcp_namespaces=dict(cached[1].mcp_namespaces),
                 instructions_agent=cached[1].instructions_agent,
+                agent_pin_unreadable=cached[1].agent_pin_unreadable,
                 mcp_namespaces_unreadable=cached[1].mcp_namespaces_unreadable,
             )
     try:
@@ -162,11 +178,17 @@ def _read_target_pins_record(session_dir: Path) -> _TargetPinsRecord:
         return _TargetPinsRecord(dict.fromkeys(SessionPin), {})
     except OSError:
         return _TargetPinsRecord(
-            dict.fromkeys(SessionPin), {}, mcp_namespaces_unreadable=True
+            dict.fromkeys(SessionPin),
+            {},
+            agent_pin_unreadable=True,
+            mcp_namespaces_unreadable=True,
         )
     except UnicodeDecodeError:
         record = _TargetPinsRecord(
-            dict.fromkeys(SessionPin), {}, mcp_namespaces_unreadable=True
+            dict.fromkeys(SessionPin),
+            {},
+            agent_pin_unreadable=True,
+            mcp_namespaces_unreadable=True,
         )
     else:
         record = _decode_pins_record(raw)
@@ -312,6 +334,7 @@ class TargetSessionPins:
         saved: dict[SessionPin, str | None] | None,
         instructions_agent: str | None = None,
         *,
+        agent_pin_unreadable: bool = False,
         mcp_namespaces: Mapping[str, str] | None = None,
         mcp_namespaces_unreadable: bool = False,
     ) -> None:
@@ -324,6 +347,7 @@ class TargetSessionPins:
         # What ``pins.json`` holds of it: a failed write leaves them apart.
         self._instructions_agent_written = None if saved is None else instructions_agent
         self._instructions_agent_pending = False
+        self._agent_pin_unreadable = agent_pin_unreadable
         self._mcp_namespaces = {} if mcp_namespaces is None else dict(mcp_namespaces)
         self._mcp_namespaces_unreadable = mcp_namespaces_unreadable
         self._written_mcp_namespaces: dict[str, str] | None = (
@@ -341,9 +365,18 @@ class TargetSessionPins:
             session_dir,
             record.pins,
             record.instructions_agent,
+            agent_pin_unreadable=record.agent_pin_unreadable,
             mcp_namespaces=record.mcp_namespaces,
             mcp_namespaces_unreadable=record.mcp_namespaces_unreadable,
         )
+
+    @property
+    def saved_agent_pin(self) -> str | None:
+        return self._values[SessionPin.AGENT_NAME]
+
+    @property
+    def agent_pin_unreadable(self) -> bool:
+        return self._agent_pin_unreadable
 
     @property
     def instructions_agent(self) -> str | None:

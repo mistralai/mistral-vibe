@@ -109,7 +109,7 @@ fn disabled_programmatic_tool_calling_removes_its_tools_and_guidance() {
 }
 
 /// *Prepare*: Sessions disable programmatic tool calling next to features that only
-/// `run_typescript` can call.
+/// `run_typescript` can call, or that only `search_tool_functions` lists.
 /// *Do*: Create each Session.
 /// *Assert*: Creation fails and names the feature that needs programmatic tool calling.
 #[test]
@@ -149,6 +149,21 @@ fn disabled_programmatic_tool_calling_rejects_programmatic_only_features() {
                 }),
             ),
             "connector tool group \"drive\" requires programmatic tool calling",
+        ),
+        (
+            with_tool_group(
+                with_tools(config(), direct_only.clone()),
+                json!({
+                    "name": "mail",
+                    "tools": [],
+                    "skills": [{
+                        "name": "mail-search",
+                        "description": "Find mail messages.",
+                        "path": "/skills/mail-search/SKILL.md",
+                    }],
+                }),
+            ),
+            "skills of tool group \"mail\" require programmatic tool calling",
         ),
     ];
 

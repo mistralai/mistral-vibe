@@ -23,7 +23,6 @@ from vibe.setup.auth._oidc_platform_credentials import OidcPlatformCredentialPro
 
 @pytest.fixture
 def credentials(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     token = OidcTokens(
         issuer="https://issuer.example",
         client_id="cli",
@@ -123,15 +122,6 @@ async def test_http_client_attaches_only_access_token_and_does_not_replay_401(
         with pytest.raises(UntrustedPlatformDestination):
             await client.get("https://untrusted.example/userinfo")
     assert len(seen) == 1
-
-
-@pytest.mark.asyncio
-async def test_flag_off_never_calls_token_resolver(credentials, monkeypatch):
-    provider, target, resolver, _ = credentials
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
-    with pytest.raises(OidcError, match="disabled"):
-        await provider.resolve(target)
-    resolver.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ from vibe.app_server._config_introspect import (
     effective_config_response,
     locking_layers,
     shadowed_writes,
+    shadowing_layer,
 )
 from vibe.app_server.protocol import (
     ConfigFieldKind,
@@ -655,6 +656,47 @@ async def test_a_project_telemetry_opt_in_is_not_listed_as_a_source(
         False,
     )
     assert [entry.layer for entry in telemetry.layer_values] == ["user-toml", "default"]
+
+
+@pytest.mark.asyncio
+async def test_a_project_target_runtime_is_shadowed_and_omitted_from_sources(
+    config_dir: Path, tmp_working_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe.core.config import build_default_orchestrator
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+    (config_dir / "config.toml").write_text("experimental_target_runtime = false\n")
+    project_config = tmp_working_directory / ".vibe" / "config.toml"
+    project_config.parent.mkdir(parents=True, exist_ok=True)
+    project_config.write_text("experimental_target_runtime = true\n")
+    trusted_folders_manager.add_trusted(project_config.parent)
+    orchestrator = await build_default_orchestrator()
+
+    shadowed = shadowed_writes(
+        orchestrator, [("/experimental_target_runtime", "project-toml")]
+    )
+    assert shadowed == [
+        ConfigShadowedWrite(path="/experimental_target_runtime", origin="user-toml")
+    ]
+    assert (
+        shadowing_layer(orchestrator, "experimental_target_runtime", "overrides")
+        is None
+    )
+
+    values = await collect_layer_values(orchestrator.layers, orchestrator.config)
+    target_runtime = {
+        wire.name: wire
+        for wire in build_field_wires(
+            orchestrator.config, values, locking_layers=locking_layers(orchestrator)
+        )
+    }["experimental_target_runtime"]
+
+    assert (target_runtime.value, target_runtime.origin) == (False, "user-toml")
+    assert [entry.layer for entry in target_runtime.layer_values] == [
+        "user-toml",
+        "default",
+    ]
 
 
 def test_the_settings_screen_never_shows_the_vibebot_ceiling() -> None:

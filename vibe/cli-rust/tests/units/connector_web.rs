@@ -145,17 +145,26 @@ fn unreadable_page_says_so_in_the_suffix() {
 
 #[test]
 fn failed_open_url_keeps_the_url_header_and_error_body() {
-    let failed = effect(
+    let denied = effect(
         "connector_web_search.open_url",
         json!({"url": "https://pypi.org/pypi/x/json"}),
         json!({"status": "failed", "display": {"success": false, "message": "blocked"},
             "error": {"code": "tool_denied", "message": "Smart approve blocked this action."}}),
     );
-    assert_eq!(summary(&failed), header("Fetched", "pypi.org", ""));
+    assert_eq!(summary(&denied), header("Denied", "pypi.org", ""));
     assert_eq!(
-        body(&failed),
+        body(&denied),
         [row("Error: Smart approve blocked this action.")]
     );
+
+    let failed = effect(
+        "connector_web_search.open_url",
+        json!({"url": "https://pypi.org/pypi/x/json"}),
+        json!({"status": "failed", "display": {"success": false, "message": "timeout"},
+            "error": {"code": "tool_error", "message": "Request timed out."}}),
+    );
+    assert_eq!(summary(&failed), header("Fetched", "pypi.org", ""));
+    assert_eq!(body(&failed), [row("Error: Request timed out.")]);
 }
 
 #[test]

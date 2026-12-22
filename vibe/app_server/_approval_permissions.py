@@ -608,7 +608,7 @@ def remembered_scope_kind(rule: ApprovedRule) -> GrantScopeKind:
 def escaped_subject(text: str) -> str:
     return "".join(
         char.encode("unicode_escape").decode("ascii")
-        if unicodedata.category(char) in {"Cc", "Cf"}
+        if unicodedata.category(char) in {"Cc", "Cf", "Zl", "Zp"}
         else char
         for char in text
     )

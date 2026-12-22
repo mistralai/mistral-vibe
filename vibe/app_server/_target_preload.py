@@ -4,7 +4,8 @@ when this process expects to run target Sessions.
 The target runtime's modules (the harness and the HTTP and logging stacks it
 imports: about 139k objects) live as long as the process; the MCP SDK is not
 among them: a Session loads it when it first lists an MCP server's tools (HTTP
-or stdio) or makes its first MCP or connector tool call. Loaded before
+or stdio) or makes its first MCP tool call, and connectors never load it
+(``tests/app_server/test_target_session_mcp_sdk_loads.py``). Loaded before
 ``tune_gc_for_serving`` freezes the heap, no collection walks them; loaded by
 the first target Session, every full collection does. Freezing again then is
 no way out: it would also keep the Sessions alive at that moment out of every
@@ -59,8 +60,13 @@ from vibe.observability.logging import logger
 
 _FIELD = "experimental_target_runtime"
 
-# Importing the store imports the whole target runtime.
-TARGET_RUNTIME_MODULES: tuple[str, ...] = ("vibe.app_server._target_session_store",)
+# Importing the store loads the rest of the target runtime; summarization and
+# utility completions are imported lazily on their own paths.
+TARGET_RUNTIME_MODULES: tuple[str, ...] = (
+    "vibe.app_server._target_session_store",
+    "vibe.app_server._target_summarize",
+    "vibe.app_server._target_utility_completion",
+)
 
 
 def expects_target_sessions() -> bool:

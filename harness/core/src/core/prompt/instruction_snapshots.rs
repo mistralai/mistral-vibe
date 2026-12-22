@@ -11,11 +11,12 @@ use serde_json::{Value, json};
 use crate::core::HarnessConfig;
 use crate::core::config::{ImageCostRule, ImageDeliveryMode};
 use crate::core::features::background_processes::Mode as BackgroundProcessMode;
+use crate::core::features::catalogs::CatalogPlacement;
 use crate::core::features::compaction::{
     CompactionBudget, CompactionPhase, CompactionProjection, CompactionProjectionFit,
 };
 use crate::core::features::model_wait::Mode as ModelWaitMode;
-use crate::core::features::skills::SkillDefinition;
+use crate::core::features::skills::{self, SkillDefinition};
 use crate::core::features::subagents::Mode as SubagentMode;
 use crate::core::prompt::PromptSettings;
 use crate::core::prompt::budgeted_system_prompt;
@@ -110,6 +111,90 @@ fn system_message_with_each_optional_section() {
             "children_wake_idle_parent": reviewable(json!(system_prompt(&children_wake_idle_parent))),
             "process_ends_wake_idle_agent": reviewable(json!(system_prompt(&process_ends_wake_idle_agent))),
             "default_guidance": reviewable(json!(system_prompt(&default_guidance))),
+        })
+    );
+}
+
+/// The text that names skills of a tool group, which `search_tool_functions`
+/// lists with their connector: the skill rules, the `core.skills` note and the
+/// `skill` description, with and without catalog skills, and the search
+/// results that list them.
+#[test]
+fn connector_skill_instructions() {
+    let connector_config = |catalog: Value, catalogs: CatalogPlacement| {
+        let mut value = serde_json::to_value(all_features(CommandEnvironment::Unix)).unwrap();
+        value["capabilities"]["tool_groups"] = json!([{
+            "name": "mail",
+            "description": "Mail tools.",
+            "tools": [{
+                "name": "search_messages",
+                "description": "Search mail messages",
+                "input_schema": {"type": "object"},
+                "exposure": "programmatic",
+            }],
+            "skills": [{
+                "name": "mail-search",
+                "description": "Find mail by sender.",
+                "path": "/skills/mail-search/SKILL.md",
+            }],
+        }]);
+        value["capabilities"]["skills"] = catalog;
+        let mut config: HarnessConfig =
+            serde_json::from_value(value).expect("snapshot configuration is valid");
+        config.settings.context.catalogs = catalogs;
+        config
+    };
+    let review_skill = json!({
+        "name": "review",
+        "description": "Review code.",
+        "path": "/skills/review/SKILL.md",
+    });
+    let mut by_session = serde_json::Map::new();
+    for (name, catalog) in [
+        ("with_catalog", json!([review_skill])),
+        ("without_catalog", json!([])),
+    ] {
+        let in_system_prompt = connector_config(catalog.clone(), CatalogPlacement::SystemPrompt);
+        let as_instructions = connector_config(catalog, CatalogPlacement::Instructions);
+        by_session.insert(
+            name.to_string(),
+            reviewable(json!({
+                "system_prompt_rules": skills::rules_prompt_section(&in_system_prompt),
+                "system_prompt_skill_description": skills::direct_tool(&in_system_prompt)
+                    .expect("the Session offers skill")
+                    .description,
+                "instructions_rules": skills::rules_prompt_section(&as_instructions),
+                "instructions_skills_note": skills::catalog_note(&as_instructions),
+                "instructions_skill_description": skills::direct_tool(&as_instructions)
+                    .expect("the Session offers skill")
+                    .description,
+            })),
+        );
+    }
+    let tools =
+        ResolvedTools::compile(&connector_config(json!([]), CatalogPlacement::SystemPrompt))
+            .expect("snapshot configuration is valid");
+    let search = |request: Value, shown: &[&str]| {
+        tools
+            .search_with_summary(
+                serde_json::from_value(request).expect("the search request is valid"),
+                &shown.iter().map(ToString::to_string).collect(),
+            )
+            .content
+    };
+    let best_match = json!({"mode": "best_match", "query": "search mail", "connectors": ["mail"]});
+    insta::assert_json_snapshot!(
+        "connector_skill_instructions",
+        json!({
+            "sessions": by_session,
+            "search_results": reviewable(json!({
+                "best_match": search(best_match.clone(), &[]),
+                "best_match_after_guidance": search(best_match, &["mail"]),
+                "all_connector_capabilities": search(
+                    json!({"mode": "all_connector_capabilities", "connectors": ["mail"]}),
+                    &[],
+                ),
+            })),
         })
     );
 }

@@ -367,6 +367,11 @@ class ClientCapabilities(ProtocolModel):
     # Told ``turn/steered`` when the local direct runtime confirms that a
     # steered message was delivered to the model.
     turn_steered: bool = False
+    # Folders the client gave its sessions once and gives none now. When the
+    # server opens a session with the options its client saved (a left turn,
+    # a loop, another session's message), it drops a saved folder that is
+    # one of them or holds one. Folders inside them are kept.
+    withdrawn_roots: list[str] = Field(default_factory=list)
 
     def supported_plugin_parts(self) -> frozenset[UnsupportedPart]:
         """The plugin parts this client runs: never reported unsupported to it."""

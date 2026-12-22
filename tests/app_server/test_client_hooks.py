@@ -2828,13 +2828,22 @@ async def test_target_subagent_tree_resume_conflict_and_no_hooks_reconnect(
             )
         },
     )
+    from mistralai.vibe.harness.core._native import HarnessSession
+
+    child_core = HarnessSession.create(
+        child_cfg.model_dump_json(exclude_none=True), "[]"
+    )
+    try:
+        child_checkpoint = child_core.checkpoint()
+    finally:
+        child_core.close()
     child_runtime = RuntimeSessionState(
         session_id=child_id,
         root_session_id=root_id,
         parent_session_id=root_id,
         base_config=child_cfg,
         config=child_cfg,
-        core_checkpoint="checkpoint",
+        core_checkpoint=child_checkpoint,
         event_producer=EventProducerState(session_created_at=0),
         turns_to_drive=["child-turn-1"],
     )
@@ -3899,7 +3908,7 @@ async def test_target_cold_resume_allows_rebind_with_idle_child_and_blocks_pendi
 
 @pytest.mark.asyncio
 async def test_target_idle_child_rebind_root_reload_main_match_and_no_noop_client_fallback(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Pin Round 3 threat fixes: idle child sync, root reload match:'main', no-op fallback refusal, and relocation hook preservation."""
     from types import SimpleNamespace
@@ -4002,17 +4011,26 @@ async def test_target_idle_child_rebind_root_reload_main_match_and_no_noop_clien
     assert isinstance(out, caps.PreLlmCallHookSkip)
     assert called == ["main-llm-gate"]
 
-    # 3. _sync_subagent_client_hooks updates an existing idle child's client:* hooks
-    #    while preserving its non-client hooks.
-    written_configs: list[tuple[str, list[Any]]] = []
+    # 3. _verify_existing_subagent_client_hooks rejects mismatched child hooks
+    #    before touching root (never calling config/write on a child) and allows
+    #    matching child hooks.
+    methods_called: list[str] = []
+    child_hooks: list[Any] = [cmd_hook_def]
 
     async def _fake_request(method: str, params: Any, _resp: Any) -> Any:
-        if method == "app_server/session/config/read":
-            assert params.session_id == "child-1"
-            return SimpleNamespace(config=AgentConfig(hooks=[cmd_hook_def]))
-        assert method == "app_server/session/config/write"
-        written_configs.append((params.session_id, list(params.config.hooks)))
-        return SimpleNamespace()
+        methods_called.append(method)
+        if method == "app_server/subagents/list":
+            return SimpleNamespace(
+                items=(
+                    [SimpleNamespace(session=SimpleNamespace(id="child-1"))]
+                    if params.parent_session_id == "root-1"
+                    else []
+                ),
+                next_cursor=None,
+            )
+        assert method == "app_server/session/config/read"
+        assert params.session_id == "child-1"
+        return SimpleNamespace(config=AgentConfig(hooks=list(child_hooks)))
 
     root_rec = SimpleNamespace(
         session_id="root-1", has_children=True, agent_config=SimpleNamespace(hooks=defs)
@@ -4023,37 +4041,101 @@ async def test_target_idle_child_rebind_root_reload_main_match_and_no_noop_clien
             _sessions=SimpleNamespace(
                 records={"root-1": root_rec},
                 tree=lambda sid: (root_rec,) if sid == "root-1" else (),
-            ),
-            list_subagents=lambda params: SimpleNamespace(
-                items=(
-                    [SimpleNamespace(session=SimpleNamespace(id="child-1"))]
-                    if params.parent_session_id == "root-1"
-                    else []
-                ),
-                next_cursor=None,
-            ),
+            )
         ),
     )
-    store._recovery = cast(
-        Any, SimpleNamespace(has_saved_client_hooks=lambda _s: False)
+    from vibe.app_server._target_recovery import TargetRecoveryTracker
+
+    store._recovery = TargetRecoveryTracker(tmp_path, local_live=set)
+    with pytest.raises(SessionBackendError) as child_conflict:
+        await store._verify_existing_subagent_client_hooks(
+            cast(Any, SimpleNamespace(request=_fake_request)),
+            "root-1",
+            cast(Any, live_ctx),
+        )
+    assert child_conflict.value.code is ProtocolErrorCode.CONFLICT
+    assert "original order, or start a new session" in str(child_conflict.value)
+    assert "interrupt or settle" not in str(child_conflict.value)
+    assert methods_called == [
+        "app_server/subagents/list",
+        "app_server/session/config/read",
+    ]
+
+    # Divergent tree (hookless root, unloaded idle child still holding client:*
+    # hooks from a prior failed rebind) must still reject a hookless resume.
+    child_hooks = [cmd_hook_def, *defs]
+    root_rec.agent_config = SimpleNamespace(hooks=[])
+    empty_ctx = SimpleNamespace(client_hooks=None, hooks=CompiledHooks())
+    with pytest.raises(SessionBackendError) as divergent_conflict:
+        await store._verify_existing_subagent_client_hooks(
+            cast(Any, SimpleNamespace(request=_fake_request)),
+            "root-1",
+            cast(Any, empty_ctx),
+        )
+    assert divergent_conflict.value.code is ProtocolErrorCode.CONFLICT
+    assert "original order, or start a new session" in str(divergent_conflict.value)
+
+    # Same divergent tree when the child is in unloaded_children (saved on disk,
+    # not resident) and the root started hookless, later gained hooks, then lost
+    # them: _ever_had_client_hooks forces reading saved child hooks and rejecting
+    # with CONFLICT without reopening the child via config/read.
+    store._ever_had_client_hooks = {"root-1"}
+    store._manager._sessions.unloaded_children = {"child-1"}
+    called_unloaded_conflict: list[str] = []
+
+    async def _fake_read_saved_child_conflict(
+        _sessions_dir: Path, child_id: str, _requested: Any
+    ) -> list[Any]:
+        called_unloaded_conflict.append(child_id)
+        return list(defs)
+
+    monkeypatch.setattr(
+        "vibe.app_server._target_session_store._read_saved_child_conflict",
+        _fake_read_saved_child_conflict,
     )
-    await store._sync_subagent_client_hooks(
+    with pytest.raises(SessionBackendError) as unloaded_conflict:
+        await store._verify_existing_subagent_client_hooks(
+            cast(Any, SimpleNamespace(request=_fake_request)),
+            "root-1",
+            cast(Any, empty_ctx),
+        )
+    assert unloaded_conflict.value.code is ProtocolErrorCode.CONFLICT
+    assert called_unloaded_conflict == ["child-1"]
+    store._manager._sessions.unloaded_children = ()
+
+    root_rec.agent_config = SimpleNamespace(hooks=defs)
+    await store._verify_existing_subagent_client_hooks(
         cast(Any, SimpleNamespace(request=_fake_request)), "root-1", cast(Any, live_ctx)
     )
-    assert len(written_configs) == 1
-    assert written_configs[0][0] == "child-1"
-    assert [h.name for h in written_configs[0][1]] == ["cmd-hook", defs[0].name]
+    assert methods_called == [
+        "app_server/subagents/list",
+        "app_server/session/config/read",
+        "app_server/subagents/list",
+        "app_server/session/config/read",
+        "app_server/subagents/list",
+        "app_server/subagents/list",
+        "app_server/session/config/read",
+        "app_server/subagents/list",
+    ]
 
-    # 4. Relocation preserves open session's client hooks when rebuilt context has none,
-    #    rebinding their outcome recorder to the new context's telemetry sink.
-    from dataclasses import dataclass
+    # 4. Reconnect resume / relocation preserves open session's client hooks when
+    #    rebuilt context has none, keeps client:* before builtin:* bindings, and
+    #    rebuilds local handlers against the shared outcome sink when incoming
+    #    context also has client hooks (connected relocation).
+    from dataclasses import dataclass, replace
 
+    import mistralai_vibe_local_harness.protocol as hp
+    from vibe.app_server._agents_md_hooks import merge_agents_md_hook
     from vibe.app_server._client_hooks import (
         ClientHookOutcomeSink,
+        ClientHooks,
+        ClientHookSpec,
         with_outcome_recorder,
     )
+    from vibe.app_server._host_hooks import session_start_context_binding
     from vibe.app_server._unified_harness_backend_adapter import (
-        _preserve_relocation_client_hooks,
+        UnifiedHarnessBackendHostAdapter,
+        _preserve_open_session_client_hooks,
     )
 
     @dataclass(frozen=True)
@@ -4061,35 +4143,195 @@ async def test_target_idle_child_rebind_root_reload_main_match_and_no_noop_clien
         hooks: CompiledHooks | None
         client_hooks: Any
         client_hook_outcomes: ClientHookOutcomeSink
+        hook_type_counts: dict[Any, int]
+        post_agent_scoped_hooks_count: int
+        post_agent_main_hooks_count: int
+        client_hook_type_counts: dict[Any, int]
+        client_hook_strict_count: int
+        client_hook_fail_open_count: int
 
-    old_outcomes: list[tuple[Any, ...]] = []
-    new_outcomes: list[tuple[Any, ...]] = []
+    outcomes: list[tuple[Any, ...]] = []
     old_sink = ClientHookOutcomeSink()
-    old_sink.bind(lambda *args: old_outcomes.append(args))
     new_sink = ClientHookOutcomeSink()
-    new_sink.bind(lambda *args: new_outcomes.append(args))
-    bound_main_hooks = with_outcome_recorder(main_hooks, old_sink.record)
+    scoped_post_spec = ClientHookSpec(
+        id="main-post",
+        binding_id="client:main-post:allow:0123456789ab",
+        point="post_agent_turn",
+        hook_type="post_agent",
+        order=1,
+        name="main-post",
+        match="main",
+        timeout_s=5.0,
+        strict=False,
+    )
+    previous_hooks = ClientHooks(
+        specs=(*main_hooks.specs, scoped_post_spec),
+        runner=main_hooks.runner,
+        on_outcome=old_sink.record,
+    )
 
+    rebuilt_hooks = merge_agents_md_hook(CompiledHooks())
+    rebuilt_hooks = replace(
+        rebuilt_hooks,
+        bindings=(
+            *rebuilt_hooks.bindings,
+            session_start_context_binding(
+                max((b.order for b in rebuilt_hooks.bindings), default=-1) + 1
+            ),
+        ),
+    )
     rebuilt = _CtxStub(
-        hooks=CompiledHooks(), client_hooks=None, client_hook_outcomes=new_sink
+        hooks=rebuilt_hooks,
+        client_hooks=None,
+        client_hook_outcomes=new_sink,
+        hook_type_counts={"pre_tool": 2},
+        post_agent_scoped_hooks_count=1,
+        post_agent_main_hooks_count=0,
+        client_hook_type_counts={},
+        client_hook_strict_count=0,
+        client_hook_fail_open_count=0,
     )
     previous = _CtxStub(
-        hooks=merge_client_hooks(CompiledHooks(), bound_main_hooks),
-        client_hooks=bound_main_hooks,
+        hooks=merge_client_hooks(CompiledHooks(), previous_hooks),
+        client_hooks=previous_hooks,
         client_hook_outcomes=old_sink,
+        hook_type_counts={"pre_llm": 1, "post_agent": 1},
+        post_agent_scoped_hooks_count=1,
+        post_agent_main_hooks_count=1,
+        client_hook_type_counts={"pre_llm": 1, "post_agent": 1},
+        client_hook_strict_count=1,
+        client_hook_fail_open_count=1,
     )
-    preserved_ctx = _preserve_relocation_client_hooks(
+    preserved_ctx = _preserve_open_session_client_hooks(
         cast(Any, rebuilt), cast(Any, previous)
     )
     assert preserved_ctx.client_hooks is not None
-    assert preserved_ctx.client_hooks.specs == main_hooks.specs
+    assert preserved_ctx.client_hooks.specs == previous_hooks.specs
     assert preserved_ctx.client_hooks.runner is main_hooks.runner
+    assert preserved_ctx.client_hook_outcomes is old_sink
+    assert preserved_ctx.hook_type_counts == {
+        "pre_tool": 2,
+        "pre_llm": 1,
+        "post_agent": 1,
+    }
+    assert preserved_ctx.post_agent_scoped_hooks_count == 2
+    assert preserved_ctx.post_agent_main_hooks_count == 1
+    assert preserved_ctx.client_hook_type_counts == {"pre_llm": 1, "post_agent": 1}
+    assert preserved_ctx.client_hook_strict_count == 1
+    # Binding the shared sink (as the new adapter does) routes outcomes recorded
+    # through either the preserved hooks or an already-bound target hook.
+    preserved_ctx.client_hook_outcomes.bind(lambda *args: outcomes.append(args))
     assert preserved_ctx.client_hooks.on_outcome is not None
     preserved_ctx.client_hooks.on_outcome("pre_tool", "allow", "allow")
-    assert old_outcomes == []
-    assert new_outcomes == [("pre_tool", "allow", "allow")]
+    assert outcomes == [("pre_tool", "allow", "allow")]
     assert preserved_ctx.hooks is not None
-    assert any(b.id.startswith("client:") for b in preserved_ctx.hooks.bindings)
+    ordered_ids = [
+        b.id for b in sorted(preserved_ctx.hooks.bindings, key=lambda b: b.order)
+    ]
+    assert ordered_ids == [
+        main_hooks.specs[0].binding_id,
+        scoped_post_spec.binding_id,
+        "builtin:agents_md",
+        "builtin:session_start_context",
+    ]
+
+    # Connected relocation (incoming context already has client hooks compiled
+    # against new_sink) must recompile local handlers against old_sink too.
+    incoming_hooks = with_outcome_recorder(main_hooks, new_sink.record)
+    relocated_incoming = _CtxStub(
+        hooks=merge_client_hooks(rebuilt_hooks, incoming_hooks),
+        client_hooks=incoming_hooks,
+        client_hook_outcomes=new_sink,
+        hook_type_counts={"pre_llm": 1},
+        post_agent_scoped_hooks_count=0,
+        post_agent_main_hooks_count=0,
+        client_hook_type_counts={"pre_llm": 1},
+        client_hook_strict_count=1,
+        client_hook_fail_open_count=0,
+    )
+    relocated_ctx = _preserve_open_session_client_hooks(
+        cast(Any, relocated_incoming), cast(Any, previous)
+    )
+    assert relocated_ctx.hooks is not None
+    relocated_handler = relocated_ctx.hooks.handlers.pre_llm_call[
+        main_hooks.specs[0].binding_id
+    ]
+    relocated_result = await relocated_handler(
+        cast(
+            Any,
+            SimpleNamespace(
+                session_id="root-1",
+                turn_id="t1",
+                config=SimpleNamespace(
+                    workspace=SimpleNamespace(cwd=tmp_path),
+                    active_model_alias="m",
+                    active_model=SimpleNamespace(model="m"),
+                ),
+                agent=SimpleNamespace(name="default", main=True),
+                session_root=tmp_path,
+                parent_session_id=None,
+                emit_hook_notice=None,
+            ),
+        )
+    )
+    assert isinstance(relocated_result.output, hp.RustHookSkip)
+    assert outcomes[-1] == ("pre_llm", "deny", "block")
+
+    # 5. Rolling back a failed replacement open rebinds the shared outcome sink
+    #    back to the surviving previous adapter.
+    restored_outcomes: list[tuple[Any, ...]] = []
+    failed_outcomes: list[tuple[Any, ...]] = []
+    prev_adapter = SimpleNamespace(
+        _closed=False,
+        _context=SimpleNamespace(client_hook_outcomes=old_sink),
+        _record_client_hook_outcome=lambda *args: restored_outcomes.append(args),
+    )
+    replacement_session = SimpleNamespace(session_id="root-1")
+    failed_adapter = SimpleNamespace(
+        _closed=True,
+        _session=replacement_session,
+        _telemetry_closed=False,
+        _record_client_hook_outcome=lambda *args: failed_outcomes.append(args),
+    )
+    old_sink.bind(failed_adapter._record_client_hook_outcome)
+    host_stub = object.__new__(UnifiedHarnessBackendHostAdapter)
+    host_stub._adapters = cast(Any, {"root-1": failed_adapter})
+    await host_stub._rollback_failed_open(
+        cast(
+            Any,
+            SimpleNamespace(
+                session=replacement_session, host=SimpleNamespace(runtime_type="local")
+            ),
+        ),
+        cast(Any, prev_adapter),
+    )
+    assert host_stub._adapters["root-1"] is prev_adapter
+    old_sink.record("pre_llm", "allow", "block")
+    assert failed_outcomes == []
+    assert restored_outcomes == [("pre_llm", "allow", "block")]
+
+    # If a newer winning adapter already replaced self._adapters["root-1"],
+    # rolling back an older failed attempt must not steal the sink back.
+    winner_outcomes: list[tuple[Any, ...]] = []
+    winner_adapter = SimpleNamespace(
+        _closed=False,
+        _session=SimpleNamespace(session_id="root-1"),
+        _record_client_hook_outcome=lambda *args: winner_outcomes.append(args),
+    )
+    old_sink.bind(winner_adapter._record_client_hook_outcome)
+    host_stub._adapters = cast(Any, {"root-1": winner_adapter})
+    await host_stub._rollback_failed_open(
+        cast(
+            Any,
+            SimpleNamespace(
+                session=replacement_session, host=SimpleNamespace(runtime_type="local")
+            ),
+        ),
+        cast(Any, prev_adapter),
+    )
+    old_sink.record("pre_llm", "allow", "block")
+    assert winner_outcomes == [("pre_llm", "allow", "block")]
+    assert len(restored_outcomes) == 1
 
 
 @pytest.mark.asyncio
@@ -4324,6 +4566,18 @@ async def test_target_resident_and_cold_child_non_turn_pending_work_guards(
                 saved_left=[],
             )
         assert cold_exc.value.code == ProtocolErrorCode.CONFLICT
+        assert "original order, or start a new session" in str(cold_exc.value)
+    # Even with saved_left non-empty and interrupt_left=True, a mismatched child
+    # must reject BEFORE following(..., interrupt_left_turns=...) cancels the left turn.
+    with pytest.raises(SessionBackendError) as interrupt_child_exc:
+        await cold_store._verify_resume_client_hooks_before_reopen(
+            root_id,
+            cast(Any, no_hooks_ctx),
+            interrupt_left=True,
+            saved_left=[(root_id, "left-turn-1")],
+        )
+    assert interrupt_child_exc.value.code == ProtocolErrorCode.CONFLICT
+    assert "original order, or start a new session" in str(interrupt_child_exc.value)
     # Even when the caller requests the SAME hooks as root, a missing child snapshot
     # with saved client:* journal bindings fails closed with CONFLICT.
     same_hooks_ctx = SimpleNamespace(client_hooks=saved_hooks, hooks=saved_merged)
@@ -4336,231 +4590,76 @@ async def test_target_resident_and_cold_child_non_turn_pending_work_guards(
         await cold_store._verify_closed_source_has_no_active_client_hooks(root_id)
     assert fork_cold_exc.value.code == ProtocolErrorCode.CONFLICT
 
-
-@pytest.mark.asyncio
-async def test_target_rebind_root_syncs_idle_child_config_and_next_hooks_invoke(
-    tmp_path: Path,
-) -> None:
-    """Rebinding a root with an idle child syncs child config/read hooks and routes next hooks/invoke to the new hook IDs."""
-    from types import SimpleNamespace
-
-    from mistralai.vibe.harness.app_server.session import (
-        AgentConfig,
-        HookDefinition,
-        procedures as target_procedures,
-    )
-    from mistralai.vibe.harness.app_server.session.local import LocalSessionTransport
-    from mistralai.vibe.harness.app_server.session.local_manager import (
-        LocalSessionBinding,
-        LocalSessionManager,
-    )
-    from mistralai.vibe.harness.app_server.session.local_saved import (
-        SavedSessionsPolicy,
-    )
-    from mistralai.vibe.harness.runtime.hosts.local.journal import (
-        JsonFileSessionJournal,
-    )
-
-    from vibe.app_server._target_recovery import TargetRecoveryTracker
-    from vibe.app_server._target_session_store import (
-        _DECLARED_TOOLS,
-        TargetSessionStore,
-    )
-
-    sessions = tmp_path / "sessions"
-    sessions.mkdir()
-    invoked: list[tuple[str, str, str | None]] = []
-
-    async def _on_invoke(params: ClientHookInvokeParams) -> ClientHookInvokeResponse:
-        invoked.append((params.hook_id, params.session_id, params.parent_session_id))
-        return ClientHookInvokeResponse(decision="allow")
-
-    old_hooks = compile_client_hooks(
-        [ClientHookDefinitionParams(id="old-gate", type="pre_tool", on_error="block")],
-        _FakeHookRunner(_on_invoke),
-    )
-    old_merged = merge_client_hooks(CompiledHooks(), old_hooks)
-    old_defs = target_hook_definitions(old_merged, client_hooks=old_hooks)
-
-    new_hooks = compile_client_hooks(
-        [ClientHookDefinitionParams(id="new-gate", type="pre_tool", on_error="block")],
-        _FakeHookRunner(_on_invoke),
-    )
-    new_merged = merge_client_hooks(CompiledHooks(), new_hooks)
-    new_defs = target_hook_definitions(new_merged, client_hooks=new_hooks)
-    cmd_hook = HookDefinition(type="pre_tool_call", name="cmd-hook")
-
-    store = object.__new__(TargetSessionStore)
-    store._sessions = sessions
-    store._transports = {}
-    store._open = {}
-    store._recovery = TargetRecoveryTracker(sessions, local_live=set)
-
-    from vibe.app_server._client_hooks import ClientHookOutcomeSink
-
-    live_ctx: Any = SimpleNamespace(
-        hooks=old_merged,
-        client_hooks=old_hooks,
-        client_hook_outcomes=ClientHookOutcomeSink(),
-        session_start_contexts=SessionStartContexts(),
-        agents=SimpleNamespace(active_agent=SimpleNamespace(name="default")),
-        config_orchestrator=SimpleNamespace(
-            config=SimpleNamespace(
-                get_active_model=lambda: SimpleNamespace(
-                    alias="devstral", name="devstral"
-                )
+    # Divergent tree (hookless root rebound after a prior failed rebind, with
+    # a settled idle child still holding client:* hooks): must reject hookless
+    # cold resume both when settled (saved_left=[]) and when a turn is left.
+    hookless_root_cfg = root_state.config.model_copy(
+        update={
+            "capabilities": root_state.config.capabilities.model_copy(
+                update={"hook_bindings": []}
             )
-        ),
+        }
     )
-    adapter = SimpleNamespace(
-        command_environment="unix",
-        shell="/bin/sh",
-        env={},
-        base_env=dict,
-        active_model_alias="devstral",
-        active_model=SimpleNamespace(model="devstral"),
+    hookless_root_state = root_state.model_copy(
+        update={
+            "base_config": hookless_root_cfg,
+            "config": hookless_root_cfg,
+            "active_capability_revision": 1,
+            "next_capability_revision": 2,
+            "capability_materializations": {},
+        }
     )
-    open_state = SimpleNamespace(context=lambda: live_ctx, derived=lambda: adapter)
-
-    async def _bind(
-        definition: Any, _workspace: Any, binding_context: Any
-    ) -> LocalSessionBinding:
-        if binding_context is None and store._open:
-            sid = next(iter(store._open))
-            return LocalSessionBinding(
-                definition=definition,
-                registrations=store._hook_registrations(
-                    sid, sid, None, tmp_path, cast(Any, open_state), definition, None
-                ),
-            )
-        return LocalSessionBinding(definition=definition, registrations=_DECLARED_TOOLS)
-
-    manager = LocalSessionManager(
-        contextual_binding_factory=_bind,
-        journal_factory=lambda sid: JsonFileSessionJournal(
-            sessions / sid / "target" / "session.json"
-        ),
-        saved_sessions=SavedSessionsPolicy(
-            session_ids=lambda: [p.name for p in sessions.iterdir() if p.is_dir()]
-        ),
-    )
-    store._manager = manager
+    await JsonFileSessionJournal(root_journal).save(hookless_root_state)
+    empty_acfg = AgentConfig(hooks=[])
+    await files.lock(root_id)
     try:
-        attachment = LocalSessionTransport.attach(manager)
-        started_root = await attachment.request(
-            "app_server/session/start",
-            target_procedures.SessionStartParams(
-                agent_config=AgentConfig(workdir=str(tmp_path), hooks=[*old_defs])
-            ),
-            target_procedures.SessionStartResponse,
-        )
-        root_id = started_root.state.session.id
-        started_child = await LocalSessionTransport.attach(manager).request(
-            "app_server/session/start",
-            target_procedures.SessionStartParams(
-                agent_config=AgentConfig(
-                    workdir=str(tmp_path), hooks=[cmd_hook, *old_defs]
-                )
-            ),
-            target_procedures.SessionStartResponse,
-        )
-        child_id = started_child.state.session.id
-        store._open = {root_id: cast(Any, open_state)}
-
-        # Register child as an idle subagent of root in the manager.
-        root_record = manager._sessions.records[root_id]
-        root_record.has_children = True
-        orig_list_subagents = manager.list_subagents
-
-        def _list_subagents(params: Any) -> Any:
-            if params.parent_session_id == root_id:
-                return SimpleNamespace(
-                    items=[SimpleNamespace(session=SimpleNamespace(id=child_id))],
-                    next_cursor=None,
-                )
-            return orig_list_subagents(params)
-
-        manager.list_subagents = cast(Any, _list_subagents)
-
-        # Rebind root to the new client hook set via _sync_or_verify_resume_config_after_reopen.
-        live_ctx = SimpleNamespace(
-            hooks=new_merged,
-            client_hooks=new_hooks,
-            client_hook_outcomes=ClientHookOutcomeSink(),
-            session_start_contexts=SessionStartContexts(),
-            agents=SimpleNamespace(active_agent=SimpleNamespace(name="default")),
-            config_orchestrator=live_ctx.config_orchestrator,
-        )
-        derived = SimpleNamespace(
-            local=SimpleNamespace(
-                compaction_model=SimpleNamespace(model="m"),
-                active_model=SimpleNamespace(model="m"),
-            ),
-            core=SimpleNamespace(
-                capabilities=SimpleNamespace(skills=[]),
-                settings=SimpleNamespace(
-                    context=SimpleNamespace(
-                        model_facts=SimpleNamespace(
-                            context_window=128000,
-                            compaction_threshold=100000,
-                            input_modalities=["text"],
-                        )
-                    )
-                ),
-            ),
-        )
-        await store._sync_or_verify_resume_config_after_reopen(
-            attachment,
-            root_id,
-            cast(Any, live_ctx),
-            cast(Any, derived),
-            turn_limit=None,
-            left_turn=None,
-            ended_left_turn=False,
-        )
-
-        # Child's config/read hooks must now carry cmd-hook + new-gate (never old-gate).
-        child_cfg = await attachment.request(
-            "app_server/session/config/read",
-            target_procedures.ConfigReadParams(session_id=child_id),
-            target_procedures.ConfigReadResponse,
-        )
-        child_hook_names = [h.name for h in child_cfg.config.hooks]
-        assert child_hook_names == ["cmd-hook", new_defs[0].name]
-
-        # Child's next hooks/invoke must resolve and dispatch the new hook ID.
-        child_regs = store._hook_registrations(
-            child_id,
-            root_id,
-            root_id,
-            tmp_path,
-            cast(Any, open_state),
-            cast(Any, SimpleNamespace(agent_config=child_cfg.config)),
-            None,
-        )
-        child_client_hook = next(
-            h for h in child_cfg.config.hooks if h.name.startswith("client:")
-        )
-        reg = child_regs.resolve(cast(Any, child_client_hook.binding_reference))
-        assert isinstance(reg, CallableRegistration)
-        out = await cast(Any, reg.callable)(
-            caps.PreToolCallHookInvocation(
-                action_id="a-child",
-                turn_id="t-child",
-                binding_id=child_client_hook.name,
-                tool_call=core_protocol.HookToolCall(
-                    action_id="a-child",
-                    call_id="c-child",
-                    call=core_protocol.RuntimeBuiltinToolCall(
-                        name="file_system.read_file", arguments={}
-                    ),
-                ),
+        await files.save(
+            root_snap.model_copy(
+                update={
+                    "agent_config": empty_acfg,
+                    "start_params": SessionStartParams(agent_config=empty_acfg),
+                    "definition": SessionDefinition(agent_config=empty_acfg),
+                }
             )
         )
-        assert isinstance(out, caps.PreToolCallHookContinue)
-        assert invoked == [("new-gate", child_id, root_id)]
     finally:
-        await manager.close()
+        files.unlock()
+    divergent_tracker = TargetRecoveryTracker(sessions_dir, local_live=set)
+    assert await divergent_tracker.saved_left_turns(root_id) == []
+    assert divergent_tracker.has_saved_client_hooks(root_id) is False
+    assert divergent_tracker.has_saved_children(root_id) is True
+    assert divergent_tracker.saved_children_need_hook_check(root_id) is True
+    # Scoped reset(member_ids=...) for an unrelated session must not wipe cached
+    # hook/child flags for another session concurrently in prepare_reopen.
+    await divergent_tracker.reset(member_ids=["unrelated-session"])
+    assert divergent_tracker.has_saved_children(root_id) is True
+    assert divergent_tracker.saved_children_need_hook_check(root_id) is True
+    # _saved_member_hook_conflict normalizes tuple requested=() against empty list.
+    from vibe.app_server._target_session_store import _saved_member_hook_conflict
+
+    assert (
+        _saved_member_hook_conflict(
+            root_snap.model_copy(update={"agent_config": empty_acfg}),
+            hookless_root_state,
+            (),
+        )
+        is None
+    )
+    cold_store._recovery = divergent_tracker
+    for interrupt_flag, left in (
+        (False, []),
+        (False, [(root_id, "turn-1")]),
+        (True, [(root_id, "turn-1")]),
+    ):
+        with pytest.raises(SessionBackendError) as divergent_cold_exc:
+            await cold_store._verify_resume_client_hooks_before_reopen(
+                root_id,
+                cast(Any, no_hooks_ctx),
+                interrupt_left=interrupt_flag,
+                saved_left=left,
+            )
+        assert divergent_cold_exc.value.code == ProtocolErrorCode.CONFLICT
+        assert "original order, or start a new session" in str(divergent_cold_exc.value)
 
 
 @pytest.mark.asyncio
@@ -5247,3 +5346,392 @@ async def test_target_hook_registrations_wires_outcome_sink_for_unresolved_clien
             )
         )
         assert recorded == [("pre_tool", "error", expected_policy)]
+
+
+@pytest.mark.asyncio
+async def test_lock_free_saved_left_turns_does_not_clear_unreadable_running_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent lock-free saved_left_turns scans (verify_child_checkpoints=False)
+    must not erase an unreadable running child recorded by prepare_reopen.
+    """
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from mistralai.vibe.harness.runtime.agents.models import RunningChild
+
+    from vibe.app_server import _target_recovery
+
+    child_uuid = UUID("11111111-1111-1111-1111-111111111111")
+    child_id = str(child_uuid)
+    tracker = _target_recovery.TargetRecoveryTracker(tmp_path, local_live=set)
+    empty_cfg = SimpleNamespace(capabilities=SimpleNamespace(hook_bindings=()))
+    root_state = SimpleNamespace(
+        parent_session_id=None,
+        config=empty_cfg,
+        base_config=empty_cfg,
+        capability_materializations={},
+        agent_definitions={},
+        next_capability_revision=1,
+        active_capability_revision=0,
+        children={
+            "worker": RunningChild(
+                name="worker",
+                session_id=child_uuid,
+                agent_path="root/worker",
+                turn_id="turn-1",
+            )
+        },
+        event_producer=SimpleNamespace(active_turn=None),
+        terminal_turns=set(),
+        turns_to_drive=(),
+        pending_child_messages={},
+        pending_agent_mutations={},
+    )
+    child_state = SimpleNamespace(
+        parent_session_id="root-1",
+        config=empty_cfg,
+        base_config=empty_cfg,
+        capability_materializations={},
+        agent_definitions={},
+        next_capability_revision=1,
+        active_capability_revision=0,
+        children={},
+        event_producer=SimpleNamespace(active_turn=None),
+        terminal_turns=set(),
+        turns_to_drive=(),
+        pending_child_messages={},
+        pending_agent_mutations={},
+    )
+
+    async def _fake_load(_journal: Path, member_id: str) -> Any:
+        return root_state if member_id == "root-1" else child_state
+
+    async def _corrupt_child(_journal: Path, _member_id: str) -> Any:
+        raise ValueError("corrupt child checkpoint")
+
+    monkeypatch.setattr(tracker, "load_journal_state", _fake_load)
+    monkeypatch.setattr(
+        _target_recovery, "_load_and_verify_running_child_state", _corrupt_child
+    )
+
+    await tracker.saved_left_turns("root-1", verify_child_checkpoints=True)
+    assert tracker.unreadable_running_child("root-1") == (child_id, "corrupt")
+
+    # A concurrent lock-free scan (e.g. interrupted_catalog / saved_running_turn)
+    # skips checkpoint verification and must not clear the preflight failure.
+    await tracker.saved_left_turns("root-1")
+    assert tracker.unreadable_running_child("root-1") == (child_id, "corrupt")
+
+    # A resident reopen clears stale cold-resume child preflight state.
+    await tracker.prepare_reopen(
+        "root-1",
+        resident=True,
+        interrupt_left_turn=False,
+        interrupt_unrecoverable_left_turn=False,
+    )
+    assert tracker.unreadable_running_child("root-1") is None
+
+
+@pytest.mark.asyncio
+async def test_persist_running_turn_agent_refuses_to_overwrite_unusable_metadata(
+    tmp_path: Path,
+) -> None:
+    """ADR 0006: persist_running_turn_agent must not overwrite a meta.json whose
+    required fields are missing or invalid.
+    """
+    import json
+
+    from vibe.app_server._session_data_store import SessionDataStore
+
+    session_dir = tmp_path / "sess-bad"
+    session_dir.mkdir()
+    store = SessionDataStore(session_dir)
+    original = json.dumps({"session_id": "sess-bad", "environment": "not-an-object"})
+    store.metadata_path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unusable"):
+        await store.persist_running_turn_agent(("turn-1", "default"))
+
+    assert store.metadata_path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.asyncio
+async def test_session_data_store_null_meta_json_preserves_update_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """JSON ``null`` in ``meta.json`` must fail closed for ``read_running_turn_agent``
+    and ``persist_running_turn_agent`` without changing ``_update_sync``'s prior
+    behavior (no ``_set_aside`` side effect on unrelated metadata writes).
+    """
+    from vibe.app_server._session_data_store import SessionDataStore
+    from vibe.core.types import SessionMetadata
+
+    missing_store = SessionDataStore(tmp_path / "sess-missing")
+    assert missing_store.read_running_turn_agent() == (None, False)
+
+    session_dir = tmp_path / "sess-null"
+    session_dir.mkdir()
+    store = SessionDataStore(session_dir)
+    store.metadata_path.write_text("null", encoding="utf-8")
+
+    assert store.read_running_turn_agent() == (None, True)
+    with pytest.raises(ValueError, match="unusable"):
+        await store.persist_running_turn_agent(("turn-1", "default"))
+    assert store.metadata_path.read_text(encoding="utf-8") == "null"
+
+    updated = await store.update_metadata(
+        lambda current: (
+            SessionMetadata(
+                session_id="sess-null",
+                start_time="2026-01-01T00:00:00+00:00",
+                end_time=None,
+                git_commit=None,
+                git_branch=None,
+                username="tester",
+                environment={"working_directory": str(tmp_path)},
+            )
+            if current is None
+            else current
+        )
+    )
+    assert updated is not None
+    assert updated.session_id == "sess-null"
+    # Prior _load_raw / _update_sync behavior: JSON null was not set aside.
+    assert [p.name for p in session_dir.iterdir()] == [store.metadata_path.name]
+
+
+@pytest.mark.asyncio
+async def test_target_saved_child_journal_oserror_maps_to_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ``OSError`` reading a settled idle child's saved journal during hook
+    preflight must map to ``SessionBackendError(CONFLICT)`` instead of leaking
+    an unhandled 500.
+    """
+    from types import SimpleNamespace
+    import uuid
+
+    from mistralai.vibe.harness.app_server.session import (
+        SessionStartParams,
+        local_store,
+    )
+    from mistralai.vibe.harness.app_server.session.models import (
+        AgentConfig,
+        Page,
+        Session,
+        SessionState,
+    )
+    from mistralai.vibe.harness.core import protocol as core_protocol
+    from mistralai.vibe.harness.runtime.agents.models import IdleChild
+    from mistralai.vibe.harness.runtime.hosts.local.journal import (
+        JsonFileSessionJournal,
+    )
+    from mistralai.vibe.harness.runtime.session.definition import SessionDefinition
+    from mistralai.vibe.harness.runtime.session.events.state import EventProducerState
+    from mistralai.vibe.harness.runtime.session.state import RuntimeSessionState
+
+    from vibe.app_server import _target_session_store as store_mod
+    from vibe.app_server._runtime_host_port import TARGET_JOURNAL
+    from vibe.app_server._target_recovery import TargetRecoveryTracker
+    from vibe.app_server._target_session_store import TargetSessionStore
+
+    sessions_dir = tmp_path / "sessions"
+    root_id = str(uuid.uuid4())
+    child_uuid = uuid.uuid4()
+    child_id = str(child_uuid)
+    root_journal = sessions_dir / root_id / TARGET_JOURNAL
+    child_journal = sessions_dir / child_id / TARGET_JOURNAL
+    root_journal.parent.mkdir(parents=True)
+    child_journal.parent.mkdir(parents=True)
+
+    settings = core_protocol.HarnessSettings(
+        turn=core_protocol.TurnSettings(max_iterations=8),
+        context=core_protocol.ContextSettings(
+            compaction=core_protocol.DisabledCompactionPolicy(),
+            model_facts=core_protocol.ModelFacts(
+                context_window=128000,
+                compaction_threshold=100000,
+                compaction_threshold_max=120000,
+                input_modalities=["text"],
+                image_cost=core_protocol.FixedImageCostRule(tokens=1),
+            ),
+        ),
+        tools=core_protocol.ToolSettings(
+            programmatic=core_protocol.ProgrammaticToolSettings(
+                max_effects=16,
+                max_operations=64,
+                max_elapsed_ms=60000,
+                max_sleep_ms=30000,
+            ),
+            subagents=core_protocol.DisabledRuntimeToolFeature(),
+            background_processes=core_protocol.DisabledRuntimeToolFeature(),
+            command_environment=core_protocol.UnixCommandEnvironment(),
+            large_output=core_protocol.DisabledLargeOutputPolicy(),
+        ),
+    )
+    root_cfg = core_protocol.HarnessConfig(
+        task_id=root_id,
+        capabilities=core_protocol.HarnessCapabilitySet(),
+        settings=settings,
+    )
+    child_cfg = core_protocol.HarnessConfig(
+        task_id=child_id,
+        capabilities=core_protocol.HarnessCapabilitySet(),
+        settings=settings,
+    )
+    await JsonFileSessionJournal(root_journal).save(
+        RuntimeSessionState(
+            session_id=root_id,
+            root_session_id=root_id,
+            base_config=root_cfg,
+            config=root_cfg,
+            core_checkpoint="checkpoint",
+            event_producer=EventProducerState(session_created_at=0),
+            children={
+                "done-worker": IdleChild(
+                    name="done-worker",
+                    session_id=child_uuid,
+                    agent_path="worker",
+                    turn_id="done-turn-1",
+                )
+            },
+        )
+    )
+    await JsonFileSessionJournal(child_journal).save(
+        RuntimeSessionState(
+            session_id=child_id,
+            root_session_id=root_id,
+            base_config=child_cfg,
+            config=child_cfg,
+            core_checkpoint="checkpoint",
+            event_producer=EventProducerState(session_created_at=0),
+        )
+    )
+
+    agent_cfg = AgentConfig(hooks=[])
+    snap = local_store.LocalSessionSnapshot(
+        session_id=root_id,
+        state=SessionState(
+            session=Session(
+                id=root_id,
+                root_session_id=root_id,
+                status="waiting",
+                created_at=100,
+                updated_at=100,
+            ),
+            history=Page(),
+            turns=Page(),
+        ),
+        agent_config=agent_cfg,
+        start_params=SessionStartParams(agent_config=agent_cfg),
+        definition=SessionDefinition(agent_config=agent_cfg),
+        event_count=0,
+        accepted_batch_ids=[],
+    )
+    files = local_store.LocalSessionFiles(root_journal)
+    await files.lock(root_id)
+    try:
+        await files.save(snap)
+    finally:
+        files.unlock()
+
+    tracker = TargetRecoveryTracker(sessions_dir, local_live=set)
+    saved_left = await tracker.saved_left_turns(root_id)
+    assert saved_left == []
+
+    real_load_state = store_mod.load_reopen_state
+
+    async def _oserror_on_child_state(journal: Path, session_id: str) -> Any:
+        if session_id == child_id:
+            raise PermissionError(13, "Permission denied", str(journal))
+        return await real_load_state(journal, session_id)
+
+    monkeypatch.setattr(store_mod, "load_reopen_state", _oserror_on_child_state)
+
+    store_obj = object.__new__(TargetSessionStore)
+    store_obj._sessions = sessions_dir
+    store_obj._recovery = tracker
+    store_obj._manager = cast(
+        Any, SimpleNamespace(_sessions=SimpleNamespace(records={}))
+    )
+
+    # 1. Locked BFS path (_find_saved_tree_hook_conflict) with requested hooks.
+    req_hooks = compile_client_hooks(
+        [ClientHookDefinitionParams(id="gate", type="pre_tool", on_error="block")],
+        _FakeHookRunner(lambda _: ClientHookInvokeResponse()),
+    )
+    req_merged = merge_client_hooks(CompiledHooks(), req_hooks)
+    req_ctx = SimpleNamespace(client_hooks=req_hooks, hooks=req_merged)
+    with pytest.raises(SessionBackendError) as bfs_exc:
+        await store_obj._verify_resume_client_hooks_before_reopen(
+            root_id, cast(Any, req_ctx), interrupt_left=False, saved_left=saved_left
+        )
+    assert bfs_exc.value.code is ProtocolErrorCode.CONFLICT
+    assert child_id in str(bfs_exc.value)
+    assert str(child_journal) not in str(bfs_exc.value)
+
+    # 2. Fast child-only preflight path (_verify_saved_children_without_root_lock).
+    with pytest.raises(SessionBackendError) as fast_exc:
+        await store_mod._verify_saved_children_without_root_lock(
+            sessions_dir, (child_id,), ()
+        )
+    assert fast_exc.value.code is ProtocolErrorCode.CONFLICT
+    assert child_id in str(fast_exc.value)
+    assert str(child_journal) not in str(fast_exc.value)
+
+
+@pytest.mark.asyncio
+async def test_load_and_verify_running_child_state_releases_lock_on_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling running-child preflight while FileSessionLock.acquire is in
+    flight must still drain and release the lock so subsequent opens do not
+    see the child stuck busy.
+    """
+    import threading
+
+    from mistralai.vibe.harness.app_server.session import local_store
+
+    from vibe.app_server import _target_recovery
+
+    journal = tmp_path / "child-1" / "target" / "session.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("{}", encoding="utf-8")
+
+    entered = threading.Event()
+    release_acquire = threading.Event()
+    worker_done = threading.Event()
+    acquired_in_worker = False
+    real_acquire = local_store.FileSessionLock.acquire
+
+    def slow_acquire(self: Any) -> bool:
+        nonlocal acquired_in_worker
+        entered.set()
+        release_acquire.wait(timeout=5)
+        try:
+            acquired_in_worker = real_acquire(self)
+            return acquired_in_worker
+        finally:
+            worker_done.set()
+
+    monkeypatch.setattr(local_store.FileSessionLock, "acquire", slow_acquire)
+
+    task = asyncio.create_task(
+        _target_recovery._load_and_verify_running_child_state(journal, "child-1")
+    )
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0)
+    release_acquire.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert await asyncio.to_thread(worker_done.wait, 5)
+    assert acquired_in_worker is True
+
+    probe = local_store.FileSessionLock(journal)
+    try:
+        assert real_acquire(probe) is True
+    finally:
+        probe.release()

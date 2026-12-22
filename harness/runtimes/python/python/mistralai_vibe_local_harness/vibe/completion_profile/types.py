@@ -68,6 +68,10 @@ class WireFormat(StrEnum):
     OPENAI_RESPONSES = "openai_responses"
     ANTHROPIC = "anthropic"
     OLLAMA = "ollama"
+    GEMINI = "gemini"
+
+    # Experimental, as the built-in `gemini` config is: the public contract leaves it out.
+    __experimental_members__ = (GEMINI,)
 
 
 class ReasoningControl(StrEnum):
@@ -178,6 +182,7 @@ class CompletionProfile:
     facts: ModelFacts
     format: ProviderFormat
     sources: Mapping[str, Source]
+    instruction_bundle: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "sources", MappingProxyType(dict(self.sources)))
@@ -191,6 +196,7 @@ class WarningCode(StrEnum):
     REASONING_BUDGET_UNAVAILABLE = "reasoning_budget_unavailable"
     IMAGES_REPLACED = "images_replaced"
     SAMPLING_LEFT_OFF = "sampling_left_off"
+    COMPACTION_THRESHOLD_IGNORED = "compaction_threshold_ignored"
 
 
 @dataclass(frozen=True, slots=True)

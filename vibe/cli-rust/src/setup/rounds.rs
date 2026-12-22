@@ -246,7 +246,7 @@ pub async fn run_rounds(
         }
     }
     loop {
-        match run.run().await {
+        match run.run(timings).await {
             RunOutcome::Finished { result, summary } => {
                 return Ok(RoundsOutcome::Finished { result, summary })
             }

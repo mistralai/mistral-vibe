@@ -226,14 +226,12 @@ def build_agent(
 
 @pytest.fixture
 def oidc_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
 
 
 @pytest.fixture
 def api_key_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     write_persisted_auth_mechanism(AuthMechanism.API_KEY)
 
@@ -781,7 +779,6 @@ class TestPersistedOidcWithFlagOff:
     async def test_status_and_sign_out_recognize_persisted_oidc_when_flag_is_off(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
         oidc = FakeOidcSetup(session=True)
@@ -822,7 +819,6 @@ class TestExplicitEnvApiKeyOverrideWithPersistedOidc:
         still uses OIDC rather than minting a Vibe key.
         """
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.setenv("MISTRAL_API_KEY", "editor-override-key")
         oidc = FakeOidcSetup(session=True)
         keys = RecordingKeyStore()
@@ -894,23 +890,7 @@ class TestApiKeyModeAndMigration:
         assert response["signOutAvailable"] is True
 
     @pytest.mark.asyncio
-    async def test_browser_auth_with_flag_off_still_stores_an_api_key(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
-        oidc = FakeOidcSetup()
-        keys = RecordingKeyStore()
-        agent = build_agent(oidc, keys=keys, browser_sign_in=MintingBrowserSignIn())
-
-        await agent.authenticate("browser-auth")
-
-        assert keys.saved == ["minted-key"]
-        assert oidc.started == []
-
-    @pytest.mark.asyncio
-    async def test_browser_auth_with_flag_on_migrates_signed_out_api_key_user_to_oidc(
-        self,
-    ) -> None:
+    async def test_browser_auth_migrates_signed_out_api_key_user_to_oidc(self) -> None:
         """Matches ``vibe --setup``: when OIDC is enabled and unpinned, explicit
         Mistral browser sign-in uses OIDC even if ``auth_mechanism.json`` was
         previously ``api_key`` (e.g. legacy user or returning from custom domain).
@@ -952,7 +932,6 @@ class TestApiKeySignOutClearsAuthMechanism:
     async def test_api_key_sign_out_clears_auth_mechanism_and_relogin_uses_oidc(
         self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -1012,7 +991,6 @@ class TestApiKeySignOutClearsAuthMechanism:
     async def test_failed_key_removal_preserves_persisted_auth_mechanism(
         self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -1033,11 +1011,9 @@ class TestApiKeySignOutClearsAuthMechanism:
         assert read_persisted_auth_mechanism() is AuthMechanism.API_KEY
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("flag_value", ["1", "0"])
     async def test_api_key_sign_out_clears_dormant_oidc_session_without_reviving_it(
-        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, flag_value: str
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", flag_value)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -1062,18 +1038,13 @@ class TestApiKeySignOutClearsAuthMechanism:
         assert status["authState"] == AuthStateKind.SIGNED_OUT.value
 
         await agent.authenticate("browser-auth")
-        if flag_value == "1":
-            assert oidc.started == ["attempt-1"]
-            assert keys.saved == []
-        else:
-            assert keys.saved == ["minted-key"]
-            assert oidc.started == []
+        assert oidc.started == ["attempt-1"]
+        assert keys.saved == []
 
     @pytest.mark.asyncio
     async def test_failed_dormant_oidc_clear_preserves_api_key_pin_without_reviving_oidc(
         self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -1097,9 +1068,8 @@ class TestApiKeySignOutClearsAuthMechanism:
         assert status["authState"] == AuthStateKind.SIGNED_OUT.value
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("flag_value", ["1", "0"])
     async def test_api_key_sign_out_clears_dormant_oidc_through_real_app_server(
-        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, flag_value: str
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
         import time
 
@@ -1109,13 +1079,12 @@ class TestApiKeySignOutClearsAuthMechanism:
         from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
         from vibe.setup.auth._oidc_runtime import has_stored_oidc_session
 
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", flag_value)
         monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
 
-        config = OidcConfig.from_env(require_flag=False)
+        config = OidcConfig.from_env()
         backend = FakeKeyring()
         backend.store[("ai.mistral.vibe.oidc", "cli-oidc:v1:tokens")] = OidcTokens(
             issuer=config.issuer,
@@ -1149,9 +1118,8 @@ class TestApiKeySignOutClearsAuthMechanism:
             await agent.close()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("flag_value", ["1", "0"])
     async def test_unreadable_keyring_during_sign_out_fails_and_keeps_api_key_pin(
-        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, flag_value: str
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
         import time
 
@@ -1160,13 +1128,12 @@ class TestApiKeySignOutClearsAuthMechanism:
         from tests.stubs.fake_keyring import FakeKeyring
         from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
 
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", flag_value)
         monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
 
-        config = OidcConfig.from_env(require_flag=False)
+        config = OidcConfig.from_env()
         stored_bundle = OidcTokens(
             issuer=config.issuer,
             client_id=config.client_id,
@@ -1216,9 +1183,8 @@ class TestApiKeySignOutClearsAuthMechanism:
             await agent.close()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("flag_value", ["1", "0"])
     async def test_api_key_sign_out_with_skip_keyring_sign_out_escapes_broken_keyring_and_clears_working_keyring(
-        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, flag_value: str
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
         import time
 
@@ -1231,12 +1197,11 @@ class TestApiKeySignOutClearsAuthMechanism:
             set_api_key_in_keyring,
         )
 
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", flag_value)
         monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setenv(SKIP_KEYRING_SIGN_OUT_ENV_VAR, "1")
 
-        config = OidcConfig.from_env(require_flag=False)
+        config = OidcConfig.from_env()
         stored_bundle = OidcTokens(
             issuer=config.issuer,
             client_id=config.client_id,
@@ -1289,7 +1254,6 @@ class TestApiKeySignOutClearsAuthMechanism:
             await agent2.close()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("flag_value", ["1", "0"])
     @pytest.mark.parametrize(
         "mismatch",
         [
@@ -1303,7 +1267,6 @@ class TestApiKeySignOutClearsAuthMechanism:
         self,
         monkeypatch: pytest.MonkeyPatch,
         config_dir: Path,
-        flag_value: str,
         mismatch: dict[str, str],
     ) -> None:
         import time
@@ -1313,13 +1276,12 @@ class TestApiKeySignOutClearsAuthMechanism:
         from tests.stubs.fake_keyring import FakeKeyring
         from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
 
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", flag_value)
         monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
 
-        config = OidcConfig.from_env(require_flag=False)
+        config = OidcConfig.from_env()
         tokens = OidcTokens(
             issuer=config.issuer,
             client_id=config.client_id,
@@ -1363,7 +1325,6 @@ class TestApiKeySignOutClearsAuthMechanism:
         from vibe.acp.oidc_setup import AppServerOidcSetup
         from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
 
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
@@ -1405,13 +1366,12 @@ class TestApiKeySignOutClearsAuthMechanism:
         from tests.stubs.fake_keyring import FakeKeyring
         from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
 
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
 
-        config = OidcConfig.from_env(require_flag=False)
+        config = OidcConfig.from_env()
         backend = FakeKeyring()
         backend.store[("ai.mistral.vibe.oidc", "cli-oidc:v1:tokens")] = OidcTokens(
             issuer=config.issuer,
@@ -1447,7 +1407,6 @@ class TestApiKeySignOutClearsAuthMechanism:
     async def test_failed_auth_mechanism_deletion_raises_internal_error(
         self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -1473,7 +1432,6 @@ class TestApiKeySignOutClearsAuthMechanism:
     async def test_logout_rpc_clears_api_key_auth_mechanism(
         self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -1490,7 +1448,6 @@ class TestApiKeySignOutClearsAuthMechanism:
     async def test_process_env_override_refuses_sign_out_and_keeps_auth_mechanism(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.setenv("MISTRAL_API_KEY", "shell-override-key")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
 
@@ -1510,7 +1467,6 @@ class TestApiKeySignOutClearsAuthMechanism:
     async def test_third_party_provider_sign_out_preserves_mistral_auth_mechanism(
         self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         (config_dir / ".env").write_text("OPENAI_API_KEY=sk-openai\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -1541,7 +1497,6 @@ class TestApiKeySignOutClearsAuthMechanism:
         config_dir: Path,
         mechanism: AuthMechanism,
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=proxy-key\n")
         write_persisted_auth_mechanism(mechanism)
@@ -1560,32 +1515,6 @@ class TestApiKeySignOutClearsAuthMechanism:
         assert oidc.cleared == 0
         assert AUTH_MECHANISM_FILE.path.exists()
         assert read_persisted_auth_mechanism() is mechanism
-
-    @pytest.mark.asyncio
-    async def test_flag_off_sign_out_clears_mechanism_and_relogin_uses_api_key(
-        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
-    ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
-        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-        (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
-        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
-
-        oidc = FakeOidcSetup()
-        keys = RecordingKeyStore()
-        agent = build_agent(
-            oidc,
-            keys=keys,
-            use_real_api_key_remover=True,
-            browser_sign_in=MintingBrowserSignIn(),
-        )
-
-        await agent.ext_method("auth/signOut", {})
-        assert not AUTH_MECHANISM_FILE.path.exists()
-        assert read_persisted_auth_mechanism() is None
-
-        await agent.authenticate("browser-auth")
-        assert keys.saved == ["minted-key"]
-        assert oidc.started == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1612,7 +1541,6 @@ class TestApiKeySignOutClearsAuthMechanism:
         config_dir: Path,
         provider: ProviderConfig,
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -1642,7 +1570,6 @@ class TestApiKeySignOutClearsAuthMechanism:
     async def test_supported_regional_providers_clear_mechanism_and_relogin_via_oidc(
         self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, api_base: str
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n")
         write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -1670,7 +1597,6 @@ class TestApiKeySignOutClearsAuthMechanism:
     async def test_oidc_sign_out_does_not_redundantly_clear_auth_mechanism(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
 
@@ -1777,7 +1703,6 @@ async def test_sign_in_and_sign_out_rebind_credentials_in_place_through_app_serv
     the passive host connection, and sign-out switches both back.
     """
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     (config_dir / ".env").write_text("MISTRAL_API_KEY=initial-key\n", encoding="utf-8")
     stored_session = False
 
@@ -1818,9 +1743,7 @@ async def test_sign_in_and_sign_out_rebind_credentials_in_place_through_app_serv
         on_attempt_done=None,
         on_credentials_changed=None,
     )
-    monkeypatch.setattr(
-        OidcService, "from_env", lambda *, require_flag=True: fake_service
-    )
+    monkeypatch.setattr(OidcService, "from_env", lambda: fake_service)
     monkeypatch.setattr(
         "vibe.setup.auth._oidc_runtime.has_stored_oidc_session", lambda: stored_session
     )
@@ -1852,7 +1775,6 @@ async def test_sign_in_and_sign_out_rebind_credentials_in_place_through_app_serv
         )
 
         # Turn the rollout flag on and sign in through the real app-server OIDC path.
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         start_resp = await agent.authenticate("browser-auth-delegated", action="start")
         assert received_starts == [("auto", True)]
         assert start_resp is not None and start_resp.field_meta is not None
@@ -1936,7 +1858,7 @@ async def test_sign_in_and_sign_out_rebind_credentials_in_place_through_app_serv
             "invalidate",
             _counting_invalidate,
         )
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+        monkeypatch.setenv("VIBE_AUTH_MECHANISM", "api_key")
         await agent.ext_method("auth/signOut", {})
         assert rebind_resolve_calls == 1
         assert invalidate_calls == 1
@@ -1961,7 +1883,6 @@ async def test_sign_in_and_sign_out_rebind_credentials_in_place_through_app_serv
 async def test_sign_out_cancels_in_flight_non_delegated_browser_oidc_attempt(
     monkeypatch: pytest.MonkeyPatch, config_dir: Path
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n", encoding="utf-8")
     write_persisted_auth_mechanism(AuthMechanism.API_KEY)
@@ -2010,7 +1931,6 @@ async def test_sign_out_cancels_in_flight_non_delegated_browser_oidc_attempt(
 async def test_malformed_api_base_does_not_crash_status_or_mistral_target(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     bad_provider = build_mistral_provider(
         browser_auth_base_url="https://console.acme.internal",
@@ -2029,14 +1949,86 @@ async def test_malformed_api_base_does_not_crash_status_or_mistral_target(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "https://console.mistral.ai",
+        "https://CONSOLE.MISTRAL.AI:443",
+        "CONSOLE.MISTRAL.AI",
+    ],
+)
+async def test_custom_target_with_default_mistral_console_switches_to_oidc_and_resets_api_base(
+    monkeypatch: pytest.MonkeyPatch, domain: str
+) -> None:
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    custom_provider = build_mistral_provider(
+        browser_auth_base_url="https://console.acme.internal",
+        browser_auth_api_base_url="https://console.acme.internal/api",
+    ).model_copy(update={"api_base": "https://api.acme.internal/v1"})
+    oidc = FakeOidcSetup()
+    settings = RecordingSettings()
+    agent = build_agent(oidc=oidc, provider=custom_provider, settings=settings)
+
+    await agent.authenticate("browser-auth", signInTarget="custom", domain=domain)
+    assert oidc.started == ["attempt-1"]
+    assert settings.saved[-1].provider.api_base == "https://api.mistral.ai/v1"
+    assert (
+        settings.saved[-1].provider.browser_auth_base_url
+        == "https://console.mistral.ai"
+    )
+    assert (
+        settings.saved[-1].provider.browser_auth_api_base_url
+        == "https://console.mistral.ai/api"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured_base", "configured_api", "auth_kwargs", "expect_saved"),
+    [
+        (
+            "https://console.mistral.ai",
+            "https://console.mistral.ai/api",
+            {"signInTarget": "mistral"},
+            False,
+        ),
+        (
+            "https://console.mistral.ai",
+            "https://console.mistral.ai/api",
+            {"signInTarget": "custom", "domain": "https://CONSOLE.MISTRAL.AI:443"},
+            False,
+        ),
+        (
+            "https://console.mistral.ai",
+            "https://console.mistral.ai/api",
+            {"signInTarget": "custom", "domain": "HTTPS://CONSOLE.MISTRAL.AI:443/"},
+            False,
+        ),
+        (
+            "https://console.mistral.ai",
+            "https://console.mistral.ai/api",
+            {"signInTarget": "custom", "domain": "CONSOLE.MISTRAL.AI"},
+            False,
+        ),
+        (
+            "https://CONSOLE.MISTRAL.AI:443/",
+            "HTTPS://CONSOLE.MISTRAL.AI:443/api/",
+            {"signInTarget": "mistral"},
+            True,
+        ),
+    ],
+)
 async def test_mistral_target_preserves_custom_api_base_and_vibe_base_url_on_default_console(
     monkeypatch: pytest.MonkeyPatch,
+    configured_base: str,
+    configured_api: str,
+    auth_kwargs: dict[str, str],
+    expect_saved: bool,
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    gateway_provider = build_mistral_provider().model_copy(
-        update={"api_base": "https://gateway.acme.internal/v1"}
-    )
+    gateway_provider = build_mistral_provider(
+        browser_auth_base_url=configured_base, browser_auth_api_base_url=configured_api
+    ).model_copy(update={"api_base": "https://gateway.acme.internal/v1"})
     settings = RecordingSettings()
 
     async def context_loader() -> OnboardingContext:
@@ -2058,6 +2050,7 @@ async def test_mistral_target_preserves_custom_api_base_and_vibe_base_url_on_def
             pass
 
     keys = RecordingKeyStore()
+    oidc = FakeOidcSetup()
     agent = VibeAcpAgent(
         onboarding_context_loader=context_loader,
         browser_sign_in_service_factory=lambda _provider: MintingBrowserSignIn(),
@@ -2065,7 +2058,7 @@ async def test_mistral_target_preserves_custom_api_base_and_vibe_base_url_on_def
         api_key_remover=keys.remove,
         credentials_persister=settings.persist,
         tenant_domain_resolver=_no_tenant_domains,
-        oidc_setup=FakeOidcSetup(),
+        oidc_setup=oidc,
         browser_opener=RecordingBrowser(),
         oidc_poll_interval=0,
     )
@@ -2073,17 +2066,26 @@ async def test_mistral_target_preserves_custom_api_base_and_vibe_base_url_on_def
     agent.on_connect(client)
     client.on_connect(agent)
 
-    await agent.authenticate("browser-auth", signInTarget="mistral")
+    await agent.authenticate("browser-auth", **auth_kwargs)
 
+    assert oidc.started == []
     assert keys.saved == ["minted-key"]
-    assert settings.saved == []
+    if expect_saved:
+        assert len(settings.saved) == 1
+        assert settings.saved[0].provider.api_base == "https://gateway.acme.internal/v1"
+        assert (
+            settings.saved[0].provider.browser_auth_base_url
+            == "https://console.mistral.ai"
+        )
+        assert settings.saved[0].vibe_base_url is None
+    else:
+        assert settings.saved == []
 
 
 @pytest.mark.asyncio
 async def test_sign_out_clears_oidc_after_failed_provider_save_on_custom_console(
     monkeypatch: pytest.MonkeyPatch, config_dir: Path
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     (config_dir / ".env").write_text("MISTRAL_API_KEY=custom-key\n", encoding="utf-8")
 
@@ -2129,7 +2131,6 @@ async def test_sign_out_clears_oidc_after_failed_provider_save_on_custom_console
 async def test_sign_out_clears_oidc_when_pinned_console_appears_after_oidc_sign_in(
     monkeypatch: pytest.MonkeyPatch, config_dir: Path
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n", encoding="utf-8")
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
@@ -2184,14 +2185,13 @@ async def test_terminal_invalid_grant_clears_session_so_acp_status_and_authentic
     from vibe.setup.auth._oidc_runtime import has_stored_oidc_session
     from vibe.setup.auth._oidc_service import OidcService
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.setenv("VIBE_TOKEN_STORE", "memory")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     (config_dir / ".env").write_text("MISTRAL_API_KEY=legacy-key\n", encoding="utf-8")
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     clear_oidc_token_cache()
 
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     dead_tokens = OidcTokens(
         issuer=config.issuer,
         client_id=config.client_id,
@@ -2235,7 +2235,7 @@ async def test_terminal_invalid_grant_clears_session_so_acp_status_and_authentic
             transport=httpx2.MockTransport(_reply),
         ),
     )
-    service = OidcService(oidc_client, store, require_flag=False)
+    service = OidcService(oidc_client, store)
 
     with pytest.raises(OidcError, match="re-login required: refresh token rejected"):
         await service.access_tokens()
@@ -2281,7 +2281,6 @@ async def test_delegated_device_flow_end_to_end_without_keyring(
     ``AppServerOidcSetup`` + ``OidcService`` + keyring-less file token store,
     then reports signed-in status and signs out cleanly without an OS keyring.
     """
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 50000 10.0.0.2 22")
     monkeypatch.delenv("DISPLAY", raising=False)
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
@@ -2358,7 +2357,7 @@ async def test_delegated_device_flow_end_to_end_without_keyring(
             return expected_tokens
 
     service = OidcService(StubDeviceClient(config), OidcCredentialStore())
-    monkeypatch.setattr(OidcService, "from_env", lambda *, require_flag=True: service)
+    monkeypatch.setattr(OidcService, "from_env", lambda: service)
 
     agent = VibeAcpAgent(oidc_poll_interval=0)
     client = FakeClient()
@@ -2411,7 +2410,6 @@ async def test_delegated_auto_fallback_to_browser_and_non_delegated_browser_flow
     ``browser-auth`` still explicitly requests ``flow='browser'`` even when
     ``VIBE_CLI_OIDC_FLOW=device`` is set.
     """
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "device")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
@@ -2464,9 +2462,7 @@ async def test_delegated_auto_fallback_to_browser_and_non_delegated_browser_flow
         on_attempt_done=None,
         on_credentials_changed=None,
     )
-    monkeypatch.setattr(
-        OidcService, "from_env", lambda *, require_flag=True: fake_service
-    )
+    monkeypatch.setattr(OidcService, "from_env", lambda: fake_service)
 
     browser = RecordingBrowser()
     agent = VibeAcpAgent(browser_opener=browser, oidc_poll_interval=0)
@@ -2501,7 +2497,6 @@ async def test_delegated_remote_with_display_falls_back_to_browser_when_device_u
     hard-failing, whereas explicit ``VIBE_CLI_OIDC_FLOW=device`` disables
     browser fallback.
     """
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 50000 10.0.0.2 22")
     monkeypatch.setenv("DISPLAY", ":10")
     monkeypatch.delenv("VIBE_CLI_OIDC_FLOW", raising=False)
@@ -2545,7 +2540,7 @@ async def test_delegated_remote_with_display_falls_back_to_browser_when_device_u
 
     monkeypatch.setattr("vibe.setup.auth._oidc_service.OidcCallback", StubCallback)
     service = OidcService(StubNoDeviceClient(config), OidcCredentialStore())
-    monkeypatch.setattr(OidcService, "from_env", lambda *, require_flag=True: service)
+    monkeypatch.setattr(OidcService, "from_env", lambda: service)
 
     agent = VibeAcpAgent(oidc_poll_interval=0)
     client = FakeClient()
@@ -2592,7 +2587,6 @@ async def test_acp_status_and_sign_out_honor_ignore_shell_api_key_over_shell_env
         monkeypatch.delenv(var, raising=False)
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
 
     oidc = FakeOidcSetup(session=True)
@@ -2668,7 +2662,6 @@ async def test_acp_expired_oidc_with_ignore_shell_api_key_does_not_fall_back_to_
         monkeypatch.delenv(var, raising=False)
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
 
     oidc = FakeOidcSetup(session=False)
@@ -2697,7 +2690,6 @@ async def test_delegated_browser_fallback_forwards_fallback_reason_in_meta(
     """When browser sign-in falls back to device code on ``callback_bind_error``,
     ``browser-auth-delegated`` forwards ``fallbackReason='callback_bind_error'``.
     """
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
     attempt = SimpleNamespace(
@@ -2733,9 +2725,7 @@ async def test_delegated_browser_fallback_forwards_fallback_reason_in_meta(
         on_attempt_done=None,
         on_credentials_changed=None,
     )
-    monkeypatch.setattr(
-        OidcService, "from_env", lambda *, require_flag=True: fake_service
-    )
+    monkeypatch.setattr(OidcService, "from_env", lambda: fake_service)
 
     agent = VibeAcpAgent(browser_opener=RecordingBrowser(), oidc_poll_interval=0)
     client = FakeClient()

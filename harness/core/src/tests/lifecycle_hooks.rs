@@ -57,7 +57,8 @@ fn pending_post_llm_hook(
 ///
 /// *Prepare*: A completed turn is followed by a second turn waiting on a pre-agent hook, then checkpointed and restored.
 /// *Do*: Fail the restored pre-agent hook.
-/// *Assert*: The second turn fails with the original Hook error and does not restore the previous terminal turn.
+/// *Assert*: The second turn starts with its Hook request, then fails with the original Hook error, with
+/// no second start, says its input was discarded, and does not restore the previous terminal turn.
 ///
 #[test]
 fn failed_restored_pre_agent_hook_fails_the_current_turn() {
@@ -88,6 +89,10 @@ fn failed_restored_pre_agent_hook_fails_the_current_turn() {
         user_message("turn-second", "second request", "queue"),
     )));
     let second_hook_action_id = dispatched_action_id(&second_hook).to_string();
+    assert_eq!(
+        second_hook["transition"]["observations"][0]["type"],
+        "turn_started"
+    );
     let pending_checkpoint = session.checkpoint().expect("pending hook checkpoints");
     let mut restored =
         HarnessSession::restore(config, pending_checkpoint, 0).expect("pending hook restores");
@@ -99,12 +104,20 @@ fn failed_restored_pre_agent_hook_fails_the_current_turn() {
     assert_eq!(failed["transition"]["turn"]["status"], "failed");
     assert_eq!(failed["transition"]["turn"]["turn_id"], "turn-second");
     assert_eq!(
-        failed["transition"]["observations"][0]["type"],
-        "turn_started"
-    );
-    assert_eq!(
-        failed["transition"]["observations"][1]["type"],
-        "turn_failed"
+        failed["transition"]["observations"],
+        json!([
+            {
+                "type": "turn_input_settled",
+                "turn_id": "turn-second",
+                "outcome": {"type": "discarded", "cause": "failure"},
+                "content": [{"type": "text", "text": "second request"}],
+            },
+            {
+                "type": "turn_failed",
+                "turn_id": "turn-second",
+                "error": failed["transition"]["observations"][1]["error"],
+            },
+        ])
     );
     assert_eq!(
         failed["transition"]["observations"][1]["error"]["code"],

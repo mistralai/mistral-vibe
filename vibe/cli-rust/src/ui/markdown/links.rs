@@ -8,7 +8,6 @@ use unicode_width::UnicodeWidthStr;
 
 use super::Sc;
 use crate::selection::Fold;
-use crate::ui::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {
@@ -301,9 +300,7 @@ impl Link {
                 crate::ui::list_hover::paint_button(buffer, Rect::new(x, y, w, 1));
                 continue;
             }
-            for x in x..x + w {
-                buffer[(x, y)].set_style(theme::link_hover_style());
-            }
+            crate::ui::list_hover::paint_link(buffer, Rect::new(x, y, w, 1));
         }
     }
 }

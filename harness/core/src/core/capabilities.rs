@@ -111,9 +111,16 @@ impl HarnessConfig {
             .flat_map(|capabilities| capabilities.tool_groups.iter())
     }
 
+    /// The skills of the catalog, without the skills of tool groups.
     pub(crate) fn skills(&self) -> impl Iterator<Item = &SkillDefinition> {
         self.capability_sets()
             .flat_map(|capabilities| capabilities.skills.iter())
+    }
+
+    /// Every skill `skill` loads: the skills of the catalog, then the skills of tool groups.
+    pub(crate) fn all_skills(&self) -> impl Iterator<Item = &SkillDefinition> {
+        self.skills()
+            .chain(self.tool_groups().flat_map(|group| group.skills.iter()))
     }
 
     /// Whether a capability set offers the sign-in tools.

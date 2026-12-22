@@ -17,12 +17,13 @@ from vibe.core.telemetry.types import (
     TelemetryBaseMetadata,
     TelemetryCallType,
     TelemetryRequestMetadata,
+    TelemetryRuntime,
     TerminalEmulator,
 )
 from vibe.utils.platform import get_platform_id, get_platform_version
 
 
-def build_base_metadata(
+def build_base_metadata(  # noqa: PLR0913 - keyword-only metadata builder
     *,
     launch_context: LaunchContext | None,
     session_id: str | None,
@@ -31,6 +32,7 @@ def build_base_metadata(
     user_plan: str | None = None,
     experiment_attributes: dict[str, Any] | None = None,
     harness_backend: ExperimentSurface | None = None,
+    runtime: TelemetryRuntime | None = None,
     auth_mechanism: TelemetryAuthMechanism | None = None,
     auth_mechanism_source: TelemetryAuthMechanismSource | None = None,
     credential_source: TelemetryCredentialSource | None = None,
@@ -54,6 +56,7 @@ def build_base_metadata(
             user_plan=user_plan,
             experiment_attributes=experiment_attributes or None,
             harness_backend=harness_backend,
+            runtime=runtime,
             auth_mechanism=auth_mechanism,
             auth_mechanism_source=auth_mechanism_source,
             credential_source=credential_source,

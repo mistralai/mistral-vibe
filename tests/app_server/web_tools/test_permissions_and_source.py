@@ -13,7 +13,6 @@ import pytest
 from vibe.app_server._provided_tools import (
     VIBE_PROVIDED_TOOL_MODES,
     VIBE_PROVIDED_TOOL_NAMES,
-    VIBE_SMART_APPROVE_EXCLUDED_MODES,
     VIBE_TOOL_GROUP,
     WEB_FETCH_TOOL_NAME,
     VibeProvidedTools,
@@ -1269,7 +1268,7 @@ async def test_session_api_approval_gate_bypasses_smart_approve_for_web_fetch() 
 
         @property
         def provided_modes(self) -> ProvidedToolModes:
-            return {VIBE_TOOL_GROUP: VIBE_SMART_APPROVE_EXCLUDED_MODES}
+            return {VIBE_TOOL_GROUP: "ask"}
 
         @property
         def provided_default(self) -> ToolMode:
@@ -1327,7 +1326,7 @@ async def test_session_api_approval_gate_bypasses_smart_approve_for_web_fetch() 
     assert prompt_calls == 1
     assert answers_sent == [{"decision": "allow", "scope": "once"}]
 
-    # 2. Other vibe.* tools (e.g. vibe.move_to_project) still use Smart Approve.
+    # 2. Every other vibe.* tool (e.g. vibe.move_to_project) prompts too.
     gate.opened(
         OpenApproval(
             callback_id="cb-vibe-other",
@@ -1340,8 +1339,8 @@ async def test_session_api_approval_gate_bypasses_smart_approve_for_web_fetch() 
         )
     )
     await gate.wait_idle()
-    assert policy_calls == 1
-    assert prompt_calls == 1
+    assert policy_calls == 0
+    assert prompt_calls == 2
 
     # 3. An unpinned MCP tool still goes through Smart Approve as before.
     gate.opened(
@@ -1356,8 +1355,8 @@ async def test_session_api_approval_gate_bypasses_smart_approve_for_web_fetch() 
         )
     )
     await gate.wait_idle()
-    assert policy_calls == 2
-    assert prompt_calls == 1
+    assert policy_calls == 1
+    assert prompt_calls == 2
 
 
 # ── Projection, Approval UX Warnings, and Tool Wiring ───────────────────────

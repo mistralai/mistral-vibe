@@ -20,6 +20,7 @@ pub use super::oidc_tenants::{
 use super::rpc::{call, SetupError};
 use super::sign_in_flow::{OidcFallbackReason, SignInEvent, SignInStatus, StoredApiKeyRemoval};
 use crate::server::{CliAuthMechanism, Client};
+use crate::ui_event::Sender as UiSender;
 use crate::work::Work;
 
 pub const SETUP_OIDC_START: &str = "setup/oidc-start";
@@ -45,17 +46,18 @@ pub(super) fn start_params(
     trigger: Option<&str>,
 ) -> serde_json::Value {
     let mut params = serde_json::Map::new();
-    if let Some(flow) = flow {
-        params.insert("flow".into(), json!(flow));
+    for (key, value) in [("flow", flow), ("trigger", trigger)] {
+        if let Some(value) = value {
+            params.insert(key.into(), json!(value));
+        }
     }
-    if remove_stored_api_key {
-        params.insert("removeStoredApiKey".into(), json!(true));
-    }
-    if defer_api_key_cleanup {
-        params.insert("deferApiKeyCleanup".into(), json!(true));
-    }
-    if let Some(trigger) = trigger {
-        params.insert("trigger".into(), json!(trigger));
+    for (key, on) in [
+        ("removeStoredApiKey", remove_stored_api_key),
+        ("deferApiKeyCleanup", defer_api_key_cleanup),
+    ] {
+        if on {
+            params.insert(key.into(), json!(true));
+        }
     }
     serde_json::Value::Object(params)
 }
@@ -79,37 +81,37 @@ pub async fn poll(client: &Client, attempt_id: &str) -> Result<OidcPoll, SetupEr
 
 pub fn spawn(client: Arc<Client>) -> SignInHandle {
     let (tx, rx) = mpsc::channel(16);
-    let (cancel, _done) = spawn_into(client, EventSink::Wizard(tx));
+    let (cancel, _done) = spawn_into(client, EventSink::Wizard(tx), None);
     SignInHandle::oidc(rx, cancel)
 }
 
 /// Spawn an OIDC sign-in flow for API-key migration, streaming directly into `tx`.
-pub fn spawn_migration(
-    client: Arc<Client>,
-    tx: crate::ui_event::Sender,
-    generation: u64,
-) -> OidcCancel {
-    OidcCancel::from_channels(spawn_into(client, EventSink::Migration { tx, generation }))
+pub fn spawn_migration(client: Arc<Client>, tx: UiSender, generation: u64) -> OidcCancel {
+    let sink = EventSink::Migration { tx, generation };
+    OidcCancel::from_channels(spawn_into(client, sink, None))
 }
 
-/// Spawn an OIDC sign-in flow for 401 recovery without removing local keys.
+/// Spawn an OIDC sign-in flow for 401 recovery or `/login` without removing local keys.
 pub fn spawn_recovery(
     client: Arc<Client>,
-    tx: crate::ui_event::Sender,
+    tx: UiSender,
     generation: u64,
+    trigger: &'static str,
 ) -> OidcCancel {
-    OidcCancel::from_channels(spawn_into(client, EventSink::Recovery { tx, generation }))
+    let sink = EventSink::Recovery { tx, generation };
+    OidcCancel::from_channels(spawn_into(client, sink, Some(trigger)))
 }
 
 fn spawn_into(
     client: Arc<Client>,
     sink: EventSink,
+    trigger: Option<&'static str>,
 ) -> (oneshot::Sender<Work>, oneshot::Receiver<()>) {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
     let mut busy = Some(Work::start());
     crate::work::spawn_daemon(async move {
-        if let Err(err) = run(client, &sink, cancel_rx, &mut busy).await {
+        if let Err(err) = run(client, &sink, trigger, cancel_rx, &mut busy).await {
             let _ = sink
                 .send(SignInEvent::Failed {
                     message: err.message,
@@ -127,17 +129,14 @@ fn spawn_into(
 async fn run(
     client: Arc<Client>,
     tx: &EventSink,
+    trigger: Option<&'static str>,
     mut cancel: oneshot::Receiver<Work>,
     busy: &mut Option<Work>,
 ) -> Result<(), OidcFailure> {
     let deadline = Instant::from_std(crate::clock::real_now()) + FLOW_TIMEOUT;
-    let (remove_key, defer_cleanup, trigger) = match tx {
-        EventSink::Wizard(_) => (false, false, None),
-        EventSink::Migration { .. } => (true, true, None),
-        EventSink::Recovery { .. } => (false, false, Some("recovery")),
-    };
+    let is_migration = matches!(tx, EventSink::Migration { .. });
     let (response, deferred) =
-        super::oidc_tenants::start_for_run(&client, deadline, remove_key, defer_cleanup, trigger)
+        super::oidc_tenants::start_for_run(&client, deadline, is_migration, is_migration, trigger)
             .await?;
     let is_device_flow = response.flow.as_deref() == Some("device");
     let attempt_id = response.attempt_id.clone();

@@ -46,6 +46,19 @@ fn undo_and_redo_leave_the_caret_where_vim_does() {
 }
 
 #[test]
+fn a_line_operator_up_never_leaves_the_caret_inside_a_mention() {
+    // `k` from column 3 aims inside the mention `@a.txt`: undo of `dk`, and `yk`, land at its start.
+    for keys in ["yk", "dku"] {
+        let mut a = app(Mode::Normal, "@a.txt x\nabcdefgh", 12);
+        a.chat_input.add_mention(0, 6);
+        assert_eq!(
+            type_keys(&mut a, keys),
+            ("@a.txt x\nabcdefgh".to_owned(), 0)
+        );
+    }
+}
+
+#[test]
 fn dollar_keeps_the_caret_on_line_ends_across_lines() {
     let mut a = app(Mode::Normal, "abcdef\nxy\nlonger line", 0);
     a.view.input_area.width = 40;

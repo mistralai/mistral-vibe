@@ -83,12 +83,22 @@ fn enter_selects_the_highlighted_child_and_esc_returns_to_main() {
 }
 
 #[test]
-fn enter_on_main_while_in_main_chat_is_a_noop() {
+fn enter_on_main_while_in_main_chat_closes_the_list() {
     let mut app = App::default();
     upsert(&mut app, running("a"));
     subagents::focus_first(&mut app);
     assert!(subagents::handle_list_key(&mut app, key(KeyCode::Enter)));
     assert_eq!(app.subagents.viewed_subagent_id, None);
+    assert!(!app.subagents.list.focused);
+}
+
+#[test]
+fn enter_on_the_viewed_child_keeps_its_view() {
+    let mut app = App::default();
+    upsert(&mut app, running("a"));
+    subagents::show_subagent_chat(&mut app, "a");
+    assert!(subagents::handle_list_key(&mut app, key(KeyCode::Enter)));
+    assert_eq!(app.subagents.viewed_subagent_id.as_deref(), Some("a"));
     assert!(app.subagents.list.focused);
 }
 

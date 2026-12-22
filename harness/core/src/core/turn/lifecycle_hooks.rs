@@ -259,22 +259,15 @@ impl PendingLifecycleHook {
 
 pub(in crate::core::turn) enum HookResolution {
     PreAgentSkip {
-        turn_id: String,
-        content: Vec<ContentBlock>,
-        input_kind: TurnInputKind,
         reason: Vec<ContentBlock>,
     },
     PreAgentFailed {
-        turn_id: String,
-        content: Vec<ContentBlock>,
-        input_kind: TurnInputKind,
         error: ProtocolError,
     },
     CommitPreAgentTurn {
         turn_id: String,
         /// `None` for a Turn started by context with no content.
         message: Option<StoredMessage>,
-        input_kind: TurnInputKind,
     },
     ResolveCompletion(CompletionHookResolution),
 }
@@ -321,7 +314,6 @@ pub(in crate::core::turn) fn resolve_lifecycle_hook(
         (
             PendingLifecycleHook::PreAgentTurn {
                 turn_id,
-                user_content,
                 input_kind,
                 context_input,
                 ..
@@ -333,16 +325,10 @@ pub(in crate::core::turn) fn resolve_lifecycle_hook(
             } => Ok(HookResolution::CommitPreAgentTurn {
                 turn_id,
                 message: continued_turn_input(input_kind, context_input, continued)?,
-                input_kind,
             }),
             PreAgentTurnOutput::Skip { reason } => {
                 validate_non_empty_content(&reason, "pre-agent hook skip reason")?;
-                Ok(HookResolution::PreAgentSkip {
-                    turn_id,
-                    content: reviewed_turn_input(input_kind, user_content, context_input),
-                    input_kind,
-                    reason,
-                })
+                Ok(HookResolution::PreAgentSkip { reason })
             }
         },
         (
@@ -402,18 +388,7 @@ pub(in crate::core::turn) fn resolve_failed_lifecycle_hook(
 ) -> Result<HookResolution, CoreError> {
     require_action_id(pending.action_id(), &action_id)?;
     match pending {
-        PendingLifecycleHook::PreAgentTurn {
-            turn_id,
-            user_content,
-            input_kind,
-            context_input,
-            ..
-        } => Ok(HookResolution::PreAgentFailed {
-            turn_id,
-            content: reviewed_turn_input(input_kind, user_content, context_input),
-            input_kind,
-            error,
-        }),
+        PendingLifecycleHook::PreAgentTurn { .. } => Ok(HookResolution::PreAgentFailed { error }),
         PendingLifecycleHook::PreLlmCall {
             completion_action_id,
             ..
@@ -457,18 +432,6 @@ fn continued_turn_input(
             context_input.extend(continued);
             turn_input_message(context_input, input_kind)
         }
-    }
-}
-
-/// The input a Turn reports when its pre-agent hook skips or fails it.
-fn reviewed_turn_input(
-    input_kind: TurnInputKind,
-    user_content: Vec<ContentBlock>,
-    context_input: Vec<ContentBlock>,
-) -> Vec<ContentBlock> {
-    match input_kind {
-        TurnInputKind::User => user_content,
-        TurnInputKind::Context => context_input,
     }
 }
 

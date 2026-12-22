@@ -15,8 +15,7 @@ const STORED_KEY_TITLE: &str = "Mistral API key rejected";
 const EXPIRED_SIGN_IN_TITLE: &str = "Mistral sign-in expired";
 const SIGNING_IN_TITLE: &str = "Signing in with Mistral";
 const STORED_KEY_NOTE: &str = "Your stored Mistral API key was rejected or revoked. Sign in with your Mistral account or enter a new API key to continue.";
-const EXPIRED_SIGN_IN_NOTE: &str =
-    "Your Mistral account sign-in expired or was revoked. Sign in again to continue.";
+const EXPIRED_SIGN_IN_NOTE: &str = "Your Mistral sign-in expired, so Mistral models and connectors are unavailable. Sign in again now, or press Esc to dismiss and run /login anytime.";
 const STORED_KEY_OPTIONS: [(&str, &str); 2] = [
     (
         "Sign in with Mistral",
@@ -53,7 +52,7 @@ fn draw_prompt(app: &mut App, f: &mut Frame, area: Rect) {
                 &STORED_KEY_OPTIONS,
                 &STORED_KEY_HINTS,
             ),
-            RecoveryReason::ExpiredSignIn => (
+            RecoveryReason::ExpiredSignIn | RecoveryReason::ManualLogin => (
                 EXPIRED_SIGN_IN_TITLE,
                 EXPIRED_SIGN_IN_NOTE,
                 &EXPIRED_SIGN_IN_OPTIONS,

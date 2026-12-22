@@ -63,7 +63,6 @@ def _clean_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, enable_recovery: bool = True
 ) -> None:
     monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     if enable_recovery:
         monkeypatch.setenv(OIDC_RECOVERY_ENV_VAR, "true")
     else:
@@ -451,7 +450,7 @@ async def test_non_cli_entrypoints_are_excluded(
     [
         ("CI", "1"),
         ("GITHUB_ACTIONS", "true"),
-        ("VIBE_CLI_OIDC_ENABLED", "0"),
+        ("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example"),
         (OIDC_RECOVERY_ENV_VAR, "0"),
         (AUTH_MECHANISM_ENV_VAR, "api_key"),
         ("VIBE_CUSTOM_CONSOLE_URL", "https://console.private.example"),
@@ -929,39 +928,6 @@ async def test_scope_classification_fallback_gates_stored_api_key_recovery(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("process_oidc_enabled", "client_oidc_enabled", "expected"),
-    [("1", "0", None), ("0", "1", OidcRecoveryKind.EXPIRED_SIGN_IN)],
-)
-async def test_oidc_recovery_honors_client_session_oidc_enabled_override(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    process_oidc_enabled: str,
-    client_oidc_enabled: str,
-    expected: OidcRecoveryKind | None,
-) -> None:
-    _clean_env(monkeypatch, tmp_path)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", process_oidc_enabled)
-    config, provider = _public_mistral_config_and_provider()
-
-    with patch(
-        "vibe.setup.auth._oidc_recovery.configured_token_store",
-        return_value=TokenStoreKind.KEYRING,
-    ):
-        result = await evaluate_oidc_recovery_eligibility(
-            client_entrypoint="cli",
-            config=config,
-            provider=provider,
-            uses_cli_oidc=True,
-            environ={
-                "VIBE_CLI_OIDC_ENABLED": client_oidc_enabled,
-                OIDC_RECOVERY_ENV_VAR: "true",
-            },
-        )
-    assert result is expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     ("provider_api_base", "config_console_base", "config_vibe_base"),
     [
         (
@@ -1023,3 +989,107 @@ async def test_saas_scope_classification_fails_closed_after_reconfiguring_custom
             credential_source=ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE,
         )
     assert result is None
+
+
+def test_expired_cli_oidc_recovery_eligibility_works_without_growthbook_and_honors_gates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibe.setup.auth._oidc_recovery import (
+        evaluate_expired_cli_oidc_recovery_eligibility,
+    )
+
+    _clean_env(monkeypatch, tmp_path, enable_recovery=False)
+    monkeypatch.delenv(OIDC_RECOVERY_ENV_VAR, raising=False)
+    config, provider = _public_mistral_config_and_provider()
+
+    with patch(
+        "vibe.setup.auth._oidc_recovery.configured_token_store",
+        return_value=TokenStoreKind.KEYRING,
+    ):
+        assert (
+            evaluate_expired_cli_oidc_recovery_eligibility(
+                client_entrypoint="cli", config=config, provider=provider
+            )
+            is OidcRecoveryKind.EXPIRED_SIGN_IN
+        )
+        # Explicit kill-switch still disables it.
+        assert (
+            evaluate_expired_cli_oidc_recovery_eligibility(
+                client_entrypoint="cli",
+                config=config,
+                provider=provider,
+                environ={OIDC_RECOVERY_ENV_VAR: "0"},
+            )
+            is None
+        )
+        # Non-CLI entrypoints, CI, disabled OIDC, and api_key override are blocked.
+        for entrypoint in ("desktop", "acp", "programmatic", None):
+            assert (
+                evaluate_expired_cli_oidc_recovery_eligibility(
+                    client_entrypoint=entrypoint, config=config, provider=provider
+                )
+                is None
+            )
+        for env_override in (
+            {"CI": "1"},
+            {"VIBE_CLI_OIDC_ISSUER": "https://auth.custom.example"},
+            {"VIBE_AUTH_MECHANISM": "api_key"},
+            {"VIBE_CUSTOM_CONSOLE_URL": "https://console.internal.example"},
+        ):
+            assert (
+                evaluate_expired_cli_oidc_recovery_eligibility(
+                    client_entrypoint="cli",
+                    config=config,
+                    provider=provider,
+                    environ=env_override,
+                )
+                is None
+            )
+
+
+def test_cli_login_unavailable_reason_checks_oidc_and_provider_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibe.setup.auth._oidc_recovery import cli_login_unavailable_reason
+
+    _clean_env(monkeypatch, tmp_path)
+    config, provider = _public_mistral_config_and_provider()
+    assert cli_login_unavailable_reason(config=config) is None
+    # Legacy VIBE_CLI_OIDC_ENABLED=0 kill-switch was removed and is ignored.
+    assert (
+        cli_login_unavailable_reason(
+            config=config, environ={"VIBE_CLI_OIDC_ENABLED": "0"}
+        )
+        is None
+    )
+
+    unregistered_issuer = cli_login_unavailable_reason(
+        config=config, environ={"VIBE_CLI_OIDC_ISSUER": "https://auth.custom.example"}
+    )
+    assert unregistered_issuer is not None
+    assert "/login" in unregistered_issuer
+    assert "VIBE_CLI_OIDC_CLIENT_ID" in unregistered_issuer
+    assert "vibe --setup" in unregistered_issuer
+
+    api_key_forced = cli_login_unavailable_reason(
+        config=config, environ={"VIBE_AUTH_MECHANISM": "api_key"}
+    )
+    assert api_key_forced is not None
+    assert "VIBE_AUTH_MECHANISM=api_key" in api_key_forced
+
+    pinned_console = cli_login_unavailable_reason(
+        config=config,
+        environ={"VIBE_CUSTOM_CONSOLE_URL": "https://console.internal.example"},
+    )
+    assert pinned_console is not None
+    assert "custom or self-hosted" in pinned_console
+    assert "vibe --setup" in pinned_console
+
+    custom_provider = provider.model_copy(
+        update={"api_base": "https://api.internal.example/v1"}
+    )
+    custom_config = config.model_copy(update={"providers": [custom_provider]})
+    custom_reason = cli_login_unavailable_reason(config=custom_config)
+    assert custom_reason is not None
+    assert "custom or self-hosted" in custom_reason
+    assert "vibe --setup" in custom_reason

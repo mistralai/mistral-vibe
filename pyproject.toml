@@ -1,6 +1,6 @@
 [project]
 name = "mistral-vibe"
-version = "3.2.7"
+version = "3.2.8"
 description = "Minimal CLI coding agent by Mistral"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -76,7 +76,7 @@ dependencies = [
     "miniaudio==1.73",
     "mistralai==3.5.0",
     "mistralai-otel-observability==0.6.1",
-    "mistralai-vibe-harness==0.1.49",
+    "mistralai-vibe-harness==0.1.53",
     "more-itertools==11.0.2",
     "opentelemetry-api==1.45.1",
     "opentelemetry-exporter-http-transport==0.66b1",

@@ -60,6 +60,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, auto
+import math
 import os
 from pathlib import Path
 import shutil
@@ -121,6 +122,8 @@ _FORBIDDEN = frozenset({"\\", "\x00"})
 FRESHNESS_CHUNK_JOB = "storage.freshness_chunk"
 FRESHNESS_CHUNK_ENTRIES = 10_000
 FRESHNESS_CHUNK_MAX_S = 0.25
+# Maximum idle worker-side DFS walk handles kept before LRU eviction.
+FRESHNESS_MAX_WALKS = 16
 # A walk longer than this triggers a warm-cache verification pass before move.
 FRESHNESS_RECHECK_AFTER_S = 2.0
 _ID_PARTS = 2
@@ -922,88 +925,78 @@ def freshness(
     return second
 
 
+@dataclass(slots=True)
+class _PendingDir:
+    directory: str
+    after: str | None = None
+    names: list[str] | None = None
+    stat_key: tuple[int, int, int] | None = None
+
+
+@dataclass(slots=True)
+class _WalkState:
+    cutoff: float
+    device: int
+    stack: list[str]
+    pending: _PendingDir | None = None
+    closed: bool = False
+
+
+_WALK_LOCK = threading.Lock()
+_WALK_STATES: OrderedDict[str, _WalkState] = OrderedDict()
+_WALK_ACTIVE: dict[str, _WalkState] = {}
+
+
+def _store_walk_locked(walk_id: str, state: _WalkState) -> bool:
+    if FRESHNESS_MAX_WALKS <= 0:
+        return False
+    _WALK_STATES[walk_id] = state
+    _WALK_STATES.move_to_end(walk_id)
+    while len(_WALK_STATES) > FRESHNESS_MAX_WALKS:
+        _WALK_STATES.popitem(last=False)
+    return True
+
+
+def _store_walk(walk_id: str, state: _WalkState) -> bool:
+    with _WALK_LOCK:
+        return _store_walk_locked(walk_id, state)
+
+
+def _checkout_walk(walk_id: str) -> _WalkState | None:
+    with _WALK_LOCK:
+        state = _WALK_STATES.pop(walk_id, None)
+        if state is not None:
+            _WALK_ACTIVE[walk_id] = state
+        return state
+
+
+def _checkin_walk(walk_id: str, state: _WalkState, *, keep: bool) -> bool:
+    with _WALK_LOCK:
+        _WALK_ACTIVE.pop(walk_id, None)
+        if keep and not state.closed:
+            return _store_walk_locked(walk_id, state)
+        return False
+
+
+def _close_walk(walk_id: str) -> None:
+    with _WALK_LOCK:
+        _WALK_STATES.pop(walk_id, None)
+        active = _WALK_ACTIVE.get(walk_id)
+        if active is not None:
+            active.closed = True
+
+
 def _chunk_result(
-    status: str,
-    entries: int,
-    device: int | None,
-    stack: list[str] | None = None,
-    pending: dict[str, Any] | None = None,
+    status: str, entries: int, walk_id: str | None = None
 ) -> dict[str, Any]:
-    return {
-        "status": status,
-        "entries": entries,
-        "device": device,
-        "stack": [] if stack is None else stack,
-        "pending": pending,
-    }
-
-
-def _parse_pending(raw_pending: Any) -> tuple[dict[str, Any] | None, bool]:
-    if raw_pending is None:
-        return None, True
-    if not isinstance(raw_pending, dict):
-        return None, False
-    directory = raw_pending.get("dir")
-    after = raw_pending.get("after")
-    if not isinstance(directory, str) or not directory:
-        return None, False
-    if after is not None and not isinstance(after, str):
-        return None, False
-    return {"dir": directory, "after": after}, True
-
-
-def _init_chunk_walk(
-    path: str, cutoff: float, raw_stack: Any, raw_pending: Any, device: int | None
-) -> tuple[list[str] | None, dict[str, Any] | None, int | None, dict[str, Any] | None]:
-    if raw_stack is None and raw_pending is None:
-        try:
-            top = os.lstat(path)
-        except OSError:
-            return None, None, None, _chunk_result("unchanged", 0, None)
-        if top.st_mtime >= cutoff:
-            return None, None, top.st_dev, _chunk_result("changed", 0, top.st_dev)
-        return [path], None, top.st_dev, None
-    pending, pending_ok = _parse_pending(raw_pending)
-    if not pending_ok or (raw_stack is not None and not isinstance(raw_stack, list)):
-        return None, None, device, _chunk_result("changed", 0, device)
-    stack = [] if raw_stack is None else [str(item) for item in raw_stack]
-    if device is None:
-        try:
-            device = os.lstat(path).st_dev
-        except OSError:
-            return None, None, None, _chunk_result("unchanged", 0, None)
-    return stack, pending, device, None
-
-
-_PENDING_DIR_CACHE_MAX = 4
-_PENDING_DIR_CACHE_LOCK = threading.Lock()
-_PENDING_DIR_CACHE: OrderedDict[tuple[str, int, int, int], list[str]] = OrderedDict()
-
-
-def _sorted_dir_names(current: str, dir_info: os.stat_result) -> list[str]:
-    key = (current, dir_info.st_dev, dir_info.st_ino, dir_info.st_mtime_ns)
-    with _PENDING_DIR_CACHE_LOCK:
-        cached = _PENDING_DIR_CACHE.get(key)
-        if cached is not None:
-            _PENDING_DIR_CACHE.move_to_end(key)
-            return cached
-    names = sorted(os.listdir(current))
-    with _PENDING_DIR_CACHE_LOCK:
-        _PENDING_DIR_CACHE[key] = names
-        _PENDING_DIR_CACHE.move_to_end(key)
-        while len(_PENDING_DIR_CACHE) > _PENDING_DIR_CACHE_MAX:
-            _PENDING_DIR_CACHE.popitem(last=False)
-    return names
-
-
-def _evict_pending_dir_cache(current: str) -> None:
-    with _PENDING_DIR_CACHE_LOCK:
-        for key in [k for k in _PENDING_DIR_CACHE if k[0] == current]:
-            del _PENDING_DIR_CACHE[key]
+    result: dict[str, Any] = {"status": status, "entries": entries}
+    if walk_id is not None:
+        result["walkId"] = walk_id
+    return result
 
 
 def _entry_is_same_device_dir(
-    entry: os.DirEntry[str], info: os.stat_result, device: int | None
+    entry: os.DirEntry[str], info: os.stat_result, device: int
 ) -> bool:
     if not entry.is_dir(follow_symlinks=False) or entry.is_junction():
         return False
@@ -1013,7 +1006,7 @@ def _entry_is_same_device_dir(
 
 
 def _is_unchanged_dir_on_device(
-    current: str, cutoff: float, device: int | None
+    current: str, cutoff: float, device: int
 ) -> os.stat_result | None:
     dir_info = os.lstat(current)
     if (
@@ -1027,24 +1020,30 @@ def _is_unchanged_dir_on_device(
 
 
 def _scan_pending_dir(
-    pending: dict[str, Any],
+    pending: _PendingDir,
     cutoff: float,
-    device: int | None,
+    device: int,
     stack: list[str],
     entries: int,
     max_entries: int,
     deadline: float,
-) -> tuple[str, int, dict[str, Any] | None]:
-    current = str(pending["dir"])
-    after = pending.get("after")
+) -> tuple[str, int, _PendingDir | None]:
+    current = pending.directory
     try:
         # Re-verify type, junction, device, and mtime between chunks.
         dir_info = _is_unchanged_dir_on_device(current, cutoff, device)
         if dir_info is None:
-            _evict_pending_dir_cache(current)
             return "changed", entries, None
-        names = _sorted_dir_names(current, dir_info)
-        start = 0 if after is None else bisect.bisect_right(names, str(after))
+        stat_key = (dir_info.st_dev, dir_info.st_ino, dir_info.st_mtime_ns)
+        if pending.names is not None and pending.stat_key == stat_key:
+            names = pending.names
+        else:
+            names = sorted(os.listdir(current))
+            pending.names = names
+            pending.stat_key = stat_key
+        start = (
+            0 if pending.after is None else bisect.bisect_right(names, pending.after)
+        )
         for idx in range(start, len(names)):
             name = names[idx]
             entry_path = os.path.join(current, name)
@@ -1052,7 +1051,6 @@ def _scan_pending_dir(
             info = os.lstat(entry_path)
             entries += 1
             if info.st_mtime >= cutoff:
-                _evict_pending_dir_cache(current)
                 return "changed", entries, None
             if (
                 stat.S_ISDIR(info.st_mode)
@@ -1062,25 +1060,23 @@ def _scan_pending_dir(
                 stack.append(entry_path)
             if entries >= max_entries or time.monotonic() >= deadline:
                 if idx + 1 < len(names):
-                    return "more", entries, {"dir": current, "after": name}
-                _evict_pending_dir_cache(current)
+                    pending.after = name
+                    return "more", entries, pending
                 return "done", entries, None
     except OSError:
-        _evict_pending_dir_cache(current)
         return "changed", entries, None
-    _evict_pending_dir_cache(current)
     return "done", entries, None
 
 
 def _scan_dir_bounded(
     current: str,
     cutoff: float,
-    device: int | None,
+    device: int,
     stack: list[str],
     entries: int,
     max_entries: int,
     deadline: float,
-) -> tuple[str, int, dict[str, Any] | None]:
+) -> tuple[str, int, _PendingDir | None]:
     entries_before = entries
     subdirs: list[str] = []
     try:
@@ -1105,63 +1101,161 @@ def _scan_dir_bounded(
                         return "more", entries_before, None
                     # A single directory exceeded the chunk budget: resume it
                     # in bounded sorted slices without double-counting progress.
-                    return "more", 0, {"dir": current, "after": None}
+                    return "more", 0, _PendingDir(directory=current)
     except OSError:
         return "changed", entries, None
     stack.extend(subdirs)
     return "done", entries, None
 
 
+def _advance_walk(
+    state: _WalkState, max_entries: int, deadline: float
+) -> tuple[str, int]:
+    entries = 0
+    if state.pending is not None:
+        step, entries, state.pending = _scan_pending_dir(
+            state.pending,
+            state.cutoff,
+            state.device,
+            state.stack,
+            entries,
+            max_entries,
+            deadline,
+        )
+        if step == "changed":
+            return "changed", entries
+        if step == "more":
+            return "more", entries
+
+    dirs_visited = 0
+    while state.stack and entries < max_entries and dirs_visited < max_entries:
+        if (entries > 0 or dirs_visited > 0) and time.monotonic() >= deadline:
+            break
+        current = state.stack.pop()
+        dirs_visited += 1
+        step, entries, state.pending = _scan_dir_bounded(
+            current,
+            state.cutoff,
+            state.device,
+            state.stack,
+            entries,
+            max_entries,
+            deadline,
+        )
+        if step == "changed":
+            return "changed", entries
+        if step == "more":
+            return "more", entries
+    has_more = bool(state.stack) or state.pending is not None
+    return ("more" if has_more else "unchanged"), entries
+
+
+def _start_freshness_walk(
+    args: dict[str, Any], max_entries: int, deadline: float
+) -> dict[str, Any]:
+    raw_path = args.get("path")
+    raw_cutoff = args.get("cutoff")
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path
+        or not isinstance(raw_cutoff, (int, float))
+        or isinstance(raw_cutoff, bool)
+        or not math.isfinite(raw_cutoff)
+    ):
+        return _chunk_result("changed", 0)
+    cutoff = float(raw_cutoff)
+    try:
+        top = os.lstat(raw_path)
+    except OSError:
+        return _chunk_result("unchanged", 0)
+    if top.st_mtime >= cutoff:
+        return _chunk_result("changed", 0)
+    state = _WalkState(cutoff=cutoff, device=top.st_dev, stack=[raw_path])
+    status, entries = _advance_walk(state, max_entries, deadline)
+    if status != "more":
+        return _chunk_result(status, entries)
+    walk_id = uuid4().hex
+    if not _store_walk(walk_id, state):
+        return _chunk_result("changed", entries)
+    return _chunk_result("more", entries, walk_id=walk_id)
+
+
+def _next_freshness_walk(
+    args: dict[str, Any], max_entries: int, deadline: float
+) -> dict[str, Any]:
+    raw_walk_id = args.get("walkId")
+    if not isinstance(raw_walk_id, str) or not raw_walk_id:
+        return _chunk_result("changed", 0)
+    state = _checkout_walk(raw_walk_id)
+    if state is None:
+        # Unknown, evicted, closed, or concurrently checked-out handle: fail closed.
+        return _chunk_result("changed", 0)
+    keep = False
+    try:
+        status, entries = _advance_walk(state, max_entries, deadline)
+        keep = status == "more"
+    finally:
+        stored = _checkin_walk(raw_walk_id, state, keep=keep)
+    if status == "more":
+        if not stored:
+            return _chunk_result("changed", entries)
+        return _chunk_result("more", entries, walk_id=raw_walk_id)
+    return _chunk_result(status, entries)
+
+
 def freshness_chunk(args: dict[str, Any]) -> dict[str, Any]:
     """One bounded DFS chunk of a freshness walk, safe to run in the
     background worker process.
 
-    ``args`` carries ``path``, ``cutoff``, optional ``device`` / ``stack`` /
-    ``pending`` (``None`` on the first chunk), and optional ``maxEntries`` /
-    ``maxSeconds``. Returns ``status`` (``"changed"`` | ``"unchanged"`` |
-    ``"more"``), ``entries`` checked in this chunk, ``device``, the remaining
-    ``stack``, and an optional mid-directory ``pending`` cursor.
+    Keeps the DFS stack, root device, and mid-directory cursor inside the
+    worker process behind an opaque ``walkId`` handle (bounded LRU table),
+    avoiding JSON round-trips of the DFS stack on every chunk.
+
+    Actions in ``args["action"]``:
+    - ``"start"``: begins a walk for ``path`` and ``cutoff`` (optional
+      ``maxEntries`` / ``maxSeconds``). Returns ``status`` (``"changed"`` |
+      ``"unchanged"`` | ``"more"``), ``entries``, and ``walkId`` when
+      ``status == "more"``.
+    - ``"next"``: advances the stored walk named by ``walkId``. Fails closed
+      as ``"changed"`` if ``walkId`` is unknown, evicted, or closed.
+    - ``"close"``: releases ``walkId`` if still held (idempotent).
     """
-    path = str(args["path"])
-    cutoff = float(args["cutoff"])
-    raw_device = args.get("device")
-    device = int(raw_device) if raw_device is not None else None
+    action = args.get("action")
+    if action == "close":
+        walk_id = args.get("walkId")
+        if isinstance(walk_id, str) and walk_id:
+            _close_walk(walk_id)
+        return {"status": "closed"}
+    if action not in {"start", "next"}:
+        return _chunk_result("changed", 0)
     max_entries = max(1, int(args.get("maxEntries", FRESHNESS_CHUNK_ENTRIES)))
+    max_seconds = float(args.get("maxSeconds", FRESHNESS_CHUNK_MAX_S))
+    if not math.isfinite(max_seconds):
+        return _chunk_result("changed", 0)
+    deadline = time.monotonic() + max_seconds
+    if action == "start":
+        return _start_freshness_walk(args, max_entries, deadline)
+    return _next_freshness_walk(args, max_entries, deadline)
 
-    stack, pending, device, early = _init_chunk_walk(
-        path, cutoff, args.get("stack"), args.get("pending"), device
-    )
-    if early is not None or stack is None:
-        return early or _chunk_result("unchanged", 0, device)
 
-    entries = 0
-    deadline = time.monotonic() + float(args.get("maxSeconds", FRESHNESS_CHUNK_MAX_S))
-    if pending is not None:
-        step, entries, pending = _scan_pending_dir(
-            pending, cutoff, device, stack, entries, max_entries, deadline
-        )
-        if step == "changed":
-            return _chunk_result("changed", entries, device)
-        if step == "more":
-            return _chunk_result("more", entries, device, stack, pending)
+def _chunk_request(path: Path, cutoff: float, walk_id: str | None) -> dict[str, Any]:
+    if walk_id is None:
+        return {
+            "action": "start",
+            "path": os.fspath(path),
+            "cutoff": cutoff,
+            "maxEntries": FRESHNESS_CHUNK_ENTRIES,
+        }
+    return {"action": "next", "walkId": walk_id, "maxEntries": FRESHNESS_CHUNK_ENTRIES}
 
-    dirs_visited = 0
-    while stack and entries < max_entries and dirs_visited < max_entries:
-        if (entries > 0 or dirs_visited > 0) and time.monotonic() >= deadline:
-            break
-        current = stack.pop()
-        dirs_visited += 1
-        step, entries, pending = _scan_dir_bounded(
-            current, cutoff, device, stack, entries, max_entries, deadline
-        )
-        if step == "changed":
-            return _chunk_result("changed", entries, device)
-        if step == "more":
-            return _chunk_result("more", entries, device, stack, pending)
-    has_more = bool(stack) or pending is not None
-    return _chunk_result(
-        "more" if has_more else "unchanged", entries, device, stack, pending
-    )
+
+def _close_walk_safely(chunk_runner: FreshnessChunkRunner, walk_id: str | None) -> None:
+    if walk_id is None:
+        return
+    try:
+        chunk_runner({"action": "close", "walkId": walk_id})
+    except Exception:
+        logger.debug("Failed to close freshness walk handle %s", walk_id, exc_info=True)
 
 
 def _walk_chunks(
@@ -1174,45 +1268,32 @@ def _walk_chunks(
     entries_offset: int = 0,
 ) -> tuple[Freshness, int]:
     total = entries_offset
-    device: int | None = None
-    stack: list[str] | None = None
-    pending: dict[str, Any] | None = None
-    while True:
-        if cancel is not None and cancel.is_set():
-            return Freshness.CANCELLED, total
-        result = chunk_runner({
-            "path": os.fspath(path),
-            "cutoff": cutoff,
-            "device": device,
-            "stack": stack,
-            "pending": pending,
-            "maxEntries": FRESHNESS_CHUNK_ENTRIES,
-        })
-        if cancel is not None and cancel.is_set():
-            return Freshness.CANCELLED, total
-        chunk_entries = int(result.get("entries", 0))
-        total += chunk_entries
-        if on_progress is not None and chunk_entries > 0:
-            on_progress(total)
-        status = result.get("status")
-        if status == "changed":
-            return Freshness.CHANGED, total
-        if status == "unchanged":
-            return Freshness.UNCHANGED, total
-        if status != "more":
-            return Freshness.CHANGED, total
-        raw_device = result.get("device")
-        device = int(raw_device) if raw_device is not None else None
-        raw_stack = result.get("stack")
-        next_pending, pending_ok = _parse_pending(result.get("pending"))
-        if (
-            not isinstance(raw_stack, list)
-            or not pending_ok
-            or (not raw_stack and next_pending is None)
-        ):
-            return Freshness.CHANGED, total
-        stack = [str(item) for item in raw_stack]
-        pending = next_pending
+    walk_id: str | None = None
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                return Freshness.CANCELLED, total
+            result = chunk_runner(_chunk_request(path, cutoff, walk_id))
+            status = result.get("status")
+            if status in {"changed", "unchanged"}:
+                walk_id = None
+            elif status == "more":
+                next_walk_id = result.get("walkId")
+                if not isinstance(next_walk_id, str) or not next_walk_id:
+                    return Freshness.CHANGED, total
+                walk_id = next_walk_id
+            if cancel is not None and cancel.is_set():
+                return Freshness.CANCELLED, total
+            chunk_entries = int(result.get("entries", 0))
+            total += chunk_entries
+            if on_progress is not None and chunk_entries > 0:
+                on_progress(total)
+            if status == "unchanged":
+                return Freshness.UNCHANGED, total
+            if status != "more":
+                return Freshness.CHANGED, total
+    finally:
+        _close_walk_safely(chunk_runner, walk_id)
 
 
 def _saved_session_places(
@@ -1251,6 +1332,7 @@ def _open_session_cwds(session_roots: Iterable[Path]) -> list[Path]:
 __all__ = [
     "FRESHNESS_CHUNK_ENTRIES",
     "FRESHNESS_CHUNK_JOB",
+    "FRESHNESS_MAX_WALKS",
     "FRESHNESS_RECHECK_AFTER_S",
     "RESERVATION_GRACE_S",
     "CleanProgress",

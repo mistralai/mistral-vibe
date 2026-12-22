@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 import fnmatch
 import glob
 import os
 from pathlib import Path
 import posixpath
+import re
 import shlex
 from typing import ClassVar, NamedTuple
 
@@ -25,6 +26,7 @@ from vibe.core.tools.builtins._shell_command_policy import (
     git_repository_requires_approval,
     has_option_guardrails,
     path_candidates,
+    reads_only,
 )
 from vibe.core.tools.builtins._shell_permission_analysis import (
     ShellArgument,
@@ -51,6 +53,7 @@ from vibe.core.tools.utils import (
     shell_path_scope_root,
     ungranted_paths,
 )
+from vibe.core.utils.bash_parser import parse_bash
 from vibe.core.utils.shell import uses_posix_shell
 from vibe.core.workspace import Workspace
 from vibe.permissions import PathGrantScope, path_grant_pattern
@@ -459,6 +462,8 @@ class _WrapperGrammar:
     leading_operands: int = 0
     skips_assignments: bool = False
     dash_is_flag: bool = False
+    short_optional_values_take_next_operand: bool = False
+    assignments_between_options: re.Pattern[str] | None = None
 
 
 _POSIX_COMMAND_WRAPPERS = {
@@ -591,7 +596,9 @@ def _appends_input_operands(options: dict[str, str]) -> bool:
     return not options.keys() & {"I", "i", "o", "--open-tty", "--replace"}
 
 
-def _wrapper_option_width(token: str, grammar: _WrapperGrammar) -> int | None:
+def _wrapper_option_width(
+    token: str, grammar: _WrapperGrammar, following: str | None = None
+) -> int | None:
     """Tokens one wrapper option occupies, or ``None`` outside the grammar."""
     if token.startswith("--"):
         return _wrapper_long_option_width(token, grammar)
@@ -601,11 +608,26 @@ def _wrapper_option_width(token: str, grammar: _WrapperGrammar) -> int | None:
         if option in grammar.short_flags:
             continue
         if option in grammar.short_optional_values:
-            return 1
+            takes_next_operand = (
+                grammar.short_optional_values_take_next_operand
+                and position == len(token)
+                and following is not None
+                and not following.startswith("-")
+            )
+            return 2 if takes_next_operand else 1
         if option in grammar.short_values:
             return 1 if position < len(token) else 2
         return None
     return 1
+
+
+def _word_after(tokens: list[str], index: int) -> str | None:
+    return tokens[index + 1] if index + 1 < len(tokens) else None
+
+
+def _assignment_between_options(token: str, grammar: _WrapperGrammar) -> bool:
+    pattern = grammar.assignments_between_options
+    return pattern is not None and pattern.match(token) is not None
 
 
 def _wrapped_command(tokens: list[str], grammar: _WrapperGrammar) -> list[str] | None:
@@ -616,9 +638,12 @@ def _wrapped_command(tokens: list[str], grammar: _WrapperGrammar) -> list[str] |
         if token == "--":
             index += 1
             break
+        if _assignment_between_options(token, grammar):
+            index += 1
+            continue
         if not token.startswith("-") or (token == "-" and not grammar.dash_is_flag):
             break
-        width = _wrapper_option_width(token, grammar)
+        width = _wrapper_option_width(token, grammar, _word_after(tokens, index))
         if width is None:
             return None
         index += width
@@ -659,6 +684,7 @@ def _posix_cwd_is_opaque(tokens: list[str]) -> bool:
 
 def _sensitive_command_arguments(
     command_parts: list[str],
+    read_commands: Callable[[str], list[str]] = shell_read_commands,
 ) -> tuple[list[_SensitiveCommand], bool]:
     commands: list[_SensitiveCommand] = []
     unknown = False
@@ -712,9 +738,632 @@ def _sensitive_command_arguments(
                 # working directory. Keep that order when binding operands.
                 pending[0:0] = [
                     queued._replace(arguments=shell_arguments(part))
-                    for part in shell_read_commands(" ".join(tokens[1:]))
+                    for part in read_commands(" ".join(tokens[1:]))
                 ]
     return commands, unknown
+
+
+# sudo's is_envar test for a word between its options.
+_POSSIBLE_SUDO_ASSIGNMENT = re.compile(r"(?![-/]).*=", re.DOTALL)
+_CERTAIN_SUDO_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SUDO_OPTIONS = _WrapperGrammar(
+    short_flags=frozenset("ABbEeHiKklNnPSsVv"),
+    short_values=frozenset("aCcDgpRrTtUu"),
+    short_optional_values=frozenset("h"),
+    long_flags=frozenset({
+        "--askpass",
+        "--background",
+        "--bell",
+        "--edit",
+        "--help",
+        "--list",
+        "--login",
+        "--no-update",
+        "--non-interactive",
+        "--preserve-groups",
+        "--remove-timestamp",
+        "--reset-timestamp",
+        "--set-home",
+        "--shell",
+        "--stdin",
+        "--validate",
+        "--version",
+    }),
+    long_values=frozenset({
+        "--auth-type",
+        "--chdir",
+        "--chroot",
+        "--close-from",
+        "--command-timeout",
+        "--group",
+        "--host",
+        "--login-class",
+        "--other-user",
+        "--prompt",
+        "--role",
+        "--type",
+        "--user",
+    }),
+    long_optional_values=frozenset({"--preserve-env"}),
+    skips_assignments=True,
+    short_optional_values_take_next_operand=True,
+    assignments_between_options=_POSSIBLE_SUDO_ASSIGNMENT,
+)
+_SUDO_CERTAIN_OPTIONS = replace(
+    _SUDO_OPTIONS, assignments_between_options=_CERTAIN_SUDO_ASSIGNMENT
+)
+_DOAS_OPTIONS = _WrapperGrammar(
+    short_flags=frozenset("Lns"), short_values=frozenset("Cu")
+)
+_PKEXEC_OPTIONS = _WrapperGrammar(
+    short_values=frozenset("u"),
+    long_flags=frozenset({
+        "--disable-internal-agent",
+        "--help",
+        "--keep-cwd",
+        "--version",
+    }),
+    long_values=frozenset({"--user"}),
+)
+_RUN0_OPTIONS = _WrapperGrammar(
+    short_flags=frozenset("hV"),
+    short_values=frozenset("Dgu"),
+    long_flags=frozenset({"--help", "--no-ask-password", "--version"}),
+    long_values=frozenset({
+        "--area",
+        "--background",
+        "--chdir",
+        "--description",
+        "--group",
+        "--lightweight",
+        "--machine",
+        "--nice",
+        "--property",
+        "--setenv",
+        "--shell-prompt-prefix",
+        "--slice",
+        "--unit",
+        "--user",
+    }),
+)
+_SU_OPTIONS = _WrapperGrammar(
+    short_flags=frozenset("PVfhlmp"),
+    short_values=frozenset("Gcgsw"),
+    long_flags=frozenset({
+        "--fast",
+        "--help",
+        "--login",
+        "--preserve-environment",
+        "--pty",
+        "--version",
+    }),
+    long_values=frozenset({
+        "--command",
+        "--group",
+        "--session-command",
+        "--shell",
+        "--supp-group",
+        "--whitelist-environment",
+    }),
+)
+_FISH_OPTIONS = _WrapperGrammar(
+    short_flags=frozenset("hilNnPv"),
+    short_values=frozenset("CcDdfop"),
+    long_flags=frozenset({
+        "--help",
+        "--interactive",
+        "--login",
+        "--no-config",
+        "--no-execute",
+        "--print-debug-categories",
+        "--print-rusage-self",
+        "--private",
+        "--version",
+    }),
+    long_values=frozenset({
+        "--command",
+        "--debug",
+        "--debug-output",
+        "--debug-stack-frames",
+        "--features",
+        "--init-command",
+        "--profile",
+        "--profile-startup",
+    }),
+)
+_FISH_SCRIPT_OPTIONS = frozenset({"-C", "-c", "--command", "--init-command"})
+_PRIVILEGE_COMMANDS = {"sudo": _SUDO_OPTIONS, "doas": _DOAS_OPTIONS}
+_SUDO_NAMES = frozenset({"sudo", "sudoedit"})
+_SHELL_LONG_OPTIONS_WITH_VALUE = frozenset({"--init-file", "--rcfile"})
+_SUDO_STDIN_PASSWORD = frozenset({"-S", "--stdin"})
+_SUDO_ASKPASS_ASSIGNMENT = re.compile(r"(?<![\w${])SUDO_ASKPASS\+?=[^\s;&|]*")
+_SUDO_ASKPASS_NAME = re.compile(r"(?<![\w${])SUDO_ASKPASS\b")
+_DECLARATION = re.compile(r"\b(?:declare|export|local|readonly|set|setenv|typeset)\b")
+_SIMPLE_COMMAND_END = re.compile(r"[\n;&|]")
+_NO_TERMINAL_PROMPT = frozenset({"-A", "--askpass", "-n", "--non-interactive"})
+
+
+class _PromptingCommand(NamedTuple):
+    options: _WrapperGrammar
+    options_without_prompt: frozenset[str]
+    silent_form: str | None
+
+
+_PROMPTING_COMMANDS = {
+    "doas": _PromptingCommand(_DOAS_OPTIONS, frozenset({"-C", "-L", "-n"}), "doas -n"),
+    "pkexec": _PromptingCommand(
+        _PKEXEC_OPTIONS,
+        frozenset({"--disable-internal-agent", "--help", "--version"}),
+        "pkexec --disable-internal-agent",
+    ),
+    "run0": _PromptingCommand(
+        _RUN0_OPTIONS,
+        frozenset({"--no-ask-password", "-h", "--help", "-V", "--version"}),
+        "run0 --no-ask-password",
+    ),
+    "su": _PromptingCommand(
+        _SU_OPTIONS, frozenset({"-h", "--help", "-V", "--version"}), None
+    ),
+    "sudo": _PromptingCommand(_SUDO_CERTAIN_OPTIONS, _NO_TERMINAL_PROMPT, "sudo -n"),
+    "sudoedit": _PromptingCommand(
+        _SUDO_CERTAIN_OPTIONS, _NO_TERMINAL_PROMPT, "sudoedit -n"
+    ),
+}
+_SUDO_OPTIONS_WITHOUT_PROMPT = frozenset({
+    "-K",
+    "-V",
+    "-h",
+    "-k",
+    "--help",
+    "--remove-timestamp",
+    "--reset-timestamp",
+    "--version",
+})
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=")
+_EXPANSION_MARKS = frozenset("$`{")
+_EXPANSION_PUNCTUATION = str.maketrans("", "", "$`{}()'\",")
+
+
+def _expands(word: str) -> bool:
+    return not _EXPANSION_MARKS.isdisjoint(word)
+
+
+def _expansion_text(word: str) -> str:
+    return word.translate(_EXPANSION_PUNCTUATION)
+
+
+def _read_options(
+    tokens: list[str], grammar: _WrapperGrammar
+) -> tuple[set[str], list[str]]:
+    spelled: set[str] = set()
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if _assignment_between_options(token, grammar):
+            index += 1
+            continue
+        if token in {"-", "--"}:
+            break
+        if not token.startswith("-"):
+            return spelled, (tokens[index:] if _expands(token) else [])
+        width = _wrapper_option_width(token, grammar, _word_after(tokens, index))
+        if width is None:
+            return spelled, tokens[index:]
+        if token.startswith("--"):
+            spelled.add(token.partition("=")[0])
+        else:
+            for option in token[1:]:
+                spelled.add(f"-{option}")
+                if option in grammar.short_values | grammar.short_optional_values:
+                    break
+        index += width
+    return spelled, []
+
+
+def _spelled_options(tokens: list[str], grammar: _WrapperGrammar) -> set[str]:
+    return _read_options(tokens, grammar)[0]
+
+
+def _may_spell_sudo_stdin(word: str) -> bool:
+    if not word.startswith("-"):
+        return _expands(word) and any(
+            _may_spell_sudo_stdin(part) for part in _expansion_text(word).split()
+        )
+    if _expands(word):
+        return True
+    if word.startswith("--"):
+        return len(word) > len("--") and "--stdin".startswith(word)
+    return "S" in word
+
+
+def _hands_sudo_stdin(tokens: list[str]) -> bool:
+    spelled, unread = _read_options(tokens, _SUDO_OPTIONS)
+    return bool(spelled & _SUDO_STDIN_PASSWORD) or any(
+        _may_spell_sudo_stdin(word) for word in unread
+    )
+
+
+def _names_sudo(word: str) -> bool:
+    return _expands(word) and "sudo" in _expansion_text(word).lower()
+
+
+def _last_path_part(word: str) -> str:
+    start = 0
+    closers: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(word):
+        character = word[index]
+        if quote:
+            if character == "\\" and quote != "'":
+                index += 1
+            elif character == quote[-1]:
+                quote = ""
+        elif closers and word.startswith("$'", index):
+            quote = "$'"
+            index += 1
+        elif closers and character in "'\"":
+            quote = character
+        elif closers and character == "\\":
+            index += 1
+        elif character == "`" and closers[-1:] == ["`"]:
+            closers.pop()
+        elif character == "`":
+            closers.append("`")
+        elif character == "$" and word[index + 1 : index + 2] in {"(", "{"}:
+            closers.append(")" if word[index + 1] == "(" else "}")
+            index += 1
+        elif closers and character in "({":
+            closers.append(")" if character == "(" else "}")
+        elif closers and character == closers[-1]:
+            closers.pop()
+        elif character == "/" and not closers:
+            start = index + 1
+        index += 1
+    if (quote or closers) and not _names_sudo(word[start:]):
+        return posixpath.basename(word)
+    return word[start:]
+
+
+def _command_name(word: str) -> str:
+    name = _last_path_part(word)
+    return "sudo" if _names_sudo(name) else name.lower()
+
+
+def _option_values(
+    tokens: list[str], grammar: _WrapperGrammar, wanted: frozenset[str]
+) -> list[str]:
+    values: list[str] = []
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--" or not token.startswith("-") or token == "-":
+            break
+        width = _wrapper_option_width(token, grammar, _word_after(tokens, index))
+        if width is None:
+            break
+        following = tokens[index + 1] if width > 1 and index + 1 < len(tokens) else ""
+        if token.startswith("--"):
+            name, _, attached = token.partition("=")
+            if name in wanted:
+                values.append(attached or following)
+        else:
+            for position, option in enumerate(token[1:], start=2):
+                if option in grammar.short_values:
+                    if f"-{option}" in wanted:
+                        values.append(token[position:] or following)
+                    break
+        index += width
+    return values
+
+
+def _shell_scripts(tokens: list[str]) -> list[str]:
+    interpreter = _command_name(tokens[0])
+    if interpreter == "fish":
+        return _option_values(tokens, _FISH_OPTIONS, _FISH_SCRIPT_OPTIONS)
+    if interpreter not in _POSIX_OPAQUE_INTERPRETERS:
+        return []
+    reads_script = False
+    index = 1
+    while index < len(tokens) and tokens[index][:1] in {"-", "+"}:
+        token = tokens[index]
+        index += 1
+        if token in {"-", "--"}:
+            break
+        if token.startswith("--"):
+            name, equals, value = token.partition("=")
+            if name == "--command" and equals:
+                return [value]
+            reads_script = reads_script or name == "--command"
+            index += name in _SHELL_LONG_OPTIONS_WITH_VALUE
+            continue
+        reads_script = reads_script or (token[0] == "-" and "c" in token)
+        index += sum(option in "oO" for option in token[1:])
+    return [tokens[index]] if reads_script and index < len(tokens) else []
+
+
+_ENV_READ_OPTIONS = replace(
+    _POSIX_COMMAND_WRAPPERS["env"],
+    short_values=_POSIX_COMMAND_WRAPPERS["env"].short_values | {"C", "S"},
+    long_values=_POSIX_COMMAND_WRAPPERS["env"].long_values
+    | {"--chdir", "--split-string"},
+)
+
+
+def _env_option_value(token: str, following: str, short: str, long: str) -> str | None:
+    if token.startswith("--"):
+        name, _, attached = token.partition("=")
+        return (attached or following) if name == long else None
+    letters = token[1:].lstrip("".join(_ENV_READ_OPTIONS.short_flags))
+    return (letters[1:] or following) if letters.startswith(short) else None
+
+
+def _env_split_command(tokens: list[str]) -> list[str] | None:
+    if _command_name(tokens[0]) != "env":
+        return None
+    changes_directory = False
+    index = 1
+    while index < len(tokens) and tokens[index][:1] == "-" and tokens[index] != "--":
+        token = tokens[index]
+        width = _wrapper_option_width(token, _ENV_READ_OPTIONS)
+        if width is None or index + width > len(tokens):
+            return None
+        following = tokens[index + 1] if width > 1 else ""
+        index += width
+        if _env_option_value(token, following, "C", "--chdir") is not None:
+            changes_directory = True
+            continue
+        text = _env_option_value(token, following, "S", "--split-string")
+        if text is None:
+            continue
+        # env -S also expands ${VAR} and its own backslash escapes, which
+        # shlex would read differently.
+        if (
+            "$" in text
+            or "\\" in text
+            or any(
+                not isinstance(argument, ShellArgument) or argument.dynamic
+                for argument in tokens[1:index]
+            )
+        ):
+            return None
+        try:
+            return ["env", *shlex.split(text), *tokens[index:]]
+        except ValueError:
+            return None
+    return ["env", *tokens[index:]] if changes_directory else None
+
+
+_COMMAND_READ_BUDGET_PER_CHARACTER = 16
+_MINIMUM_COMMAND_READ_BUDGET = 4096
+_MAX_COMMAND_SYNTAX_DEPTH = 64
+
+
+class _CommandReadBudgetSpent(Exception):
+    pass
+
+
+def _nests_deeper_than(text: str, depth_limit: int) -> bool:
+    pending = [(parse_bash(text.encode("utf-8")).root_node, 1)]
+    while pending:
+        node, depth = pending.pop()
+        if depth > depth_limit:
+            return True
+        pending.extend((child, depth + 1) for child in node.children)
+    return False
+
+
+@dataclass
+class _CommandReader:
+    remaining: int
+    seen: set[str] = field(default_factory=set)
+
+    def spend(self, text: str) -> str:
+        self.remaining -= len(text)
+        if self.remaining < 0:
+            raise _CommandReadBudgetSpent
+        return text
+
+    def read(self, text: str) -> list[str]:
+        commands = [
+            command
+            for command in dict.fromkeys(shell_read_commands(self.spend(text)))
+            if command not in self.seen
+        ]
+        for command in commands:
+            if _nests_deeper_than(self.spend(command), _MAX_COMMAND_SYNTAX_DEPTH):
+                raise _CommandReadBudgetSpent
+        self.seen.update(commands)
+        return commands
+
+
+def _read_commands(text: str, reader: _CommandReader) -> list[str]:
+    return [shlex.join(shell_arguments(command)) for command in reader.read(text)]
+
+
+def _without_assignments(tokens: list[str]) -> list[str]:
+    index = 0
+    while index < len(tokens) and _ASSIGNMENT.match(tokens[index]):
+        index += 1
+    return tokens[index:] if index else tokens
+
+
+def _elevated_command(tokens: list[str]) -> list[str]:
+    grammar = _PRIVILEGE_COMMANDS.get(_command_name(tokens[0]))
+    return (_wrapped_command(tokens, grammar) or []) if grammar else []
+
+
+_COMMANDS_FOLLOWED = frozenset({"builtin", "command", "exec"})
+_COMMANDS_READ = frozenset({
+    *_SUDO_NAMES,
+    *_PRIVILEGE_COMMANDS,
+    *_POSIX_OPAQUE_INTERPRETERS,
+    *_POSIX_COMMAND_WRAPPERS,
+    *_COMMANDS_FOLLOWED,
+    "eval",
+})
+_COMMANDS_UNWRAPPED = frozenset({*_POSIX_COMMAND_WRAPPERS, *_COMMANDS_FOLLOWED, "eval"})
+
+
+def _follows_its_command(tokens: list[str]) -> bool:
+    name = _command_name(tokens[0])
+    wrapper = _POSIX_COMMAND_WRAPPERS.get(name)
+    if wrapper is not None:
+        return _wrapped_command(tokens, wrapper) is not None
+    if name == "eval":
+        return all(
+            isinstance(token, ShellArgument) and not token.dynamic
+            for token in tokens[1:]
+        )
+    return name in _COMMANDS_FOLLOWED
+
+
+def _next_command_read(tokens: list[str]) -> list[str]:
+    for index in range(1, len(tokens)):
+        name = _command_name(tokens[index])
+        if name in _COMMANDS_READ:
+            word = name if _expands(tokens[index]) else tokens[index]
+            return [word, *tokens[index + 1 :]]
+    return []
+
+
+def _commands_run(
+    command: str, *, past_unread_commands: bool = False
+) -> Iterator[list[str]]:
+    reader = _CommandReader(
+        max(
+            _MINIMUM_COMMAND_READ_BUDGET,
+            _COMMAND_READ_BUDGET_PER_CHARACTER * len(command),
+        )
+    )
+    pending = [_read_commands(command, reader)]
+    while pending:
+        commands, _ = _sensitive_command_arguments(pending.pop(0), reader.read)
+        for read in commands:
+            tokens = _without_assignments(read.arguments)
+            if not tokens:
+                continue
+            while elevated := _elevated_command(tokens):
+                yield tokens
+                tokens = elevated
+            if tokens is not read.arguments:
+                pending.append([reader.spend(shlex.join(tokens))])
+                continue
+            yield tokens
+            name = _command_name(tokens[0])
+            if name in _COMMANDS_UNWRAPPED and tokens[0] != name:
+                pending.append([reader.spend(shlex.join([name, *tokens[1:]]))])
+            pending.extend(
+                _read_commands(script, reader) for script in _shell_scripts(tokens)
+            )
+            if split := _env_split_command(tokens):
+                pending.append([reader.spend(shlex.join(split))])
+            if (
+                past_unread_commands
+                and not _follows_its_command(tokens)
+                and not reads_only(tokens)
+                and (following := _next_command_read(tokens))
+            ):
+                pending.append([reader.spend(shlex.join(following))])
+
+
+def sudo_password_handoff(command: str) -> str | None:
+    # No person types into an agent's standard input, so the password that
+    # `sudo -S` reads there is always one the agent supplies.
+    handoff = next(
+        (
+            shlex.join(tokens)
+            for tokens in _commands_run(command, past_unread_commands=True)
+            if _command_name(tokens[0]) in _SUDO_NAMES and _hands_sudo_stdin(tokens)
+        ),
+        None,
+    )
+    return handoff or _sudo_askpass_setting(command)
+
+
+def _sudo_askpass_setting(command: str) -> str | None:
+    if "SUDO_ASKPASS" not in command:
+        return None
+    if assignment := _SUDO_ASKPASS_ASSIGNMENT.search(command):
+        return assignment.group()
+    for segment in _SIMPLE_COMMAND_END.split(command):
+        declaration = _DECLARATION.search(segment)
+        if declaration and _SUDO_ASKPASS_NAME.search(segment, declaration.end()):
+            return segment.strip()
+    return None
+
+
+def environment_password_handoff(environment: object) -> str | None:
+    if not isinstance(environment, Mapping) or "SUDO_ASKPASS" not in environment:
+        return None
+    return f"SUDO_ASKPASS={environment['SUDO_ASKPASS']}"
+
+
+def _is_sudo_flag(token: str, following: str | None) -> bool:
+    if token in {"-", "--"} or not token.startswith("-"):
+        return False
+    if _wrapper_option_width(token, _SUDO_OPTIONS, following) != 1:
+        return False
+    takes_value = _SUDO_OPTIONS.short_values | _SUDO_OPTIONS.short_optional_values
+    return token.startswith("--") or not set(token[1:-1]) & takes_value
+
+
+def _only_sudo_flags(tokens: list[str]) -> bool:
+    return all(
+        _is_sudo_flag(token, _word_after(tokens, index))
+        for index, token in enumerate(tokens[1:], start=1)
+    )
+
+
+def _sudo_never_prompts(tokens: list[str], spelled: set[str]) -> bool:
+    return spelled <= _SUDO_OPTIONS_WITHOUT_PROMPT and _only_sudo_flags(tokens)
+
+
+def terminal_password_prompt(command: str) -> list[str] | None:
+    for tokens in _commands_run(command):
+        name = _command_name(tokens[0])
+        prompting = _PROMPTING_COMMANDS.get(name)
+        if prompting is None:
+            continue
+        spelled = _spelled_options(tokens, prompting.options)
+        if spelled & prompting.options_without_prompt or (
+            name in _SUDO_NAMES and _sudo_never_prompts(tokens, spelled)
+        ):
+            continue
+        return tokens
+    return None
+
+
+def terminal_password_refusal(tokens: list[str]) -> str:
+    refusal = (
+        f"Command denied: '{shlex.join(tokens)}' would wait at a password prompt"
+        " in a background terminal, where only the agent could type the password."
+    )
+    prompting = _PROMPTING_COMMANDS.get(_command_name(tokens[0]))
+    if prompting is None or prompting.silent_form is None:
+        return (
+            f"{refusal} su has no option to fail instead of prompting: ask the user"
+            " to run it themselves."
+        )
+    return (
+        f"{refusal} Run it with {prompting.silent_form}, which never prompts in a"
+        " terminal, or ask the user to run it themselves."
+    )
+
+
+def sudo_password_refusal(command: str) -> str:
+    return (
+        f"Command denied: '{command}' hands sudo a password. Vibe never lets the"
+        " agent type or guess a password. Do not retry with another password:"
+        " ask the user to run this command themselves, or to set up passwordless"
+        " sudo for it."
+    )
+
+
+UNCHECKED_PASSWORD_REFUSAL = (
+    "Command denied: Vibe could not check whether this command hands sudo a"
+    " password, so it does not run it. Ask the user to run it themselves."
+)
 
 
 def _sensitive_read_targets(

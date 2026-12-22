@@ -1,13 +1,23 @@
 use std::collections::{BTreeSet, HashSet};
 
-use super::{ScoredSearchDocument, SearchDocument};
+use super::{ConnectorSkills, ScoredSearchDocument, SearchDocument};
+use crate::core::helpers::single_line;
 
-/// `guidance`: the documents whose connector guidance this result prints.
+/// One connector entry that a result prints, and whether the entry holds the connector's
+/// guidance text.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GuidanceEntry {
+    pub(crate) document: SearchDocument,
+    pub(crate) shows_guidance: bool,
+}
+
+/// `guidance`: the connector entries this result prints.
 pub(crate) fn format_best_match_results(
     has_more_results: bool,
     related_function_count: usize,
     results: &[ScoredSearchDocument],
-    guidance: &[SearchDocument],
+    guidance: &[GuidanceEntry],
+    skills: &ConnectorSkills,
 ) -> String {
     let tool_results = results
         .iter()
@@ -42,7 +52,7 @@ pub(crate) fn format_best_match_results(
     ));
     if !guidance.is_empty() {
         sections.push(String::new());
-        sections.push(format_connector_guidance_documents(guidance));
+        sections.push(format_connector_guidance_documents(guidance, skills));
     }
     sections.join("\n")
 }
@@ -78,7 +88,10 @@ pub(crate) fn format_candidate_function_names(
         .join("\n")
 }
 
-pub(crate) fn format_all_connector_capabilities_results(documents: &[SearchDocument]) -> String {
+pub(crate) fn format_all_connector_capabilities_results(
+    documents: &[SearchDocument],
+    skills: &ConnectorSkills,
+) -> String {
     let mut functions = documents
         .iter()
         .filter_map(|document| match document {
@@ -90,10 +103,20 @@ pub(crate) fn format_all_connector_capabilities_results(documents: &[SearchDocum
         })
         .collect::<Vec<_>>();
     functions.sort();
-    let notices = documents
+    // Notices, and, for a connected connector that lists skills, an entry with its skills and
+    // without its guidance text, which this mode does not print.
+    let mut seen = HashSet::new();
+    let guidance = documents
         .iter()
-        .filter(|document| matches!(document, SearchDocument::IntegrationNotice { .. }))
-        .cloned()
+        .filter_map(|document| {
+            let shows_guidance = matches!(document, SearchDocument::IntegrationNotice { .. });
+            ((shows_guidance || skills.lists(document.integration_name()))
+                && seen.insert(document.integration_name()))
+            .then(|| GuidanceEntry {
+                document: document.clone(),
+                shows_guidance,
+            })
+        })
         .collect::<Vec<_>>();
     let mut sections = vec![
         format_search_result_frontmatter(
@@ -101,7 +124,7 @@ pub(crate) fn format_all_connector_capabilities_results(documents: &[SearchDocum
             count_unique_connectors(documents),
             functions.len(),
             functions.len(),
-            Some(notices.len()),
+            Some(guidance.len()),
             None,
             None,
             &[],
@@ -121,9 +144,9 @@ pub(crate) fn format_all_connector_capabilities_results(documents: &[SearchDocum
                 .join("\n")
         },
     ];
-    if !notices.is_empty() {
+    if !guidance.is_empty() {
         sections.push(String::new());
-        sections.push(format_connector_guidance_documents(&notices));
+        sections.push(format_connector_guidance_documents(&guidance, skills));
     }
     sections.join("\n")
 }
@@ -353,49 +376,68 @@ pub(crate) fn format_tool_function_declaration(document: &SearchDocument, index:
     )
 }
 
-/// One document per connector whose guidance a result prints. A connector notice, such as a
-/// sign-in request, always prints: it is all the result says about a connector with no tools to
-/// call. A callable connector's guidance prints only in the first result of the Turn that holds
-/// one of its tools.
+/// One entry per connector that a result prints. A connector notice, such as a sign-in request,
+/// always prints: it is all the result says about a connector with no tools to call. A callable
+/// connector's guidance prints only in the first result of the Turn that holds one of its tools.
+/// The skills of a callable connector print in every result that holds one of its tools.
 pub(crate) fn connector_guidance_documents(
     documents: &[SearchDocument],
+    skills: &ConnectorSkills,
     guidance_shown: &BTreeSet<String>,
-) -> Vec<SearchDocument> {
+) -> Vec<GuidanceEntry> {
     let mut seen = HashSet::new();
     documents
         .iter()
-        .filter(|document| {
-            let prints = match document {
-                SearchDocument::IntegrationNotice { .. } => true,
+        .filter_map(|document| {
+            let (shows_guidance, prints) = match document {
+                SearchDocument::IntegrationNotice { .. } => (true, true),
                 SearchDocument::ToolFunction {
                     integration_name,
                     integration_description,
                     ..
                 } => {
-                    !integration_description.trim().is_empty()
-                        && !guidance_shown.contains(integration_name)
+                    let shows_guidance = !integration_description.trim().is_empty()
+                        && !guidance_shown.contains(integration_name);
+                    (
+                        shows_guidance,
+                        shows_guidance || skills.lists(integration_name),
+                    )
                 }
             };
-            prints && seen.insert(document.integration_name().to_string())
+            (prints && seen.insert(document.integration_name().to_string())).then(|| {
+                GuidanceEntry {
+                    document: document.clone(),
+                    shows_guidance,
+                }
+            })
         })
-        .cloned()
         .collect()
 }
 
-pub(crate) fn format_connector_guidance_documents(documents: &[SearchDocument]) -> String {
-    let entries = documents
+pub(crate) fn format_connector_guidance_documents(
+    entries: &[GuidanceEntry],
+    skills: &ConnectorSkills,
+) -> String {
+    let formatted = entries
         .iter()
-        .map(format_connector_guidance_entry)
+        .map(|entry| format_connector_guidance_entry(entry, skills))
         .collect::<Vec<_>>();
-    let connector_guidance =
-        format_xml_tag("connector-guidance", &format!("\n{}\n", entries.join("\n")));
-    let mut sections = vec![
-        "# Connector Guidance".to_string(),
-        String::new(),
-        connector_guidance,
-    ];
-    let authentication_required = documents
+    let connector_guidance = format_xml_tag(
+        "connector-guidance",
+        &format!("\n{}\n", formatted.join("\n")),
+    );
+    let mut sections = vec!["# Connector Guidance".to_string(), String::new()];
+    if entries
         .iter()
+        .any(|entry| lists_skills(&entry.document, skills))
+    {
+        sections.push(skills.note.clone());
+        sections.push(String::new());
+    }
+    sections.push(connector_guidance);
+    let authentication_required = entries
+        .iter()
+        .map(|entry| &entry.document)
         .filter_map(|document| match document {
             SearchDocument::IntegrationNotice {
                 integration_name,
@@ -414,7 +456,18 @@ pub(crate) fn format_connector_guidance_documents(documents: &[SearchDocument]) 
     sections.join("\n")
 }
 
-pub(crate) fn format_connector_guidance_entry(document: &SearchDocument) -> String {
+/// Whether a result lists skills in this document's connector entry: only a connected connector,
+/// one whose tools the model can call, lists them.
+fn lists_skills(document: &SearchDocument, skills: &ConnectorSkills) -> bool {
+    matches!(document, SearchDocument::ToolFunction { .. })
+        && skills.lists(document.integration_name())
+}
+
+pub(crate) fn format_connector_guidance_entry(
+    entry: &GuidanceEntry,
+    skills: &ConnectorSkills,
+) -> String {
+    let document = &entry.document;
     let (status, connector_id) = match document {
         SearchDocument::IntegrationNotice {
             connector_id: Some(connector_id),
@@ -444,8 +497,29 @@ pub(crate) fn format_connector_guidance_entry(document: &SearchDocument) -> Stri
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    if !guidance.is_empty() {
+    if entry.shows_guidance && !guidance.is_empty() {
         lines.push(format!("    {}", format_xml_tag("guidance", &guidance)));
+    }
+    if lists_skills(document, skills) {
+        let skill_entries = skills
+            .of(document.integration_name())
+            .map(|skill| {
+                let fields = [
+                    format_xml_tag("name", &single_line(&skill.name)),
+                    format_xml_tag("description", &single_line(&skill.description)),
+                ]
+                .map(|field| format!("        {field}"))
+                .join("\n");
+                format!(
+                    "      {}",
+                    format_xml_tag("skill", &format!("\n{fields}\n      "))
+                )
+            })
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "    {}",
+            format_xml_tag("skills", &format!("\n{}\n    ", skill_entries.join("\n")))
+        ));
     }
     let element = format_xml_tag("connector", &format!("\n{}\n", lines.join("\n")));
     let mut element_lines = element.lines().map(ToString::to_string).collect::<Vec<_>>();

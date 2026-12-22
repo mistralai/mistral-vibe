@@ -13,32 +13,15 @@ use crate::server::{CliAuthMechanism, Client};
 
 /// Whether the connection uses CLI OIDC for first-party Mistral requests.
 /// Prefers the server-bound mechanism from `initialize` / setup rebinds;
-/// falls back to the rollout flag only for the pre-initialize window or older
-/// servers that omit `cliAuthMechanism` (counterpart to
+/// defaults to OIDC for the pre-initialize window or older servers that omit
+/// `cliAuthMechanism` (counterpart to
 /// `setup::wizard::context::OnboardingContext::from_status`).
 pub fn uses_oidc_for_client(client: Option<&Client>) -> bool {
     match client.and_then(Client::cli_auth_mechanism) {
         Some(CliAuthMechanism::Oidc) => true,
         Some(CliAuthMechanism::ApiKey) => false,
-        None => env_flag_enabled(),
+        None => true,
     }
-}
-
-/// Legacy rollout-flag fallback, used only when talking to an older app-server
-/// that omits `cliAuthMechanism`.
-pub fn env_flag_enabled() -> bool {
-    env_flag_enabled_from(std::env::var("VIBE_CLI_OIDC_ENABLED").ok().as_deref())
-}
-
-/// Cross-platform opt-out rule for `VIBE_CLI_OIDC_ENABLED`: enabled unless
-/// explicitly set to `0`, `false`, `no`, or `off` (case-insensitive).
-pub fn env_flag_enabled_from(raw: Option<&str>) -> bool {
-    raw.is_none_or(|value| {
-        !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
 }
 
 // Present on Windows while a legacy Credential Manager or 3.2.3 overflow

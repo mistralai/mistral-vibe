@@ -8,7 +8,7 @@ use vibe_rs::config::{self, Pane};
 use vibe_rs::config_fields;
 use vibe_rs::focus::tab_navigates;
 
-use crate::support::{key, stub};
+use crate::support::{key, render, rows, stub};
 
 fn field(name: &str, group: &str, popular: bool) -> Value {
     json!({"name": name, "group": group, "popular": popular, "path": format!("/{name}"), "kind": "int", "value": 1})
@@ -321,4 +321,61 @@ fn a_reload_refreshes_the_open_editors_field_and_keeps_a_changed_draft() {
     config::apply_loaded(&mut app, loaded);
     assert_eq!(shadow(&mut app, 0).as_deref(), Some("environment"));
     assert_eq!(app.config_screen.edit.as_ref().unwrap().draft, draft);
+}
+
+fn long_description() -> App {
+    let long = "Sentence of a long description. ".repeat(30);
+    opened(
+        vec![
+            json!({"name": "api_timeout", "group": "Network", "popular": true, "path": "/api_timeout", "kind": "float", "value": 720.0, "description": long}),
+        ],
+        json!([{"name": "Network", "description": "Net"}]),
+    )
+}
+
+fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    rows(&render(width, height, |frame| {
+        vibe_rs::ui::draw(app, frame)
+    }))
+}
+
+#[test]
+fn the_first_frame_of_a_long_description_shows_its_scroll_hint() {
+    let mut app = long_description();
+    let first = screen(&mut app, 120, 20);
+    assert!(first[18].contains("Shift+↑↓ scroll details"), "{first:#?}");
+    assert_eq!(screen(&mut app, 120, 20), first);
+}
+
+#[test]
+fn a_scroll_hint_that_wraps_the_footer_shows_from_the_first_frame() {
+    let mut app = long_description();
+    let first = screen(&mut app, 100, 30);
+    let footer = first[27..29].concat();
+    assert!(footer.contains("Shift+↑↓ scroll details"), "{first:#?}");
+    assert!(first.concat().contains("Sentence of a long"), "{first:#?}");
+    assert_eq!(screen(&mut app, 100, 30), first);
+}
+
+#[test]
+fn a_scroll_hint_whose_footer_would_hide_the_details_is_left_out() {
+    let mut app = long_description();
+    let first = screen(&mut app, 90, 17);
+    assert!(!first.concat().contains("scroll details"), "{first:#?}");
+    assert!(first.concat().contains("Sentence of a long"), "{first:#?}");
+    assert_eq!(screen(&mut app, 90, 17), first);
+}
+
+#[test]
+fn the_groups_pane_alone_shows_no_scroll_hint() {
+    let mut app = long_description();
+    let settings = screen(&mut app, 50, 30);
+    assert!(
+        settings.concat().contains("scroll details"),
+        "{settings:#?}"
+    );
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(config::pane(&app), Pane::Groups);
+    let groups = screen(&mut app, 50, 30);
+    assert!(!groups.concat().contains("scroll details"), "{groups:#?}");
 }

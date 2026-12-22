@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from vibe.core.config import VibeConfigSchema
+from vibe.core.llm.completion import UtilityCompletionBackend
 from vibe.core.llm.utility_credentials import UtilityCredentials
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.types import LaunchContext
@@ -18,3 +19,4 @@ class UtilityCallContext:
     telemetry: TelemetryClient | None
     credentials: UtilityCredentials | None
     http_transport_pool: object | None = None
+    completion_backend: UtilityCompletionBackend | None = None

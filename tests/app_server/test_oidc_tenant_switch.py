@@ -118,8 +118,8 @@ def _make_server(
     server._open_sessions = None
     server._root = root  # type: ignore[assignment]
 
-    config = OidcConfig.from_env(require_flag=False)
-    service = OidcService(OidcClient(config), store, require_flag=False)
+    config = OidcConfig.from_env()
+    service = OidcService(OidcClient(config), store)
     service.on_credentials_changed = server._on_cli_oidc_credentials_changed
     handler = SetupOidcHandler(
         on_credentials_changed=server._on_cli_oidc_credentials_changed
@@ -156,7 +156,6 @@ async def test_list_oidc_tenants_joins_org_and_workspace_names():
 
 @pytest.mark.asyncio
 async def test_setup_oidc_list_tenants_rpc_contract(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -209,7 +208,6 @@ async def test_setup_oidc_list_tenants_rpc_contract(monkeypatch):
 async def test_setup_oidc_select_tenant_in_session_persists_invalidates_reloads_and_re_evaluates(
     monkeypatch,
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -292,7 +290,6 @@ async def test_setup_oidc_select_tenant_in_session_persists_invalidates_reloads_
 async def test_setup_oidc_select_tenant_rejects_mid_turn_without_persisting(
     monkeypatch,
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -344,7 +341,6 @@ async def test_setup_oidc_select_tenant_rejects_mid_turn_without_persisting(
 async def test_setup_oidc_select_tenant_rolls_back_persisted_tenant_on_reload_failure(
     monkeypatch, previous_tenant: StoredOidcTenant | None
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -426,7 +422,6 @@ async def test_setup_oidc_select_tenant_rolls_back_persisted_tenant_on_reload_fa
 async def test_setup_oidc_select_tenant_rollback_does_not_overwrite_newer_cross_process_tenant(
     monkeypatch,
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -478,7 +473,6 @@ async def test_setup_oidc_select_tenant_rollback_does_not_overwrite_newer_cross_
 async def test_setup_oidc_select_tenant_cancellation_during_reload_rolls_back_and_reloads(
     monkeypatch,
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -545,7 +539,6 @@ async def test_setup_oidc_select_tenant_rolls_back_on_post_persist_dispatch_erro
 ):
     from vibe.setup.auth import whoami as whoami_mod
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -635,7 +628,6 @@ async def test_unified_adapter_tenant_switch_reservation_holds_turn_starts():
 async def test_setup_oidc_select_tenant_rejects_session_id_without_attached_session(
     monkeypatch,
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -682,7 +674,6 @@ async def test_setup_oidc_select_tenant_rejects_session_id_without_attached_sess
 async def test_setup_oidc_select_tenant_rejects_invalid_session_params(
     monkeypatch, params: dict[str, str], match: str
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -734,34 +725,7 @@ async def test_unified_adapter_tenant_switch_reservation_rechecks_idle_after_acq
 
 
 @pytest.mark.asyncio
-async def test_setup_oidc_select_tenant_in_session_rejects_when_oidc_flag_disabled(
-    monkeypatch,
-):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
-    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
-    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
-    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
-
-    store = _MemoryOidcStore(_make_tokens(org_id="org-1", ws_id="ws-1"))
-    server = _make_server(store, root=SimpleNamespace())
-
-    with pytest.raises(RequestFailure, match="CLI OIDC authentication is disabled"):
-        await server._dispatch_setup_oidc(
-            "setup/oidc-select-tenant",
-            {"organizationId": "org-2", "workspaceId": "ws-2", "sessionId": "sess-123"},
-        )
-
-    assert store.tokens is not None
-    assert store.tokens.tenant == StoredOidcTenant(
-        selection="", organization_id="org-1", workspace_id="ws-1"
-    )
-
-
-@pytest.mark.asyncio
 async def test_setup_oidc_select_tenant_in_session_rejects_env_override(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)

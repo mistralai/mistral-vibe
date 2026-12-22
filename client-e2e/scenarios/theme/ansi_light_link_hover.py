@@ -1,4 +1,4 @@
-"""ANSI-light link hover uses Textual's ANSI foreground/background binding."""
+"""An ANSI-light link keeps its terminal blue on hover, bold and underlined over the ANSI hover background."""
 
 from __future__ import annotations
 

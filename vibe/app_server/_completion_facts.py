@@ -549,6 +549,8 @@ class SessionModelFacts:
     # Each route's reasoning levels; None when nobody knows them.
     agent_reasoning: ReasoningSupport | None = None
     compaction_reasoning: ReasoningSupport | None = None
+    agent_instruction_bundle: str | None = None
+    compaction_instruction_bundle: str | None = None
     # Whether each route's model picks its own temperature and top_p.
     agent_picks_own_sampling: bool = False
     compaction_picks_own_sampling: bool = False
@@ -604,6 +606,8 @@ def compile_session_model_facts(
     compaction_reasoning = compaction_profile.profile.format.reasoning
     return SessionModelFacts(
         agent=agent_profile.profile.facts,
+        agent_instruction_bundle=agent_profile.profile.instruction_bundle,
+        compaction_instruction_bundle=compaction_profile.profile.instruction_bundle,
         compaction=compaction_profile.profile.facts,
         warnings=(
             *(agent_catalogue.warnings if agent_catalogue is not None else ()),

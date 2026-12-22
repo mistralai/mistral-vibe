@@ -130,3 +130,15 @@ def test_every_current_shell_default_is_listed_as_a_past_default(
 
     for current in _current_shell_default_allowlists().values():
         assert frozenset(current) in HISTORICAL_SHELL_DEFAULT_ALLOWLISTS
+
+
+def test_a_frozen_allowlist_beside_a_string_allowlist_extra_stays() -> None:
+    allowlist = _frozen("bash", frozenset(), "make")
+    data = _config("bash", allowlist=allowlist, allowlist_extra="npm test")
+
+    assert not migrate_config(data, user_layer=True)
+
+    assert data["tools"]["bash"] == {
+        "allowlist": allowlist,
+        "allowlist_extra": "npm test",
+    }

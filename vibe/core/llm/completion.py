@@ -5,7 +5,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from vibe.core.config.models import MissingAPIKeyError
 from vibe.core.llm.reasoning import profile_thinking, written_reasoning_levels
@@ -23,11 +23,8 @@ if TYPE_CHECKING:
         CompletionPricing,
         LocalRuntimeAdapterConfig,
         ProviderCredentialProvider,
-        ProviderRetry,
-        ProviderRetryObserver,
         ProviderStreamDelta,
         SharedCompletionBudget,
-        UtilityReply,
     )
     from mistralai_vibe_local_harness.vibe.completion_profile import (
         CompiledProfile,
@@ -36,16 +33,74 @@ if TYPE_CHECKING:
     )
     from vibe.config_values import ThinkingLevel
     from vibe.core.config import ModelConfig, ProviderConfig, VibeConfigSchema
+    from vibe.core.llm.completion_budget import RunCompletionBudget
     from vibe.core.types import ImageAttachment
     from vibe.utils.http import ClientCertificate
 
-__all__ = ["CompletionTransport", "ImageReadError", "complete_once"]
+__all__ = [
+    "CompletionBudgetDenied",
+    "CompletionTransport",
+    "ImageReadError",
+    "ProviderRetry",
+    "UtilityCompletionBackend",
+    "UtilityCompletionError",
+    "UtilityCompletionRequest",
+    "UtilityReply",
+    "UtilityTokenUsage",
+    "complete_once",
+]
 
 _IMAGE_CACHE_MAX = 32
 
 
 class ImageReadError(Exception):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class UtilityTokenUsage:
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+
+
+class CompletionBudgetDenied(RuntimeError):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason.replace("_", " ").capitalize())
+        self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderRetry:
+    category: str
+    detail: str
+    delay_s: float
+    retry_attempt: int
+
+
+@dataclass(frozen=True, slots=True)
+class UtilityReply:
+    text: str
+    usage: UtilityTokenUsage
+    finish_reason: Literal["stop", "tool_call", "length", "content_filter", "other"]
+
+
+class UtilityCompletionError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None,
+        rejection: Any,
+        explanation: str | None = None,
+        sampling_refused: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status, self.rejection, self.explanation = status, rejection, explanation
+        self.sampling_refused = sampling_refused
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +131,41 @@ class CompletionTransport:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class UtilityCompletionRequest:
+    """Normalized inputs for a one-shot utility completion backend."""
+
+    provider: ProviderConfig
+    model: ModelConfig
+    messages: Sequence[LLMMessage]
+    max_tokens: int | None
+    metadata: Mapping[str, str]
+    transport: CompletionTransport
+    temperature: float | None = None
+    request_thinking: RequestReasoning | None = None
+    credentials: ProviderCredentialProvider | None = None
+    resolved_credential: Any = None
+    resolved_token: str | None = None
+    on_request: Callable[[str], None] | None = None
+    thinking: ThinkingLevel | None = None
+    max_output_tokens: int | None | Literal["model"] = "model"
+    extra_headers: Mapping[str, str] | None = None
+    on_retry: Callable[[Any], Awaitable[None]] | None = None
+    pricing: CompletionPricing | None = None
+    reasoning: ReasoningSupport | None | Literal["model"] = "model"
+    picks_own_sampling: bool | Literal["model"] = "model"
+    budget: RunCompletionBudget | None = None
+    on_text: Callable[[str], Awaitable[None]] | None = None
+
+
+class UtilityCompletionBackend(Protocol):
+    """Alternative runner for one-shot utility completions."""
+
+    async def complete_once(
+        self, request: UtilityCompletionRequest
+    ) -> UtilityReply: ...
+
+
 async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-only
     *,
     provider: ProviderConfig,
@@ -91,11 +181,13 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
     thinking: ThinkingLevel | None = None,
     max_output_tokens: int | None | Literal["model"] = "model",
     extra_headers: Mapping[str, str] | None = None,
-    on_retry: ProviderRetryObserver | None = None,
+    on_retry: Callable[[Any], Awaitable[None]] | None = None,
     pricing: CompletionPricing | None = None,
     reasoning: ReasoningSupport | None | Literal["model"] = "model",
-    budget: SharedCompletionBudget | None = None,
+    picks_own_sampling: bool | Literal["model"] = "model",
+    budget: RunCompletionBudget | None = None,
     on_text: Callable[[str], Awaitable[None]] | None = None,
+    completion_backend: UtilityCompletionBackend | None = None,
 ) -> UtilityReply:
     """One completion outside a turn, on the Harness provider adapters.
 
@@ -110,30 +202,24 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
     replaces the provider's headers; ``on_retry`` sees each provider retry;
     ``pricing`` is the model's price, which a budget charges the call at;
     ``reasoning`` replaces the reasoning levels compiled for the model;
+    ``picks_own_sampling`` replaces whether the model leaves out temperature and
+    top_p;
     ``budget`` admits the call before it is sent and is charged its usage, a
     refusal raising ``UtilityCompletionError`` from ``CompletionBudgetDenied``.
     ``on_text`` gets the whole reply written so far each time it grows, from
     the start again after a provider retry.
     """
-    # Imported here: the Harness pulls the provider SDKs, which stay off the
-    # CLI startup path.
-    from mistralai_vibe_local_harness.vibe import (
-        LocalModelRoute,
-        LocalRuntimeAdapterConfig,
-        ProviderAuthRequired,
-        ProviderCredentialSnapshot,
-        UtilityCompletionError,
-        execute_utility_completion,
-        sent_reasoning,
+    req_args: dict[str, Any] | None = (
+        locals().copy() if completion_backend is not None else None
     )
-
+    token: str | None = None
+    resolved: Any = None
     if credentials is None:
         # Sends the key: a keyring read the event loop left to a thread is
         # awaited, never taken for a missing key. A keyring read of this call's
         # that failed, or is still running after the wait, fails the call
         # rather than send it without its key.
         env_var = provider.api_key_env_var
-        token: str | None = None
         if env_var:
             token, wait = await traced_after_keyring_reads(
                 lambda: resolve_api_key(env_var)
@@ -145,14 +231,32 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
                 raise UtilityCompletionError(
                     unread, status=None, rejection=None, explanation=unread
                 )
-        credential = ProviderCredentialSnapshot(
-            token=token, headers={}, revision=provider.name
-        )
     else:
         resolved = await credentials.resolve()
-        if isinstance(resolved, ProviderAuthRequired):
-            raise UtilityCompletionError(resolved.message, status=None, rejection=None)
-        credential = resolved
+        if not hasattr(resolved, "revision") and hasattr(resolved, "reason"):
+            raise UtilityCompletionError(
+                str(resolved.message), status=None, rejection=None
+            )
+    if completion_backend is not None and req_args is not None:
+        req_args.pop("completion_backend")
+        return await completion_backend.complete_once(
+            UtilityCompletionRequest(
+                **req_args, resolved_credential=resolved, resolved_token=token
+            )
+        )
+
+    from mistralai_vibe_local_harness.vibe import (
+        LocalModelRoute,
+        LocalRuntimeAdapterConfig,
+        ProviderCredentialSnapshot,
+        UtilityCompletionError as LocalUtilityCompletionError,
+        execute_utility_completion,
+        sent_reasoning,
+    )
+
+    credential = resolved or ProviderCredentialSnapshot(
+        token=token, headers={}, revision=provider.name
+    )
     config = LocalRuntimeAdapterConfig(
         provider=provider.name,
         backend=str(provider.backend),
@@ -173,7 +277,9 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
         stream_idle_timeout_s=transport.stream_idle_timeout_s,
         retry_max_elapsed_time_s=transport.retry_budget_s,
         enable_system_trust_store=transport.enable_system_trust_store,
-        completion_budget=budget,
+        # A target Session's context runs its calls on ``completion_backend``
+        # (above), with Vibe's budget: this path gets the local runtime's.
+        completion_budget=cast("SharedCompletionBudget | None", budget),
         client_certificate=harness_client_certificate(transport.client_certificate),
         http_transport_pool=cast(Any, transport.http_transport_pool),
     )
@@ -192,7 +298,11 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
         reasoning=(
             compiled.profile.format.reasoning if reasoning == "model" else reasoning
         ),
-        picks_own_sampling=compiled.profile.format.picks_own_sampling,
+        picks_own_sampling=(
+            compiled.profile.format.picks_own_sampling
+            if picks_own_sampling == "model"
+            else picks_own_sampling
+        ),
         request_thinking=request_thinking,
         max_output_tokens=(
             model.max_output_tokens
@@ -205,7 +315,7 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
         on_request(sent_reasoning(config, route))
     streamed = None if on_text is None else _StreamedText(on_text, on_retry)
     try:
-        return await execute_utility_completion(
+        reply = await execute_utility_completion(
             _harness_messages(messages),
             config=config,
             credential=credential,
@@ -214,7 +324,8 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
             on_retry=on_retry if streamed is None else streamed.on_retry,
             on_delta=None if streamed is None else streamed.on_delta,
         )
-    except UtilityCompletionError as exc:
+        return cast(UtilityReply, reply)
+    except LocalUtilityCompletionError as exc:
         if credentials is not None and exc.rejection is not None:
             # Told so the same refused material is not sent again; bookkeeping
             # must not hide the provider's own failure.
@@ -223,7 +334,12 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
                 await credentials.reject(
                     observed_revision=refused, reason=exc.rejection
                 )
-        raise
+        raise UtilityCompletionError(
+            str(exc),
+            status=exc.status,
+            rejection=exc.rejection,
+            explanation=exc.explanation,
+        ) from exc.__cause__
 
 
 class _StreamedText:
@@ -232,7 +348,7 @@ class _StreamedText:
     def __init__(
         self,
         on_text: Callable[[str], Awaitable[None]],
-        on_retry: ProviderRetryObserver | None,
+        on_retry: Callable[[Any], Awaitable[None]] | None,
     ) -> None:
         self._on_text = on_text
         self._on_retry = on_retry
@@ -244,7 +360,7 @@ class _StreamedText:
         self._text += delta.text
         await self._on_text(self._text)
 
-    async def on_retry(self, retry: ProviderRetry | None) -> None:
+    async def on_retry(self, retry: Any) -> None:
         if retry is not None:
             self._text = ""
         if self._on_retry is not None:

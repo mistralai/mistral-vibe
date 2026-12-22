@@ -31,23 +31,6 @@ fn model_messages(result: &Value) -> &[Value] {
         .expect("completion action contains model messages")
 }
 
-fn tool_call_completion(action_id: &str) -> Value {
-    json!({
-        "type": "completion_succeeded",
-        "action_id": action_id,
-        "result": {
-            "parts": [{
-                "type": "tool_call",
-                "id": "call-read",
-                "name": "read_file",
-                "arguments_json": "{\"path\":\"notes.txt\"}",
-            }],
-            "finish_reason": "tool_call",
-            "usage": {"input_tokens": 0, "output_tokens": 20, "total_tokens": 20, "cached_input_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0},
-        },
-    })
-}
-
 fn tool_succeeded(action_id: &str, call_id: &str) -> Value {
     json!({
         "type": "tool_succeeded",
@@ -239,7 +222,15 @@ fn rejections_are_exact_non_consuming_and_leave_delivery_state_unchanged() {
 
     let wrong_action = apply_value(
         &mut session,
-        input(5, tool_call_completion("wrong-completion-action")),
+        input(
+            5,
+            single_tool_call_completion(
+                "wrong-completion-action",
+                "call-read",
+                "read_file",
+                json!({"path": "notes.txt"}),
+            ),
+        ),
     );
     let replay_after_wrong_action = apply_value(
         &mut session,
@@ -249,7 +240,15 @@ fn rejections_are_exact_non_consuming_and_leave_delivery_state_unchanged() {
         ),
     );
 
-    let completion_input = input(5, tool_call_completion(&completion_action_id));
+    let completion_input = input(
+        5,
+        single_tool_call_completion(
+            &completion_action_id,
+            "call-read",
+            "read_file",
+            json!({"path": "notes.txt"}),
+        ),
+    );
     let tool_pending = accepted_value(session.apply(completion_input.clone()));
     let tool_action = &tool_pending["transition"]["next"]["directives"][0]["action"];
     let tool_action_id = tool_action["action_id"]

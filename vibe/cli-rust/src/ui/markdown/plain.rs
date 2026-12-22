@@ -33,7 +33,7 @@ fn push(out: &mut Vec<String>, block: &Block, indent: usize) {
             .collect::<Vec<String>>()
             .join("\n"),
         Block::List { start, items } => list(*start, items, indent),
-        Block::Table { headers, rows } => table(headers, rows),
+        Block::Table { headers, rows, .. } => table(headers, rows),
     };
     if !text.trim().is_empty() {
         out.push(text);
@@ -51,7 +51,10 @@ fn list(start: Option<u64>, items: &[Item], indent: usize) -> String {
         };
         let lead = format!("{indent}{marker}");
         let width = lead.chars().count();
-        let text = chars(&item.inline);
+        let mut text = chars(&item.inline);
+        if let Some(checked) = item.checked {
+            text.insert_str(0, if checked { "[x] " } else { "[ ] " });
+        }
         // An item holding only a block still shows its marker.
         rows.push(match text.trim().is_empty() {
             true => lead.trim_end().to_owned(),

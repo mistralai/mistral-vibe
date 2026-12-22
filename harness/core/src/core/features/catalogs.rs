@@ -48,14 +48,19 @@ impl CatalogPlacement {
 }
 
 /// The catalogs in the order of [`KEYS`], each with its key; `None` is an
-/// empty or blank catalog.
+/// empty or blank catalog. As instructions, the skills catalog also says where
+/// connector skills are, which the system prompt then does not say.
 fn render(
     config: &HarnessConfig,
     tool_group_inventory_prompt_section: &str,
 ) -> [(&'static str, Option<String>); 4] {
     let [skills_key, knowledge, plugins, connectors] = KEYS;
+    let skills_catalog = match config.settings.context.catalogs {
+        CatalogPlacement::SystemPrompt => skills::catalog_prompt_section(config.skills()),
+        CatalogPlacement::Instructions => skills::catalog_note(config),
+    };
     [
-        (skills_key, skills::catalog_prompt_section(config.skills())),
+        (skills_key, skills_catalog),
         (knowledge, capabilities::render_knowledge_section(config)),
         (plugins, capabilities::render_plugins(&config.plugins)),
         (

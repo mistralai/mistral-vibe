@@ -83,6 +83,48 @@ pub(crate) fn validate_stored_notification(notification: &Notification) -> Resul
     }
 }
 
+/// Another agent's input that steers a Turn whose pre-agent hook still decides. Steering taken
+/// then ends with the Turn if the hook skips it, but another agent's input must not be lost: Core
+/// holds it as a notification, which the Turn's first model call reads, or the next Turn's if
+/// this one ends first. It does not start that next Turn by itself. A task cannot be held: its
+/// context would be lost.
+pub(crate) fn held_agent_input(
+    id: String,
+    message: AgentMessageContext,
+) -> Result<Notification, CoreError> {
+    let (source, content) = match message {
+        AgentMessageContext::Task { .. } => {
+            return Err(CoreError::invalid_command(
+                "a task cannot steer a turn awaiting its pre-agent hook",
+            ));
+        }
+        AgentMessageContext::Message {
+            sender_agent_path,
+            content,
+        } => (
+            NotificationSource::AgentMessage { sender_agent_path },
+            content,
+        ),
+        AgentMessageContext::Result {
+            sender_agent_path,
+            termination,
+        } => (
+            NotificationSource::AgentResult {
+                sender_agent_path,
+                termination,
+            },
+            Vec::new(),
+        ),
+    };
+    Ok(Notification {
+        id,
+        source,
+        level: NotificationLevel::Info,
+        message: "Agent input".to_string(),
+        content,
+    })
+}
+
 fn attributed_agent_context(notification: &Notification) -> Option<AgentMessageContext> {
     match &notification.source {
         NotificationSource::AgentMessage { sender_agent_path } => {

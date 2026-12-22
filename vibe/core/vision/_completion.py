@@ -9,13 +9,14 @@ from vibe.core.types import Backend
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mistralai_vibe_local_harness.vibe import (
-        ProviderCredentialProvider,
-        UtilityReply,
-    )
+    from mistralai_vibe_local_harness.vibe import ProviderCredentialProvider
     from vibe.config_values import ThinkingLevel
     from vibe.core.config import ModelConfig, ProviderConfig
-    from vibe.core.llm.completion import CompletionTransport
+    from vibe.core.llm.completion import (
+        CompletionTransport,
+        UtilityCompletionBackend,
+        UtilityReply,
+    )
     from vibe.core.types import LLMMessage
 
 MAX_DESCRIPTION_TOKENS = 2_048
@@ -34,6 +35,7 @@ async def complete_vision(
     transport: CompletionTransport,
     session_id: str | None,
     credentials: ProviderCredentialProvider | None = None,
+    completion_backend: UtilityCompletionBackend | None = None,
 ) -> UtilityReply:
     # Reasoning off whatever the model config says: transcribing an image is
     # not a reasoning task, and the trace is charged against max_tokens -- a
@@ -53,4 +55,5 @@ async def complete_vision(
         transport=transport,
         request_thinking="lowest",
         credentials=credentials,
+        completion_backend=completion_backend,
     )

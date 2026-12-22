@@ -18,7 +18,6 @@ from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._provided_tools import (
     VIBE_PROVIDED_TOOL_MODES,
     VIBE_PROVIDED_TOOL_NAMES,
-    VIBE_SMART_APPROVE_EXCLUDED_MODES,
     VIBE_TOOL_GROUP,
     WEB_SEARCH_TOOL_NAME,
     VibeProvidedTools,
@@ -517,9 +516,7 @@ async def test_session_api_approval_gate_bypasses_smart_approve_for_web_search()
                 lambda: resolver,
                 profile_resolver=lambda _: None,
                 builtin_modes=lambda: {},
-                provided_modes=lambda: {
-                    VIBE_TOOL_GROUP: VIBE_SMART_APPROVE_EXCLUDED_MODES
-                },
+                provided_modes=lambda: {VIBE_TOOL_GROUP: "ask"},
                 provided_default=lambda: "classify",
                 roots=lambda: ((), ()),
             ),
@@ -1181,12 +1178,9 @@ def test_web_search_tool_description_includes_secret_and_untrusted_content_guida
 
 
 @pytest.mark.asyncio
-async def test_session_api_smart_approve_exclusion_is_narrowed_to_web_search_only() -> (
+async def test_session_api_gate_asks_the_user_for_every_vibe_tool_under_smart_approve() -> (
     None
 ):
-    """Non-web_search vibe.* tools still consult Smart Approve when only
-    ``VIBE_SMART_APPROVE_EXCLUDED_MODES`` is passed to ``ApprovalGate``.
-    """
 
     class _FakeTransport:
         def __init__(self) -> None:
@@ -1236,11 +1230,6 @@ async def test_session_api_smart_approve_exclusion_is_narrowed_to_web_search_onl
         def close_session(self, session_id: str) -> None:
             del session_id
 
-    assert VIBE_SMART_APPROVE_EXCLUDED_MODES == {
-        "web_fetch": "ask",
-        WEB_SEARCH_TOOL_NAME: "ask",
-    }
-
     config = build_test_vibe_config(tools={"web_search": {"permission": "ask"}})
     orchestrator = FakeConfigOrchestrator(config)
     provided = ProvidedToolNames()
@@ -1262,7 +1251,7 @@ async def test_session_api_smart_approve_exclusion_is_narrowed_to_web_search_onl
             lambda: resolver,
             profile_resolver=lambda _: None,
             builtin_modes=lambda: {},
-            provided_modes=lambda: {VIBE_TOOL_GROUP: VIBE_SMART_APPROVE_EXCLUDED_MODES},
+            provided_modes=lambda: {VIBE_TOOL_GROUP: "ask"},
             provided_default=lambda: "classify",
             roots=lambda: ((), ()),
         ),
@@ -1300,8 +1289,11 @@ async def test_session_api_smart_approve_exclusion_is_narrowed_to_web_search_onl
     await gate.wait_idle()
     await gate.close()
 
-    assert policy.called_for == [f"{VIBE_TOOL_GROUP}.move_to_project"]
-    assert prompts.asked == [f"{VIBE_TOOL_GROUP}.{WEB_SEARCH_TOOL_NAME}"]
+    assert policy.called_for == []
+    assert sorted(prompts.asked) == [
+        f"{VIBE_TOOL_GROUP}.move_to_project",
+        f"{VIBE_TOOL_GROUP}.{WEB_SEARCH_TOOL_NAME}",
+    ]
 
 
 @pytest.mark.asyncio

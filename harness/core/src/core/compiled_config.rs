@@ -31,7 +31,7 @@ impl CompiledConfig {
             hook_binding_index,
         };
         compiled.validate_compaction_budget()?;
-        skills::validate(compiled.config.skills())
+        skills::validate(compiled.config.all_skills())
             .map_err(|detail| CoreError::invalid_configuration("skills", detail))?;
         capabilities::validate(&compiled.config)
             .map_err(|detail| CoreError::invalid_configuration("capabilities", detail))?;
@@ -48,7 +48,7 @@ impl CompiledConfig {
                 config,
                 self.resolved_tools.tool_group_inventory_prompt_section(),
             ))),
-            prompt_message(""),
+            prompt_message(config.settings.prompts.compaction.in_context.as_deref(), ""),
         ];
         if estimate_model_input_tokens(
             &messages,

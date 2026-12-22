@@ -18,6 +18,7 @@ when it differs, because the Runtime has no way to apply it to a running Session
 
 from collections.abc import Mapping
 from dataclasses import replace
+import logging
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
@@ -35,10 +36,16 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalRuntimeAdapterConfig,
     SessionConfig,
     output_room,
+    with_model_prompts,
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import (
+    CompiledProfile,
+    CompletionWarning,
     ExplicitFacts,
     InputModality,
+    ProfileError,
+    Source,
+    WarningCode,
 )
 
 
@@ -117,6 +124,8 @@ _THINKING_LEVELS = frozenset({"off", "low", "medium", "high", "max"})
 _DEFAULT_ROUTE = LocalModelRoute()
 """The sampling settings a written ``completion`` falls back to when it omits them."""
 
+logger = logging.getLogger(__name__)
+
 
 class SessionConfigRejectedError(ValueError):
     """A written ``AgentConfig`` changes settings the Runtime cannot apply.
@@ -165,6 +174,31 @@ def agent_config_from_runtime(
     )
 
 
+def _compile_written_route_profile(
+    local: LocalRuntimeAdapterConfig, explicit: ExplicitFacts, route: LocalModelRoute
+) -> CompiledProfile:
+    try:
+        return compile_route_profile(local, explicit, route)
+    except ProfileError:
+        if explicit.compaction_threshold is None:
+            raise
+        fallback = compile_route_profile(
+            local, replace(explicit, compaction_threshold=None), route
+        )
+        if fallback.profile.sources.get("context_window") is not Source.DEFAULT:
+            raise
+        warning = CompletionWarning(
+            WarningCode.COMPACTION_THRESHOLD_IGNORED,
+            route.model,
+            f"compaction threshold {explicit.compaction_threshold} is outside the assumed "
+            f"{fallback.profile.facts.context_window}-token context window for {route.model}; "
+            f"ignoring it and using the default {fallback.profile.facts.compaction_threshold}",
+        )
+        return CompiledProfile(
+            profile=fallback.profile, warnings=(*fallback.warnings, warning)
+        )
+
+
 def session_config_from_agent_config(
     current_core: RustHarnessConfig,
     current_local: LocalRuntimeAdapterConfig,
@@ -184,7 +218,7 @@ def session_config_from_agent_config(
     completion = AppliedCompletion.from_completion(written.completion)
     route = _route_from_completion(current_local.active_model, completion)
     try:
-        compiled = compile_route_profile(
+        compiled = _compile_written_route_profile(
             current_local,
             ExplicitFacts(
                 context_window=completion.context_window,
@@ -201,6 +235,13 @@ def session_config_from_agent_config(
         )
     except ValueError as invalid:
         raise SessionConfigRejectedError(["completion"]) from invalid
+    for warning in compiled.warnings:
+        logger.warning(
+            "Completion profile warning (%s, %s): %s",
+            warning.code,
+            warning.subject,
+            warning.message,
+        )
     facts = compiled.profile.facts
     room = output_room(facts.context_window, facts.compaction_threshold)
     same_model = route.model == current_local.active_model.model
@@ -210,6 +251,9 @@ def session_config_from_agent_config(
     route = replace(
         route,
         reasoning=card.reasoning,
+        instruction_bundle=current_local.active_model.instruction_bundle
+        if same_model
+        else compiled.profile.instruction_bundle,
         picks_own_sampling=card.picks_own_sampling,
         output_room=room,
     )
@@ -240,7 +284,7 @@ def session_config_from_agent_config(
             "settings": current_core.settings.model_copy(update={"context": context})
         }
     )
-    return SessionConfig(core=core, local=local)
+    return SessionConfig(core=with_model_prompts(core, local), local=local)
 
 
 def _completion_from_runtime(

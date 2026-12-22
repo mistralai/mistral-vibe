@@ -10,8 +10,8 @@ from mistralai_vibe_local_harness.vibe import (
     CompletionPricing,
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
-    SharedCompletionBudget,
 )
+from vibe.core.llm.completion_budget import CompletionSpendBudget
 
 _target_session_store = pytest.importorskip("vibe.app_server._target_session_store")
 _budget = pytest.importorskip("mistralai.vibe.harness.runtime.completion.budget")
@@ -42,7 +42,7 @@ async def test_a_model_without_a_price_under_a_price_limit_fails_the_turn() -> N
     # Prepare
     derived = _derived(agent=None)
     budget = _target_session_store._TargetBudget(
-        SharedCompletionBudget(max_price=1.0), lambda: derived
+        CompletionSpendBudget(max_price=1.0), lambda: derived
     )
 
     # Do
@@ -58,7 +58,7 @@ async def test_each_call_is_charged_at_its_models_route_price() -> None:
     # Prepare
     derived = _derived(agent=None)
     budget = _target_session_store._TargetBudget(
-        SharedCompletionBudget(max_price=0.0002), lambda: derived
+        CompletionSpendBudget(max_price=0.0002), lambda: derived
     )
     usage = _completion_models.CompletionUsage(input_tokens=100, output_tokens=50)
 
@@ -82,7 +82,7 @@ async def test_a_call_counts_its_input_and_output_whatever_total_the_provider_re
     # Prepare
     derived = _derived(agent=_PRICE)
     budget = _target_session_store._TargetBudget(
-        SharedCompletionBudget(max_total_tokens=151), lambda: derived
+        CompletionSpendBudget(max_total_tokens=151), lambda: derived
     )
     usage = _completion_models.CompletionUsage(
         input_tokens=100, output_tokens=50, reasoning_tokens=30, total_tokens=180
@@ -93,3 +93,25 @@ async def test_a_call_counts_its_input_and_output_whatever_total_the_provider_re
 
     # Assert
     assert await budget.admission(_call("agent-model")) is None
+
+
+def test_a_sessions_budget_is_read_by_the_runtime_it_was_built_for() -> None:
+    """*Prepare*: A target Session's budget (Vibe's) and a local one's.
+    *Do*: Read each for the local runtime and for a target Session.
+    *Assert*: The local runtime gets only the local runtime's; a target
+        Session only Vibe's, and refuses the local runtime's.
+    """
+    # Prepare
+    from mistralai_vibe_local_harness.vibe import SharedCompletionBudget
+    from vibe.app_server._unified_harness_backend_adapter import CompletionBudgetSlot
+
+    ours = CompletionBudgetSlot(CompletionSpendBudget(max_price=1.0))
+    local = CompletionBudgetSlot(SharedCompletionBudget(max_price=1.0))
+
+    # Do / Assert
+    assert ours.local is None and ours.target is ours.budget
+    assert local.local is local.budget
+    with pytest.raises(TypeError):
+        _ = local.target
+    assert CompletionBudgetSlot().local is None
+    assert CompletionBudgetSlot().target is None

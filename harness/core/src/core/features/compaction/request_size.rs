@@ -7,11 +7,12 @@
 
 use super::{
     CompactionBudgets, CompactionInputs, CompactionLimits, EstimateCorrection, ExactRequestTokens,
-    RequestRevision,
+    RequestRevision, images_kept_by_rebuild,
 };
-use crate::core::config::HarnessSettings;
+use crate::core::config::{HarnessSettings, ImageDeliveryMode};
 use crate::core::error::CoreError;
 use crate::core::model_input_budget::estimate_model_input_tokens;
+use crate::core::model_input_projection::image_total;
 use crate::core::state::HarnessState;
 #[cfg(test)]
 use crate::core::state::{ActivePhase, TurnState};
@@ -44,6 +45,38 @@ pub(crate) fn model_input_reaches_compaction_threshold(
         return Ok(false);
     };
     Ok(corrected_model_input_tokens(state)? >= limits.threshold)
+}
+
+/// Whether the next agent request holds more images than the agent model
+/// takes, and a compaction would bring it within that limit.
+///
+/// The request would leave its oldest images out as notes. A compaction
+/// replaces them with its summary instead, but only when the images it keeps
+/// (the carried user messages and the messages after the last reply) are
+/// within the limit: otherwise it could not meet the limit, and the next
+/// request would compact again. Those requests keep the notes.
+pub(crate) fn model_input_exceeds_image_limit(state: &HarnessState) -> Result<bool, CoreError> {
+    let settings = &state.config().settings;
+    if CompactionLimits::from_settings(&settings.context).is_none() {
+        return Ok(false);
+    }
+    let delivery = settings.context.effective_image_delivery().agent;
+    let Some(max_images) = delivery.max_images else {
+        return Ok(false);
+    };
+    let max_images = usize::try_from(max_images.get()).unwrap_or(usize::MAX);
+    let messages = state.context.messages();
+    if delivery.mode != ImageDeliveryMode::Native || image_total(messages) <= max_images {
+        return Ok(false);
+    }
+    let tools = state.resolved_tools().top_level_tools();
+    let inputs = compaction_inputs(settings, tools, state.estimate_correction);
+    Ok(images_kept_by_rebuild(
+        messages,
+        &state.generated_system_message(),
+        tools,
+        inputs.budgets.replacement,
+    )? <= max_images)
 }
 
 /// Records what the provider reported for the agent request the current

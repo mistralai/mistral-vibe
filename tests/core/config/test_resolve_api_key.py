@@ -227,7 +227,6 @@ def test_mistral_api_key_empty_when_cache_cleared_and_unresolved(
 def test_require_active_provider_api_key_ignores_cli_oidc_for_non_mistral_provider(
     monkeypatch: pytest.MonkeyPatch, build_config: ConfigBuilder
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
     config = build_config(
@@ -275,7 +274,6 @@ def test_has_provider_credential_shared_rule(monkeypatch: pytest.MonkeyPatch) ->
         backend=Backend.GENERIC,
     )
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
     clear_api_key_keyring_cache()
@@ -365,7 +363,6 @@ class TestMissingAPIKeyErrorOidcMessaging:
         )
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
         monkeypatch.setattr(
@@ -396,7 +393,6 @@ class TestMissingAPIKeyErrorOidcMessaging:
         from vibe.setup.auth._oidc_credentials import OidcStorageError
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
 
@@ -430,7 +426,6 @@ class TestMissingAPIKeyErrorOidcMessaging:
         )
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
         monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
@@ -456,7 +451,6 @@ class TestMissingAPIKeyErrorOidcMessaging:
             write_persisted_auth_mechanism,
         )
 
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
         monkeypatch.setattr(
@@ -485,7 +479,7 @@ class TestMissingAPIKeyErrorOidcMessaging:
             == "Missing MISTRAL_API_KEY environment variable for mistral provider"
         )
 
-    def test_oidc_disabled_flag_keeps_legacy_message(
+    def test_unregistered_custom_issuer_keeps_legacy_message(
         self, monkeypatch: pytest.MonkeyPatch, build_config: ConfigBuilder
     ) -> None:
         from vibe.setup.auth._auth_mechanism import (
@@ -494,7 +488,8 @@ class TestMissingAPIKeyErrorOidcMessaging:
         )
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+        monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+        monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
         monkeypatch.setattr(
@@ -526,7 +521,6 @@ class TestMissingAPIKeyErrorOidcMessaging:
         )
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
         monkeypatch.setattr(
@@ -591,7 +585,6 @@ class TestMissingAPIKeyErrorOidcMessaging:
         )
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv(api_key_env_var, raising=False)
         monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
         monkeypatch.setattr(

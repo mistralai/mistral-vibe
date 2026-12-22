@@ -63,14 +63,29 @@ async def _left_with_loop(
     archived: bool = False,
     with_loop: bool = True,
     interval: str = "1h",
+    workspace_roots: list[str] | None = None,
 ) -> str:
-    """An idle session ``owner`` ran a turn in, with a loop overdue by
-    the time the next app server reads its store.
+    """An idle session ``owner`` ran a turn in, opened with
+    ``workspace_roots`` beside its cwd, with a loop overdue by the time the
+    next app server reads its store.
     """
     _persist_sessions(config_dir, tmp_path)
     first = _Multiplexed(process_services)
     await first.open("1", **owner)
-    session_id = await first.start("1", tmp_path)
+    if workspace_roots is None:
+        session_id = await first.start("1", tmp_path)
+    else:
+        started = await first.rpc(
+            "1",
+            "session/start",
+            {
+                "agentConfig": {
+                    "cwd": str(tmp_path),
+                    "workspaceRoots": [str(tmp_path), *workspace_roots],
+                }
+            },
+        )
+        session_id = started["state"]["session"]["id"]
     await first.turn("1", session_id, "say hi")
     await _read_once_idle(first, session_id)
     if with_loop:
@@ -252,6 +267,53 @@ async def test_an_overdue_loop_fires_once_after_a_restart_then_goes_on(
     }
     assert not {key for key in reported if key.endswith("_count")} - _REPORT_KEYS
     assert session_id not in json.dumps(reported)
+
+
+@pytest.mark.asyncio
+async def test_a_loop_reopen_leaves_out_the_folders_its_client_withdrew(
+    config_dir: Path,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: An older Desktop opened an idle session with its shared
+        attachments folder, which holds every session's attachments, beside
+        the session's own folder inside it; the session's loop is overdue.
+    *Do*: Desktop connects again, withdrawing the shared folder, and the
+        server reopens the session to fire the loop.
+    *Assert*: The loop's turn runs with the session's own folder but not the
+        shared one.
+    """
+    configs: list[Any] = []
+
+    async def answer(action: Any, *args: Any, **kwargs: Any) -> Any:
+        if _LOOP_PROMPT in json.dumps(action.model_dump(mode="json")):
+            configs.append(args[2])
+        return await _answer_at_once(action, *args, **kwargs)
+
+    monkeypatch.setattr(_local_actions, "execute_completion", answer)
+    shared = tmp_path_factory.mktemp("code-attachments").resolve()
+    own = shared / "session-a"
+    own.mkdir()
+    await _left_with_loop(
+        DESKTOP,
+        config_dir,
+        tmp_path,
+        process_services,
+        workspace_roots=[str(shared), str(own)],
+    )
+
+    second = _Resuming(process_services)
+    await _open_resuming(
+        second, "1", DESKTOP, client_tools={"withdrawnRoots": [str(shared)]}
+    )
+    await _until_fired(second, configs)
+    await second.close()
+
+    roots = configs[0].workspace.roots
+    assert own in roots
+    assert shared not in roots
 
 
 @pytest.mark.asyncio

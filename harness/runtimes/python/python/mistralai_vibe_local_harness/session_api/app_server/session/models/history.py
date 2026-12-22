@@ -202,6 +202,11 @@ type OutcomeCause = Literal["failure", "skipped", "retry", "rejected", "steer", 
 
 
 class Outcome(SessionModel):
+    """A discarded entry and its cause. The CLI Runtime and the Target Runtime mark a user
+    message discarded, with cause ``"skipped"``, ``"interrupt"`` or ``"failure"``, when no model
+    call read it. On the Target Runtime, a message that a ``pre_agent_turn`` hook holds stays
+    open until the hook passes it on, or the Turn ends first and discards it."""
+
     type: Literal["discarded"] | UnknownValue = "discarded"
     cause: OutcomeCause | UnknownValue | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -468,11 +473,14 @@ class EncryptedHistoryEntry(HistoryEntryMetadata):
     ``index``, which the control plane assigns. A few fields stay in plain text so that the control
     plane can order, filter and route entries: the id, ``index``, ``turn_id``,
     ``generation_status`` and timestamps, the entry's ``type`` as ``entry_type``, and its ``role``,
-    ``tool_call_id`` and tool ``name`` when it has them. Every other field, ``annotations``
-    included, is only in ``encrypted``.
+    ``tool_call_id``, tool ``name`` and ``outcome`` when it has them. Every other field,
+    ``annotations`` included, is only in ``encrypted``.
 
     The plain-text fields repeat the sealed ones. The control plane updates ``index``,
     ``generation_status`` and ``updated_at``, so a client reads these three from the plain text.
+    It also sets ``outcome`` on a user message its worker sealed while a ``pre_agent_turn`` hook
+    held it, when the worker can no longer complete it, so a client reads ``outcome`` from the
+    plain text when it is set.
 
     This model is experimental: a minor release can change it without a compatibility path.
     """
@@ -490,6 +498,8 @@ class EncryptedHistoryEntry(HistoryEntryMetadata):
     """The ``tool_call_id`` of a sealed tool call or tool result entry."""
     name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     """The tool ``name`` of a sealed tool call or tool result entry."""
+    outcome: Outcome | None = Field(default=None, exclude_if=lambda value: value is None)
+    """The ``outcome`` of a sealed entry that has one, such as a discarded user message."""
     encrypted: EncryptedValue
 
 

@@ -48,3 +48,44 @@ async def test_approval_prompts_answer_forwards_feedback_to_user_answer() -> Non
 
     assert accepted is True
     assert await ask_task == UserAnswer("deny", None, "QA_CUSTOM_DENY_NOTE_7788")
+
+
+@pytest.mark.asyncio
+async def test_a_held_prompt_is_a_guard_that_offers_no_answer_outliving_the_call() -> (
+    None
+):
+    prompts = ApprovalPrompts(lambda sid, cid: None)
+    reason = "This writes /work/.vibe/hooks.toml, which decides what runs later."
+    pending = OpenApproval(
+        callback_id="callback-1",
+        session_id="root-session",
+        turn_id="turn-1",
+        tool_call_id="call-1",
+        tool_id="file_system.write_file",
+        arguments={"path": "/work/.vibe/hooks.toml", "content": "x"},
+        builtin=True,
+    )
+    ask_task = asyncio.create_task(
+        prompts.ask(
+            pending,
+            GatedTool(ToolGate.BUILTIN, "file_system.write_file"),
+            RuleAnswer("allow", held_reason=reason),
+            reason,
+        )
+    )
+    await asyncio.sleep(0)
+
+    shown = prompts.shown("callback-1")
+    assert shown is not None
+    assert (shown.gate, shown.choices, shown.reason) == (
+        "guard",
+        ["approve", "deny", "cancel_turn"],
+        reason,
+    )
+    prompts.answer(
+        "callback-1",
+        ApprovalCallbackOutput(
+            decision=ApprovalDecision(type=ApprovalDecisionType.APPROVE)
+        ),
+    )
+    assert await ask_task == UserAnswer("approve")

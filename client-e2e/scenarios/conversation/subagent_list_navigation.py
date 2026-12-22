@@ -32,6 +32,5 @@ timeline: Timeline = [
     "\x1b[A",  # Up — back to the Main row
     "\x1b[A",  # Up — wraps to the child row, the list stays open
     "\x1b",  # Esc — the list closes back to the rail
-    "\r",  # Enter — open the list again
-    "\r",  # Enter on Main — no view change
+    "\r",  # Enter — open the list again, on Main
 ]

@@ -24,28 +24,6 @@ fn config_with_skills() -> HarnessConfig {
     config
 }
 
-fn tool_call_completion(
-    action_id: &str,
-    call_id: &str,
-    tool_name: &str,
-    arguments: Value,
-) -> Value {
-    json!({
-        "type": "completion_succeeded",
-        "action_id": action_id,
-        "result": {
-            "parts": [{
-                "type": "tool_call",
-                "id": call_id,
-                "name": tool_name,
-                "arguments_json": arguments.to_string(),
-            }],
-            "finish_reason": "tool_call",
-            "usage": {"input_tokens": 0, "output_tokens": 20, "total_tokens": 20, "cached_input_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0},
-        },
-    })
-}
-
 fn reconfigure(changes: Value) -> Value {
     json!({
         "type": "reconfigure",
@@ -114,7 +92,7 @@ fn direct_skill_route_preserves_prompt_catalog_and_restore() {
     // Do
     let pending = accepted_value(session.apply(input(
         2,
-        tool_call_completion(
+        single_tool_call_completion(
             &completion_action_id,
             "call-direct-skill",
             "skill",
@@ -297,7 +275,7 @@ fn skill_loading_is_direct_only() {
     // Do
     let result = accepted_value(session.apply(input(
         2,
-        tool_call_completion(
+        single_tool_call_completion(
             &completion_action_id,
             "call-search-skill",
             "search_tool_functions",
@@ -408,7 +386,7 @@ fn skill_reconfiguration_updates_caches_and_rejects_atomically() {
     let after_rejection_completion_id = dispatched_action_id(&after_rejection_started).to_string();
     let after_rejection_pending = accepted_value(session.apply(input(
         7,
-        tool_call_completion(
+        single_tool_call_completion(
             &after_rejection_completion_id,
             "call-review-after-rejection",
             "skill",
@@ -512,7 +490,7 @@ fn skill_reconfiguration_updates_caches_and_rejects_atomically() {
 }
 
 ///
-/// *Prepare*: Complete configurations contain an invalid name, blank metadata, a relative or non-SKILL path, duplicate names, or duplicate paths across root and plugin skills.
+/// *Prepare*: Complete configurations contain an invalid name, blank metadata, a relative or non-SKILL path, an invalid tool group skill, duplicate names, or duplicate paths across root, plugin and tool group skills.
 /// *Do*: Create a `HarnessSession` from each configuration.
 /// *Assert*: Creation rejects every configuration with the existing skill validation message.
 ///
@@ -527,6 +505,16 @@ fn invalid_skill_definitions_are_rejected_at_session_creation() {
             "description": "Plugin capabilities.",
             "path": "/plugins/plugin",
             "capabilities": {"skills": plugin_skills},
+        }]);
+        serde_json::from_value::<HarnessConfig>(value).expect("config is structurally valid")
+    };
+    let config_with_group_skills = |root_skills: Value, group_skills: Value| {
+        let mut value = serde_json::to_value(config()).expect("base config serializes");
+        value["capabilities"]["skills"] = root_skills;
+        value["capabilities"]["tool_groups"] = json!([{
+            "name": "mail",
+            "tools": [],
+            "skills": group_skills,
         }]);
         serde_json::from_value::<HarnessConfig>(value).expect("config is structurally valid")
     };
@@ -562,6 +550,20 @@ fn invalid_skill_definitions_are_rejected_at_session_creation() {
                 json!([]),
             ),
             "skill path \"/skills/wrong/README.md\" must point to SKILL.md",
+        ),
+        (
+            config_with_group_skills(
+                json!([]),
+                json!([valid("mail-search", "skills/mail-search/SKILL.md")]),
+            ),
+            "skill path \"skills/mail-search/SKILL.md\" must point to SKILL.md",
+        ),
+        (
+            config_with_group_skills(
+                json!([valid("duplicate", "/skills/root/SKILL.md")]),
+                json!([valid("duplicate", "/skills/mail/SKILL.md")]),
+            ),
+            "duplicate skill name \"duplicate\"",
         ),
         (
             config_with(
@@ -632,7 +634,7 @@ fn unknown_direct_skill_is_a_recoverable_tool_result() {
     // Do
     let result = accepted_value(session.apply(input(
         2,
-        tool_call_completion(
+        single_tool_call_completion(
             &completion_action_id,
             "call-unknown-skill",
             "skill",
@@ -662,6 +664,64 @@ fn unknown_direct_skill_is_a_recoverable_tool_result() {
 }
 
 ///
+/// *Prepare*: A session with a catalog skill and a skill of a `drive` connector that needs sign-in, so no search result lists it.
+/// *Do*: Call the direct `skill` tool with the exact name of the `drive` skill.
+/// *Assert*: Core refuses it as an unknown skill before Runtime dispatch, and the recoverable result names only the catalog skill.
+///
+#[test]
+fn a_skill_that_no_list_shows_is_not_loadable() {
+    // Prepare
+    let mut value = serde_json::to_value(config()).expect("base config serializes");
+    value["capabilities"]["skills"] = json!([{
+        "name": "review",
+        "description": "Review code.",
+        "path": "/skills/review/SKILL.md",
+    }]);
+    value["capabilities"]["tool_groups"] = json!([{
+        "name": "drive",
+        "description": "Drive files.",
+        "metadata": {"type": "connector", "connector_id": "drive"},
+        "tools": [],
+        "skills": [{
+            "name": "drive-search",
+            "description": "Find files by owner or folder.",
+            "path": "/skills/drive-search/SKILL.md",
+        }],
+    }]);
+    let harness_config =
+        serde_json::from_value::<HarnessConfig>(value).expect("config is structurally valid");
+    let mut session = HarnessSession::create(harness_config).expect("session creates");
+    let started = accepted_value(session.apply(input(
+        1,
+        user_message("turn-unlisted-skill", "find my drive files", "queue"),
+    )));
+    let completion_action_id = dispatched_action_id(&started).to_string();
+
+    // Do
+    let result = accepted_value(session.apply(input(
+        2,
+        single_tool_call_completion(
+            &completion_action_id,
+            "call-unlisted-skill",
+            "skill",
+            json!({"name": "drive-search"}),
+        ),
+    )));
+
+    // Assert
+    assert!(
+        result["transition"]["next"]["directives"]
+            .as_array()
+            .expect("next directives are an array")
+            .iter()
+            .all(|directive| directive["action"]["type"] != "runtime_builtin_tool_call")
+    );
+    let failure_text = appended_tool_result_text(&result, "call-unlisted-skill");
+    assert!(failure_text.contains(r#"Skill \"drive-search\" is not available"#));
+    assert!(failure_text.contains(r#"Available skills: \"review\"."#));
+}
+
+///
 /// *Prepare*: A session exposes a valid skill, but the model adds a separate parameters argument.
 /// *Do*: Apply the malformed direct `skill` call.
 /// *Assert*: Core rejects the wrong key before Runtime dispatch and returns schema feedback to the model.
@@ -679,7 +739,7 @@ fn wrong_skill_argument_key_is_a_recoverable_tool_result() {
     // Do
     let result = accepted_value(session.apply(input(
         2,
-        tool_call_completion(
+        single_tool_call_completion(
             &completion_action_id,
             "call-wrong-skill-key",
             "skill",
@@ -740,7 +800,7 @@ fn restore_uses_the_current_skill_prompt_catalog_and_validation() {
     let refreshed_action = &refreshed["transition"]["next"]["directives"][0]["action"];
     let invalid = accepted_value(restored.apply(input(
         2,
-        tool_call_completion(
+        single_tool_call_completion(
             &completion_action_id,
             "call-stale-skill",
             "skill",

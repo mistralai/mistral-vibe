@@ -61,8 +61,10 @@ fn resume_lines_carry_richs_sgr_spans() {
             Some(ORANGE)
         ),
         "\nTotal tokens used this session: input=1,000 output=250 (total=1,250)\n\n\
-         To continue this session, run: \u{1b}[1;38;5;208mvibe --continue\u{1b}[0m\n\
-         Or: \u{1b}[1;38;5;208mvibe --resume abcd1234efgh5678\u{1b}[0m\n"
+         To continue this session, run:\n\
+         \u{1b}[1;38;5;208mvibe --continue\u{1b}[0m\n\
+         Or resume it by ID:\n\
+         \u{1b}[1;38;5;208mvibe --resume abcd1234efgh5678\u{1b}[0m\n"
     );
 }
 
@@ -74,8 +76,10 @@ fn without_color_the_lines_are_plain() {
             None
         ),
         "\nTotal tokens used this session: input=0 output=0 (total=0)\n\n\
-         To continue this session, run: vibe --continue\n\
-         Or: vibe --resume abcd1234efgh\n"
+         To continue this session, run:\n\
+         vibe --continue\n\
+         Or resume it by ID:\n\
+         vibe --resume abcd1234efgh\n"
     );
 }
 
@@ -86,7 +90,7 @@ fn a_fork_sharing_its_parents_suffix_resumes_by_its_own_id() {
         Some(&summary(Some(fork), TokenUsage::default())),
         Some(ORANGE)
     )
-    .ends_with(&format!("Or: {ORANGE}vibe --resume {fork}{RESET}\n")));
+    .ends_with(&format!("\n{ORANGE}vibe --resume {fork}{RESET}\n")));
 }
 
 #[test]

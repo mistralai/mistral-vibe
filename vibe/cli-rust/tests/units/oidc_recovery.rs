@@ -294,3 +294,142 @@ fn headless_maps_sign_in_expired_to_config_error() {
         RunOutcome::ConfigError
     );
 }
+
+#[test]
+fn parses_unavailable_account_expired_sign_in_but_not_stored_api_key() {
+    assert_eq!(
+        oidc_recovery::recovery_reason_from_account(&json!({
+            "status": "unavailable",
+            "oidcRecovery": "expired_sign_in"
+        })),
+        Some(RecoveryReason::ExpiredSignIn)
+    );
+    assert_eq!(
+        oidc_recovery::recovery_reason_from_account(&json!({
+            "status": "unavailable",
+            "oidcRecovery": "stored_api_key"
+        })),
+        None
+    );
+}
+
+#[test]
+fn login_slash_command_is_registered_and_non_side_channel() {
+    assert_eq!(vibe_rs::commands::parse("/login"), Some("/login"));
+    assert!(!vibe_rs::commands::is_side_channel("/login"));
+    assert!(!vibe_rs::commands::drops_queue("/login"));
+    assert!(vibe_rs::commands::entries(&[], |_| true)
+        .iter()
+        .any(|entry| entry.label == "/login"));
+}
+
+#[test]
+fn dismissing_expired_sign_in_shows_login_hint_notice() {
+    let mut app = App::default();
+    oidc_recovery::open_with_reason(&mut app, RecoveryReason::ExpiredSignIn);
+    oidc_recovery::dismiss(&mut app);
+    assert!(!app.oidc_recovery.open);
+    let notice = app.overlays.notice.as_ref().expect("hint notice shown");
+    assert_eq!(notice.severity, Severity::Information);
+    assert!(notice.text.contains("/login"));
+}
+
+#[test]
+fn manual_login_completion_and_failure_close_cleanly() {
+    let mut app = App::default();
+    let client = Arc::new(Client::stub());
+    app.oidc_recovery.open = true;
+    app.oidc_recovery.reason = RecoveryReason::ManualLogin;
+    app.oidc_recovery.generation = 4;
+    app.oidc_recovery.phase = Phase::SigningIn(SignInView::default());
+
+    oidc_recovery::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 4,
+            event: SignInEvent::OidcCompleted {
+                cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+                stored_api_key_removal: None,
+                shell_api_key_preserved: false,
+                storage_notice: None,
+            },
+        },
+    );
+    assert!(!app.oidc_recovery.open);
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::Oidc));
+    assert!(app.view.transcript.revision() > 0);
+}
+
+fn transcript_texts(app: &App) -> Vec<String> {
+    (0..app.view.transcript.entry_count())
+        .filter_map(|index| app.view.transcript.entry(index))
+        .filter_map(|entry| app.view.transcript.entry_raw(entry.id))
+        .filter_map(|raw| {
+            raw.pointer("/content/0/text")
+                .and_then(|t| t.as_str())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+#[test]
+fn startup_account_recovery_uses_neutral_message_while_turn_401_prompts_resend() {
+    let client = Arc::new(Client::stub());
+    let completed = |generation: u64| Event {
+        generation,
+        event: SignInEvent::OidcCompleted {
+            cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
+            shell_api_key_preserved: false,
+            storage_notice: None,
+        },
+    };
+
+    // 1. Startup account/read prompt completes with neutral text (no "Send your message again.").
+    let mut app = App::default();
+    assert!(oidc_recovery::maybe_open_from_account_with_tty(
+        &mut app,
+        &json!({"status": "unavailable", "oidcRecovery": "expired_sign_in"}),
+        true,
+    ));
+    app.oidc_recovery.generation = 1;
+    app.oidc_recovery.phase = Phase::SigningIn(SignInView::default());
+    oidc_recovery::apply_event(&mut app, &client, completed(1));
+    assert_eq!(
+        transcript_texts(&app),
+        vec!["Signed in with your Mistral account."]
+    );
+
+    // 2. Dismissing startup prompt and later hitting a mid-session 401 turn keeps resend prompt.
+    let mut app = App::default();
+    assert!(oidc_recovery::maybe_open_from_account_with_tty(
+        &mut app,
+        &json!({"status": "unavailable", "oidcRecovery": "expired_sign_in"}),
+        true,
+    ));
+    oidc_recovery::dismiss(&mut app);
+    let failed_turn = PublicTurn::read(&json!({
+        "turn": {
+            "id": "t-401",
+            "status": "failed",
+            "error": {
+                "code": "sign_in_expired",
+                "message": "Your Mistral sign-in has expired.",
+                "oidcRecovery": "expired_sign_in"
+            }
+        }
+    }));
+    assert!(oidc_recovery::maybe_open_from_turn_with_tty(
+        &mut app,
+        &failed_turn,
+        true
+    ));
+    app.oidc_recovery.generation = 2;
+    app.oidc_recovery.phase = Phase::SigningIn(SignInView::default());
+    oidc_recovery::apply_event(&mut app, &client, completed(2));
+    assert_eq!(
+        transcript_texts(&app),
+        vec!["Signed in with your Mistral account. Send your message again."]
+    );
+}

@@ -44,7 +44,6 @@ def tokens(monkeypatch: pytest.MonkeyPatch) -> OidcTokens:
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "test-org")
     config = OidcConfig.from_env()
     # The platform consumes ID tokens, not access tokens:

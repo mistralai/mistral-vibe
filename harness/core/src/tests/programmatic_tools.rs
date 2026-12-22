@@ -1,6 +1,6 @@
 use super::*;
 
-fn run_typescript_completion(action_id: &str, calls: &[(&str, &str)]) -> Value {
+fn run_typescript_completions(action_id: &str, calls: &[(&str, &str)]) -> Value {
     json!({
         "type": "completion_succeeded",
         "action_id": action_id,
@@ -125,7 +125,7 @@ fn self_sleep_is_programmatic_only_and_uses_the_runtime_route() {
     // Do
     let pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(
+        run_typescript_completions(
             &completion_action_id,
             &[(
                 "program-self-sleep",
@@ -183,7 +183,7 @@ fn programmatic_pre_tool_skip_commits_the_normalized_result() {
         "async function main() { return tools.file_system.read_file({ path: 'protected.txt' }); }";
     let hook_pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(&completion_action_id, &[("program-pre-skip", source)]),
+        run_typescript_completions(&completion_action_id, &[("program-pre-skip", source)]),
     )));
     let hook_action = &hook_pending["transition"]["next"]["directives"][0]["action"];
     let hook_action_id = hook_action["action_id"]
@@ -295,7 +295,7 @@ fn programmatic_pre_tool_skip_without_visible_reason_keeps_the_generic_message()
         "async function main() { return tools.file_system.read_file({ path: 'protected.txt' }); }";
     let hook_pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(&completion_action_id, &[("program-hidden-skip", source)]),
+        run_typescript_completions(&completion_action_id, &[("program-hidden-skip", source)]),
     )));
     let hook_action_id = hook_pending["transition"]["next"]["directives"][0]["action"]["action_id"]
         .as_str()
@@ -389,7 +389,7 @@ fn restored_programmatic_provided_tool_hook_arguments_use_its_resolved_input_sch
         "async function main() { return tools.calendar.find_event({ query: 'planning' }); }";
     let hook_pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(
+        run_typescript_completions(
             &completion_action_id,
             &[("program-restored-provided-hook", source)],
         ),
@@ -474,7 +474,7 @@ fn programmatic_post_tool_failure_commits_only_the_hook_failure() {
         "async function main() { return tools.file_system.read_file({ path: 'report.txt' }); }";
     let tool_pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(&completion_action_id, &[("program-post-failure", source)]),
+        run_typescript_completions(&completion_action_id, &[("program-post-failure", source)]),
     )));
     let tool_action = tool_pending["transition"]["next"]["directives"][0]["action"].clone();
     let hook_pending = accepted_value(session.apply(input(
@@ -759,7 +759,7 @@ fn sequential_programmatic_rounds_survive_checkpoint_restore() {
     let source = "async function main() { const first = await tools.file_system.read_file({ path: 'first.txt' }); const second = await tools.file_system.read_file({ path: first.content }); return { final: second.content }; }";
     let first_pending = accepted_value(live.apply(input(
         2,
-        run_typescript_completion(&completion_action_id, &[("sequential-program", source)]),
+        run_typescript_completions(&completion_action_id, &[("sequential-program", source)]),
     )));
     let first_action = first_pending["transition"]["next"]["directives"][0]["action"].clone();
     let checkpoint = live.checkpoint().expect("checkpoint captures");
@@ -819,7 +819,7 @@ fn multiple_parent_programs_keep_independent_execution_frames() {
     let second_source = "async function main() { const result = await tools.file_system.read_file({ path: 'second.txt' }); return { label: 'second', content: result.content }; }";
     let pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(
+        run_typescript_completions(
             &completion_action_id,
             &[
                 ("parent-program-first", first_source),
@@ -932,7 +932,7 @@ fn local_program_success_and_failure_stay_inside_core() {
         // Do
         let result = accepted_value(session.apply(input(
             2,
-            run_typescript_completion(&completion_action_id, &[(call_id, source)]),
+            run_typescript_completions(&completion_action_id, &[(call_id, source)]),
         )));
 
         // Assert
@@ -1005,7 +1005,7 @@ fn uncaught_programmatic_tool_failure_returns_a_private_program_error() {
         "async function main() { return tools.file_system.read_file({ path: 'missing.txt' }); }";
     let pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(&completion_action_id, &[("program-failure", source)]),
+        run_typescript_completions(&completion_action_id, &[("program-failure", source)]),
     )));
     let action = &pending["transition"]["next"]["directives"][0]["action"];
 
@@ -1082,7 +1082,7 @@ fn program_result_projection_is_safe_and_restore_stable() {
     let source = "async function main() { console.log('program stdout'); console.error('program stderr'); const result = await tools.file_system.read_file({ path: 'report.txt' }); return { content: result.content }; }";
     let pending = accepted_value(live.apply(input(
         2,
-        run_typescript_completion(&completion_action_id, &[("program-projection", source)]),
+        run_typescript_completions(&completion_action_id, &[("program-projection", source)]),
     )));
     let action = pending["transition"]["next"]["directives"][0]["action"].clone();
     let checkpoint = live.checkpoint().expect("checkpoint captures");
@@ -1191,7 +1191,7 @@ fn inputs_with_one_determinism_time_share_one_round_deadline(
     )));
     let pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(
+        run_typescript_completions(
             dispatched_action_id(&started),
             &[
                 (

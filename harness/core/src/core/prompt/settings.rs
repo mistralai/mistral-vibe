@@ -1,7 +1,8 @@
 //! Prompt text Core sends to the model, and the internal override a Runtime may pass.
 //!
 //! Core owns the default text in `default_prompts.json`. A Runtime chooses `prompts.guidance`,
-//! the generic guidance at the start of the system prompt. The rest of `settings.prompts` is
+//! the generic guidance at the start of the system prompt, and may select
+//! `prompts.compaction.in_context` for its summarizer. The rest of `settings.prompts` is
 //! internal and unstable: the Harness team uses it for prompt research, and products do not
 //! set it. An override is a partial document merged over the defaults, so it names only what
 //! it changes.
@@ -12,7 +13,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::core::error::CoreError;
-use crate::core::features::{compaction, instructions, programmatic_tool_calling, subagents};
+use crate::core::features::{
+    compaction, instructions, programmatic_tool_calling, skills, subagents,
+};
 use crate::core::helpers::AgentMessageSettings;
 
 pub(crate) use super::guidance::GuidanceSettings;
@@ -44,6 +47,7 @@ pub(crate) struct PromptSettings {
     /// Stands in the model context for a Turn's input whose request the provider rejected.
     pub rejected_input_note: String,
     pub instructions: instructions::Prompts,
+    pub skills: skills::Prompts,
 }
 
 impl Default for PromptSettings {
@@ -71,6 +75,7 @@ impl PromptSettings {
         self.programs.validate()?;
         self.compaction.validate()?;
         self.instructions.validate()?;
+        self.skills.validate()?;
         for (text, path) in [
             (&self.wait_description, "settings.prompts.wait_description"),
             (

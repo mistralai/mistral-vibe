@@ -26,6 +26,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 import contextlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import functools
 import logging
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -39,6 +40,7 @@ from vibe.app_server._session_ownership import (
 from vibe.app_server._stored_session_changes import StoredSessionChanges
 
 if TYPE_CHECKING:
+    from vibe.app_server._cut_sessions import CutSessions
     from vibe.app_server._dispatch import RequestFailure
     from vibe.app_server._session_backend_port import SessionBackend
     from vibe.app_server._unified_permissions import SavedGrant
@@ -155,6 +157,8 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
         self._title_owners: dict[str, TitleOwner] = {}
         self._parked: dict[str, ParkedSession] = {}
         self._watchers: set[asyncio.Task[None]] = set()
+        # By parked session, the watcher that stops it once idle.
+        self._watching: dict[str, tuple[ParkedSession, asyncio.Task[None]]] = {}
         self._stopping: set[asyncio.Task[None]] = set()
         self._settling: dict[str, asyncio.Future[None]] = {}
         self._closing: dict[str, asyncio.Future[None]] = {}
@@ -171,6 +175,7 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
         self._hold_listeners: list[Callable[[str], None]] = []
         self._released_listeners: list[Callable[[], None]] = []
         self._ownership = False
+        self.cuts: CutSessions | None = None
 
     def enforce_ownership(self) -> None:
         """Only a session's holder channel writes to it from now on: the
@@ -183,11 +188,12 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
         return self._ownership
 
     async def ownership_refusal(
-        self, session_id: str, *, asker: object | None = None
+        self, session_id: str, *, asker: object | None = None, taking_back: bool = False
     ) -> RequestFailure | None:
         """Why ``asker`` may not write to the session, under
         ``enforce_ownership``; None when it may: it holds the session, or the
-        process does not have it open.
+        process does not have it open. ``taking_back``: a resume that takes a
+        background session back may, the attach checking the rest.
         """
         if not self._ownership:
             return None
@@ -200,7 +206,9 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
             if label is None:
                 return no_holder(session_id)
             return held_by_another_connection(session_id, label)
-        if self._parked_key(session_id) is not None:
+        if self._parked_key(session_id) is not None and not (
+            taking_back and session_id in self._parked
+        ):
             return no_holder(session_id)
         return None
 
@@ -471,11 +479,23 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
         """
         self.attached(session_id)
         self._parked[session_id] = parked
+        # Parked again before its watcher's next poll (a failed attach): that
+        # watcher still watches it.
+        watching = self._watching.get(session_id)
+        if watching is not None and watching[0] is parked and not watching[1].done():
+            return
         watcher = asyncio.create_task(
             self._stop_when_idle(session_id, parked), name="vibe-parked-session"
         )
+        self._watching[session_id] = (parked, watcher)
         self._watchers.add(watcher)
         watcher.add_done_callback(self._watchers.discard)
+        watcher.add_done_callback(functools.partial(self._watcher_done, session_id))
+
+    def _watcher_done(self, session_id: str, watcher: asyncio.Task[None]) -> None:
+        watching = self._watching.get(session_id)
+        if watching is not None and watching[1] is watcher:
+            del self._watching[session_id]
 
     async def stop_parked(
         self, session_id: str, *, unless: Callable[[ParkedSession], bool]

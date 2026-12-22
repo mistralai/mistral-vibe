@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import configparser
 from contextlib import closing
 from dataclasses import dataclass
 import os
@@ -62,6 +63,12 @@ type KeyringErrorCategory = Literal[
 
 _WINDOWS_ERROR_BAD_STUB_DATA = 1783
 _WINDOWS_CREDENTIAL_FUNCTIONS = frozenset({"CredRead", "CredWrite", "CredDelete"})
+# Exceptions keyring.core.load_config() can raise on an unreadable or malformed
+# keyringrc.cfg (Path.exists() -> PermissionError/OSError, RawConfigParser.read()
+# -> configparser.Error or UnicodeDecodeError) and file-backed backends can raise
+# on unreadable/corrupt password stores.
+KEYRING_CONFIG_ERRORS = (OSError, configparser.Error, UnicodeDecodeError)
+_KEYRING_ERROR_CATEGORY_ATTR = "_vibe_keyring_error_category"
 _SECRET_STORAGE_LOCKED_TYPES = (
     ("secretstorage.exceptions", "LockedException"),
     ("secretstorage", "LockedException"),
@@ -75,7 +82,6 @@ _DBUS_ERROR_TYPES = (
     ("jeepney", "DBusErrorResponse"),
     ("jeepney.auth", "AuthenticationError"),
 )
-_CONFIG_ERROR_TYPES = (("configparser", "Error"),)
 
 
 _cache_lock = Lock()
@@ -249,11 +255,11 @@ def _raise_system_keyring_error(exc: Exception, action: str) -> None:
     dbus_error_types = _loaded_exception_types(_DBUS_ERROR_TYPES)
     if dbus_error_types and isinstance(exc, dbus_error_types):
         raise KeyringError(f"Can't {action} Linux Secret Service: {exc}") from exc
-    config_error_types = _loaded_exception_types(_CONFIG_ERROR_TYPES)
-    if config_error_types and isinstance(exc, config_error_types):
-        raise KeyringError(f"Can't {action} system keyring: {exc}") from exc
-    if isinstance(exc, (OSError, UnicodeDecodeError)):
-        raise KeyringError(f"Can't {action} system keyring: {exc}") from exc
+    if isinstance(exc, KEYRING_CONFIG_ERRORS):
+        err = KeyringError(f"Can't {action} system keyring")
+        if isinstance(exc, OSError):
+            setattr(err, _KEYRING_ERROR_CATEGORY_ATTR, "os_error")
+        raise err from None
 
 
 def _normalize_keyring_exception(exc: Exception, action: str) -> None:
@@ -271,6 +277,11 @@ def classify_keyring_error(exc: BaseException) -> KeyringErrorCategory:
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
+        match getattr(cur, _KEYRING_ERROR_CATEGORY_ATTR, None):
+            case "secret_service" | "dbus" | "os_error" | "keyring_error" as category:
+                return category
+            case _:
+                pass
         if secret_storage_types and isinstance(cur, secret_storage_types):
             return "secret_service"
         if dbus_error_types and isinstance(cur, dbus_error_types):
@@ -285,8 +296,7 @@ def classify_keyring_error(exc: BaseException) -> KeyringErrorCategory:
     return "keyring_error"
 
 
-def get_keyring_backend() -> KeyringBackend:
-    """Return ``keyring.get_keyring()``, normalizing backend and config errors."""
+def _load_keyring_backend() -> KeyringBackend:
     try:
         return keyring.get_keyring()
     except KeyringError:
@@ -294,7 +304,27 @@ def get_keyring_backend() -> KeyringBackend:
     except ImportError as exc:
         raise NoKeyringError("Can't load keyring backend") from exc
     except Exception as exc:
-        _normalize_keyring_exception(exc, "initialize")
+        _raise_windows_credential_error(exc, "initialize")
+        if isinstance(exc, KEYRING_CONFIG_ERRORS):
+            raise NoKeyringError("Can't load keyring backend") from None
+        _raise_system_keyring_error(exc, "initialize")
+        raise
+
+
+def get_keyring_backend() -> KeyringBackend:
+    """Return ``keyring.get_keyring()``, normalizing backend and config errors."""
+    return _load_keyring_backend()
+
+
+def _call_keyring[T](action: str, operation: Callable[[], T]) -> T:
+    try:
+        return operation()
+    except KeyringError:
+        raise
+    except ImportError as exc:
+        raise NoKeyringError("Can't load keyring backend") from exc
+    except Exception as exc:
+        _normalize_keyring_exception(exc, action)
         raise
 
 
@@ -302,15 +332,11 @@ def _set_password(
     service: str, username: str, password: str, *, allow_any_app: bool = True
 ) -> None:
     if not _should_use_macos_security():
-        try:
-            keyring.set_password(service, username, password)
-        except KeyringError:
-            raise
-        except ImportError as exc:
-            raise NoKeyringError("Can't load keyring backend") from exc
-        except Exception as exc:
-            _normalize_keyring_exception(exc, "store password in")
-            raise
+        _load_keyring_backend()
+        _call_keyring(
+            "store password in",
+            lambda: keyring.set_password(service, username, password),
+        )
         return
 
     try:
@@ -327,14 +353,15 @@ def _set_password(
         raise KeyringError("Can't store password in macOS Keychain") from None
 
 
-def _may_hold_secret_service_item(service: str, username: str) -> bool:
+def _may_hold_secret_service_item(
+    backend: KeyringBackend, service: str, username: str
+) -> bool:
     # keyring's Secret Service read unlocks its collection before searching,
     # so a missing key still raises an unlock prompt that can wait forever.
     if sys.platform != "linux":
         return True
     from keyring.backends.SecretService import Keyring as SecretServiceKeyring
 
-    backend = keyring.get_keyring()
     if not isinstance(backend, SecretServiceKeyring):
         return True
     from jeepney.wrappers import DBusErrorResponse
@@ -371,17 +398,15 @@ def _get_password(service: str, username: str) -> str | None:
     if _should_use_macos_security():
         return _find_macos_password(service, username, read_secret=True)
 
-    try:
-        if not _may_hold_secret_service_item(service, username):
-            return None
-        return keyring.get_password(service, username)
-    except KeyringError:
-        raise
-    except ImportError as exc:
-        raise NoKeyringError("Can't load keyring backend") from exc
-    except Exception as exc:
-        _normalize_keyring_exception(exc, "get password from")
-        raise
+    backend = _load_keyring_backend()
+    return _call_keyring(
+        "get password from",
+        lambda: (
+            keyring.get_password(service, username)
+            if _may_hold_secret_service_item(backend, service, username)
+            else None
+        ),
+    )
 
 
 def _find_macos_password(
@@ -410,19 +435,24 @@ def _delete_password(service: str, username: str) -> None:
         _delete_macos_password(service, username)
         return
 
-    try:
-        if isinstance(keyring.get_keyring(), keyring.backends.null.Keyring):
-            raise NoKeyringError("No usable keyring backend")
-        if not _may_hold_secret_service_item(service, username):
+    # Load through _call_keyring rather than _load_keyring_backend so broken
+    # keyringrc.cfg errors fail closed as KeyringError instead of NoKeyringError
+    # (which sign-out treats as "no backend, nothing to remove").
+    # Only short-circuit null.Keyring (whose delete_password is a silent no-op):
+    # fail.Keyring.delete_password raises NoKeyringError on its own, and
+    # delegating to keyring.delete_password preserves callers/tests that patch
+    # keyring.delete_password directly on headless hosts where get_keyring()
+    # returns fail.Keyring.
+    backend = _call_keyring("delete password in", keyring.get_keyring)
+    if isinstance(backend, keyring.backends.null.Keyring):
+        raise NoKeyringError("No usable keyring backend")
+
+    def _delete() -> None:
+        if not _may_hold_secret_service_item(backend, service, username):
             raise PasswordDeleteError("No such password!")
         keyring.delete_password(service, username)
-    except KeyringError:
-        raise
-    except ImportError as exc:
-        raise NoKeyringError("Can't load keyring backend") from exc
-    except Exception as exc:
-        _normalize_keyring_exception(exc, "delete password in")
-        raise
+
+    _call_keyring("delete password in", _delete)
 
 
 def read_keyring_secret(service: str, username: str) -> str | None:

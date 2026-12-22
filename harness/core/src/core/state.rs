@@ -21,8 +21,8 @@ use crate::core::step_protocol::{
     ModelToolCatalogUpdate,
 };
 use crate::core::step_protocol::{
-    CommandState, PendingActionInspection, PendingCompletionPurpose,
-    PendingFilesystemOperationInspection, SessionStatus, Turn,
+    CommandState, PendingActionInspection, PendingFilesystemOperationInspection, SessionStatus,
+    Turn,
 };
 use crate::core::step_protocol::{DeterminismContext, Observation, Outcome};
 use crate::core::tools::context::ToolContext;
@@ -211,8 +211,12 @@ impl HarnessState {
             .collect()
     }
 
+    /// Holds steering until the turn's next model input.
+    ///
+    /// Steering taken while the pre-agent hook decides joins the turn's input after the
+    /// user message the hook passes on, as steering taken later does.
     pub(crate) fn defer_steer(&mut self, message: StoredMessage) -> Result<(), CoreError> {
-        self.require_active()?.require_steerable()?;
+        self.require_active()?;
         self.pending_input.push_steering(message);
         Ok(())
     }
@@ -476,14 +480,7 @@ impl HarnessState {
                 Action::Completion {
                     effect_id, kind, ..
                 } => PendingActionInspection::Completion {
-                    purpose: match kind.purpose() {
-                        crate::core::step_protocol::CompletionPurpose::Agent => {
-                            PendingCompletionPurpose::Agent
-                        }
-                        crate::core::step_protocol::CompletionPurpose::Compaction => {
-                            PendingCompletionPurpose::Compaction
-                        }
-                    },
+                    purpose: kind.purpose(),
                     action_id: effect_id,
                 },
                 Action::RuntimeBuiltinTool {
@@ -583,12 +580,16 @@ impl HarnessState {
     /// never received. Committing it here keeps model context consistent with
     /// the history the user sees, so the next turn's model call carries it.
     /// Pending context follows the same rule.
+    ///
+    /// A turn that ends while its pre-agent hook decides never committed its own
+    /// user message, so the steering it took ends with that message.
     pub(crate) fn finish_turn(&mut self, outcome: TurnOutcome) -> Result<String, CoreError> {
         let turn_id = match std::mem::replace(&mut self.turn, TurnState::Idle) {
             TurnState::Active(mut active) => {
+                let awaiting_hook = active.is_awaiting_pre_agent_hook();
                 let context = std::mem::take(&mut active.pending_context);
                 if !context.is_empty() {
-                    if active.is_awaiting_pre_agent_hook() {
+                    if awaiting_hook {
                         // The turn ends before its message enters the model
                         // context, so its context precedes the next turn instead.
                         self.ensure_system_prompt();
@@ -599,8 +600,10 @@ impl HarnessState {
                         self.context.extend_current_turn(context);
                     }
                 }
-                self.context
-                    .extend_current_turn(self.pending_input.take_steering());
+                let steering = self.pending_input.take_steering();
+                if !awaiting_hook {
+                    self.context.extend_current_turn(steering);
+                }
                 active.turn_id
             }
             restored => {
@@ -745,15 +748,7 @@ pub(crate) enum InterruptionResolution {
 }
 
 impl ActiveTurn {
-    pub(crate) fn require_steerable(&self) -> Result<(), CoreError> {
-        if self.is_awaiting_pre_agent_hook() {
-            return Err(CoreError::invalid_command(
-                "cannot steer a turn before its pre-agent hook completes",
-            ));
-        }
-        Ok(())
-    }
-
+    /// Whether the pre-agent hook has not yet committed the turn's user message.
     pub(crate) fn is_awaiting_pre_agent_hook(&self) -> bool {
         matches!(
             &self.phase,

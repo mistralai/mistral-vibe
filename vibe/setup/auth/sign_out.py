@@ -93,7 +93,7 @@ async def clear_cli_oidc_for_logout(
     service_factory: Callable[[], OidcService] | None = None,
     on_credentials_changed: Callable[[], None] | None = None,
 ) -> bool:
-    """Clear and revoke stored CLI OIDC tokens regardless of ``VIBE_CLI_OIDC_ENABLED``.
+    """Clear and revoke stored CLI OIDC tokens.
 
     When keyring-backed OIDC storage is disabled (``VIBE_TEST_DISABLE_KEYRING=1``
     with default/keyring store), invalidates caches and returns ``False`` without
@@ -113,9 +113,7 @@ async def clear_cli_oidc_for_logout(
         return False
     try:
         service = (
-            service_factory()
-            if service_factory is not None
-            else OidcService.from_env(require_flag=False)
+            service_factory() if service_factory is not None else OidcService.from_env()
         )
     except OidcError:
         bump_oidc_slot_generation()
@@ -127,7 +125,7 @@ async def clear_cli_oidc_for_logout(
             clear_default_cli_tenant_resolver()
             _notify_changed(on_credentials_changed)
         return bool(taken)
-    return await service.clear_session(require_flag=False)
+    return await service.clear_session()
 
 
 async def sign_out_cli(

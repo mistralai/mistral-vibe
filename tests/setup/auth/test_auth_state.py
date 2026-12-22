@@ -592,7 +592,6 @@ def test_is_persisted_cli_oidc_provider_enforces_mechanism_flag_and_provider_gua
     )
     from vibe.setup.auth.auth_state import is_persisted_cli_oidc_provider
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     # Unpersisted -> False.
     assert not is_persisted_cli_oidc_provider(_mistral_provider())
 
@@ -648,6 +647,7 @@ def test_is_persisted_cli_oidc_provider_enforces_mechanism_flag_and_provider_gua
     )
     assert not is_persisted_cli_oidc_provider(_generic_provider())
 
-    # VIBE_CLI_OIDC_ENABLED=0 -> False even with persisted oidc.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    # Unregistered custom issuer -> False even with persisted oidc.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     assert not is_persisted_cli_oidc_provider(_mistral_provider())

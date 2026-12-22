@@ -190,9 +190,9 @@ def test_persist_provider_does_not_pin_field_defaults_into_mistral_entry(
 def test_persist_provider_does_not_pin_the_gateway_tool_result_images(
     config_dir: Path, setting: bool | None, expected: bool | None
 ) -> None:
-    """A gateway provider's tool_result_images comes from its api_base when
-    unset: persisting it writes the setting only when it was set, an explicit
-    false included.
+    """A provider's tool_result_images keeps its default when unset:
+    persisting it writes the setting only when it was set, an explicit false
+    included.
     """
     config_file = config_dir / "config.toml"
     config_file.write_text("", encoding="utf-8")
@@ -1229,4 +1229,67 @@ def test_remove_stored_api_key_skip_flag_is_sign_out_only_and_skip_on_failure(
         and "will sign you back in once the keyring works again" in record.getMessage()
         and "ai.mistral.vibe" in record.getMessage()
         for record in caplog.records
+    )
+
+
+def test_remove_stored_api_key_fails_closed_on_keyringrc_permission_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken ``keyringrc.cfg`` must raise a sanitized ``KeyringError``
+    rather than silently returning ``False`` as if no backend were installed,
+    while a genuinely absent/null/fail backend still succeeds as a no-op.
+    """
+    import errno
+
+    import keyring.backends.fail
+    import keyring.backends.null
+
+    from vibe.utils.keyring import SKIP_KEYRING_SIGN_OUT_ENV_VAR, classify_keyring_error
+
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.delenv(SKIP_KEYRING_SIGN_OUT_ENV_VAR, raising=False)
+    monkeypatch.setattr("vibe.utils.keyring._should_use_macos_security", lambda: False)
+
+    def _broken_keyringrc() -> object:
+        raise PermissionError(
+            errno.EACCES,
+            "Permission denied",
+            "/home/user/.config/python_keyring/keyringrc.cfg",
+        )
+
+    env_path = GLOBAL_ENV_FILE.path
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    set_key(env_path, "CUSTOM_API_KEY", "sk-dotenv")
+
+    with monkeypatch.context() as broken_mp:
+        broken_mp.setattr(keyring, "get_keyring", _broken_keyringrc)
+        with pytest.raises(KeyringError) as exc_info:
+            remove_stored_api_key(
+                "CUSTOM_API_KEY", ignore_keyring_errors_on_skip_flag=True
+            )
+    assert not isinstance(exc_info.value, NoKeyringError)
+    assert exc_info.value.__cause__ is None
+    assert "keyringrc.cfg" not in str(exc_info.value)
+    assert "Permission denied" not in str(exc_info.value)
+    assert classify_keyring_error(exc_info.value) == "os_error"
+    # Local .env copy is still cleared before surfacing the keyring error.
+    assert "CUSTOM_API_KEY" not in dotenv_values(env_path)
+
+    # Genuine missing/null/fail backends still succeed as a no-op.
+    for backend in (keyring.backends.null.Keyring(), keyring.backends.fail.Keyring()):
+        keyring.set_keyring(backend)
+        assert (
+            remove_stored_api_key(
+                "CUSTOM_API_KEY", ignore_keyring_errors_on_skip_flag=True
+            )
+            is False
+        )
+
+    def _missing_backend() -> object:
+        raise NoKeyringError("no backend")
+
+    monkeypatch.setattr(keyring, "get_keyring", _missing_backend)
+    assert (
+        remove_stored_api_key("CUSTOM_API_KEY", ignore_keyring_errors_on_skip_flag=True)
+        is False
     )

@@ -10,6 +10,7 @@ mod builtin_features;
 mod catalogs;
 mod compaction;
 mod completion_and_tools;
+mod connector_skills;
 mod context_input;
 mod conversation;
 mod embedded_images;
@@ -22,6 +23,7 @@ mod model_wait;
 mod output_type;
 mod permissions;
 mod post_tool_results;
+mod pre_agent_hook_steering;
 mod program_timing;
 mod read_file_images;
 mod recovery;
@@ -68,38 +70,6 @@ fn program_call_summary(entries: &[&str]) -> String {
         lines.push("Do not repeat done calls; continue with the rest.".to_string());
     }
     lines.join("\n")
-}
-
-fn tool_call(id: &str, name: &str, arguments: Value) -> Value {
-    json!({
-        "type": "tool_call",
-        "id": id,
-        "name": name,
-        "arguments_json": arguments.to_string(),
-    })
-}
-
-fn tool_call_completion(action_id: &str, calls: Vec<Value>) -> Value {
-    json!({
-        "type": "completion_succeeded",
-        "action_id": action_id,
-        "result": {
-            "parts": calls,
-            "finish_reason": "tool_call",
-            "usage": {"input_tokens": 0, "output_tokens": 20, "total_tokens": 20, "cached_input_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0},
-        },
-    })
-}
-
-fn run_typescript_completion(action_id: &str, call_id: &str, source: &str) -> Value {
-    tool_call_completion(
-        action_id,
-        vec![tool_call(
-            call_id,
-            "run_typescript",
-            json!({"code": source}),
-        )],
-    )
 }
 
 fn text_completion(action: &Value, text: &str) -> Value {
@@ -189,6 +159,46 @@ fn turn_started(turn_id: &str, text: &str) -> Value {
         "turn_id": turn_id,
         "content": [{"type": "text", "text": text}],
     })
+}
+
+/// How the input the Turn's `pre_agent_turn` hook held ends, with the Turn's message as the hook
+/// received it, `content`, and no held steering.
+fn turn_input_settled(turn_id: &str, outcome: Value, content: Value) -> Value {
+    json!({
+        "type": "turn_input_settled",
+        "turn_id": turn_id,
+        "outcome": outcome,
+        "content": content,
+    })
+}
+
+/// The Turn's `pre_agent_turn` hook passed its input, the message `text`, on: Core keeps it from
+/// now on.
+fn turn_input_settled_committed(turn_id: &str, text: &str) -> Value {
+    turn_input_settled(
+        turn_id,
+        json!({"type": "committed"}),
+        json!([{"type": "text", "text": text}]),
+    )
+}
+
+/// The Turn ended, by `cause`, while its `pre_agent_turn` hook held its input, the message
+/// `text`: no model call read it.
+fn turn_input_discarded(turn_id: &str, cause: &str, text: &str) -> Value {
+    turn_input_settled(
+        turn_id,
+        json!({"type": "discarded", "cause": cause}),
+        json!([{"type": "text", "text": text}]),
+    )
+}
+
+/// `settled` with the steering the hook held with the Turn's message, in the order Core took it.
+fn with_held_steering(mut settled: Value, steering: &[&str]) -> Value {
+    settled["steering"] = steering
+        .iter()
+        .map(|text| json!([{"type": "text", "text": text}]))
+        .collect();
+    settled
 }
 
 fn turn_steered(turn_id: &str, text: &str) -> Value {

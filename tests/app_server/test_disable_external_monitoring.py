@@ -16,7 +16,7 @@ import pytest
 import tomli_w
 
 from tests.conftest import ConfigBuilder
-from vibe.app_server import _shared_exit_report, _target_genai_spans, stdio
+from vibe.app_server import _otel, _shared_exit_report, _target_genai_spans, stdio
 from vibe.app_server._config_introspect import (
     build_field_wires,
     collect_layer_values,
@@ -50,6 +50,7 @@ from vibe.core.config.managed_config_cache import (
     managed_config_cache_key,
     store_cached_managed_config,
 )
+from vibe.core.config.otel import OtelConfig
 from vibe.core.experiments.active import ExperimentSurface
 from vibe.core.experiments.manager import ExperimentManager
 from vibe.core.experiments.session import (
@@ -57,7 +58,6 @@ from vibe.core.experiments.session import (
     resolve_plan_attributes,
 )
 from vibe.core.telemetry.send import TelemetryClient
-from vibe.core.tracing import setup_tracing
 
 
 def test_stdio_parse_arguments_supports_disable_external_monitoring() -> None:
@@ -206,7 +206,7 @@ async def test_shared_exit_telemetry_sends_nothing_when_disabled(
     assert calls == []
 
 
-def test_target_genai_spans_and_tracing_are_disabled(
+def test_target_genai_spans_and_process_otel_are_disabled(
     build_config: ConfigBuilder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = build_config(
@@ -216,16 +216,20 @@ def test_target_genai_spans_and_tracing_are_disabled(
     )
     assert _target_genai_spans._enabled(config) is True
 
-    def _unexpected_exporter(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("setup_tracing should exit before building exporter")
+    def _unexpected_observability(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("ProcessOtel should exit before creating observability")
 
-    monkeypatch.setattr(
-        "vibe.core.tracing.build_otel_span_exporter_config", _unexpected_exporter
-    )
+    monkeypatch.setattr(_otel, "_create_observability", _unexpected_observability)
     set_external_monitoring_disabled(True)
 
     assert _target_genai_spans._enabled(config) is False
-    setup_tracing(config)
+    owner = _otel.ProcessOtel()
+    owner.configure(
+        OtelConfig(enable_otel=True, otel_endpoint="https://otel.example.test")
+    )
+    assert owner.configured is True
+    assert owner.enabled is False
+    assert owner.facade is None
 
 
 @pytest.mark.asyncio

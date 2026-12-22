@@ -32,6 +32,7 @@ from vibe.app_server._identity import (
 from vibe.app_server._model import validate_wire
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess, create_harness_server
+from vibe.app_server._sign_in_endpoints import SignInEndpoints
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.models import AccountPlanKind, IdentityEntityView, IdentityView
 from vibe.app_server.protocol import (
@@ -349,6 +350,60 @@ async def test_identity_controller_populates_oidc_tenant_from_account_context() 
         "workspace": {"id": "ws-personal", "name": "Personal Default"},
         "organization": {"id": "org-personal", "name": "Personal"},
     }
+
+
+class _SignedInOidc:
+    """A Desktop connection's ID token, signed in to a self-hosted server."""
+
+    def sign_in_endpoints(self) -> SignInEndpoints | None:
+        return SignInEndpoints.from_audience("https://api.mais.example")
+
+    async def resolve(
+        self, target: PlatformCredentialTarget
+    ) -> PlatformCredentialResult:
+        del target
+        return PlatformCredentialSnapshot(
+            kind="oidc_id_token",
+            headers={"Authorization": "Bearer <SECRET>"},
+            cache_namespace="desktop-oidc:test",
+            revision="rev-1",
+            principal="oidc:v1:user-1:personal",
+        )
+
+
+@pytest.mark.asyncio
+async def test_identity_controller_reads_no_account_context_on_a_self_hosted_server() -> (
+    None
+):
+    """*Prepare*: An ID-token session signed in to a self-hosted server, whose
+    console does not serve a token's account read.
+    *Do*: Read the identity.
+    *Assert*: The user is named without the console being read, and without a
+    tenant the server did not vouch for.
+    """
+    # Prepare
+    host = cast(
+        Any,
+        SimpleNamespace(
+            config=build_test_vibe_config(), identity_cache=IdentityCache()
+        ),
+    )
+    account_gateway = FakeAccountGateway(_oidc_account_context())
+    controller = IdentityController(
+        host,
+        gateway=_StaticIdentityGateway(_browser_identity()),
+        credentials=cast(Any, lambda _: _SignedInOidc()),
+        account_gateway=SharedAccountGateway(account_gateway),
+    )
+
+    # Do
+    view = await controller.read()
+
+    # Assert
+    assert view is not None
+    assert view.email == "ada@example.com"
+    assert (view.workspace, view.organization) == (None, None)
+    assert account_gateway.calls == []
 
 
 @pytest.mark.asyncio

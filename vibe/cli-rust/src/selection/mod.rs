@@ -13,6 +13,7 @@ pub mod screen;
 mod snap;
 pub mod structure;
 mod table;
+mod table_grid;
 
 pub use bottom_bar::BottomBarSelection;
 pub use composer::{blur_composer, in_input, offset_at};
@@ -21,7 +22,9 @@ pub use gesture::{chained, ClickChain, Granularity};
 pub use preview::copy as copy_preview;
 pub use region::{Region, RegionId, RowSpan, ScrollTarget};
 pub use row_ranges::RowChrome;
-pub use table::{TableCellHit, TableCellKey, TableCellSelection, TableCellSpan};
+pub use table::{
+    TableCellHit, TableCellKey, TableCellSelection, TableCellSpan, TABLE_CELLS_COPY_SOURCE,
+};
 
 use crate::app::{App, Selection, Surface};
 

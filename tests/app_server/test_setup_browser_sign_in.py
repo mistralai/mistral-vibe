@@ -189,12 +189,198 @@ class TestSetupBrowserSignInStart:
         assert resolved.browser_auth_api_base_url == "https://console.acme.internal/api"
 
     @pytest.mark.asyncio
-    async def test_without_a_target_uses_the_configured_provider(self) -> None:
-        harness = Harness()
+    async def test_without_a_target_uses_the_configured_custom_provider(self) -> None:
+        custom_provider = _build_provider().model_copy(
+            update={
+                "browser_auth_base_url": "https://console.acme.internal",
+                "browser_auth_api_base_url": "https://console.acme.internal/api",
+            }
+        )
+        harness = Harness(provider=custom_provider)
 
         await harness.handler.dispatch("setup/browser-sign-in-start", {})
 
-        assert harness.service.provider is harness.provider
+        assert harness.service.provider is custom_provider
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {},
+            {"signInTarget": "mistral"},
+            {"signInTarget": "custom", "domain": "https://console.mistral.ai"},
+            {"signInTarget": "custom", "domain": "https://CONSOLE.MISTRAL.AI:443"},
+            {"signInTarget": "custom", "domain": "CONSOLE.MISTRAL.AI"},
+        ],
+    )
+    async def test_default_mistral_saas_is_rejected_in_favor_of_oidc(
+        self, params: dict[str, str]
+    ) -> None:
+        harness = Harness()
+
+        with pytest.raises(RequestFailure, match="setup/oidc-start"):
+            await harness.handler.dispatch("setup/browser-sign-in-start", params)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"signInTarget": "mistral"},
+            {"signInTarget": "custom", "domain": "https://console.mistral.ai"},
+            {"signInTarget": "custom", "domain": "https://CONSOLE.MISTRAL.AI:443"},
+        ],
+    )
+    async def test_switching_from_custom_console_to_default_mistral_is_rejected_in_favor_of_oidc(
+        self, params: dict[str, str]
+    ) -> None:
+        custom_provider = _build_provider().model_copy(
+            update={
+                "api_base": "https://api.acme.internal/v1",
+                "browser_auth_base_url": "https://console.acme.internal",
+                "browser_auth_api_base_url": "https://console.acme.internal/api",
+            }
+        )
+        harness = Harness(provider=custom_provider)
+
+        with pytest.raises(RequestFailure, match="setup/oidc-start"):
+            await harness.handler.dispatch("setup/browser-sign-in-start", params)
+
+    @pytest.mark.asyncio
+    async def test_split_horizon_on_default_mistral_console_remains_allowed(
+        self,
+    ) -> None:
+        harness = Harness()
+
+        await harness.handler.dispatch(
+            "setup/browser-sign-in-start",
+            {
+                "signInTarget": "custom",
+                "domain": "https://console.mistral.ai",
+                "apiBaseUrl": "https://connector.internal/api",
+            },
+        )
+
+        resolved = harness.service.provider
+        assert resolved is not None
+        assert resolved.browser_auth_base_url == "https://console.mistral.ai"
+        assert resolved.browser_auth_api_base_url == "https://connector.internal/api"
+        assert resolved.browser_auth_allow_origin_rewrite is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"signInTarget": "mistral"},
+            {"signInTarget": "custom", "domain": "https://console.mistral.ai"},
+            {"signInTarget": "custom", "domain": "https://CONSOLE.MISTRAL.AI:443"},
+            {"signInTarget": "custom", "domain": "HTTPS://CONSOLE.MISTRAL.AI:443/"},
+            {"signInTarget": "custom", "domain": "CONSOLE.MISTRAL.AI"},
+        ],
+    )
+    async def test_same_tenant_custom_gateway_on_default_console_remains_allowed(
+        self, params: dict[str, str]
+    ) -> None:
+        gateway_provider = _build_provider().model_copy(
+            update={"api_base": "https://gateway.acme.internal/v1"}
+        )
+        harness = Harness(provider=gateway_provider)
+
+        await harness.handler.dispatch("setup/browser-sign-in-start", params)
+
+        resolved = harness.service.provider
+        assert resolved is not None
+        assert resolved.api_base == "https://gateway.acme.internal/v1"
+        assert resolved.browser_auth_base_url == "https://console.mistral.ai"
+        assert resolved.browser_auth_api_base_url == "https://console.mistral.ai/api"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"signInTarget": "mistral"},
+            {"signInTarget": "custom", "domain": "https://console.mistral.ai"},
+        ],
+    )
+    async def test_same_tenant_custom_gateway_configured_with_console_url_variant_remains_allowed(
+        self, params: dict[str, str]
+    ) -> None:
+        gateway_provider = _build_provider().model_copy(
+            update={
+                "api_base": "https://gateway.acme.internal/v1",
+                "browser_auth_base_url": "https://CONSOLE.MISTRAL.AI:443/",
+                "browser_auth_api_base_url": "HTTPS://CONSOLE.MISTRAL.AI:443/api/",
+            }
+        )
+        harness = Harness(provider=gateway_provider)
+
+        await harness.handler.dispatch("setup/browser-sign-in-start", params)
+
+        resolved = harness.service.provider
+        assert resolved is not None
+        assert resolved.api_base == "https://gateway.acme.internal/v1"
+        assert resolved.browser_auth_base_url == "https://console.mistral.ai"
+        assert resolved.browser_auth_api_base_url == "https://console.mistral.ai/api"
+
+    def test_is_same_tenant_normalizes_origin_variants_and_rejects_mismatches(
+        self,
+    ) -> None:
+        from vibe.setup.auth.delegated_browser_sign_in import is_same_tenant
+
+        canonical = _build_provider()
+        variant = _build_provider().model_copy(
+            update={
+                "browser_auth_base_url": "HTTPS://CONSOLE.MISTRAL.AI:443/",
+                "browser_auth_api_base_url": "https://CONSOLE.MISTRAL.AI:443/api/",
+            }
+        )
+        assert is_same_tenant(variant, canonical)
+        assert is_same_tenant(canonical, variant)
+
+        http_default = _build_provider().model_copy(
+            update={
+                "browser_auth_base_url": "http://console.local",
+                "browser_auth_api_base_url": "http://console.local/api",
+            }
+        )
+        http_variant = _build_provider().model_copy(
+            update={
+                "browser_auth_base_url": "HTTP://CONSOLE.LOCAL:80/",
+                "browser_auth_api_base_url": None,
+            }
+        )
+        assert is_same_tenant(http_variant, http_default)
+
+        non_default_port = _build_provider().model_copy(
+            update={
+                "browser_auth_base_url": "https://console.mistral.ai:8443",
+                "browser_auth_api_base_url": "https://console.mistral.ai:8443/api",
+            }
+        )
+        assert not is_same_tenant(non_default_port, canonical)
+
+        http_scheme = _build_provider().model_copy(
+            update={
+                "browser_auth_base_url": "http://console.mistral.ai",
+                "browser_auth_api_base_url": "http://console.mistral.ai/api",
+            }
+        )
+        assert not is_same_tenant(http_scheme, canonical)
+
+        split_horizon = _build_provider().model_copy(
+            update={
+                "browser_auth_api_base_url": "https://connector.internal/api",
+                "browser_auth_allow_origin_rewrite": True,
+            }
+        )
+        assert not is_same_tenant(canonical, split_horizon)
+
+        malformed = _build_provider().model_copy(
+            update={
+                "browser_auth_base_url": "https://console.mistral.ai:badport",
+                "browser_auth_api_base_url": "https://console.mistral.ai:badport/api",
+            }
+        )
+        assert not is_same_tenant(malformed, canonical)
 
     @pytest.mark.asyncio
     async def test_pinned_console_wins_over_a_requested_custom_domain(self) -> None:

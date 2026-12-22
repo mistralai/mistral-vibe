@@ -80,7 +80,7 @@ _MESSAGES: dict[GoalNoticeEvent, str] = {
     "completed": "Goal complete",
     "blocked": "Goal blocked",
     "budget_limited": "Goal stopped: budget reached",
-    "usage_limited": "Goal stopped: no credit left",
+    "usage_limited": "Goal stopped: out of usage",
     "interrupted": "Goal paused: turn interrupted",
 }
 

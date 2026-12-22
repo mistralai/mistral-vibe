@@ -221,6 +221,28 @@ async fn a_refusal_about_this_cli_is_not_retried() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_check_that_failed_is_not_retried() {
+    // The same check would fail again: unlike `overloaded`, it is not asked twice.
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.rendezvous.socket()).unwrap();
+    let election = fixture.election_until(crate::clock::real_now() + Duration::from_secs(10));
+    const CHECK_FAILED: &str = r#"{"vibeHello":1,"ok":false,"error":"check_failed"}"#;
+    let (heard, found) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            answer_hellos(&listener, &[CHECK_FAILED]),
+            find_or_start(&election)
+        )
+    })
+    .await
+    .expect("refused at once");
+    assert_eq!(heard, 1);
+    assert_eq!(
+        found.err(),
+        Some(FallbackReason::HelloRefused("check_failed".into()))
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn an_overloaded_server_is_not_asked_again_past_the_deadline() {
     let fixture = Fixture::new();
     let listener = UnixListener::bind(fixture.rendezvous.socket()).unwrap();

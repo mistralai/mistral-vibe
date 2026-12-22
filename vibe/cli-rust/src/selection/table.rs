@@ -6,9 +6,12 @@ use std::sync::Arc;
 use ratatui::layout::Rect;
 
 use super::region::RowSpan;
-use super::Granularity;
+use super::{table_grid, Granularity};
 use crate::app::App;
-use crate::utils::input_edit::is_word;
+use crate::utils::graphemes::{char_slice, column_at_offset, glyphs, offset_at_column, Glyph};
+
+/// The `vibe.user_copied_text` source of a copied cell rectangle.
+pub const TABLE_CELLS_COPY_SOURCE: &str = "table_cells";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct TableCellKey {
@@ -16,6 +19,13 @@ pub struct TableCellKey {
     pub table: usize,
     pub row: usize,
     pub column: usize,
+}
+
+impl TableCellKey {
+    /// Whether `other` is a cell of the same table of the same entry.
+    pub fn same_table(&self, other: &Self) -> bool {
+        self.entry_id == other.entry_id && self.table == other.table
+    }
 }
 
 #[derive(Clone)]
@@ -33,6 +43,8 @@ pub struct TableCellSelection {
     text: Arc<str>,
     anchor: usize,
     head: usize,
+    /// `(row, column)` of the head cell once the pointer left the anchor's.
+    corner: Option<(usize, usize)>,
 }
 
 pub struct TableCellHit {
@@ -72,14 +84,12 @@ pub(super) fn follow_scroll(app: &mut App) {
 }
 
 pub(super) fn head_screen_row(app: &App) -> Option<i32> {
-    let selected = app.selection.region.as_ref()?.table_cell.as_ref()?;
-    let cell = app
-        .view
-        .table_hitmap
-        .iter()
-        .find(|cell| cell.key == selected.key)?;
-    selected
-        .head_row(cell)
+    let selection = app.selection.region.as_ref()?;
+    let pointer_y = u16::try_from(selection.head.1.max(0)).unwrap_or(u16::MAX);
+    selection
+        .table_cell
+        .as_ref()?
+        .head_row(&app.view.table_hitmap, pointer_y)
         .map(|row| i32::from(row) + app.view.selection_region.top)
 }
 
@@ -89,28 +99,24 @@ fn drag_to_document_point(app: &mut App, point: (u16, u16)) -> Option<i32> {
         .region
         .as_mut()
         .and_then(|selection| selection.table_cell.as_mut())?;
-    let cell = app
-        .view
-        .table_hitmap
-        .iter()
-        .find(|cell| cell.key == selected.key)?;
+    let cell = table_grid::nearest(&app.view.table_hitmap, &selected.key, point)?;
     selected.drag_to(cell, point);
     selected
-        .head_row(cell)
+        .head_row(&app.view.table_hitmap, point.1)
         .map(|row| i32::from(row) + app.view.selection_region.top)
 }
 
 pub(super) fn screen_spans(app: &App, selected: &TableCellSelection, chat: Rect) -> Vec<RowSpan> {
-    let Some(cell) = app
-        .view
-        .table_hitmap
-        .iter()
-        .find(|cell| cell.key == selected.key)
-    else {
-        return Vec::new();
+    let hitmap = &app.view.table_hitmap;
+    let spans = match selected.corner {
+        Some(corner) => table_grid::spans(hitmap, &selected.key, corner),
+        None => hitmap
+            .iter()
+            .find(|cell| cell.key == selected.key)
+            .map(|cell| selected.spans(cell, app.selection.granularity))
+            .unwrap_or_default(),
     };
-    selected
-        .spans(cell, app.selection.granularity)
+    spans
         .into_iter()
         .filter_map(|(document_y, x0, x1)| {
             let y = i32::from(document_y) + app.view.selection_region.top;
@@ -144,12 +150,14 @@ impl TableCellHit {
             text: self.text.clone(),
             anchor: offset,
             head: offset,
+            corner: None,
         })
     }
 
     fn offset_at(&self, at: (u16, u16)) -> Option<usize> {
-        let first = self.spans.first()?;
-        let last = self.spans.last()?;
+        let (Some(first), Some(last)) = (self.spans.first(), self.spans.last()) else {
+            return Some(0);
+        };
         if at.1 < first.y {
             return Some(first.text_start);
         }
@@ -165,13 +173,8 @@ impl TableCellHit {
                 .find(|span| span.y < at.1)
                 .map(|span| span.text_end.saturating_sub(1));
         };
-        if at.0 <= line.x0 {
-            return Some(line.text_start);
-        }
-        if at.0 >= line.x1 {
-            return Some(line.text_end.saturating_sub(1));
-        }
-        Some(line.text_start + usize::from(at.0 - line.x0))
+        let text = char_slice(&self.text, line.text_start..line.text_end);
+        Some(line.text_start + offset_at_column(text, at.0.saturating_sub(line.x0)))
     }
 }
 
@@ -180,7 +183,17 @@ impl TableCellSelection {
         self.head
     }
 
+    /// Whether the selection spans whole cells rather than text in one cell.
+    pub(crate) fn is_rectangle(&self) -> bool {
+        self.corner.is_some()
+    }
+
     pub(super) fn drag_to(&mut self, cell: &TableCellHit, at: (u16, u16)) {
+        if cell.key != self.key {
+            self.corner = Some((cell.key.row, cell.key.column));
+            return;
+        }
+        self.corner = None;
         if let Some(offset) = cell.offset_at(at) {
             self.head = offset;
         }
@@ -196,51 +209,78 @@ impl TableCellSelection {
                 if start >= end {
                     return None;
                 }
+                let text = char_slice(&self.text, span.text_start..span.text_end);
                 let x0 = span
                     .x0
-                    .checked_add(u16::try_from(start - span.text_start).ok()?)?;
-                let x1 = x0.checked_add(u16::try_from(end - start - 1).ok()?)?;
-                (x1 <= span.x1).then_some((span.y, x0, x1))
+                    .checked_add(column_at_offset(text, start - span.text_start))?;
+                let x1 = span
+                    .x0
+                    .checked_add(column_at_offset(text, end - span.text_start))?
+                    .checked_sub(1)?;
+                (x0 <= x1 && x1 <= span.x1).then_some((span.y, x0, x1))
             })
             .collect()
     }
 
-    pub(super) fn selected_text(&self, granularity: Granularity) -> String {
-        let range = self.range(granularity);
-        self.text
-            .chars()
-            .skip(range.start)
-            .take(range.len())
-            .collect()
+    pub(super) fn selected_text(
+        &self,
+        hitmap: &[TableCellHit],
+        granularity: Granularity,
+    ) -> String {
+        match self.corner {
+            Some(corner) => table_grid::tsv(hitmap, &self.key, corner),
+            None => char_slice(&self.text, self.range(granularity)).to_owned(),
+        }
     }
 
-    fn head_row(&self, cell: &TableCellHit) -> Option<u16> {
-        cell.spans
-            .iter()
-            .find(|span| self.head >= span.text_start && self.head < span.text_end)
-            .map(|span| span.y)
+    /// The document row of the head: the in-cell head's row, else the pointer's row clamped to the head cell.
+    fn head_row(&self, hitmap: &[TableCellHit], pointer_y: u16) -> Option<u16> {
+        let (row, column) = self.corner.unwrap_or((self.key.row, self.key.column));
+        let cell = hitmap.iter().find(|cell| {
+            cell.key.same_table(&self.key) && cell.key.row == row && cell.key.column == column
+        })?;
+        let in_cell = self
+            .corner
+            .is_none()
+            .then(|| {
+                cell.spans
+                    .iter()
+                    .find(|span| self.head >= span.text_start && self.head < span.text_end)
+            })
+            .flatten();
+        let area = cell.area;
+        let clamped = pointer_y.min(area.bottom().saturating_sub(1)).max(area.y);
+        Some(in_cell.map_or(clamped, |span| span.y))
     }
 
     fn range(&self, granularity: Granularity) -> Range<usize> {
-        let chars: Vec<char> = self.text.chars().collect();
-        if chars.is_empty() {
+        let glyphs: Vec<Glyph> = glyphs(&self.text).collect();
+        let Some(last) = glyphs.last() else {
             return 0..0;
-        }
+        };
         if granularity == Granularity::Paragraph {
-            return 0..chars.len();
+            return 0..last.chars.end;
         }
-        let mut start = self.anchor.min(self.head).min(chars.len() - 1);
-        let mut end = self.anchor.max(self.head).min(chars.len() - 1) + 1;
+        let at = |offset: usize| {
+            glyphs
+                .iter()
+                .rposition(|glyph| glyph.chars.start <= offset)
+                .unwrap_or(0)
+        };
+        let mut start = at(self.anchor.min(self.head));
+        let mut end = at(self.anchor.max(self.head));
         if granularity == Granularity::Word {
-            while start > 0 && is_word(chars[start - 1]) {
-                start -= 1;
+            if glyphs[start].word {
+                while start > 0 && glyphs[start - 1].word {
+                    start -= 1;
+                }
             }
-            if is_word(chars[end - 1]) {
-                while end < chars.len() && is_word(chars[end]) {
+            if glyphs[end].word {
+                while end + 1 < glyphs.len() && glyphs[end + 1].word {
                     end += 1;
                 }
             }
         }
-        start..end
+        glyphs[start].chars.start..glyphs[end].chars.end
     }
 }

@@ -121,23 +121,6 @@ fn config_with_background_processes(mode: &str) -> HarnessConfig {
     serde_json::from_value(value).expect("background-process config deserializes")
 }
 
-fn run_typescript_completion(action_id: &str, call_id: &str, source: &str) -> Value {
-    json!({
-        "type": "completion_succeeded",
-        "action_id": action_id,
-        "result": {
-            "parts": [{
-                "type": "tool_call",
-                "id": call_id,
-                "name": "run_typescript",
-                "arguments_json": json!({"code": source}).to_string(),
-            }],
-            "finish_reason": "tool_call",
-            "usage": {"input_tokens": 0, "output_tokens": 20, "total_tokens": 20, "cached_input_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0},
-        },
-    })
-}
-
 fn structured_tool_success(action: &Value, structured_content: &Value) -> Value {
     json!({
         "type": "tool_succeeded",
@@ -187,7 +170,12 @@ fn programmatic_background_process_route_matrix_survives_restore() {
     // Do
     let pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(&completion_action_id, "call-processes", source),
+        single_tool_call_completion(
+            &completion_action_id,
+            "call-processes",
+            "run_typescript",
+            json!({"code": source}),
+        ),
     )));
     let actions = pending["transition"]["next"]["directives"]
         .as_array()
@@ -291,10 +279,11 @@ fn background_process_settings_reconfigure_prompt_and_routes() {
         .to_string();
     let attempted = accepted_value(session.apply(input(
         5,
-        run_typescript_completion(
+        single_tool_call_completion(
             &enabled_action_id,
             "call-enabled-process",
-            "async function main() { return tools.process.start({ command: 'sleep 10' }); }",
+            "run_typescript",
+            json!({"code": "async function main() { return tools.process.start({ command: 'sleep 10' }); }"}),
         ),
     )));
 
@@ -354,10 +343,11 @@ fn background_process_hooks_use_the_canonical_runtime_identity() {
     let completion_action_id = dispatched_action_id(&started).to_string();
     let hook_pending = accepted_value(session.apply(input(
         2,
-        run_typescript_completion(
+        single_tool_call_completion(
             &completion_action_id,
             "call-process-hook",
-            "async function main() { return tools.process.start({ command: 'sleep 10' }); }",
+            "run_typescript",
+            json!({"code": "async function main() { return tools.process.start({ command: 'sleep 10' }); }"}),
         ),
     )));
     let hook_action = &hook_pending["transition"]["next"]["directives"][0]["action"];

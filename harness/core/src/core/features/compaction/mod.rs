@@ -52,17 +52,27 @@ impl CompactionLimits {
 
     /// Whether the facts the estimate correction was measured against changed
     /// between two configurations, so the correction no longer applies.
+    ///
+    /// The image limits are left out: a new limit changes which images a request
+    /// holds, not how the estimate of a request compares with its real size, and
+    /// it does not change the model.
     pub(crate) fn model_facts_changed(current: &ContextSettings, next: &ContextSettings) -> bool {
-        current.model_facts != next.model_facts
+        let (current_delivery, next_delivery) = (
+            current.effective_image_delivery(),
+            next.effective_image_delivery(),
+        );
+        current.model_facts.without_image_limit() != next.model_facts.without_image_limit()
             || current.compaction_model_window != next.compaction_model_window
-            || current.effective_image_delivery() != next.effective_image_delivery()
+            || current_delivery.agent.mode != next_delivery.agent.mode
+            || current_delivery.compaction.mode != next_delivery.compaction.mode
     }
 }
 
 pub(in crate::core) use context::{
     Rebuilt, Reduction, SummaryAcceptance, SummaryCut, SummaryCutCause, SummaryRejection,
     accept_cut_off_summary, accept_summary, fit_latest_user_message_to_budget,
-    latest_preserved_user_index, minimum_replacement_fits, prompt_message, validate_prompt,
+    images_kept_by_rebuild, latest_preserved_user_index, minimum_replacement_fits, prompt_message,
+    validate_prompt,
 };
 pub(in crate::core) use context_usage::reply_context_usage;
 pub(in crate::core) use execution::{
@@ -84,8 +94,8 @@ pub(in crate::core) use projection::{
 };
 pub(crate) use prompts::Prompts;
 pub(in crate::core) use request_size::{
-    RequestMeasurements, corrected_request_tokens, model_input_reaches_compaction_threshold,
-    record_reply_size, reported_context_tokens,
+    RequestMeasurements, corrected_request_tokens, model_input_exceeds_image_limit,
+    model_input_reaches_compaction_threshold, record_reply_size, reported_context_tokens,
 };
 #[cfg(test)]
 pub(in crate::core) use request_size::{

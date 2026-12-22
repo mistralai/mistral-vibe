@@ -160,6 +160,7 @@ def open_approval(
         or (callback.tool_kind is None and callback.name is None),
         opened_at_ms=opened_at_ms,
         outside_default_scope=bool(callback.outside_default_scope),
+        resolved_path=callback.resolved_path,
     )
 
 

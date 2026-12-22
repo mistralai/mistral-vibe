@@ -126,7 +126,7 @@ pub fn status_label(goal: &PublicGoal) -> &'static str {
         GoalStatus::Blocked => "blocked",
         GoalStatus::Complete => "complete",
         GoalStatus::BudgetLimited => budget_reached_text(goal.reached_budget),
-        GoalStatus::UsageLimited => "usage limit",
+        GoalStatus::UsageLimited => crate::usage_limit::goal_stop_words(),
         GoalStatus::Unknown => "unknown",
     }
 }

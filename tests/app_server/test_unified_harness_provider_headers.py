@@ -20,6 +20,7 @@ def _use_custom_provider(
     extra_headers: dict[str, str],
     *,
     env_http_headers: dict[str, str] | None = None,
+    supports_images: bool | None = None,
 ) -> None:
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
@@ -33,11 +34,14 @@ def _use_custom_provider(
     if env_http_headers is not None:
         provider_entry["env_http_headers"] = env_http_headers
     config["providers"].append(provider_entry)
-    config["models"].append({
+    model_entry: dict[str, object] = {
         "name": "glm-5.3",
         "provider": "custom-provider",
         "alias": "glm-5.3",
-    })
+    }
+    if supports_images is not None:
+        model_entry["supports_images"] = supports_images
+    config["models"].append(model_entry)
     config["active_model"] = "glm-5.3"
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
 
@@ -70,6 +74,30 @@ async def test_session_requests_identify_vibe_to_the_provider(
 
     assert headers["user-agent"] == f"Mistral-Vibe/{__version__}"
     assert headers["X-Team"] == "vibe"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_images", [True, False])
+async def test_session_sends_tool_result_images_whatever_its_model_takes(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    supports_images: bool,
+) -> None:
+    _use_custom_provider(config_dir, {}, supports_images=supports_images)
+    monkeypatch.setenv("CUSTOM_API_KEY", "test-key")
+    process = runtime_module.HarnessProcess(services=process_services)
+    try:
+        context = await process.build_unified_session_context(
+            SessionOptions(cwd=str(tmp_path))
+        )
+        derivation = context.derive(UnifiedSessionSettings())
+    finally:
+        await process.close()
+
+    # The harness gives a model without image input `[Image]` itself.
+    assert derivation.adapter_config.tool_result_images is True
 
 
 @pytest.mark.asyncio

@@ -235,6 +235,7 @@ mod tests {
             description: "Client-side tools".to_string(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![ProvidedToolDefinition {
                 name: "select_customer".to_string(),
                 description: String::new(),

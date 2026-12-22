@@ -1,0 +1,8 @@
+[
+ {
+  "method": "hooks/list",
+  "params": {
+   "cwd": "<cwd>"
+  }
+ }
+]

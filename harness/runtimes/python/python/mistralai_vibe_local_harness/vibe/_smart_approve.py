@@ -55,6 +55,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalRuntimeAdapterConfig,
     ProviderRetry,
 )
+from mistralai_vibe_local_harness.vibe._sampling_refusal import without_refused_sampling
 from mistralai_vibe_local_harness.vibe._tool_policy import call_key
 from mistralai_vibe_local_harness.vibe._utility_completion import (
     CompletionFn,
@@ -533,14 +534,21 @@ class ModelRiskClassifier:
         start = time.perf_counter()
         try:
             reply = await asyncio.wait_for(
-                execute_utility_completion(
-                    messages,
-                    config=run_config,
-                    credential=credential,
-                    route=route,
-                    metadata=metadata,
-                    on_retry=record_retry,
-                    complete=self._complete,
+                without_refused_sampling(
+                    route.model,
+                    lambda without_sampling: execute_utility_completion(
+                        messages,
+                        config=run_config,
+                        credential=credential,
+                        route=replace(
+                            route,
+                            picks_own_sampling=route.picks_own_sampling
+                            or without_sampling,
+                        ),
+                        metadata=metadata,
+                        on_retry=record_retry,
+                        complete=self._complete,
+                    ),
                 ),
                 timeout=self._timeout_s,
             )

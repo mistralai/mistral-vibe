@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
-from typing import Final
+from collections.abc import Callable, Iterable, Sequence, Set as AbstractSet
+from dataclasses import replace
+from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
 from mistralai.vibe.harness.runtime.capabilities import models as mcp_models
@@ -19,18 +19,13 @@ from mistralai.vibe.harness.runtime.http_pool import HttpTransportPool
 
 from vibe import __version__
 from vibe.app_server import _session_backend_port as port
+from vibe.app_server._mcp_naming import (
+    TargetMcpAuthRequiredSignal as TargetMcpAuthRequiredSignal,
+)
 from vibe.utils.http import MCP_CLIENT_NAME, mcp_user_agent
 
 HTTP_TRANSPORTS: Final = frozenset({"http", "streamable-http"})
 SESSION_ID_META_KEY: Final = "ai.mistral/session_id"
-
-
-@dataclass(frozen=True, slots=True)
-class TargetMcpAuthRequiredSignal:
-    server_name: str
-    reason: port.MCPAuthorizationReason
-    descriptor_revision: str
-    observed_connection_revision: str | None = None
 
 
 def _is_oauth_capable(srv: port.ResolvedMCPServerConfig) -> bool:
@@ -135,6 +130,15 @@ class _SessionMetaMcpHttpClient(mcp_http.McpHttpClient):
             request = request.model_copy(update={"meta": meta})
         return await self._inner.call_tool(request)
 
+    async def read_resource(
+        self, request: mcp_http.McpHttpReadResourceRequest
+    ) -> mcp_http.McpHttpReadResourceResult:
+        if not callable(raw := getattr(self._inner, "read_resource", None)):
+            raise NotImplementedError(
+                f"{type(self._inner).__name__} cannot read resources"
+            )
+        return await cast("Any", raw)(request)
+
 
 class TargetHttpMcpHost(McpCapabilityHost):
     def __init__(
@@ -150,6 +154,9 @@ class TargetHttpMcpHost(McpCapabilityHost):
         client: mcp_http.McpHttpClient | None = None,
     ) -> None:
         self._servers: dict[str, port.ResolvedMCPServerConfig] = {}
+        self._allowed_tools: Callable[[str, Sequence[str]], AbstractSet[str]] | None = (
+            None
+        )
         ua = user_agent if user_agent is not None else mcp_user_agent("cli")
         info = client_info or McpClientInfo(MCP_CLIENT_NAME, __version__)
         policy = mcp_http.McpHttpTransportPolicy(
@@ -169,14 +176,30 @@ class TargetHttpMcpHost(McpCapabilityHost):
             credential_policy=credential_policy,
         )
 
-    def configure(self, servers: Iterable[port.ResolvedMCPServerConfig]) -> None:
+    def configure(
+        self,
+        servers: Iterable[port.ResolvedMCPServerConfig],
+        *,
+        allowed_tools: Callable[[str, Sequence[str]], AbstractSet[str]] | None = None,
+    ) -> None:
         updated = {s.name: s for s in servers if s.transport in HTTP_TRANSPORTS}
         # Mutate in place so the credential provider's bound lookup stays current.
         self._servers.clear()
         self._servers.update(updated)
+        self._allowed_tools = allowed_tools
         self._credentials.emitted_on_reject.clear()
 
-    async def list_tools(
+    def suspend(self, name: str, tool_name: str | None = None) -> None:
+        if (srv := self._servers.get(name)) is None:
+            return
+        if tool_name is None:
+            self._servers[name] = replace(srv, disabled=True)
+        else:
+            self._servers[name] = replace(
+                srv, disabled_tools=srv.disabled_tools | {tool_name}
+            )
+
+    async def list_unfiltered_tools(
         self, source: mcp_models.McpSourceConfiguration
     ) -> mcp_models.McpToolCatalog:
         http_src, srv = self._lookup(source)
@@ -185,9 +208,36 @@ class TargetHttpMcpHost(McpCapabilityHost):
         catalog = await self._host.list_tools(http_src)
         if self._servers.get(srv.name) != srv:
             raise McpSourceUnavailableError(f"MCP server {srv.name!r} changed")
-        if srv.prompt:
-            return catalog.model_copy(update={"instructions": srv.prompt})
         return catalog
+
+    def filter_catalog(
+        self, srv: port.ResolvedMCPServerConfig, catalog: mcp_models.McpToolCatalog
+    ) -> mcp_models.McpToolCatalog:
+        if srv.disabled:
+            return mcp_models.McpToolCatalog()
+        allowed = (
+            self._allowed_tools(srv.name, [t.name for t in catalog.tools])
+            if self._allowed_tools is not None
+            else None
+        )
+        tools = [
+            t
+            for t in catalog.tools
+            if t.name not in srv.disabled_tools
+            and (allowed is None or t.name in allowed)
+        ]
+        instr = srv.prompt or catalog.instructions
+        if len(tools) == len(catalog.tools) and instr == catalog.instructions:
+            return catalog
+        return catalog.model_copy(update={"tools": tools, "instructions": instr})
+
+    async def list_tools(
+        self, source: mcp_models.McpSourceConfiguration
+    ) -> mcp_models.McpToolCatalog:
+        _, srv = self._lookup(source)
+        if srv.disabled:
+            return mcp_models.McpToolCatalog()
+        return self.filter_catalog(srv, await self.list_unfiltered_tools(source))
 
     async def call_tool(
         self, request: McpToolCallRequest
@@ -195,7 +245,29 @@ class TargetHttpMcpHost(McpCapabilityHost):
         _, srv = self._lookup(request.source)
         if srv.disabled:
             raise McpSourceUnavailableError(f"MCP server {srv.name!r} is unavailable")
+        name = request.remote_tool_name
+        if name in srv.disabled_tools or (
+            self._allowed_tools is not None
+            and name not in self._allowed_tools(srv.name, (name,))
+        ):
+            raise McpSourceUnavailableError(
+                f"MCP tool {name!r} on server {srv.name!r} is unavailable"
+            )
         return await self._host.call_tool(request)
+
+    async def read_resource(
+        self,
+        source: mcp_models.McpSourceConfiguration,
+        uri: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> mcp_http.McpHttpReadResourceResult:
+        http_src, srv = self._lookup(source)
+        if srv.disabled:
+            raise McpSourceUnavailableError(f"MCP server {srv.name!r} is unavailable")
+        return await self._host.read_resource(
+            http_src, uri, timeout_seconds=timeout_seconds
+        )
 
     def _lookup(
         self, source: mcp_models.McpSourceConfiguration

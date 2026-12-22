@@ -70,7 +70,6 @@ fn unauthorized_after_refresh_server() {
 #[tokio::test]
 async fn rust_audio_uses_server_oidc_headers_instead_of_saved_key() {
     let _sandbox = sandbox::sandbox();
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
     std::env::set_var("MISTRAL_API_KEY", "ignored-api-key");
     assert_eq!(
         resolve_request_credential("MISTRAL_API_KEY", None),
@@ -100,7 +99,6 @@ async fn rust_audio_uses_server_oidc_headers_instead_of_saved_key() {
 #[tokio::test]
 async fn oidc_failure_never_falls_back_to_api_key() {
     let _sandbox = sandbox::sandbox();
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "1");
     std::env::set_var("MISTRAL_API_KEY", "ignored-api-key");
     let (client, _child) = fake_server::spawn(&test_name!("rejected_server")).await;
     assert!(oidc::headers(
@@ -120,7 +118,6 @@ async fn oidc_failure_never_falls_back_to_api_key() {
 #[tokio::test]
 async fn audio_says_update_or_sign_in_after_a_refused_refresh() {
     let _sandbox = sandbox::sandbox();
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "1");
     let (client, _child) =
         fake_server::spawn(&test_name!("unauthorized_after_refresh_server")).await;
     let error = oidc::headers(
@@ -151,7 +148,6 @@ async fn audio_says_update_or_sign_in_after_a_refused_refresh() {
 #[tokio::test]
 async fn api_key_mode_and_custom_providers_do_not_call_oidc_rpc() {
     let _sandbox = sandbox::sandbox();
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "0");
     std::env::set_var("MISTRAL_API_KEY", "api-key");
     assert_eq!(
         resolve_api_key("MISTRAL_API_KEY").as_deref(),
@@ -165,7 +161,6 @@ async fn api_key_mode_and_custom_providers_do_not_call_oidc_rpc() {
     .await
     .unwrap();
     assert_eq!(headers["Authorization"], "Bearer api-key");
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
     std::env::set_var("CUSTOM_API_KEY", "custom-key");
     assert_eq!(
         resolve_api_key("CUSTOM_API_KEY").as_deref(),
@@ -177,7 +172,6 @@ async fn api_key_mode_and_custom_providers_do_not_call_oidc_rpc() {
 async fn tts_posts_resolved_oidc_headers_and_receives_audio() {
     use std::io::{Read, Write};
     let _sandbox = sandbox::sandbox();
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -222,7 +216,6 @@ async fn transcription_handshake_sends_resolved_oidc_headers() {
     use tokio::sync::mpsc;
     use tokio_tungstenite::tungstenite::Message;
     let _sandbox = sandbox::sandbox();
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -325,8 +318,6 @@ async fn manual_key_submission_succeeds_when_server_allows_api_key_under_oidc_fl
 #[tokio::test]
 async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
     let _sandbox = sandbox::sandbox();
-    // Rollout flag off, server bound to OIDC (persisted rollback case).
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "0");
     std::env::set_var("MISTRAL_API_KEY", "ambient-api-key");
     let (client, _child) = fake_server::spawn(&test_name!("headers_server")).await;
     vibe_rs::startup::initialize_connection(&client)
@@ -412,9 +403,8 @@ async fn complete_oidc_does_not_rebind_without_server_confirmation_or_on_submit_
 }
 
 #[tokio::test]
-async fn api_key_bound_connection_ignores_oidc_flag_for_audio_resolution() {
+async fn api_key_bound_connection_uses_api_key_for_audio_resolution() {
     let _sandbox = sandbox::sandbox();
-    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
     std::env::set_var("MISTRAL_API_KEY", "persisted-api-key");
     let (client, _child) = fake_server::spawn(&test_name!("api_key_bound_server")).await;
     vibe_rs::startup::initialize_connection(&client)

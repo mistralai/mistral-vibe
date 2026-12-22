@@ -7,12 +7,12 @@ connection initializes:
 - a Desktop connection without its own credential is refused with
   ``credential_unavailable`` — never reading the CLI keyring or an API key;
 - a CLI client (``cli``, ``programmatic``, ``acp``) binds the persisted setup
-  auth mechanism (``oidc`` or ``api_key``), falling back to the rollout flag
-  when no setup choice has been persisted yet.
+  auth mechanism (``oidc`` or ``api_key``), defaulting to OIDC when an OIDC
+  client registration exists and no setup choice has been persisted yet.
 
-Once bound on a connection, rollout flag changes or another CLI's setup do not
-silently switch that connection to a different mechanism. Only an explicit
-setup action on that connection rebinds it.
+Once bound on a connection, another CLI's setup does not silently switch that
+connection to a different mechanism. Only an explicit setup action on that
+connection rebinds it.
 """
 
 from __future__ import annotations
@@ -137,24 +137,22 @@ def select_platform_credentials(
 
 def _uses_extension_oidc(api_key_env_var: str) -> bool:
     """A desktop connection riding the sign-in surface the Vibe extension sets
-    up: the extension spawns its app server with the CLI OIDC flag on and its
-    own key-fallback gate, a pair nothing else sets, and its delegated sign-in
-    persists its tokens in the OIDC store this provider reads. The key
-    fallback covers an OIDC session that is missing or expired beyond refresh,
-    not just an empty store.
+    up: the extension spawns its app server with its own key-fallback gate
+    (``VIBE_EXTENSION_KEY_FALLBACK``), which nothing else sets, and its
+    delegated sign-in persists its tokens in the OIDC store this provider
+    reads. The key fallback covers an OIDC session that is missing or expired
+    beyond refresh, not just an empty store.
 
-    Detection keys on that spawned-process env pair, never on the machine's
+    Detection keys on that spawned-process env var, never on the machine's
     persisted CLI mechanism: the legacy probe infers ``api_key`` from a
     ``MISTRAL_API_KEY`` in ``.env`` — exactly the extension's own setup, test
     harness included — and that must not flip the extension's app server to
     ``DesktopCredentialUnavailable``, refusing the very key the extension
-    persists. The OIDC flag alone does not qualify: leaked into another
-    desktop client's environment it must not turn the CLI user's token into
-    that client's credential.
+    persists.
 
-    The pair is the interim identity: the extension declares
+    The env var is the interim identity: the extension declares
     ``clientInfo.entrypoint: "desktop"`` (not ``"acp"``, whose credential
-    rules it must avoid), so recognition keys on the spawn env pair until
+    rules it must avoid), so recognition keys on the spawn env var until
     VEXT-412 gives the extension its own ``"vscode"`` entrypoint, after
     which ``clientInfo`` replaces this environment sniffing.
     """

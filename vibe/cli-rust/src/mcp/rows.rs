@@ -33,6 +33,7 @@ pub const CONNECTORS_UNAVAILABLE: &str = "Connectors could not be loaded.";
 const NO_LOCAL_SERVERS: &str = "No local MCP servers configured.";
 const NO_CONNECTORS: &str = "No connectors available.";
 pub const KEY_HINT: &str = "Run /status to see which API key is in use.";
+pub const SIGN_IN_HINT: &str = "Run /login to sign in again.";
 
 pub struct SourceRow {
     pub name: String,
@@ -176,8 +177,14 @@ fn list_rows(state: &MCPState, query: &str) -> Vec<Row> {
         if private_hidden {
             leads.push(Row::PrivateConnectorsHidden);
         }
-        if state.connector_error.is_some() || private_hidden {
+        let sign_in_expired = state
+            .connector_error
+            .as_deref()
+            .is_some_and(is_sign_in_expired_error);
+        if private_hidden || (state.connector_error.is_some() && !sign_in_expired) {
             leads.push(Row::Detail(KEY_HINT.to_owned()));
+        } else if sign_in_expired {
+            leads.push(Row::Detail(SIGN_IN_HINT.to_owned()));
         }
         if state.manage_connectors_url.is_some() {
             leads.push(Row::Manage);
@@ -185,6 +192,11 @@ fn list_rows(state: &MCPState, query: &str) -> Vec<Row> {
         add_source_group(&mut rows, state, "Available Connectors", &connectors, leads);
     }
     rows
+}
+
+fn is_sign_in_expired_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("sign-in has expired") || lower.contains("sign-in expired")
 }
 
 fn empty_note(empty: bool, note: &str) -> Vec<Row> {

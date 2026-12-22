@@ -102,11 +102,13 @@ fn an_output_type_waits_with_its_turn_for_the_pre_agent_hook() {
     let hook = runtime
         .apply(
             user_message_with_output_type("turn-hook", "Which city?", "queue", city()),
-            running("turn-hook").dispatch(hook_call(
-                "pre_agent_turn",
-                &["test-hook-0-PreAgentTurn"],
-                json!({"user_content": [{"type": "text", "text": "Which city?"}]}),
-            )),
+            running("turn-hook")
+                .dispatch(hook_call(
+                    "pre_agent_turn",
+                    &["test-hook-0-PreAgentTurn"],
+                    json!({"user_content": [{"type": "text", "text": "Which city?"}]}),
+                ))
+                .observe(turn_started("turn-hook", "Which city?")),
         )
         .only_action();
 
@@ -123,8 +125,8 @@ fn an_output_type_waits_with_its_turn_for_the_pre_agent_hook() {
                 }),
             ),
             running("turn-hook")
-                .dispatch(typed_llm_call(0))
-                .observe(turn_started("turn-hook", "Which city?")),
+                .observe(turn_input_settled_committed("turn-hook", "Which city?"))
+                .dispatch(typed_llm_call(0)),
         )
         .only_action();
 

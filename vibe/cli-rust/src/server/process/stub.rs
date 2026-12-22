@@ -1,4 +1,4 @@
-//! Test doubles for `Client`, with no app-server behind them.
+//! Clients without a transport: local input during startup and test doubles.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex};
@@ -9,15 +9,17 @@ use tokio::sync::mpsc;
 use super::{Client, Notification, Pending};
 
 impl Client {
-    /// A `Client` whose writer and reader channels are immediately closed, so
-    /// every `request` fails. Used only in tests that exercise pure reducer
-    /// logic without a running app-server.
+    /// Local input before connection: no RPC can be sent or left waiting for a reply.
+    pub fn disconnected() -> Self {
+        let (to_writer, _) = mpsc::unbounded_channel();
+        let pending = Pending::default();
+        pending.close();
+        Self::with_writer(to_writer, pending)
+    }
+
     #[doc(hidden)]
     pub fn stub() -> Self {
-        let (to_writer, writer_rx) = mpsc::unbounded_channel::<Option<String>>();
-        // Drop the writer receiver so `request` fails immediately.
-        drop(writer_rx);
-        Self::with_writer(to_writer, Pending::default())
+        Self::disconnected()
     }
 
     /// A `Client` that answers every request with `null` and hands each written

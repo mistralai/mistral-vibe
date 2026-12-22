@@ -80,6 +80,8 @@ pub enum MouseTarget {
     Plugins,
     TrustedFolders,
     Hooks,
+    /// The highlighted hook's details above the `/hooks` rows, scrolled on their own.
+    HooksDetails,
     /// The `/hooks` add or edit form: a click focuses a field and moves its caret.
     HooksForm,
     Skills,
@@ -392,6 +394,7 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         MouseTarget::ArtifactsModal => crate::artifacts_modal::navigate(app, !up),
         MouseTarget::Loops => crate::loops::navigate(app, !up),
         MouseTarget::LoopsDetails => app.loops.details.scroll_by(!up, MOUSE_SCROLL_STEP as usize),
+        MouseTarget::HooksDetails => app.hooks.details.scroll_by(!up, MOUSE_SCROLL_STEP as usize),
         MouseTarget::Scratchpad => crate::scratchpad::navigate(app, !up),
         MouseTarget::ScratchpadNote => {
             if let Some(reader) = app.scratchpad.reader.as_mut() {

@@ -213,7 +213,6 @@ async def test_api_key_provider_never_borrows_cli_oidc_or_falls_back_in_oidc_mod
     )
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "ambient-api-key-must-not-be-used")
     record_env_value_origin(
         "MISTRAL_API_KEY",

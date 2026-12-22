@@ -254,6 +254,50 @@ def image_too_large_message(size: int) -> str:
     )
 
 
+# GIF block layout: the header and logical screen end at byte 13; then image
+# descriptors and extensions follow, each starting with its introducer byte.
+_GIF_SCREEN_END = 13
+_GIF_IMAGE = 0x2C
+_GIF_EXTENSION = 0x21
+_GIF_TRAILER = 0x3B
+ANIMATED_GIF_MESSAGE = (
+    "animated GIFs are not supported by the model; use one frame as a PNG or JPEG"
+)
+
+
+def is_animated_gif(data: bytes) -> bool:
+    """Whether ``data`` is a GIF with more than one frame, which the model refuses."""
+    if not data.startswith((b"GIF87a", b"GIF89a")) or len(data) < _GIF_SCREEN_END:
+        return False
+    pos = _GIF_SCREEN_END
+    if data[10] & 0x80:  # global color table
+        pos += 3 << ((data[10] & 7) + 1)
+    frames = 0
+    while pos < len(data):
+        if data[pos] == _GIF_IMAGE:
+            frames += 1
+            if frames > 1:
+                return True
+            if pos + 10 > len(data):
+                return False
+            flags = data[pos + 9]
+            pos += 10
+            if flags & 0x80:  # local color table
+                pos += 3 << ((flags & 7) + 1)
+            pos += 1  # LZW minimum code size
+        elif data[pos] == _GIF_EXTENSION:  # introducer, then label
+            pos += 2
+        elif data[pos] == _GIF_TRAILER:
+            return False
+        else:  # stray byte between blocks: skip it, as decoders do
+            pos += 1
+            continue
+        while pos < len(data) and data[pos]:  # data sub-blocks
+            pos += data[pos] + 1
+        pos += 1
+    return False
+
+
 def _read_image(
     path: Path, handle: IO[bytes], raw_prefix: bytes, *, mime_type: str
 ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -266,6 +310,8 @@ def _read_image(
     if len(data) > MAX_IMAGE_BYTES:
         size = max(len(data), os.fstat(handle.fileno()).st_size)
         raise ValueError(f"{path}: {image_too_large_message(size)}")
+    if is_animated_gif(data):
+        raise ValueError(f"{path}: {ANIMATED_GIF_MESSAGE}")
     return {
         "path": str(path),
         "content": f"Image file ({mime_type}, {len(data)} bytes).",

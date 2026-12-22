@@ -28,6 +28,7 @@ from vibe.core.telemetry.types import (
     ExperimentAssignment,
     LaunchContext,
     TelemetryRequestMetadata,
+    TelemetryRuntime,
     TerminalEmulator,
 )
 from vibe.core.types import Backend
@@ -316,6 +317,21 @@ class TestTelemetryClient:
         client = TelemetryClient(config_getter=lambda: config)
 
         assert "harness_backend" not in client.build_client_event_metadata()
+
+    @pytest.mark.parametrize("runtime", ["local", "target"])
+    def test_runtime_rides_every_event_when_set(
+        self, runtime: TelemetryRuntime
+    ) -> None:
+        config = build_test_vibe_config(enable_telemetry=True)
+        client = TelemetryClient(config_getter=lambda: config, runtime=runtime)
+
+        assert client.build_client_event_metadata()["runtime"] == runtime
+
+    def test_runtime_absent_when_unset(self) -> None:
+        config = build_test_vibe_config(enable_telemetry=True)
+        client = TelemetryClient(config_getter=lambda: config)
+
+        assert "runtime" not in client.build_client_event_metadata()
 
     def test_experiment_attributes_serialize_nested_enums_as_strings(self) -> None:
         """*Prepare*: A client whose attribute snapshot carries enum fields.

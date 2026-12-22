@@ -4256,7 +4256,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibe-rs"
-version = "3.2.7"
+version = "3.2.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

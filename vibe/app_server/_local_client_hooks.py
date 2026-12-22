@@ -391,18 +391,51 @@ def _build_local_post_agent(
 def merge_client_hooks(
     hooks: CompiledHooks, client_hooks: ClientHooks | None
 ) -> CompiledHooks:
-    """Merge client-callback hook bindings and local-runtime handlers into ``hooks``."""
+    """Merge client-callback hook bindings and local-runtime handlers into ``hooks``.
+
+    Client hooks run after user/plugin hooks and before ``builtin:*`` hooks
+    (such as ``builtin:agents_md`` and ``builtin:session_start_context``),
+    matching initial session-context compilation. Any prior ``client:*``
+    bindings and handlers in ``hooks`` are replaced in place.
+    """
     if client_hooks is None or not client_hooks.specs:
         return hooks
 
-    base_order = max((b.order for b in hooks.bindings), default=-1) + 1
+    remaining = [b for b in hooks.bindings if not b.id.startswith("client:")]
+    non_builtin = [b for b in remaining if not b.id.startswith("builtin:")]
+    builtin = [b for b in remaining if b.id.startswith("builtin:")]
+    base_order = max((b.order for b in non_builtin), default=-1) + 1
     new_bindings: list[hp.RustHarnessHookBinding] = []
-    pre_tool = dict(hooks.handlers.pre_tool_call)
-    post_tool = dict(hooks.handlers.post_tool_call)
-    pre_agent = dict(hooks.handlers.pre_agent_turn)
-    pre_llm = dict(hooks.handlers.pre_llm_call)
-    post_llm = dict(hooks.handlers.post_llm_call)
-    post_agent = dict(hooks.handlers.post_agent_turn)
+    pre_tool = {
+        k: v
+        for k, v in hooks.handlers.pre_tool_call.items()
+        if not k.startswith("client:")
+    }
+    post_tool = {
+        k: v
+        for k, v in hooks.handlers.post_tool_call.items()
+        if not k.startswith("client:")
+    }
+    pre_agent = {
+        k: v
+        for k, v in hooks.handlers.pre_agent_turn.items()
+        if not k.startswith("client:")
+    }
+    pre_llm = {
+        k: v
+        for k, v in hooks.handlers.pre_llm_call.items()
+        if not k.startswith("client:")
+    }
+    post_llm = {
+        k: v
+        for k, v in hooks.handlers.post_llm_call.items()
+        if not k.startswith("client:")
+    }
+    post_agent = {
+        k: v
+        for k, v in hooks.handlers.post_agent_turn.items()
+        if not k.startswith("client:")
+    }
 
     for index, spec in enumerate(client_hooks.specs):
         new_bindings.append(
@@ -439,9 +472,15 @@ def merge_client_hooks(
                     spec, client_hooks.runner, client_hooks.on_outcome
                 )
 
+    builtin_base = base_order + len(new_bindings)
+    reordered_builtin = [
+        b.model_copy(update={"order": builtin_base + index})
+        for index, b in enumerate(builtin)
+    ]
+
     return replace(
         hooks,
-        bindings=(*hooks.bindings, *new_bindings),
+        bindings=(*non_builtin, *new_bindings, *reordered_builtin),
         handlers=la.HookHandlers(
             pre_tool_call=pre_tool,
             post_tool_call=post_tool,

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+import math
 from uuid import uuid4
 
 from acp import Client, PromptResponse
@@ -28,6 +29,7 @@ from vibe.acp.utils import (
 )
 from vibe.app_server.models import (
     AccountBudgetView,
+    AccountBudgetWindowView,
     AccountPlanKind,
     AccountPlanView,
     AccountStatus,
@@ -41,6 +43,8 @@ from vibe.utils.data_retention import DATA_RETENTION_MESSAGE
 _NOTHING_TO_RETRY_MESSAGE = "No failed or interrupted response to retry."
 _USAGE_READ_FAILED_MESSAGE = "Couldn't read your Vibe plan usage. Try again later."
 _FULL_ALLOWANCE_PERCENT = 100
+# The budget windows /usage shows, by Billing's name; any other window is left out.
+_WINDOW_LABELS = {"week": "Week"}
 
 
 @dataclass(frozen=True)
@@ -430,12 +434,23 @@ def _is_team_plan(plan: AccountPlanView) -> bool:
 
 
 def _budget_message(budget: AccountBudgetView) -> str:
-    used = round(budget.usage_percentage)
+    lines = [_month_line(budget)]
+    lines += (
+        _window_line(window, _WINDOW_LABELS[window.name], budget.payg_enabled)
+        for window in budget.windows
+        if window.name in _WINDOW_LABELS
+    )
+    return "\n".join(lines)
+
+
+def _month_line(budget: AccountBudgetView) -> str:
+    # Rounded down, and spent only at 100% itself: Billing still serves 99.6%.
+    used = math.floor(budget.usage_percentage)
     reset = _reset_date(budget.reset_at)
     message = f"Vibe plan: {used}% used" + (f", resets on {reset}." if reset else ".")
     if budget.payg_enabled:
         return f"{message} Pay-as-you-go is on: usage past 100% is billed."
-    if used >= _FULL_ALLOWANCE_PERCENT:
+    if budget.usage_percentage >= _FULL_ALLOWANCE_PERCENT:
         return f"{message} Vibe Code is paused until it resets."
     return message
 
@@ -448,3 +463,26 @@ def _reset_date(reset_at: str | None) -> str | None:
     except ValueError:
         return None
     return f"{reset.day} {reset:%b %Y}"
+
+
+def _window_line(
+    window: AccountBudgetWindowView, label: str, payg_enabled: bool
+) -> str:
+    used = math.floor(window.usage_percentage)
+    if window.resets_at is None and window.usage_percentage <= 0:
+        return f"- {label}: starts with your next request."
+    reset = _reset_time(window.resets_at) if window.resets_at else None
+    line = f"- {label}: {used}% used" + (f", resets {reset}." if reset else ".")
+    if window.usage_percentage >= _FULL_ALLOWANCE_PERCENT and not payg_enabled:
+        return f"{line} Vibe Code is paused until it resets."
+    return line
+
+
+def _reset_time(resets_at: str) -> str | None:
+    """``Mon 14 Dec 09:00`` in local time: unlike the month, the week resets at a time of day."""
+    try:
+        reset = datetime.fromisoformat(resets_at)
+    except ValueError:
+        return None
+    reset = (reset if reset.tzinfo else reset.replace(tzinfo=UTC)).astimezone()
+    return f"{reset:%a} {reset.day} {reset:%b %H:%M}"

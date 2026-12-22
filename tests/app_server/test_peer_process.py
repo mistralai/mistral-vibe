@@ -9,6 +9,7 @@ from collections.abc import Iterator
 import errno
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from vibe.app_server._peer_process import (
     move_to_own_cgroup,
     parent_pid,
 )
+from vibe.app_server._process._posix_exit_descriptor import open_posix_exit_descriptor
 
 _posix_only = pytest.mark.skipif(
     sys.platform not in {"darwin", "linux"}, reason="macOS and Linux reads"
@@ -275,6 +277,42 @@ def test_a_pidfd_names_no_pid_once_its_process_exited(tmp_path: Path) -> None:
     assert _peer_process._pidfd_pid(4, proc=tmp_path) is None
     assert _peer_process._pidfd_pid(5, proc=tmp_path) is None
     assert _peer_process._pidfd_pid(6, proc=tmp_path) is None
+
+
+@_posix_only
+@pytest.mark.usefixtures("on_linux")
+def test_a_pidfd_s_process_runs_until_the_pidfd_polls_readable() -> None:
+    """A pidfd polls readable once its process exits: a pipe stands for one."""
+    read, write = os.pipe()
+    try:
+        assert _peer_process._pidfd_is_running(read)
+        os.write(write, b"x")
+        assert not _peer_process._pidfd_is_running(read)
+    finally:
+        os.close(read)
+        os.close(write)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pidfds")
+@pytest.mark.usefixtures("host_platform")
+def test_a_pidfd_s_process_is_told_without_pidfd_send_signal(
+    monkeypatch: pytest.MonkeyPatch, sleeper: subprocess.Popen[bytes]
+) -> None:
+    """Some CPython builds have no ``signal.pidfd_send_signal``, nor
+    ``os.pidfd_open``: the pidfd comes from the syscall when it must.
+    """
+    monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
+    exit_descriptor = open_posix_exit_descriptor(
+        sleeper.pid, allow_linux_syscall_fallback=True
+    )
+    assert exit_descriptor is not None
+    try:
+        assert _peer_process._pidfd_is_running(exit_descriptor.fd)
+        sleeper.kill()
+        sleeper.wait()
+        assert not _peer_process._pidfd_is_running(exit_descriptor.fd)
+    finally:
+        exit_descriptor.close()
 
 
 class _Handles:

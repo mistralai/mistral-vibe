@@ -39,7 +39,7 @@ from dataclasses import dataclass
 import errno
 import os
 from pathlib import Path
-import signal
+import select
 import socket
 import struct
 import sys
@@ -178,13 +178,20 @@ def _pidfd_peer(pidfd: int, *, proc: Path = _PROC) -> ConnectedPeer | None:
 
 
 def _pidfd_is_running(pidfd: int) -> bool:
+    """Whether the pidfd's process still runs: a pidfd polls readable once it
+    exits (Linux 5.3, older than ``SO_PEERPIDFD``). Unlike
+    ``signal.pidfd_send_signal``, which a CPython built against kernel
+    headers without the pidfd syscalls lacks, ``poll`` is always there; any
+    event, an invalid descriptor's too, counts as exited.
+    """
     if sys.platform != "linux":
         return False
+    poller = select.poll()
     try:
-        signal.pidfd_send_signal(pidfd, 0)
+        poller.register(pidfd, select.POLLIN)
+        return not poller.poll(0)
     except OSError:
         return False
-    return True
 
 
 def _pidfd_pid(pidfd: int, *, proc: Path = _PROC) -> int | None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import os
 import tomllib
@@ -86,14 +87,14 @@ def browser_auth_account_base(browser_base_url: str, api_base_url: str | None) -
 CUSTOM_CONSOLE_URL_ENV_VAR = "VIBE_CUSTOM_CONSOLE_URL"
 
 
-def pinned_console_url_from_env() -> str | None:
+def pinned_console_url_from_env(environ: Mapping[str, str] | None = None) -> str | None:
     """Administrator-pinned console URL for sign-in (`VIBE_CUSTOM_CONSOLE_URL`).
 
     Accepts a full URL or a bare domain (scheme-less upgrades to `https://`,
     trailing slashes stripped). Unset, empty, or invalid values mean no pin —
     an invalid value warns rather than blocking sign-in.
     """
-    value = _find_env_value(CUSTOM_CONSOLE_URL_ENV_VAR)
+    value = _find_env_value(CUSTOM_CONSOLE_URL_ENV_VAR, environ=environ)
     if value is None:
         return None
     stripped = value.strip()
@@ -152,9 +153,12 @@ def _can_resolve_provider_from_explicit_overrides(
     return "providers" in explicit_overrides
 
 
-def _find_env_value(name: str) -> str | None:
+def _find_env_value(
+    name: str, *, environ: Mapping[str, str] | None = None
+) -> str | None:
     expected_name = name.upper()
-    for env_name, value in os.environ.items():
+    env = os.environ if environ is None else environ
+    for env_name, value in env.items():
         if env_name.upper() == expected_name:
             return value
     return None

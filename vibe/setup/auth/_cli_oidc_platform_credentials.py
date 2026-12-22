@@ -181,7 +181,7 @@ class CliOidcPlatformCredentialProvider:
         self, target: PlatformCredentialTarget, *, allow_unauthorized_recovery: bool
     ) -> PlatformCredentialResult:
         try:
-            config = OidcConfig.from_env(require_flag=False)
+            config = OidcConfig.from_env()
         except OidcError:
             return PlatformCredentialRequired(reason="invalid")
         if not destination_allowed(config, target.base_url):
@@ -546,7 +546,7 @@ class CliOidcPlatformCredentialProvider:
 
     def _stored_principal(self) -> str | None:
         try:
-            config = OidcConfig.from_env(require_flag=False)
+            config = OidcConfig.from_env()
             stored = self._stored_tokens()
         except (OidcError, OidcStorageError):
             return None
@@ -562,7 +562,7 @@ def principal_for_tokens(
         return None
     if audience is None:
         try:
-            audience = OidcConfig.from_env(require_flag=False).audience
+            audience = OidcConfig.from_env().audience
         except OidcError:
             audience = stored.audience
     selection = TenantSelection.from_env()

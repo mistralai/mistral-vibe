@@ -3,7 +3,10 @@
 use crate::app::ChatInput;
 use crate::chat_input::clamp_offset;
 use crate::utils::input_edit::line_bounds;
-use crate::vim::motion::{down, first_non_blank, last_char};
+use crate::vim::motion::{
+    aimed_column, down, first_non_blank, first_non_blank_caret, last_char, line_start, same_column,
+    up,
+};
 use crate::vim::{insert, Plan, Vim};
 
 /// `dd`, `cc` or `yy` over `n` lines from the caret's; it fails from the last line when `n > 1`.
@@ -19,7 +22,47 @@ pub(in crate::vim) fn lines(vim: &mut Vim, op: char, chat: &ChatInput, n: usize)
     match op {
         'd' => toward_indent(input, cursor, delete_lines(input, start, end)),
         'c' => change_lines(vim, input, cursor, start, end),
-        _ => yank(start, end, true, None),
+        // The caret stays, but `j` and `k` aim at its column again, as in Vim.
+        _ => yank(start, end, true, Some(cursor)),
+    }
+}
+
+/// `op` over the whole lines from the caret's to where `j`, `k`, `G` or `gg` (`g`) moves it `count` times; a
+/// motion that fails cancels the operator. A yank, and undo after a delete, leave the caret where the lines start
+/// being taken: the caret, or the motion's target when it comes first. `j` and `k` aim at the kept column, as
+/// they do alone, and `G` and `gg` land on their line's first non-blank.
+pub(in crate::vim) fn vertical(
+    vim: &mut Vim,
+    op: char,
+    motion: char,
+    chat: &ChatInput,
+    count: Option<usize>,
+) -> Plan {
+    let (input, cursor) = (chat.input.as_str(), chat.cursor);
+    let n = count.unwrap_or(1);
+    let column = |line: usize| {
+        let at = same_column(input, aimed_column(chat), line);
+        chat.mentions.around(at).map_or(at, |(start, _)| start)
+    };
+    let indent = |line: usize| first_non_blank_caret(input, line);
+    let target = match motion {
+        'j' => down(input, cursor, n).map(column),
+        'k' => up(input, cursor, n).map(column),
+        'G' => Some(indent(count.map_or(input.len(), |n| line_start(input, n)))),
+        'g' => Some(indent(line_start(input, n))),
+        _ => None,
+    };
+    let Some(target) = target else {
+        return Plan::default();
+    };
+    let (from, to) = (cursor.min(target), cursor.max(target));
+    let plan = whole_lines(vim, op, input, from, to);
+    match op {
+        'd' => Plan {
+            undo_at: Some(from),
+            ..plan
+        },
+        _ => plan,
     }
 }
 

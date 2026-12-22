@@ -1,6 +1,7 @@
 //! A link scrolled under the pinned prompt never takes the hover from a pointer over the prompt.
 
 use ratatui::backend::TestBackend;
+use ratatui::style::Modifier;
 use ratatui::Terminal;
 use vibe_rs::app::App;
 use vibe_rs::ui::theme;
@@ -38,9 +39,11 @@ fn hovered_rows(at: (u16, u16)) -> Vec<bool> {
         terminal.draw(|frame| app.draw(frame)).expect("draw");
     }
     let buffer = terminal.backend().buffer();
-    let hover = theme::link_hover_style().bg;
+    let hovered = |cell: &ratatui::buffer::Cell| {
+        cell.fg == theme::md_link() && cell.modifier.contains(Modifier::BOLD)
+    };
     (0..HEIGHT)
-        .map(|y| (0..WIDTH).any(|x| Some(buffer[(x, y)].bg) == hover))
+        .map(|y| (0..WIDTH).any(|x| hovered(&buffer[(x, y)])))
         .collect()
 }
 

@@ -19,9 +19,10 @@ import requests
 
 from tests.stubs.process_services import fake_process_services
 from vibe.app_server import _otel, _serving, _shared_serving, local, stdio
+from vibe.app_server._cut_sessions import CutSessions
 from vibe.app_server._shared_server import SharedServerEndpoint, SharedServerTimings
 from vibe.app_server.protocol import ClientInfo
-from vibe.core.config import OtelRedactionMode
+from vibe.core.config import OtelRedactionMode, ProviderConfig
 from vibe.core.config._external_monitoring import set_external_monitoring_disabled
 from vibe.core.config.otel import OtelConfig
 from vibe.core.tracing import DEFAULT_OTEL_ENDPOINT
@@ -47,9 +48,14 @@ def _env(mp, **kv):
         mp.delenv(k, raising=False) if v is None else mp.setenv(k, v)
 
 
-def _cfg(on=True, url="", base=None, red=OtelRedactionMode.DEFAULT):
+def _cfg(on=True, url="", base=None, red=OtelRedactionMode.DEFAULT, telemetry=True):
     p = {"name": "m", "api_base": base, "api_key_env_var": "PC", "backend": "mistral"}
-    kw = {"enable_otel": on, "otel_endpoint": url, "otel_redaction": red}
+    kw = {
+        "enable_telemetry": telemetry,
+        "enable_otel": on,
+        "otel_endpoint": url,
+        "otel_redaction": red,
+    }
     return OtelConfig.model_validate(kw | {"mistral_provider": p if base else None})
 
 
@@ -93,6 +99,7 @@ def test_disabled_otel_imports_no_otel_modules():
         "import sys; from vibe.app_server import stdio; from vibe.core.config.otel import OtelConfig\n"
         "from vibe.app_server._otel import ProcessOtel\n"
         "o = ProcessOtel(); assert o.facade is None; o.configure(OtelConfig()); assert o.facade is None; o.shutdown(); assert o.facade is None\n"
+        "o2 = ProcessOtel(); o2.configure(OtelConfig(enable_telemetry=False, enable_otel=True, otel_endpoint='https://c:4318')); assert o2.configured and not o2.enabled and o2.facade is None; o2.shutdown()\n"
         "assert not [m for m in sys.modules if m.startswith(('opentelemetry', 'mistralai.observability'))]\n"
         "from vibe.app_server._process_services import ProcessServices; from vibe.app_server.local import LocalHarnessHost\n"
         "assert not [m for m in sys.modules if m.startswith(('opentelemetry.sdk', 'opentelemetry.exporter', 'mistralai.observability'))]\n"
@@ -105,6 +112,7 @@ def test_disabled_otel_imports_no_otel_modules():
     ("on", "url", "base", "flag", "warn"),
     [
         (False, "", None, "mk", None),
+        (True, _C, None, "no_tel", None),
         (True, _C, None, "ext", None),
         (True, "", None, "", "MISTRAL_API_KEY"),
         (True, _DEF, None, "", "MISTRAL_API_KEY"),
@@ -119,14 +127,18 @@ def test_disabled_otel_imports_no_otel_modules():
 def test_export_gates(on, url, base, flag, warn, monkeypatch, caplog):
     mk = "mk" if flag in {"mk", "ext", "oidc"} else None
     pc = "corp-secret" if base else None
-    _env(monkeypatch, VIBE_CLI_OIDC_ENABLED="0", MISTRAL_API_KEY=mk, PC=pc)
+    _env(monkeypatch, VIBE_AUTH_MECHANISM="api_key", MISTRAL_API_KEY=mk, PC=pc)
     if flag == "ext":
         set_external_monitoring_disabled(True)
     elif flag == "oidc":
         monkeypatch.setattr(_otel, "uses_cli_oidc_credential", lambda _: True)
         monkeypatch.setattr(_OIDC_STORED, lambda: False)
-    with caplog.at_level("WARNING"), _running(_cfg(on, url, base)) as t:
-        assert not t.enabled and t.facade is None
+    cfg = _cfg(on, url, base, telemetry=flag != "no_tel")
+    with caplog.at_level("WARNING"), _running(cfg) as t:
+        assert t.configured and not t.enabled and t.facade is None
+        assert t.configured_endpoint is None
+        assert t.configured_redaction is None
+        assert t.state_snapshot() == (None, True, None, None)
         assert warn is None or warn in caplog.text
         assert not any(s in caplog.text for s in ("mk", "corp-secret"))
 
@@ -135,6 +147,14 @@ def test_export_gates(on, url, base, flag, warn, monkeypatch, caplog):
     ("url", "base", "is_oidc", "exp_url", "auth", "hdr"),
     [
         (_C, None, False, _CT, None, "dd-s"),
+        (
+            f"{_C}/api/public/otel",
+            None,
+            False,
+            f"{_C}/api/public/otel/v1/traces",
+            None,
+            "dd-s",
+        ),
         (
             "https://api.mistral.ai",
             None,
@@ -165,13 +185,14 @@ def test_export_gates(on, url, base, flag, warn, monkeypatch, caplog):
         (_PUB, f"{_PC}/v1", False, _DEF_T, "Bearer ak", None),
         ("", _PC, False, _DEF_T, "Bearer ak", None),
         ("", _EU, False, _DEF_T, "Bearer ak", None),
+        ("", "https://api.us.mistral.ai/v1", False, _DEF_T, "Bearer ak", None),
         ("", None, True, _DEF_T, None, None),
     ],
 )
 def test_export_routing(url, base, is_oidc, exp_url, auth, hdr, monkeypatch):
     reqs = _capture_otlp(monkeypatch)
     ak = None if is_oidc else "ak"
-    _env(monkeypatch, VIBE_CLI_OIDC_ENABLED="0", MISTRAL_API_KEY=ak, PC="pk")
+    _env(monkeypatch, VIBE_AUTH_MECHANISM="api_key", MISTRAL_API_KEY=ak, PC="pk")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "dd-api-key=dd-s")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "dd-api-key=dd-s")
     if is_oidc:
@@ -185,7 +206,8 @@ def test_export_routing(url, base, is_oidc, exp_url, auth, hdr, monkeypatch):
         monkeypatch.setattr(_OIDC_STORED, lambda: True)
         monkeypatch.setattr(OidcOTelTransport, "request", fake_req)
     with _running(_cfg(True, url, base)) as t:
-        assert t.enabled and (facade := t.facade) is not None
+        assert t.configured and t.enabled and (facade := t.facade) is not None
+        assert t.configured_endpoint == exp_url.removesuffix("/v1/traces")
         with facade.operation("chat", model="m", span_name="routed") as op:
             op.completion(input_tokens=3, output_tokens=2)
             op.log("dropped-log")
@@ -217,16 +239,73 @@ def test_redaction_mode(mode):
         assert ("[REDACTED]" in val) is (mode is not OtelRedactionMode.NONE)
 
 
+def test_resolves_api_key_from_keyring(monkeypatch):
+    reqs = _capture_otlp(monkeypatch)
+    _env(monkeypatch, VIBE_AUTH_MECHANISM="api_key", MISTRAL_API_KEY=None)
+    monkeypatch.setattr("keyring.get_password", lambda _svc, _user: "keyring-key")
+    with _running(_cfg(True, "")) as t:
+        assert t.configured_endpoint == _DEF
+        assert (facade := t.facade) is not None
+        with facade.operation("chat", span_name="keyring"):
+            pass
+    assert len(reqs) == 1
+    assert reqs[0][0] == _DEF_T
+    assert reqs[0][1].get("authorization") == "Bearer keyring-key"
+
+
+@pytest.mark.parametrize(
+    ("raw", "api_base", "expected"),
+    [
+        ("", None, _DEF),
+        ("", f"{_PC}/v1", f"{_PC}/telemetry"),
+        ("", _EU, _DEF),
+        ("", "https://api.us.mistral.ai/v1", _DEF),
+        ("", _PC, _DEF),
+        (_PUB, f"{_PC}/v1", _DEF),
+        (f"{_PC}:443/telemetry/", f"{_PC}/v1", f"{_PC}/telemetry"),
+        (f"{_C}/api/public/otel/", None, f"{_C}/api/public/otel"),
+    ],
+)
+def test_effective_otel_endpoint(raw, api_base, expected):
+    provider = (
+        ProviderConfig.model_validate({
+            "name": "m",
+            "api_base": api_base,
+            "backend": "mistral",
+        })
+        if api_base
+        else None
+    )
+    assert _otel.effective_otel_endpoint(raw, provider) == expected
+
+
 def test_early_facade_and_bounded_shutdown(monkeypatch, caplog):
     cfg, spans, early = _cfg(True, _C), InMemorySpanExporter(), _PO()
-    pre = early.facade
-    assert pre is None
+    assert early.state_snapshot() == (None, False, None, None)
+    pre_configured, pre_endpoint, pre_redaction, pre_facade = (
+        early.configured,
+        early.configured_endpoint,
+        early.configured_redaction,
+        early.facade,
+    )
+    assert (
+        not pre_configured
+        and pre_endpoint is None
+        and pre_redaction is None
+        and pre_facade is None
+    )
     early.configure(cfg, span_exporter=spans)
+    assert early.configured and early.configured_endpoint == _C
+    assert early.configured_redaction is OtelRedactionMode.DEFAULT
     assert early.enabled and (facade := early.facade) is not None
+    assert early.state_snapshot() == (facade, True, _C, OtelRedactionMode.DEFAULT)
     with facade.operation("chat", span_name="post-cfg"):
         pass
     early.shutdown()
+    assert early.configured and early.configured_endpoint is None
+    assert early.configured_redaction is None
     assert not early.enabled and early.facade is None
+    assert early.state_snapshot() == (None, True, None, None)
     assert [s.name for s in spans.get_finished_spans()] == ["post-cfg"]
     monkeypatch.setattr(_otel, "_SHUTDOWN_TIMEOUT_SECONDS", 0.1)
     h1, h2, raced = _Hanging(), _Hanging(), _PO()
@@ -255,14 +334,141 @@ async def test_configure_otel_fail_open_and_policy(config_dir, caplog, monkeypat
     owner = _PO()
     with caplog.at_level("WARNING"):
         await _otel.configure_process_otel(owner)
-    assert not owner.enabled and owner.facade is None
+    assert owner.configured and not owner.enabled and owner.facade is None
     assert "Could not read OTel config" in caplog.text
+    (config_dir / "config.toml").write_text(
+        f'enable_telemetry = false\nenable_otel = true\notel_endpoint = "{_C}"\n'
+    )
+    owner_no_tel = _PO()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            _otel, "_create_observability", lambda *_a, **_k: pytest.fail("disabled")
+        )
+        await _otel.configure_process_otel(owner_no_tel)
+        owner_direct = _PO()
+        owner_direct._configure(
+            _cfg(True, _C, telemetry=False), target=_otel._ExportTarget(_C)
+        )
+    assert (
+        owner_no_tel.configured
+        and not owner_no_tel.enabled
+        and owner_no_tel.facade is None
+    )
+    assert (
+        owner_direct.configured
+        and not owner_direct.enabled
+        and owner_direct.facade is None
+    )
     set_external_monitoring_disabled(True)
     build = "vibe.core.config.otel.build_process_otel_config"
     monkeypatch.setattr(build, lambda *_a, **_k: pytest.fail("short-circuit"))
     owner2 = _PO()
     await _otel.configure_process_otel(owner2)
-    assert not owner2.enabled and owner2.facade is None
+    assert owner2.configured and not owner2.enabled and owner2.facade is None
+
+
+@pytest.mark.asyncio
+async def test_configured_stays_false_while_configure_in_flight(
+    config_dir, monkeypatch
+):
+    # Enabled path via configure_process_otel: configured stays False while
+    # _configure() is in flight and flips True atomically with the facade.
+    (config_dir / "config.toml").write_text(
+        f'enable_otel = true\notel_endpoint = "{_C}"\n'
+    )
+    entered, release = threading.Event(), threading.Event()
+    orig_create = _otel._create_observability
+    spans = InMemorySpanExporter()
+
+    def gated_create(cfg, target, _exporter):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_create(cfg, target, spans)
+
+    monkeypatch.setattr(_otel, "_create_observability", gated_create)
+    enabled_owner = _PO()
+    task = asyncio.create_task(_otel.configure_process_otel(enabled_owner))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        assert not enabled_owner.configured
+        assert not enabled_owner.enabled and enabled_owner.facade is None
+        assert enabled_owner.start_configure() is None
+        enabled_owner.configure(_cfg(True, _C), span_exporter=spans)
+        assert not enabled_owner.configured
+        release.set()
+        await task
+        assert enabled_owner.configured and enabled_owner.enabled
+        assert enabled_owner.facade is not None
+        assert enabled_owner.configured_endpoint == _C
+    finally:
+        release.set()
+        if not task.done():
+            await task
+        enabled_owner.shutdown()
+
+    # Disabled path via configure_process_otel (enable_otel = false): configured
+    # stays False while in flight, becomes True on completion, and stays False
+    # if cancelled.
+    (config_dir / "config.toml").write_text("enable_otel = false\n")
+    from vibe.core.config import otel as otel_cfg_mod
+
+    orig_build = otel_cfg_mod.build_process_otel_config
+    cfg_entered, cfg_release = asyncio.Event(), asyncio.Event()
+
+    async def gated_build(*args, **kwargs):
+        cfg_entered.set()
+        await cfg_release.wait()
+        return await orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(otel_cfg_mod, "build_process_otel_config", gated_build)
+    disabled_owner = _PO()
+    disabled_task = asyncio.create_task(_otel.configure_process_otel(disabled_owner))
+    await cfg_entered.wait()
+    assert not disabled_owner.configured
+    cfg_release.set()
+    await disabled_task
+    assert disabled_owner.configured and not disabled_owner.enabled
+    assert disabled_owner.facade is None
+
+    cfg_entered.clear()
+    cfg_release.clear()
+    cancelled_owner = _PO()
+    cancelled_task = asyncio.create_task(_otel.configure_process_otel(cancelled_owner))
+    await cfg_entered.wait()
+    assert not cancelled_owner.configured
+    cancelled_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_task
+    assert not cancelled_owner.configured
+
+    # Disabled inside _configure() (e.g. target resolves to None): configured
+    # stays False while _resolve_export_target runs and flips True on exit.
+    monkeypatch.setattr(otel_cfg_mod, "build_process_otel_config", orig_build)
+    (config_dir / "config.toml").write_text("enable_otel = true\n")
+    _env(monkeypatch, VIBE_AUTH_MECHANISM="api_key", MISTRAL_API_KEY=None)
+    res_entered, res_release = threading.Event(), threading.Event()
+    orig_resolve = _otel._resolve_export_target
+
+    def gated_resolve(cfg):
+        res_entered.set()
+        assert res_release.wait(timeout=5.0)
+        return orig_resolve(cfg)
+
+    monkeypatch.setattr(_otel, "_resolve_export_target", gated_resolve)
+    no_target_owner = _PO()
+    no_target_task = asyncio.create_task(_otel.configure_process_otel(no_target_owner))
+    try:
+        assert await asyncio.to_thread(res_entered.wait, 5.0)
+        assert not no_target_owner.configured
+        assert not no_target_owner.enabled and no_target_owner.facade is None
+        res_release.set()
+        await no_target_task
+        assert no_target_owner.configured and not no_target_owner.enabled
+        assert no_target_owner.facade is None
+    finally:
+        res_release.set()
+        if not no_target_task.done():
+            await no_target_task
 
 
 @pytest.mark.asyncio
@@ -468,8 +674,9 @@ async def test_serve_shared_configures_and_closes_otel(config_dir, monkeypatch):
         exit_reason = "idle"
         peak_clients = 0
 
-        def __init__(self, host, *_a, **_kw):
+        def __init__(self, host, setup, **_kw):
             self._host = host
+            self.cuts = CutSessions(setup.build)
 
         async def serve(self):
             otel = self._host._services.otel
@@ -511,3 +718,10 @@ async def test_serve_shared_configures_and_closes_otel(config_dir, monkeypatch):
     assert observed.get("shutdown") is True
     assert not otel.enabled and otel.facade is None
     assert [(u, _spans(b)) for u, _, b in reqs] == [(_CT, ["shared-1"])]
+
+
+def test_session_otel_gate_fails_closed_without_config() -> None:
+    assert _otel.SessionOtelGate.session_enabled(None) is False
+    with _running(_cfg(True, _C), InMemorySpanExporter()) as owner:
+        gate = _otel.SessionOtelGate(owner, "local")
+        assert gate.resolve_facade("s1", None) is None

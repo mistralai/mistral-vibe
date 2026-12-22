@@ -762,6 +762,21 @@ class SessionBackendTreeTurnWork(Protocol):
 
 
 @runtime_checkable
+class SessionBackendCutSource(SessionBackendTreeTurnWork, Protocol):
+    @property
+    def session_id(self) -> str: ...
+
+    @property
+    def cwd(self) -> str | None: ...
+
+    @property
+    def saved_store(self) -> Path | None: ...
+
+    @property
+    def ended_left_turn(self) -> bool: ...
+
+
+@runtime_checkable
 class SessionBackendSubscriptionWork(Protocol):
     """Optional report that a subscription evaluation is on its way to a turn."""
 

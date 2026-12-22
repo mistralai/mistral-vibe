@@ -1651,6 +1651,14 @@ def test_the_checked_in_budgets_are_what_the_next_update_writes_back() -> None:
     assert written == shared_budget.BUDGETS.read_text()
 
 
+def test_the_12_turn_attach_held_limit_is_under_its_peak_limit_so_it_can_fail() -> None:
+    budgets = shared_budget.load(shared_budget.BUDGETS)
+
+    limits = budgets["runtimes"]["target"]["target_memory"]
+
+    assert limits["t12_attach_held_mib"] < limits["t12_attach_peak_mib"]
+
+
 def test_cpu_rows_are_set_from_three_lane_reports_of_one_head_not_from_two() -> None:
     three = [
         _lane_report(0.4, 0.4, 0.4),
@@ -1877,7 +1885,7 @@ async def test_held_is_the_level_after_a_full_collection_and_the_peak_covers_the
 
     async def collect() -> dict[str, Any]:
         meter.level = 200.0
-        return {"gc_objects": 1234, "gc_unreachable": 99}
+        return {"gc_objects": 1234, "gc_unreachable": 99, "heap_trimmed": True}
 
     phase = await shared_target_memory._phase(
         meter, 100.0, turn, settle_s=0.0, collect=collect
@@ -1887,6 +1895,7 @@ async def test_held_is_the_level_after_a_full_collection_and_the_peak_covers_the
     assert phase["held_uncollected_mib"] == 260.0
     assert phase["gc_objects"] == 1234
     assert phase["gc_unreachable"] == 99
+    assert phase["heap_trimmed"] is True
     assert phase["peak_mib"] == 260.0
 
 

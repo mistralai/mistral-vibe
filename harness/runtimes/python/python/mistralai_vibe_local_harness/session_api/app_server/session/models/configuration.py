@@ -1,7 +1,7 @@
 """Transport-neutral agent configuration accepted by Session procedures."""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from typing import Annotated, Final, Literal, Self, TypeVar, cast
 from urllib.parse import quote
@@ -79,6 +79,19 @@ WORKFLOW_COMPLETION_DEADLINE_SECONDS: Final = 18 * 60
 type ToolModelAccess = Literal["direct", "programmatic", "both"]
 """How the model calls a tool: ``"programmatic"`` from ``run_typescript``, ``"direct"`` from its
 tool list, or ``"both"``."""
+# A tool name of 1 to 128 characters, as MCP recommends (SHOULD), and at most one entry per tool
+# of a large server: the map rides in every Session start and child start.
+MAX_TOOL_NAME_LENGTH: Final = 128
+MAX_TOOL_MODEL_ACCESS_ENTRIES: Final = 512
+type ToolModelAccessMap = Annotated[
+    dict[Annotated[str, Field(min_length=1, max_length=MAX_TOOL_NAME_LENGTH)], ToolModelAccess],
+    Field(max_length=MAX_TOOL_MODEL_ACCESS_ENTRIES),
+]
+"""Tool name, as the server lists it, to how the model reaches that tool."""
+_MCP_TOOL_MODEL_ACCESS_DESCRIPTION: Final = (
+    "Tool name, as the server lists it, to how the model reaches that tool. A tool left out "
+    "follows model_access. A tool cannot be both here and in disabled_tools."
+)
 type SandboxAccess = Literal["none", "files", "full"]
 SANDBOX_ACCESS_RANK: Final[dict[SandboxAccess, int]] = {"none": 0, "files": 1, "full": 2}
 
@@ -403,6 +416,18 @@ class HookDefinition(SessionModel):
         return value
 
 
+def check_tool_model_access(
+    disabled_tools: Sequence[str], tool_model_access: Mapping[str, object]
+) -> None:
+    """Refuse a tool that an MCP source both disables and gives a model access to."""
+
+    if both := sorted(set(disabled_tools) & tool_model_access.keys()):
+        raise ValueError(
+            f"tool_model_access names the disabled tools {both}: a disabled tool is not mounted, "
+            "so the model cannot reach it; remove each from disabled_tools or tool_model_access"
+        )
+
+
 class McpHttpSourceConfiguration(SessionModel):
     """HTTP MCP source whose credentials are supplied by the host."""
 
@@ -426,8 +451,19 @@ class McpHttpSourceConfiguration(SessionModel):
     )
     model_access: ToolModelAccess = "programmatic"
     disabled_tools: list[str] = Field(default_factory=list)
+    tool_model_access: ToolModelAccessMap = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=_MCP_TOOL_MODEL_ACCESS_DESCRIPTION,
+        json_schema_extra=EXPERIMENTAL,
+    )
     startup_timeout_seconds: Annotated[float, Field(gt=0)] = 30.0
     tool_timeout_seconds: Annotated[float, Field(gt=0)] = 300.0
+
+    @model_validator(mode="after")
+    def _reject_model_access_on_disabled_tools(self) -> Self:
+        check_tool_model_access(self.disabled_tools, self.tool_model_access)
+        return self
 
     @field_validator("auth_header_env_vars")
     @classmethod
@@ -477,8 +513,19 @@ class McpHostSourceConfiguration(SessionModel):
     source_ref: Annotated[str | None, Field(min_length=1)] = None
     model_access: ToolModelAccess = "programmatic"
     disabled_tools: list[str] = Field(default_factory=list)
+    tool_model_access: ToolModelAccessMap = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=_MCP_TOOL_MODEL_ACCESS_DESCRIPTION,
+        json_schema_extra=EXPERIMENTAL,
+    )
     startup_timeout_seconds: Annotated[float, Field(gt=0)] = 30.0
     tool_timeout_seconds: Annotated[float, Field(gt=0)] = 300.0
+
+    @model_validator(mode="after")
+    def _reject_model_access_on_disabled_tools(self) -> Self:
+        check_tool_model_access(self.disabled_tools, self.tool_model_access)
+        return self
 
 
 class McpStdioSourceConfiguration(SessionModel):
@@ -503,8 +550,19 @@ class McpStdioSourceConfiguration(SessionModel):
     env: dict[str, str] = Field(default_factory=dict, exclude_if=lambda env: not env)
     model_access: ToolModelAccess = "programmatic"
     disabled_tools: list[str] = Field(default_factory=list)
+    tool_model_access: ToolModelAccessMap = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=_MCP_TOOL_MODEL_ACCESS_DESCRIPTION,
+        json_schema_extra=EXPERIMENTAL,
+    )
     startup_timeout_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 30.0
     tool_timeout_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 300.0
+
+    @model_validator(mode="after")
+    def _reject_model_access_on_disabled_tools(self) -> Self:
+        check_tool_model_access(self.disabled_tools, self.tool_model_access)
+        return self
 
 
 type McpSourceConfiguration = Annotated[
@@ -536,6 +594,29 @@ class MistralConnectorConfiguration(SessionModel):
     credential_names: dict[str, str] = Field(default_factory=dict)
     authentication: Literal["interactive", "existing_only"] = "interactive"
     execution_identity: Literal["auto", "deployment"] = "auto"
+    tool_model_access: dict[Annotated[str, Field(min_length=1)], ToolModelAccessMap] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Connector id to how the model reaches each of its tools, by tool name. A connector's "
+            "tools are programmatic: only the tools listed here change. With an allowlist "
+            "selection, each id must be one of its connector_ids, so a connector that the host "
+            "adds for a plugin takes no entry; with an all selection, an id the Session does not "
+            "have is ignored."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _reject_tool_model_access_for_unselected_connectors(self) -> Self:
+        if not isinstance(self.selection, ConnectorAllowlistSelection):
+            return self
+        if unknown := sorted(self.tool_model_access.keys() - set(self.selection.connector_ids)):
+            raise ValueError(
+                f"tool_model_access names the connectors {unknown}, which selection.connector_ids "
+                "does not list; add each to connector_ids or remove it from tool_model_access"
+            )
+        return self
 
 
 class SandboxConfig(SessionModel):
@@ -994,6 +1075,62 @@ class BashTimeout(SessionModel):
         return self
 
 
+# Copies `HARD_INLINE_TOKEN_LIMIT` in harness/core/src/core/features/large_output/mod.rs.
+LARGE_OUTPUT_MAX_TOKENS: Final = 25_000
+"""The Harness Core's hard inline limit: no tool result above it reaches the model whole."""
+
+# Copies `MAX_OUTPUT_BYTES` of the Vibe CLI's sandbox helper, in
+# mistralai_vibe_local_harness/vibe/_sandbox_helper.py.
+LARGE_OUTPUT_MAX_BASH_OUTPUT_BYTES: Final = 512 * 1_024
+"""The most of each of a bash command's stdout and stderr an agent may keep: the Vibe CLI's
+own limit."""
+
+
+class LargeOutput(SessionModel):
+    """How much of a large tool result the model reads, in tokens of about four characters.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    max_output_tokens: Annotated[int, Field(gt=0, le=LARGE_OUTPUT_MAX_TOKENS)] = Field(
+        description=(
+            "A tool result larger than this is saved to a file in the sandbox, and the model "
+            "reads an excerpt of it with the file's path instead."
+        )
+    )
+    model_visible_output_tokens: Annotated[int, Field(gt=0, le=LARGE_OUTPUT_MAX_TOKENS)] = Field(
+        description=(
+            "The size of that excerpt: the start and end of each long text field, or of the "
+            "whole result. At most `max_output_tokens`."
+        )
+    )
+    # Null is left out of the wire, so a server that predates the field accepts a
+    # configuration without it.
+    max_bash_output_bytes: (
+        Annotated[int, Field(gt=0, le=LARGE_OUTPUT_MAX_BASH_OUTPUT_BYTES)] | None
+    ) = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "How much of each of a bash command's stdout and stderr the sandbox keeps, in "
+            "bytes: the whole stream below it, else its start and end around an omission "
+            "marker. At most 524288, the Vibe CLI's limit. Null or omitted keeps the Host's, "
+            "64000 by default. A result saved to a file holds what the sandbox kept."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def reject_an_excerpt_above_the_maximum(self) -> Self:
+        if self.model_visible_output_tokens > self.max_output_tokens:
+            raise ValueError(
+                "model_visible_output_tokens must be less than or equal to max_output_tokens"
+            )
+        return self
+
+
 class KeyedInstructions(SessionModel):
     """Standing instructions held under a key until they are replaced or removed.
 
@@ -1097,6 +1234,19 @@ class AgentConfig(SessionModel):
             "Experimental: a minor release may change or remove it. "
             "The agent's bash timeouts. Null uses the Host's; a maximum the Host or its "
             "sandbox cannot run fails Session start."
+        ),
+    )
+    # Null is left out of the wire, so a server that predates the field accepts a
+    # configuration without it.
+    large_output: LargeOutput | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. How much of a large tool "
+            "result the model reads, when the Host saves large results to files. Null or "
+            "omitted uses the Host's limits. `config/write` cannot change them, and subagents "
+            "inherit them."
         ),
     )
     builtins: BuiltinsConfig = Field(default_factory=BuiltinsConfig)
@@ -1212,13 +1362,19 @@ class AgentConfig(SessionModel):
                 for name, source in self.mcps.items()
                 if source.model_access == "programmatic"
             ),
+            *(
+                f"MCP tool {tool!r} of {name!r}"
+                for name, source in self.mcps.items()
+                for tool, access in source.tool_model_access.items()
+                if access == "programmatic"
+            ),
         ]
         if programmatic_only:
             raise ValueError(
                 "programmatic-only "
                 + ", ".join(programmatic_only)
-                + " requires builtins.programmatic_tool_calling; set model_access to "
-                "'direct' or 'both'"
+                + " requires builtins.programmatic_tool_calling; set its model_access, or "
+                "the tool's tool_model_access entry, to 'direct' or 'both'"
             )
         if self.connectors is not None:
             raise ValueError("connectors require builtins.programmatic_tool_calling")
@@ -1306,6 +1462,7 @@ class PartialAgentConfig(SessionModel):
         float | None, Field(gt=0, le=MAX_PROGRAM_TIMEOUT_SECONDS, allow_inf_nan=False)
     ] = None
     bash_timeout: BashTimeout | None = None
+    large_output: LargeOutput | None = None
     builtins: BuiltinsConfig | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     sandbox_access: SandboxAccess | None = None
     sandbox: SandboxConfig | None = None

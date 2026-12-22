@@ -181,7 +181,6 @@ async def test_expired_oidc_session_requires_platform_reauthentication(
 
 
 def test_api_key_mode_does_not_read_oidc(monkeypatch, tokens):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "env-key")
     monkeypatch.setattr(
         OidcCredentialStore, "_load", lambda self: pytest.fail("OIDC read")
@@ -723,7 +722,6 @@ async def test_benign_same_session_refresh_during_workspace_discovery_succeeds_a
 
     stored: dict[tuple[str, str], str] = {}
     monkeypatch.undo()
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
     monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)

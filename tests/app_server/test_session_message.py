@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from vibe.app_server._session_message import (
+    SESSION_MESSAGE_END,
     handed_task_text,
     project_session_message,
     project_session_message_preview,
@@ -47,10 +48,33 @@ def test_the_model_reads_the_sender_and_history_shows_only_the_message() -> None
 
     assert header == (
         '<session_message from_session_id="parent-1" '
-        'from_title="Fix &quot;flaky&quot; CI"/>'
+        'from_title="Fix &quot;flaky&quot; CI">'
     )
     assert isinstance(projected, PublicMessageEntry)
     assert projected.content == [TextContentBlock(text=text)]
+
+
+def test_history_drops_the_block_closing_the_message() -> None:
+    header = session_message_header(_SENDER)
+
+    projected = project_session_message(
+        _user_message(header, "Rebase", SESSION_MESSAGE_END, from_sender=_SENDER)
+    )
+
+    assert isinstance(projected, PublicMessageEntry)
+    assert projected.content == [TextContentBlock(text="Rebase")]
+
+
+def test_a_session_saved_with_the_older_header_still_hides_it() -> None:
+    older = '<session_message from_session_id="parent-1" from_title="Fix CI"/>'
+
+    projected = project_session_message(
+        _user_message(older, "Rebase", from_sender=_SENDER)
+    )
+
+    assert isinstance(projected, PublicMessageEntry)
+    assert projected.content == [TextContentBlock(text="Rebase")]
+    assert project_session_message_preview(f"{older} Rebase") == "Rebase"
 
 
 def test_clients_read_the_sender_from_the_display_marker() -> None:
@@ -95,8 +119,24 @@ def test_the_preview_shows_what_the_user_would_read() -> None:
     )
 
     assert project_session_message_preview(sent) == "Rebase on main"
+    closed = f"{sent} {SESSION_MESSAGE_END}"
+    assert project_session_message_preview(closed) == "Rebase on main"
+    assert project_session_message_preview(f"{sent} </sess…") == "Rebase on main…"
     assert project_session_message_preview(handed[:200] + "…") == "Fix the test"
     assert project_session_message_preview("Plain prompt") == "Plain prompt"
+
+
+def test_the_preview_keeps_a_closing_tag_the_sender_wrote() -> None:
+    header = session_message_header(_SENDER)
+    older = '<session_message from_session_id="parent-1" from_title="Fix CI"/>'
+    cut = f"{header} Explain the {SESSION_MESSAGE_END} tag and"
+
+    assert project_session_message_preview(f"{cut}…") == (
+        f"Explain the {SESSION_MESSAGE_END} tag and…"
+    )
+    assert project_session_message_preview(f"{older} Drop {SESSION_MESSAGE_END}") == (
+        f"Drop {SESSION_MESSAGE_END}"
+    )
 
 
 def test_a_long_sender_name_leaves_the_message_in_the_preview() -> None:
@@ -151,7 +191,7 @@ def test_a_question_waiting_for_an_answer_says_so_to_the_model_and_clients() -> 
         _user_message(header, "Which branch?", from_sender=_SENDER)
     )
 
-    assert header.endswith(' awaiting_answer="true"/>')
+    assert header.endswith(' awaiting_answer="true">')
     assert session_message_display(_SENDER, kind="question").content == [
         {
             "type": "vibe.session_message",

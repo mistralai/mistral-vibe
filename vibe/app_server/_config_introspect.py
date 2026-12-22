@@ -29,8 +29,7 @@ from vibe.core.config._telemetry_off_only import (
     without_telemetry_opt_ins,
 )
 from vibe.core.config._user_config_only import (
-    USER_CONFIG_ONLY_KEYS,
-    USER_CONFIG_ONLY_LAYERS,
+    is_key_dropped_in_layer,
     without_user_config_only_keys_elsewhere,
 )
 from vibe.core.config.layer import ConfigLayer, ConfigLayerError, RawConfig
@@ -199,9 +198,9 @@ def shadowing_layer(
 
     A layer above the target decides, unless the field merges its layers or
     that layer is the session's own choice; the merge also drops some values
-    from some layers: a project's telemetry opt-in, a user-config-only key
-    (the shared app server, the sandbox flag) outside the user's or the
-    organization's config.
+    from some layers: a project's telemetry opt-in, a restricted key (the
+    shared app server, the sandbox flag, the target runtime flag) in a layer
+    not allowed to set it.
     """
     names = [layer.name for layer in orchestrator.layers]
     target = target or orchestrator.writable_layer_name
@@ -212,7 +211,7 @@ def shadowing_layer(
     origin = field_origin(config, name)
     if origin == target:
         return None
-    if name in USER_CONFIG_ONLY_KEYS and target not in USER_CONFIG_ONLY_LAYERS:
+    if is_key_dropped_in_layer(name, target):
         return origin
     if (
         name == TELEMETRY_KEY

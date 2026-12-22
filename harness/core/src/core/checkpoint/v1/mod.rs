@@ -253,12 +253,8 @@ fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
             "active checkpoint after pre-agent hook cannot have waiting context".to_string(),
         );
     }
-    if state.pending_input.has_steering()
-        && state
-            .active()
-            .is_none_or(|active| active.require_steerable().is_err())
-    {
-        return Err("pending steering requires a steerable active turn".to_string());
+    if state.pending_input.has_steering() && state.active().is_none() {
+        return Err("pending steering requires an active turn".to_string());
     }
     if let TurnState::Terminal { turn_id, .. } = &state.turn
         && state.last_finished_turn_id.as_deref() != Some(turn_id)

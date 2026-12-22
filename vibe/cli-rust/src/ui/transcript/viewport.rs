@@ -11,7 +11,7 @@ use super::{entry, paint, search_highlight, table_cells, Outline};
 
 mod hits;
 
-use crate::selection::{RowChrome, TableCellHit, TableCellKey};
+use crate::selection::{RowChrome, TableCellHit};
 use crate::transcript::Transcript;
 use crate::ui::markdown;
 use crate::utils::transcript_cache::{QueueSpacer, TranscriptLayout};
@@ -56,7 +56,7 @@ pub(super) struct Viewport<'a> {
     pub spacer: QueueSpacer,
     pub pulse_frame: usize,
     pub selected: Option<&'a str>,
-    pub selected_table: Option<&'a (TableCellKey, usize)>,
+    pub selected_table: Option<&'a table_cells::SelectedCell>,
     pub paused: bool,
     pub queue_hints: &'a [crate::hints::Hint],
     /// The queue header's note on the slash command deferred while starting.
@@ -128,14 +128,22 @@ pub(super) fn render(
     }
     top = place(frame, area, top, 1, &[Line::from("")], false, |_, _, _| {});
     let viewport_top = area.y as i32;
-    let visible_document_top =
-        u16::try_from((viewport_top - document_top).max(0)).unwrap_or(u16::MAX);
-    let visible_document_bottom =
-        u16::try_from((viewport_bottom - document_top).max(0)).unwrap_or(u16::MAX);
+    let screen = [viewport_top, viewport_bottom];
+    let cells_at = table_cells::Placement::new(area.x, document_top, screen, selected_table);
     let hidden_height = (viewport_top - top).max(0) as u16;
     let first = layout
         .entries
         .partition_point(|entry| entry.top.saturating_add(entry.height) <= hidden_height);
+    let mut render_entry = |value: &crate::transcript::TranscriptEntry<'_>, expansion| {
+        let queue = entry::QueueView {
+            selected: selected == Some(value.id),
+            paused,
+            hints: queue_hints,
+            note: queue_note,
+        };
+        let (rewind, cache) = (rewind == Some(value.id), Some(&mut *markdown_cache));
+        entry::render(value, width, expansion, pulse_frame, queue, rewind, cache)
+    };
     for positioned in layout.entries[first..]
         .iter()
         .filter(|entry| entry.height > 0)
@@ -150,20 +158,7 @@ pub(super) fn render(
         let details = layout.details_of(positioned.index);
         let expansion = entry::ExpansionView::of(expanded, &value, details, raw);
         let content_visible = expansion.content_visible(&value);
-        let rendered = entry::render(
-            &value,
-            width,
-            expansion,
-            pulse_frame,
-            entry::QueueView {
-                selected: selected == Some(value.id),
-                paused,
-                hints: queue_hints,
-                note: queue_note,
-            },
-            rewind == Some(value.id),
-            Some(markdown_cache),
-        );
+        let rendered = render_entry(&value, expansion);
         if let Some(hangs) = hangs.as_deref_mut().filter(|_| content_visible) {
             let painted = (rendered.lines(), rendered.folds());
             super::document::hang_cells(hangs, area, entry_y, painted, positioned.prewrapped);
@@ -175,10 +170,7 @@ pub(super) fn render(
                 &value,
                 rendered.table_cells(),
                 document_y,
-                area.x,
-                visible_document_top,
-                visible_document_bottom,
-                selected_table,
+                cells_at,
             ));
         }
         let visible_top = entry_y.max(viewport_top);
@@ -238,6 +230,14 @@ pub(super) fn render(
             },
         );
     }
+    let document_y = |row| top + i32::from(spacer.offset(row)) - document_top;
+    let entries = table_cells::Entries {
+        transcript,
+        layout,
+        expanded,
+        raw,
+    };
+    table_cells::collect_unwalked(tables, cells_at, entries, document_y, render_entry);
 }
 
 fn place(

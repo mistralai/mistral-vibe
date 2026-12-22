@@ -18,11 +18,9 @@ fn rejects_new_turn_when_pre_agent_or_pre_llm_hook_is_pending() {
         } else {
             Value::Null
         };
-        let mut expected = running(turn_id).dispatch(hook_call(point, &["pending-hook"], input));
-
-        if point == "pre_llm_call" {
-            expected = expected.observe(turn_started(turn_id, "first request"));
-        }
+        let expected = running(turn_id)
+            .dispatch(hook_call(point, &["pending-hook"], input))
+            .observe(turn_started(turn_id, "first request"));
         let hook = runtime
             .apply(user_message(turn_id, "first request", "queue"), expected)
             .only_action();
@@ -37,12 +35,13 @@ fn rejects_new_turn_when_pre_agent_or_pre_llm_hook_is_pending() {
         );
 
         let mut output = json!({"type": "continue"});
-        let mut expected = running(turn_id).dispatch(llm_call(0));
+        let mut expected = running(turn_id);
 
         if point == "pre_agent_turn" {
             output["user_content"] = json!([{"type": "text", "text": "first request"}]);
-            expected = expected.observe(turn_started(turn_id, "first request"));
+            expected = expected.observe(turn_input_settled_committed(turn_id, "first request"));
         }
+        let expected = expected.dispatch(llm_call(0));
         let completion = runtime
             .apply(hook_completed(&hook, point, output), expected)
             .only_action();
@@ -82,13 +81,15 @@ fn all_hook_points_execute_in_one_tool_using_turn() {
     let pre_agent = runtime
         .apply(
             user_message(turn_id, "read the hooked file", "queue"),
-            running(turn_id).dispatch(hook_call(
-                "pre_agent_turn",
-                &["all-pre-agent"],
-                json!({
-                    "user_content": [{"type": "text", "text": "read the hooked file"}],
-                }),
-            )),
+            running(turn_id)
+                .dispatch(hook_call(
+                    "pre_agent_turn",
+                    &["all-pre-agent"],
+                    json!({
+                        "user_content": [{"type": "text", "text": "read the hooked file"}],
+                    }),
+                ))
+                .observe(turn_started(turn_id, "read the hooked file")),
         )
         .only_action();
     visited.push(pre_agent["hook"].as_str().unwrap().to_string());
@@ -103,8 +104,11 @@ fn all_hook_points_execute_in_one_tool_using_turn() {
                 }),
             ),
             running(turn_id)
-                .dispatch(hook_call("pre_llm_call", &["all-pre-llm"], Value::Null))
-                .observe(turn_started(turn_id, "read the hooked file")),
+                .observe(turn_input_settled_committed(
+                    turn_id,
+                    "read the hooked file",
+                ))
+                .dispatch(hook_call("pre_llm_call", &["all-pre-llm"], Value::Null)),
         )
         .only_action();
     visited.push(pre_llm["hook"].as_str().unwrap().to_string());
@@ -617,7 +621,8 @@ fn pre_agent_skip_completes_the_turn_and_the_next_turn_runs() {
         .apply(
             user_message(skipped_turn_id, "skip this request", "queue"),
             running(skipped_turn_id)
-                .dispatch(pre_agent_hook_call("skip-pre-agent", "skip this request")),
+                .dispatch(pre_agent_hook_call("skip-pre-agent", "skip this request"))
+                .observe(turn_started(skipped_turn_id, "skip this request")),
         )
         .only_action();
     let reason = vec![json!({"type": "text", "text": "disabled"})];
@@ -630,7 +635,11 @@ fn pre_agent_skip_completes_the_turn_and_the_next_turn_runs() {
             json!({"type": "skip", "reason": reason.clone()}),
         ),
         completed(skipped_turn_id, reason.clone())
-            .observe(turn_started(skipped_turn_id, "skip this request"))
+            .observe(turn_input_discarded(
+                skipped_turn_id,
+                "skipped",
+                "skip this request",
+            ))
             .observe(turn_completed_skipped(skipped_turn_id, reason.clone())),
     );
     runtime.apply(
@@ -645,7 +654,9 @@ fn pre_agent_skip_completes_the_turn_and_the_next_turn_runs() {
     let next_hook = runtime
         .apply(
             user_message(next_turn_id, "continue", "queue"),
-            running(next_turn_id).dispatch(pre_agent_hook_call("skip-pre-agent", "continue")),
+            running(next_turn_id)
+                .dispatch(pre_agent_hook_call("skip-pre-agent", "continue"))
+                .observe(turn_started(next_turn_id, "continue")),
         )
         .only_action();
     let next_completion = runtime
@@ -659,8 +670,8 @@ fn pre_agent_skip_completes_the_turn_and_the_next_turn_runs() {
                 }),
             ),
             running(next_turn_id)
-                .dispatch(llm_call(0))
-                .observe(turn_started(next_turn_id, "continue")),
+                .observe(turn_input_settled_committed(next_turn_id, "continue"))
+                .dispatch(llm_call(0)),
         )
         .only_action();
 
@@ -783,7 +794,9 @@ fn context_sent_during_the_pre_agent_hook_precedes_the_user_message() {
     let hook = runtime
         .apply(
             user_message(turn_id, "push the fix", "queue"),
-            running(turn_id).dispatch(pre_agent_hook_call("context-pre-agent", "push the fix")),
+            running(turn_id)
+                .dispatch(pre_agent_hook_call("context-pre-agent", "push the fix"))
+                .observe(turn_started(turn_id, "push the fix")),
         )
         .only_action();
 
@@ -803,8 +816,8 @@ fn context_sent_during_the_pre_agent_hook_precedes_the_user_message() {
                 }),
             ),
             running(turn_id)
-                .dispatch(llm_call(0))
-                .observe(turn_started(turn_id, "push the fix")),
+                .observe(turn_input_settled_committed(turn_id, "push the fix"))
+                .dispatch(llm_call(0)),
         )
         .only_action();
 
@@ -836,7 +849,9 @@ fn context_sent_during_the_pre_agent_hook_after_a_notification_precedes_the_user
     let hook = runtime
         .apply(
             user_message(turn_id, "push the fix", "queue"),
-            running(turn_id).dispatch(pre_agent_hook_call("context-pre-agent", "push the fix")),
+            running(turn_id)
+                .dispatch(pre_agent_hook_call("context-pre-agent", "push the fix"))
+                .observe(turn_started(turn_id, "push the fix")),
         )
         .only_action();
     let notification = notification("notification-during-hook", "github was disconnected");
@@ -859,8 +874,8 @@ fn context_sent_during_the_pre_agent_hook_after_a_notification_precedes_the_user
                 }),
             ),
             running(turn_id)
+                .observe(turn_input_settled_committed(turn_id, "push the fix"))
                 .dispatch(llm_call(0))
-                .observe(turn_started(turn_id, "push the fix"))
                 .observe(notification_delivered(
                     turn_id,
                     observed_notification(&notification),
@@ -908,6 +923,10 @@ fn context_sent_during_the_pre_llm_hook_reaches_the_next_model_call_after_a_rest
         running(turn_id).keep(&hook),
     );
     runtime.restart_from_checkpoint();
+    let checkpoint = runtime.checkpoint_value();
+    let pending_completion_id = checkpoint["turn"]["phase"]["pending"]["completion_action_id"]
+        .as_str()
+        .expect("pending pre-LLM hook stores its completion Action ID");
     let completion = runtime
         .apply(
             hook_completed(&hook, "pre_llm_call", json!({"type": "continue"})),
@@ -916,6 +935,7 @@ fn context_sent_during_the_pre_llm_hook_reaches_the_next_model_call_after_a_rest
         .only_action();
 
     // Assert
+    assert_eq!(action_id(&completion), pending_completion_id);
     runtime.assert_last_model_message_update(
         &completion,
         "replace",
@@ -983,7 +1003,9 @@ fn context_sent_by_a_skipping_pre_agent_hook_reaches_the_next_turn() {
     let hook = runtime
         .apply(
             user_message(skipped_turn_id, "deploy", "queue"),
-            running(skipped_turn_id).dispatch(pre_agent_hook_call("context-skip", "deploy")),
+            running(skipped_turn_id)
+                .dispatch(pre_agent_hook_call("context-skip", "deploy"))
+                .observe(turn_started(skipped_turn_id, "deploy")),
         )
         .only_action();
     runtime.apply(
@@ -1000,14 +1022,16 @@ fn context_sent_by_a_skipping_pre_agent_hook_reaches_the_next_turn() {
             json!({"type": "skip", "reason": reason.clone()}),
         ),
         completed(skipped_turn_id, reason.clone())
-            .observe(turn_started(skipped_turn_id, "deploy"))
+            .observe(turn_input_discarded(skipped_turn_id, "skipped", "deploy"))
             .observe(turn_completed_skipped(skipped_turn_id, reason)),
     );
     let next_turn_id = "turn-after-skip";
     let next_hook = runtime
         .apply(
             user_message(next_turn_id, "status?", "queue"),
-            running(next_turn_id).dispatch(pre_agent_hook_call("context-skip", "status?")),
+            running(next_turn_id)
+                .dispatch(pre_agent_hook_call("context-skip", "status?"))
+                .observe(turn_started(next_turn_id, "status?")),
         )
         .only_action();
     let completion = runtime
@@ -1021,8 +1045,8 @@ fn context_sent_by_a_skipping_pre_agent_hook_reaches_the_next_turn() {
                 }),
             ),
             running(next_turn_id)
-                .dispatch(llm_call(0))
-                .observe(turn_started(next_turn_id, "status?")),
+                .observe(turn_input_settled_committed(next_turn_id, "status?"))
+                .dispatch(llm_call(0)),
         )
         .only_action();
 
@@ -1052,7 +1076,9 @@ fn context_from_a_pre_agent_hook_follows_context_waiting_for_its_turn() {
     let hook = runtime
         .apply(
             user_message(skipped_turn_id, "deploy", "queue"),
-            running(skipped_turn_id).dispatch(pre_agent_hook_call("context-newer", "deploy")),
+            running(skipped_turn_id)
+                .dispatch(pre_agent_hook_call("context-newer", "deploy"))
+                .observe(turn_started(skipped_turn_id, "deploy")),
         )
         .only_action();
     runtime.apply(
@@ -1067,7 +1093,7 @@ fn context_from_a_pre_agent_hook_follows_context_waiting_for_its_turn() {
             json!({"type": "skip", "reason": reason.clone()}),
         ),
         completed(skipped_turn_id, reason.clone())
-            .observe(turn_started(skipped_turn_id, "deploy"))
+            .observe(turn_input_discarded(skipped_turn_id, "skipped", "deploy"))
             .observe(turn_completed_skipped(skipped_turn_id, reason)),
     );
 
@@ -1076,7 +1102,9 @@ fn context_from_a_pre_agent_hook_follows_context_waiting_for_its_turn() {
     let next_hook = runtime
         .apply(
             user_message(next_turn_id, "deploy now", "queue"),
-            running(next_turn_id).dispatch(pre_agent_hook_call("context-newer", "deploy now")),
+            running(next_turn_id)
+                .dispatch(pre_agent_hook_call("context-newer", "deploy now"))
+                .observe(turn_started(next_turn_id, "deploy now")),
         )
         .only_action();
     runtime.apply(
@@ -1094,8 +1122,8 @@ fn context_from_a_pre_agent_hook_follows_context_waiting_for_its_turn() {
                 }),
             ),
             running(next_turn_id)
-                .dispatch(llm_call(0))
-                .observe(turn_started(next_turn_id, "deploy now")),
+                .observe(turn_input_settled_committed(next_turn_id, "deploy now"))
+                .dispatch(llm_call(0)),
         )
         .only_action();
 

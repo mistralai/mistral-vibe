@@ -23,6 +23,7 @@ permission rule reads.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
@@ -115,7 +116,15 @@ from vibe.core.tools.builtins._shell_secret_dumps import (
     powershell_secret_dump,
     shell_secret_dump,
 )
-from vibe.core.tools.builtins.bash import BashToolConfig
+from vibe.core.tools.builtins.bash import (
+    UNCHECKED_PASSWORD_REFUSAL,
+    BashToolConfig,
+    environment_password_handoff,
+    sudo_password_handoff,
+    sudo_password_refusal,
+    terminal_password_prompt,
+    terminal_password_refusal,
+)
 from vibe.core.tools.builtins.web_fetch import (
     WebFetch,
     WebFetchArgs,
@@ -208,6 +217,10 @@ RUST_BUILTIN_TOOL_SOURCES: dict[RustRuntimeBuiltinToolName, frozenset[str]] = {
 _SHELL_COMMAND_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
     "file_system.bash",
     "process.start",
+})
+_PASSWORD_CHECKED_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
+    *_SHELL_COMMAND_BUILTINS,
+    "process.write",
 })
 
 # Process calls whose authority the ``process.start`` gate already settled.
@@ -380,6 +393,29 @@ _OUTCOME_BY_PERMISSION: dict[ToolPermission, Literal["allow", "deny"]] = {
 
 def _git_hold_of(text: object, *, powershell: bool) -> GitHold | None:
     return git_hold(text, powershell=powershell) if isinstance(text, str) else None
+
+
+def _password_refusal_reason(
+    command: str, *, background: bool, environment: object
+) -> str | None:
+    if handoff := environment_password_handoff(environment):
+        return sudo_password_refusal(handoff)
+    if handoff := sudo_password_handoff(command):
+        return sudo_password_refusal(handoff)
+    if background and (prompting := terminal_password_prompt(command)):
+        return terminal_password_refusal(prompting)
+    return None
+
+
+def _typed_inputs(arguments: Mapping[str, Any]) -> list[object]:
+    typed: list[object] = [arguments.get("text")]
+    encoded = arguments.get("bytesBase64")
+    if isinstance(encoded, str):
+        with suppress(ValueError):
+            typed.append(
+                base64.b64decode(encoded, validate=True).decode("utf-8", "replace")
+            )
+    return typed
 
 
 def _shell_command_scope(arguments: Mapping[str, Any]) -> str | None:
@@ -798,11 +834,13 @@ _USER_PROMPT_TRAILING_PUNCT = ",.;:!?'\"}"
 _USER_PROMPT_BROWSER_READ_ROUTES = frozenset({
     "browser.read",
     "browser.snapshot",
+    "browser.logs",
     "browser.wait_for",
 })
 _LEGACY_BROWSER_PERMISSION_GROUP: dict[str, str] = {
     "browser.read": "browser.read",
     "browser.snapshot": "browser.read",
+    "browser.logs": "browser.read",
     "browser.wait_for": "browser.read",
     "browser.navigate": "browser.action",
     "browser.click": "browser.action",
@@ -1338,6 +1376,33 @@ class UnifiedPermissionResolver:
             else self._store.sessions_remembering(builtin, ""),
         )
 
+    async def refusal_under_bypass(
+        self, builtin: str, arguments: Mapping[str, Any]
+    ) -> str | None:
+        if builtin not in _PASSWORD_CHECKED_BUILTINS or self._uses_powershell:
+            return None
+        commands = (
+            _typed_inputs(arguments)
+            if builtin == "process.write"
+            else [arguments.get("command")]
+        )
+        try:
+            for command in commands:
+                if isinstance(command, str) and (
+                    reason := _password_refusal_reason(
+                        command,
+                        background=builtin != "file_system.bash",
+                        environment=arguments.get("env"),
+                    )
+                ):
+                    return reason
+        except Exception:
+            logger.warning(
+                "Failed to check a shell command for a password", exc_info=True
+            )
+            return UNCHECKED_PASSWORD_REFUSAL
+        return None
+
     async def _resolve(
         self, builtin: str, arguments: Mapping[str, Any]
     ) -> PermissionOutcome:
@@ -1411,6 +1476,8 @@ class UnifiedPermissionResolver:
             # Reads observe and a stop revokes a process this session started
             # under the start gate; see PROCESS_UNGATED_BUILTINS.
             return PermissionOutcome(decision="allow", allow_source="rule")
+        if refusal := await self.refusal_under_bypass(builtin, arguments):
+            return PermissionOutcome(decision="deny", reason=refusal)
         unjudged = self._resolve_start_with_hidden_environment(builtin, arguments)
         if unjudged is not None:
             return unjudged

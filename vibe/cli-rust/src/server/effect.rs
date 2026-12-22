@@ -50,6 +50,14 @@ impl EffectEntry {
 
     /// Header verb, message, and suffix for the effect's state.
     pub fn summary(&self) -> (&str, &str, &str) {
+        let (verb, message, suffix) = self.base_summary();
+        if self.is_denied() {
+            return ("Denied", message, suffix);
+        }
+        (verb, message, suffix)
+    }
+
+    fn base_summary(&self) -> (&str, &str, &str) {
         if let Some((verb, message, suffix)) = self.derived_header() {
             return (verb, message.as_str(), suffix);
         }
@@ -308,6 +316,17 @@ impl EffectEntry {
             .and_then(|state| state.output.as_deref())
     }
 
+    fn is_denied(&self) -> bool {
+        self.status() == Some("failed") && self.error_code() == Some("tool_denied")
+    }
+
+    fn error_code(&self) -> Option<&str> {
+        self.state
+            .as_ref()
+            .and_then(|state| state.error.as_ref())
+            .and_then(|error| error.code.as_deref())
+    }
+
     fn error_message(&self) -> &str {
         self.state
             .as_ref()
@@ -355,10 +374,12 @@ pub struct EffectState {
     pub reason: Option<String>,
 }
 
-/// The server's `PublicError`: the message behind a failed effect's `Error:` body.
+/// The server's `PublicError`: the code and message behind a failed effect.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectError {
+    #[serde(default)]
+    pub code: Option<String>,
     #[serde(default)]
     pub message: String,
 }

@@ -58,7 +58,7 @@ pub fn format_session_usage(usage: TokenUsage) -> String {
 }
 
 /// The resume message as one block: nothing at all without a
-/// persisted session id, otherwise the usage line and the two resume lines.
+/// persisted session id, otherwise the usage line and the two resume commands.
 pub fn session_resume_message(
     summary: Option<&SessionExitSummary>,
     orange: Option<&str>,
@@ -69,20 +69,13 @@ pub fn session_resume_message(
     let Some(session_id) = summary.session_id.as_deref() else {
         return String::new();
     };
-    let mut text = format!("\n{}\n\n", format_session_usage(summary.usage));
-    match orange {
-        Some(code) => {
-            text.push_str(&format!(
-                "To continue this session, run: {code}vibe --continue{RESET}\n"
-            ));
-            text.push_str(&format!("Or: {code}vibe --resume {session_id}{RESET}\n"));
-        }
-        None => {
-            text.push_str("To continue this session, run: vibe --continue\n");
-            text.push_str(&format!("Or: vibe --resume {session_id}\n"));
-        }
-    }
-    text
+    let usage = format_session_usage(summary.usage);
+    // Each command alone on its line, so selecting the line copies just the command.
+    let (on, off) = orange.map_or(("", ""), |code| (code, RESET));
+    format!(
+        "\n{usage}\n\nTo continue this session, run:\n{on}vibe --continue{off}\n\
+         Or resume it by ID:\n{on}vibe --resume {session_id}{off}\n"
+    )
 }
 
 /// Print the resume block on the restored terminal, only after the TUI exits,

@@ -9,6 +9,15 @@ use super::{link_style, Builder};
 use crate::ui::theme;
 
 impl Builder {
+    fn emphasis(&mut self, modifier: Modifier) {
+        let style = self.style().add_modifier(modifier);
+        self.styles.push(if self.colors_emphasis() {
+            theme::md_emphasis(style)
+        } else {
+            style
+        });
+    }
+
     pub(super) fn start(&mut self, tag: Tag) {
         if matches!(
             tag,
@@ -18,12 +27,14 @@ impl Builder {
                 | Tag::List(_)
                 | Tag::Table(_)
         ) {
+            self.underline_depth = 0;
             self.lists.flush_text(&mut self.inline);
             // A block ends the item's lead, even as its first content: its text is its own.
             self.lists.end_lead();
         }
         match tag {
             Tag::Heading { level, .. } => {
+                self.heading = true;
                 self.styles.push(theme::md_heading(heading::level(level)))
             }
             Tag::BlockQuote => {
@@ -40,13 +51,9 @@ impl Builder {
             }
             Tag::List(start) => self.lists.open_list(start),
             Tag::Item => self.lists.open_item(self.quotes.len()),
-            Tag::Emphasis => self
-                .styles
-                .push(self.style().add_modifier(Modifier::ITALIC)),
-            Tag::Strong => self.styles.push(self.style().add_modifier(Modifier::BOLD)),
-            Tag::Strikethrough => self
-                .styles
-                .push(self.style().add_modifier(Modifier::CROSSED_OUT)),
+            Tag::Emphasis => self.emphasis(Modifier::ITALIC),
+            Tag::Strong => self.emphasis(Modifier::BOLD),
+            Tag::Strikethrough => self.emphasis(Modifier::CROSSED_OUT),
             Tag::Link { dest_url, .. } => {
                 self.link_saves.push(self.link);
                 self.link = Some(self.open_link(dest_url.into_string()));
@@ -63,11 +70,12 @@ impl Builder {
                 self.styles.push(style);
             }
             Tag::HtmlBlock => self.html.open(),
-            Tag::Table(_) => self.table = Some(TableB::default()),
+            Tag::Table(alignments) => self.table = Some(TableB::new(alignments)),
             Tag::TableHead => {
                 if let Some(t) = &mut self.table {
                     t.start_head();
                 }
+                self.heading = true;
                 self.styles
                     .push(self.style().patch(theme::md_table_header()));
             }
@@ -76,11 +84,18 @@ impl Builder {
     }
 
     pub(super) fn end(&mut self, tag: TagEnd) {
+        if matches!(
+            tag,
+            TagEnd::Paragraph | TagEnd::Item | TagEnd::Heading(_) | TagEnd::TableCell
+        ) {
+            self.underline_depth = 0;
+        }
         match tag {
             TagEnd::Heading(level) => {
                 let inline = std::mem::take(&mut self.inline);
                 self.push_block(Block::Heading(heading::level(level), inline));
                 self.styles.pop();
+                self.heading = false;
             }
             TagEnd::Paragraph => self.flush_paragraph(),
             TagEnd::HtmlBlock => {
@@ -128,6 +143,7 @@ impl Builder {
                 if let Some(t) = &mut self.table {
                     t.end_head();
                 }
+                self.heading = false;
                 self.styles.pop();
             }
             TagEnd::TableRow => {

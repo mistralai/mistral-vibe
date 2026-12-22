@@ -69,7 +69,6 @@ async def test_refuses_non_cli_clients(monkeypatch, tokens, process_services) ->
 
 @pytest.mark.asyncio
 async def test_refuses_api_key_mode(monkeypatch, process_services) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "api-key")
     client, client_transport, server_transport = await setup_client(
         entrypoint="cli", process_services=process_services

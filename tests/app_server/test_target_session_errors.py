@@ -6,6 +6,7 @@ from mistralai.vibe.harness.app_server.session.local_record import (
     LocalSessionProcedureError,
 )
 from mistralai.vibe.harness.app_server.session.transport import (
+    SessionBackgroundProcessError,
     SessionForkRejectedError,
     SessionTurnActiveError,
 )
@@ -135,3 +136,25 @@ async def test_unrelated_procedure_error_stays_unmapped() -> None:
     with pytest.raises(LocalSessionProcedureError):
         async with target_refusals("session", _no_turn):
             raise LocalSessionProcedureError("The local Session execution is closed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected_code"),
+    [
+        ("process_not_found", "unknown_process"),
+        ("process_unavailable", "process_unavailable"),
+    ],
+)
+async def test_target_refusals_maps_background_process_errors(
+    code: str, expected_code: str
+) -> None:
+    async def _no_turn() -> str | None:
+        return None
+
+    with pytest.raises(HarnessSessionError) as refused:
+        async with target_refusals("session", _no_turn):
+            raise SessionBackgroundProcessError(code, "failed", process_id="p1")
+
+    assert refused.value.code == expected_code
+    assert refused.value.details == {"process_id": "p1"}

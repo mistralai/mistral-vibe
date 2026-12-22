@@ -21,7 +21,7 @@ from vibe.core.config._defaults import (
     DEFAULT_MISTRAL_API_ENV_KEY,
     DEFAULT_VIBE_BASE_URL,
 )
-from vibe.core.config._self_hosted import is_public_mistral_api
+from vibe.core.config._self_hosted import SignedInCredential, is_public_mistral_api
 from vibe.core.config._vibe_base_url import (
     resolve_vibe_base_url,
     vibe_base_url_from_api_base,
@@ -99,8 +99,10 @@ class SignInEndpoints:
 
 
 @runtime_checkable
-class SignedInServer(Protocol):
-    """A credential that knows the server its sign-in belongs to."""
+class SignedInServer(SignedInCredential, Protocol):
+    """A credential that knows the server its sign-in belongs to, with the
+    full endpoints of that server.
+    """
 
     def sign_in_endpoints(self) -> SignInEndpoints | None: ...
 

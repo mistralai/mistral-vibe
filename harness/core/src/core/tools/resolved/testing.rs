@@ -19,6 +19,7 @@ where
         description: description.to_string(),
         metadata: None,
         icon_url: None,
+        skills: Vec::new(),
         tools: tools
             .into_iter()
             .map(|(name, description)| ProvidedToolDefinition {
@@ -53,6 +54,7 @@ pub(crate) fn connector_notice(
             connector_id: connector_id.to_string(),
         }),
         icon_url: None,
+        skills: Vec::new(),
         tools: Vec::new(),
     }
 }

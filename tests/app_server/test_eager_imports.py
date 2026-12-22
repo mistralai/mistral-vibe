@@ -196,6 +196,39 @@ def test_no_module_is_both_eager_and_left_lazy() -> None:
 
 
 @pytest.mark.timeout(120)
+def test_otel_observability_modules_are_not_eager() -> None:
+    eager = {*EAGER_IMPORTS, *(n for ns in PLATFORM_EAGER_IMPORTS.values() for n in ns)}
+    otel_prefixes = (
+        "opentelemetry.exporter",
+        "opentelemetry.sdk",
+        "mistralai.observability",
+    )
+    assert "vibe.setup.auth._oidc_otel" not in eager
+    assert not [name for name in sorted(eager) if name.startswith(otel_prefixes)]
+
+    script = (
+        "import sys, threading\n"
+        "from vibe.app_server._eager_imports import EAGER_IMPORTS, import_eagerly\n"
+        "import_eagerly(lambda: False, threading.Event(), EAGER_IMPORTS)\n"
+        "prefixes = ('opentelemetry.sdk', 'opentelemetry.exporter', 'mistralai.observability')\n"
+        "leaked = sorted(m for m in sys.modules if m.startswith(prefixes))\n"
+        "print('\\n'.join(leaked))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "VIBE_TEST_DISABLE_KEYRING": "1"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "", (
+        f"Eager imports loaded OTel modules:\n{result.stdout}"
+    )
+
+
+@pytest.mark.timeout(120)
 def test_the_eager_imports_load_every_listed_module_and_the_builtin_tools() -> None:
     script = (
         "import sys, threading\n"

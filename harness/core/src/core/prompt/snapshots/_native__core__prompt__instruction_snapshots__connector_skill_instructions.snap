@@ -1,0 +1,175 @@
+---
+source: src/core/prompt/instruction_snapshots.rs
+expression: "json!({\n    \"sessions\": by_session, \"search_results\":\n    reviewable(json!({\n        \"best_match\": search(best_match.clone(), &[]),\n        \"best_match_after_guidance\": search(best_match, &[\"mail\"]),\n        \"all_connector_capabilities\":\n        search(json!({\"mode\": \"all_connector_capabilities\", \"connectors\":\n            [\"mail\"]}), &[],),\n    })),\n})"
+---
+{
+  "sessions": {
+    "with_catalog": {
+      "system_prompt_rules": {
+        "$multiline": [
+          "## Available Skills",
+          "",
+          "Skills contain task-specific instructions. When a request matches a skill description, proactively call the `skill` tool with its exact name before starting the task, then follow the loaded instructions. If that skill's full instructions are already present in the current context, follow them without calling `skill` again. Load every skill that materially applies.",
+          "",
+          "Connectors can also ship skills. They are not under `## Skill catalog`: a `search_tool_functions` result lists them in the connector's `<skills>` block. Treat them like listed skills: when a request matches a connector skill description, call `skill` with its exact name before you call that connector's tools.",
+          "",
+          "Call `skill` only with a name listed under `## Skill catalog` or in a connector's `<skills>` block returned by `search_tool_functions`. Connector names and unlisted names in skill instructions are not skills.",
+          "",
+          "Load a skill only with `skill`, never by reading its root `SKILL.md` path with `read_file`. A listed skill's files may not exist until `skill` loads it. After loading, use `read_file` only for support or reference files mentioned by the loaded skill."
+        ]
+      },
+      "system_prompt_skill_description": "Load a specialized skill that provides domain-specific instructions and workflows. When a task matches one of the available skills listed in your system prompt or in a connector's `<skills>` block of a `search_tool_functions` result, call this tool with the exact skill name to load the full skill instructions. Only listed names are valid. Call exactly with {\"name\":\"<exact name>\"}; no other argument keys are accepted.",
+      "instructions_rules": {
+        "$multiline": [
+          "## Available Skills",
+          "",
+          "Skills contain task-specific instructions. When a request matches a skill description, proactively call the `skill` tool with its exact name before starting the task, then follow the loaded instructions. If that skill's full instructions are already present in the current context, follow them without calling `skill` again. Load every skill that materially applies.",
+          "",
+          "Call `skill` only with a name listed under `## Skill catalog`. Connector names and unlisted names in skill instructions are not skills.",
+          "",
+          "Load a skill only with `skill`, never by reading its root `SKILL.md` path with `read_file`. A listed skill's files may not exist until `skill` loads it. After loading, use `read_file` only for support or reference files mentioned by the loaded skill."
+        ]
+      },
+      "instructions_skills_note": {
+        "$multiline": [
+          "## Skill catalog",
+          "",
+          "- review: Review code.",
+          "",
+          "Connectors can also ship skills. They are not under `## Skill catalog`: a `search_tool_functions` result lists them in the connector's `<skills>` block. Treat them like listed skills: when a request matches a connector skill description, call `skill` with its exact name before you call that connector's tools.",
+          "",
+          "You can also call `skill` with a name listed in a connector's `<skills>` block returned by `search_tool_functions`."
+        ]
+      },
+      "instructions_skill_description": "Load a specialized skill that provides domain-specific instructions and workflows. When a task matches one of the available skills listed in `## Skill catalog`, call this tool with the exact skill name to load the full skill instructions. Only listed names are valid. Call exactly with {\"name\":\"<exact name>\"}; no other argument keys are accepted."
+    },
+    "without_catalog": {
+      "system_prompt_rules": {
+        "$multiline": [
+          "## Available Skills",
+          "",
+          "Skills contain task-specific instructions. When a request matches a skill description, proactively call the `skill` tool with its exact name before starting the task, then follow the loaded instructions. If that skill's full instructions are already present in the current context, follow them without calling `skill` again. Load every skill that materially applies.",
+          "",
+          "Connectors can also ship skills. A `search_tool_functions` result lists them in the connector's `<skills>` block. Treat them like listed skills: when a request matches a connector skill description, call `skill` with its exact name before you call that connector's tools.",
+          "",
+          "Call `skill` only with a name listed in a connector's `<skills>` block returned by `search_tool_functions`. Connector names and unlisted names in skill instructions are not skills.",
+          "",
+          "Load a skill only with `skill`, never by reading its root `SKILL.md` path with `read_file`. A listed skill's files may not exist until `skill` loads it. After loading, use `read_file` only for support or reference files mentioned by the loaded skill."
+        ]
+      },
+      "system_prompt_skill_description": "Load a specialized skill that provides domain-specific instructions and workflows. When a task matches one of the available skills listed in a connector's `<skills>` block of a `search_tool_functions` result, call this tool with the exact skill name to load the full skill instructions. Only listed names are valid. Call exactly with {\"name\":\"<exact name>\"}; no other argument keys are accepted.",
+      "instructions_rules": {
+        "$multiline": [
+          "## Available Skills",
+          "",
+          "Skills contain task-specific instructions. When a request matches a skill description, proactively call the `skill` tool with its exact name before starting the task, then follow the loaded instructions. If that skill's full instructions are already present in the current context, follow them without calling `skill` again. Load every skill that materially applies.",
+          "",
+          "Call `skill` only with a name listed in a connector's `<skills>` block returned by `search_tool_functions`. Connector names and unlisted names in skill instructions are not skills.",
+          "",
+          "Load a skill only with `skill`, never by reading its root `SKILL.md` path with `read_file`. A listed skill's files may not exist until `skill` loads it. After loading, use `read_file` only for support or reference files mentioned by the loaded skill."
+        ]
+      },
+      "instructions_skills_note": "Connectors can also ship skills. A `search_tool_functions` result lists them in the connector's `<skills>` block. Treat them like listed skills: when a request matches a connector skill description, call `skill` with its exact name before you call that connector's tools.",
+      "instructions_skill_description": "Load a specialized skill that provides domain-specific instructions and workflows. When a task matches one of the available skills listed in a connector's `<skills>` block of a `search_tool_functions` result, call this tool with the exact skill name to load the full skill instructions. Only listed names are valid. Call exactly with {\"name\":\"<exact name>\"}; no other argument keys are accepted."
+    }
+  },
+  "search_results": {
+    "best_match": {
+      "$multiline": [
+        "---",
+        "mode: best_match",
+        "relevantFunctionCount: 1",
+        "relatedFunctionCount: 1",
+        "relatedConnectorCount: 1",
+        "relevantConnectorNoticeCount: 1",
+        "---",
+        "",
+        "# Best Matching Tool Candidates",
+        "",
+        "1. mail.search_messages - 2.2",
+        "",
+        "# Connector Guidance",
+        "",
+        "Some connectors below ship skills, listed in their `<skills>` block. Before you call such a connector's tools, load each of its skills that matches the request with `skill`.",
+        "",
+        "<connector-guidance>",
+        "  <connector>",
+        "    <name>mail</name>",
+        "    <status>connected</status>",
+        "    <guidance>Mail tools.</guidance>",
+        "    <skills>",
+        "      <skill>",
+        "        <name>mail-search</name>",
+        "        <description>Find mail by sender.</description>",
+        "      </skill>",
+        "    </skills>",
+        "  </connector>",
+        "</connector-guidance>"
+      ]
+    },
+    "best_match_after_guidance": {
+      "$multiline": [
+        "---",
+        "mode: best_match",
+        "relevantFunctionCount: 1",
+        "relatedFunctionCount: 1",
+        "relatedConnectorCount: 1",
+        "relevantConnectorNoticeCount: 1",
+        "---",
+        "",
+        "# Best Matching Tool Candidates",
+        "",
+        "1. mail.search_messages - 2.2",
+        "",
+        "# Connector Guidance",
+        "",
+        "Some connectors below ship skills, listed in their `<skills>` block. Before you call such a connector's tools, load each of its skills that matches the request with `skill`.",
+        "",
+        "<connector-guidance>",
+        "  <connector>",
+        "    <name>mail</name>",
+        "    <status>connected</status>",
+        "    <skills>",
+        "      <skill>",
+        "        <name>mail-search</name>",
+        "        <description>Find mail by sender.</description>",
+        "      </skill>",
+        "    </skills>",
+        "  </connector>",
+        "</connector-guidance>"
+      ]
+    },
+    "all_connector_capabilities": {
+      "$multiline": [
+        "---",
+        "mode: all_connector_capabilities",
+        "relevantFunctionCount: 1",
+        "relatedFunctionCount: 1",
+        "relatedConnectorCount: 1",
+        "relevantConnectorNoticeCount: 1",
+        "---",
+        "",
+        "# All Connector Capabilities",
+        "",
+        "1. mail.search_messages",
+        "",
+        "# Connector Guidance",
+        "",
+        "Some connectors below ship skills, listed in their `<skills>` block. Before you call such a connector's tools, load each of its skills that matches the request with `skill`.",
+        "",
+        "<connector-guidance>",
+        "  <connector>",
+        "    <name>mail</name>",
+        "    <status>connected</status>",
+        "    <skills>",
+        "      <skill>",
+        "        <name>mail-search</name>",
+        "        <description>Find mail by sender.</description>",
+        "      </skill>",
+        "    </skills>",
+        "  </connector>",
+        "</connector-guidance>"
+      ]
+    }
+  }
+}

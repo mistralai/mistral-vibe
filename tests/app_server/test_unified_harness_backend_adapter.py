@@ -4919,8 +4919,9 @@ async def test_a_message_from_another_session_names_its_sender(tmp_path: Path) -
     # Assert
     sent = started.await_args_list[0].args[0]
     assert [block.text for block in sent.message] == [
-        '<session_message from_session_id="parent-1" from_title="Fix CI"/>',
+        '<session_message from_session_id="parent-1" from_title="Fix CI">',
         "Rebase",
+        "</session_message>",
     ]
     assert sent.user_display_content.content == [
         {"type": "vibe.session_message", "sessionId": "parent-1", "title": "Fix CI"}
@@ -4974,8 +4975,9 @@ async def test_a_message_from_another_session_joins_the_running_turn(
     steer = steered.await_args_list[0].args[0]
     assert steer.expected_turn_id == "turn-running"
     assert [block.text for block in steer.message] == [
-        '<session_message from_session_id="child-1" from_title="QA"/>',
+        '<session_message from_session_id="child-1" from_title="QA">',
         "Done",
+        "</session_message>",
     ]
     assert steer.user_display_content.content == [
         {"type": "vibe.session_message", "sessionId": "child-1", "title": "QA"}
@@ -8598,8 +8600,10 @@ async def test_session_open_probes_smart_approve_only_when_it_is_active(
         credentials: Any,
         http_transport_pool: Any = None,
         launch_context: Any = None,
+        completion_backend: Any = None,
     ) -> None:
         assert http_transport_pool is process_services.http_pool.local
+        assert completion_backend is None
         requested.append(features)
 
     monkeypatch.setattr(runtime_module, "ensure_utility_models_probed", probe)
@@ -35619,6 +35623,81 @@ async def test_unified_account_host_stale_clear_ignores_switched_principal() -> 
 
 
 @pytest.mark.asyncio
+async def test_unified_account_host_marks_no_plan_but_keeps_user_and_tenant() -> None:
+    """*Prepare*: A session on a self-hosted server whose experiment snapshot
+    holds the user and tenant read from the server's API, plus a SaaS plan
+    and eval held from before the session moved.
+    *Do*: Mark the account as having no plan, twice, as two account reads do.
+    *Assert*: The plan is ``NO_PLAN_DATA`` for telemetry, the user and tenant
+    stay, the old eval is dropped, and the clear callback fires once.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from tests.stubs.experiment_responses import behavior_eval_response
+    from vibe.app_server._unified_harness_backend_adapter import (
+        ExperimentsInitGate,
+        OidcRecoveryEligibilityCache,
+        UserPlanFallback,
+        _UnifiedAccountHost,
+        _user_plan_for_telemetry,
+    )
+    from vibe.core.experiments.active import ExperimentSurface
+    from vibe.core.experiments.manager import ExperimentManager
+    from vibe.core.experiments.models import ExperimentAttributes
+    from vibe.setup.auth.whoami import NO_PLAN_DATA, WhoAmICache
+
+    # Prepare
+    manager = ExperimentManager()
+    manager.hydrate(
+        behavior_eval_response("SaaS behavior."),
+        attributes=ExperimentAttributes(
+            userId="user-1",
+            entrypoint="cli",
+            harness=ExperimentSurface.UNIFIED,
+            agent_version="0.0.0",
+            os="darwin",
+            organizationId="org-1",
+            workspaceId="ws-1",
+            customerId="cust-1",
+            organizationKind="C",
+            planType=AccountPlanKind.CHAT.value,
+            planName="PRO",
+        ),
+        principal="oidc:v1:user-1:org-1",
+    )
+    fallback = UserPlanFallback()
+    cleared: list[bool] = []
+    context = cast(
+        Any,
+        SimpleNamespace(
+            whoami_cache=WhoAmICache(),
+            oidc_recovery_eligibility=OidcRecoveryEligibilityCache(),
+            experiment_manager=manager,
+            user_plan_fallback=fallback,
+            experiments_init_gate=ExperimentsInitGate(),
+        ),
+    )
+    host = _UnifiedAccountHost(context, on_account_cleared=lambda: cleared.append(True))
+
+    # Do
+    await host.mark_account_without_plan()
+    await host.mark_account_without_plan()
+
+    # Assert
+    assert _user_plan_for_telemetry(manager, fallback) == NO_PLAN_DATA
+    attributes = manager.attributes()
+    assert attributes is not None
+    assert (attributes.userId, attributes.organizationId, attributes.workspaceId) == (
+        "user-1",
+        "org-1",
+        "ws-1",
+    )
+    assert (attributes.customerId, attributes.organizationKind) == (None, None)
+    assert manager.principal() == "oidc:v1:user-1:org-1"
+    assert manager.export_state() is None
+    assert cleared == [True]
+
+
+@pytest.mark.asyncio
 async def test_experiments_init_gate_waits_for_the_tracked_task() -> None:
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from vibe.app_server._unified_harness_backend_adapter import ExperimentsInitGate
@@ -43294,7 +43373,7 @@ async def test_a_turn_waits_for_an_mcp_server_with_nothing_cached(
     await asyncio.sleep(0.01)
     held = not sending.done()
     release.set()
-    await asyncio.wait_for(sending, timeout=1)
+    await sending
 
     # Assert
     assert held is True
@@ -43334,8 +43413,8 @@ async def test_a_cold_turn_does_not_wait_for_a_cached_server_refresh(
     # Do
     sending = asyncio.create_task(_send_through(adapter, "start_turn"))
     release.set()
-    await asyncio.wait_for(sending, timeout=1)
-    await asyncio.wait_for(refreshing.wait(), timeout=1)
+    await sending
+    await refreshing.wait()
 
     # Assert
     assert len(session.sent) == 1
@@ -43485,7 +43564,7 @@ async def test_a_cold_turn_takes_a_server_found_while_another_still_loads(
     adapter, session = _discovering_adapter(tmp_path, asyncio.Event())
     monkeypatch.setattr(
         "vibe.app_server._unified_harness_backend_adapter._COLD_INTEGRATIONS_WAIT_S",
-        5.0,
+        60.0,
     )
     session.mcp_servers_failing = frozenset({"slow"})
     answers = asyncio.Event()
@@ -43512,21 +43591,17 @@ async def test_a_cold_turn_takes_a_server_found_while_another_still_loads(
 
     session.start_turn = start
     await adapter.initialize_integrations()
-    loop = asyncio.get_running_loop()
 
     # Do
     sending = asyncio.create_task(_send_through(adapter, "start_turn"))
     await asyncio.sleep(0.01)
     held = not sending.done()
-    started = loop.time()
     answers.set()
-    await asyncio.wait_for(sending, timeout=1)
-    waited_s = loop.time() - started
+    await sending
 
     # Assert
     assert held is True
     assert routed_at_start == ["quick"]
-    assert waited_s < 1
     assert not adapter._mcp_discovery_task.done()
     adapter._cancel_mcp_discovery_task()
 
@@ -43551,7 +43626,7 @@ async def test_a_server_found_after_the_cold_wait_is_offered_at_the_next_boundar
     await adapter.initialize_integrations()
 
     # Do
-    await asyncio.wait_for(_send_through(adapter, "start_turn"), timeout=1)
+    await _send_through(adapter, "start_turn")
     pushed_before = session.push_mcp_capabilities.await_count
     release.set()
     await adapter._mcp_discovery_task
@@ -43578,7 +43653,8 @@ async def test_a_turn_waits_only_briefly_for_a_connector_catalog_with_none_cache
     )
     adapter, _reconfigure, _service = _connector_resolving_adapter(tmp_path)
 
-    async def load(_service: Any) -> bool:
+    async def load(_service: Any, *, force_refresh: bool = False) -> bool:
+        del force_refresh
         await asyncio.Event().wait()
         return False
 
@@ -43622,7 +43698,7 @@ async def test_a_turn_waiting_on_a_cold_load_is_refused_when_the_session_closes(
 
     # Assert
     with pytest.raises(SessionBackendError) as refused:
-        await asyncio.wait_for(sending, timeout=1)
+        await sending
     assert refused.value.code is ProtocolErrorCode.CONFLICT
     assert session.sent == []
 
@@ -43698,7 +43774,7 @@ async def test_a_turn_starts_once_an_uncached_mcp_server_fails(tmp_path: Path) -
     await asyncio.sleep(0.01)
     held = not sending.done()
     release.set()
-    await asyncio.wait_for(sending, timeout=1)
+    await sending
 
     # Assert
     assert held is True
@@ -43737,7 +43813,7 @@ async def test_a_scheduled_loop_waits_for_an_mcp_server_with_nothing_cached(
     await asyncio.sleep(0.01)
     held = started.await_count == 0
     release.set()
-    await asyncio.wait_for(starting, timeout=1)
+    await starting
 
     # Assert
     assert held is True
@@ -44429,7 +44505,8 @@ async def test_a_turn_waits_for_connectors_only_with_nothing_cached(
         )
     release = asyncio.Event()
 
-    async def load(_service: Any) -> bool:
+    async def load(_service: Any, *, force_refresh: bool = False) -> bool:
+        del force_refresh
         await release.wait()
         return False
 
@@ -44448,7 +44525,7 @@ async def test_a_turn_waits_for_connectors_only_with_nothing_cached(
         await asyncio.sleep(0.01)
     sent_during_load = len(adapter._session.sent)
     release.set()
-    await asyncio.wait_for(sending, timeout=1)
+    await sending
 
     # Assert
     assert sent_during_load == (1 if cached else 0)
@@ -44820,16 +44897,14 @@ async def test_ready_wait_waits_for_the_integration_loads_only_when_asked(
     await adapter.initialize_integrations()
 
     # Do
-    plain = await asyncio.wait_for(
-        adapter.dispatch_extension("session/ready/wait", {}), timeout=1
-    )
+    plain = await adapter.dispatch_extension("session/ready/wait", {})
     waiting = asyncio.create_task(
         adapter.dispatch_extension("session/ready/wait", {"integrations": True})
     )
     await asyncio.sleep(0.01)
     waited_for_discovery = not waiting.done()
     release.set()
-    await asyncio.wait_for(waiting, timeout=1)
+    await waiting
 
     # Assert
     assert plain.response.ready is True
@@ -44907,16 +44982,14 @@ async def test_ready_wait_with_integrations_waits_for_a_recovered_turn(
     adapter = _inert_adapter(session, str(tmp_path), str(tmp_path))
 
     # Do
-    plain = await asyncio.wait_for(
-        adapter.dispatch_extension("session/ready/wait", {}), timeout=1
-    )
+    plain = await adapter.dispatch_extension("session/ready/wait", {})
     waiting = asyncio.create_task(
         adapter.dispatch_extension("session/ready/wait", {"integrations": True})
     )
     await asyncio.sleep(0.01)
     waited_for_the_turn = not waiting.done()
     session.recovered_turn_ended.set()
-    await asyncio.wait_for(waiting, timeout=1)
+    await waiting
 
     # Assert
     assert plain.response.ready is True

@@ -6,7 +6,6 @@ from typing import Any
 
 import pytest
 
-from mistralai_vibe_local_harness.vibe import UtilityReply
 from tests.conftest import build_test_vibe_config
 from tests.mock.utils import utility_reply
 from vibe.app_server import _vision
@@ -24,6 +23,7 @@ from vibe.app_server.models import (
     TextContentBlock,
 )
 from vibe.core.config import ModelConfig, ProviderConfig, VibeConfigSchema
+from vibe.core.llm.completion import UtilityReply
 from vibe.core.types import Backend, LLMMessage
 from vibe.utils.images import MAX_IMAGES_PER_MESSAGE
 

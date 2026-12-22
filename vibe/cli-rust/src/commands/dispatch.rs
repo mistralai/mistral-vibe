@@ -26,6 +26,7 @@ pub(super) fn run_command(
     crate::telemetry::slash_command_used(app, command, "builtin");
     match command {
         "/exit" => return true,
+        "/login" => super::login::run(app, client),
         "/logout" => super::logout::run(app, client),
         "/config" => config::open(app, client, config_tx),
         "/release-notes" | "/whatsnew" => crate::release_notes::open(app),

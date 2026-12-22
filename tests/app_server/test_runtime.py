@@ -203,7 +203,6 @@ class TestRequireActiveProviderCredential:
         from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         selection = ConnectionCredentialSelection(
             client=ClientInfo(name="cli", version="1", entrypoint="cli"),
             connection=None,
@@ -212,7 +211,6 @@ class TestRequireActiveProviderCredential:
         )
         # Another CLI switches global state to OIDC with stored tokens.
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
         monkeypatch.setattr(
             "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: object()
         )
@@ -238,7 +236,6 @@ class TestRequireActiveProviderCredential:
         from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
         monkeypatch.setenv("MISTRAL_API_KEY", "editor-secret-key")
         selection = ConnectionCredentialSelection(
             client=ClientInfo(name="editor", version="1", entrypoint=entrypoint),  # type: ignore[arg-type]
@@ -360,7 +357,6 @@ class TestRequireActiveProviderCredential:
         )
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setattr(
             "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: None
@@ -396,7 +392,6 @@ class TestRequireActiveProviderCredential:
         from vibe.setup.auth._oidc_credentials import OidcStorageError
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         calls = 0
 
@@ -443,7 +438,6 @@ class TestRequireActiveProviderCredential:
         )
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
         monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
@@ -534,7 +528,6 @@ class TestRequireActiveProviderCredential:
         from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.setenv("MISTRAL_API_KEY", "shell-secret-key")
         provider = CliOidcPlatformCredentialProvider(
             OidcTenantResolver(), stored_tokens=lambda: None
@@ -564,7 +557,6 @@ class TestRequireActiveProviderCredential:
             write_persisted_auth_mechanism,
         )
 
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setattr(
             "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: None
@@ -605,7 +597,6 @@ class TestRequireActiveProviderCredential:
         )
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setattr(
             "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: None
@@ -646,7 +637,6 @@ class TestRequireActiveProviderCredential:
         )
 
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.setattr(
             "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: None
@@ -692,7 +682,6 @@ class TestRequireActiveProviderCredential:
         )
 
         # Non-CLI sign-in never gets CLI `vibe --setup` wording even with OIDC enabled.
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         with pytest.raises(MissingAPIKeyError) as non_cli_err:
             _require_active_provider_credential(
                 build_test_vibe_config(), _SignIn(signed_in=False), None
@@ -703,8 +692,9 @@ class TestRequireActiveProviderCredential:
             == "Missing MISTRAL_API_KEY environment variable for mistral provider"
         )
 
-        # VIBE_CLI_OIDC_ENABLED=0 keeps legacy message for programmatic CLI too.
-        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+        # Unregistered custom issuer keeps legacy message for programmatic CLI too.
+        monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+        monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
         with pytest.raises(MissingAPIKeyError) as disabled_err:
             _require_active_provider_credential(
                 build_test_vibe_config(), self._programmatic_selection(), None

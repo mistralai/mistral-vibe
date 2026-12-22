@@ -8,6 +8,8 @@ _ANSWER = "\n\n".join([
     "## The consequence for `/log-level`",
     "# [Bold heading link](https://example.com)",
     "*Italic `code`* and **bold [link](https://example.com)**.",
+    "***Both***, ~~retired~~, [**bold link**](https://example.com) and plain text.",
+    "<u>Underlined *text*</u> and `literal <u>code</u>`.",
     "| `code` | *italic* | [link](https://example.com) |\n| --- | --- | --- |\n| a | b | c |",
 ])
 

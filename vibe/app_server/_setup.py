@@ -268,7 +268,7 @@ class SetupRequestHandler:
             ),
             mistral_sign_in_urls_derived=offered_urls_derived,
             # The extension's sign-in surface rides the CLI OIDC flow, so
-            # the env pair bypasses both the desktop and target gates.
+            # the env var bypasses both the desktop and target gates.
             oidc_enabled=oidc_active
             or (_uses_extension_oidc(MISTRAL_API_KEY_ENV) and oidc_flag),
             oidc_flow=_resolved_oidc_flow(
@@ -346,8 +346,7 @@ class SetupRequestHandler:
             )
         ):
             raise RequestFailure(
-                ProtocolErrorCode.INVALID_PARAMS,
-                "OIDC mode requires browser sign-in; disable VIBE_CLI_OIDC_ENABLED to use an API key",
+                ProtocolErrorCode.INVALID_PARAMS, "OIDC mode requires browser sign-in."
             )
         # Blocking persistence runs inline (not in a thread): the telemetry it
         # emits needs the running loop. The orchestrator built above is reused
@@ -502,16 +501,16 @@ def _allow_mistral_api_key_setup(
 
     CLI connections (``cli``, ``programmatic``, ``acp`` without host-provided
     connection credentials) always allow explicit API-key setup as a fallback
-    even while ``VIBE_CLI_OIDC_ENABLED`` is on; storing a key persists
+    even while CLI OIDC is active; storing a key persists
     ``auth_mechanism.json = "api_key"`` and rebinds the connection.
 
     Non-CLI connections (Desktop / host-authenticated clients, which cannot
     read the shared CLI keyring slot back) check the configured CLI mechanism
     rather than an ephemeral shell-key override so an exported
-    ``MISTRAL_API_KEY`` cannot unlock writes into the CLI slot while
-    ``VIBE_CLI_OIDC_ENABLED`` is on. Custom/on-prem consoles (explicit
-    custom-domain sign-in, admin-pinned console URL, or a provider not
-    targeting the default Mistral platform) keep API-key setup available.
+    ``MISTRAL_API_KEY`` cannot unlock writes into the CLI slot while CLI OIDC
+    is active. Custom/on-prem consoles (explicit custom-domain sign-in,
+    admin-pinned console URL, or a provider not targeting the default Mistral
+    platform) keep API-key setup available.
     """
     if is_cli or custom_domain or pinned_console_url is not None:
         return True
@@ -520,9 +519,9 @@ def _allow_mistral_api_key_setup(
 
         if not supports_cli_oidc_provider(provider):
             return True
-    # The VS Code extension's app-server spawns with the env pair
-    # (``VIBE_CLI_OIDC_ENABLED`` + ``VIBE_EXTENSION_KEY_FALLBACK``) and offers
-    # its own sign-in surfaces, so status keeps offering API-key setup there.
+    # The VS Code extension's app-server spawns with
+    # ``VIBE_EXTENSION_KEY_FALLBACK`` and offers its own sign-in surfaces, so
+    # status keeps offering API-key setup there.
     if _uses_extension_oidc(MISTRAL_API_KEY_ENV):
         return True
     enabled = oidc_enabled() if flag_enabled is None else flag_enabled

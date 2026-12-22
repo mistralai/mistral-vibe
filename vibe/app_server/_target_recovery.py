@@ -11,8 +11,10 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 import json
 from pathlib import Path
+import stat
+from typing import Literal
 
-from mistralai.vibe.harness.app_server.session import local_store, models
+from mistralai.vibe.harness.app_server.session import local_saved, local_store, models
 from mistralai.vibe.harness.runtime import observability
 from mistralai.vibe.harness.runtime.agents.control_plane import SessionControlPlaneError
 from mistralai.vibe.harness.runtime.agents.models import (
@@ -20,6 +22,7 @@ from mistralai.vibe.harness.runtime.agents.models import (
     IdleChild,
     RunningChild,
 )
+from mistralai.vibe.harness.runtime.hosts.local.journal import JsonFileSessionJournal
 from mistralai.vibe.harness.runtime.session.state import RuntimeSessionState
 from pydantic import JsonValue
 
@@ -114,17 +117,133 @@ def _summary_is_idle_leaf(journal: Path, session_id: str) -> bool:
     return s is not None and s.session.status != "running" and s.has_children is False
 
 
+def _has_saved_journal(journal: Path) -> bool:
+    try:
+        return stat.S_ISREG(journal.stat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+async def _acquire_file_lock(lock: local_store.FileSessionLock) -> bool:
+    """Acquire ``lock`` in a worker thread, draining and releasing it if
+    cancelled mid-acquire.
+    """
+    acquiring = asyncio.ensure_future(asyncio.to_thread(lock.acquire))
+    try:
+        return await asyncio.shield(acquiring)
+    except asyncio.CancelledError:
+
+        async def _settle() -> None:
+            results = await asyncio.gather(acquiring, return_exceptions=True)
+            if results and results[0] is True:
+                await asyncio.to_thread(lock.release)
+
+        await run_to_the_end(_settle())
+        raise
+
+
+UnreadableChildReason = Literal["missing", "corrupt", "in_use", "lock_unreadable"]
+
+
+class _ChildLockError(Exception):
+    reason: Literal["in_use", "lock_unreadable"]
+
+    def __init__(self, reason: Literal["in_use", "lock_unreadable"]) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+async def _load_and_verify_running_child_state(
+    journal: Path, member_id: str
+) -> RuntimeSessionState | None:
+    if not await asyncio.to_thread(_has_saved_journal, journal):
+        return None
+    lock = local_store.FileSessionLock(journal)
+    try:
+        acquired = await _acquire_file_lock(lock)
+    except OSError as exc:
+        raise _ChildLockError("lock_unreadable") from exc
+    if not acquired:
+        raise _ChildLockError("in_use")
+    try:
+        state = await JsonFileSessionJournal(journal).load()
+        if state is None:
+            return None
+        snapshot = await local_store.load_saved_snapshot(journal, member_id)
+        if snapshot is None:
+            raise ValueError(
+                f"Subagent session '{member_id}' is missing its saved snapshot."
+            )
+        await asyncio.to_thread(
+            local_saved.export_checkpoint_conversation,
+            state.config,
+            state.core_checkpoint,
+        )
+        return state
+    finally:
+        await run_to_the_end(asyncio.to_thread(lock.release))
+
+
+def _state_has_client_hooks(state: RuntimeSessionState) -> bool:
+    if any(
+        binding.id.startswith("client:")
+        for binding in state.config.capabilities.hook_bindings
+    ):
+        return True
+    if any(
+        binding.id.startswith("client:")
+        for binding in state.base_config.capabilities.hook_bindings
+    ):
+        return True
+    if any(
+        binding.id.startswith("client:")
+        for materialization in state.capability_materializations.values()
+        for binding in materialization.core_capabilities.hook_bindings
+    ):
+        return True
+    return any(
+        hook.name.startswith("client:")
+        for definition in state.agent_definitions.values()
+        for hook in definition.agent_config.hooks
+    )
+
+
 class TargetRecoveryTracker:
     def __init__(self, sessions: Path, *, local_live: Callable[[], set[str]]) -> None:
         self._sessions = sessions
         self._local_live = local_live
         self._tracked: dict[str, tuple[str, str]] = {}
         self._saved_client_hooks: dict[str, bool] = {}
+        self._saved_child_ids: dict[str, tuple[str, ...]] = {}
+        self._saved_children_need_hook_check: dict[str, bool] = {}
+        self._unreadable_roots: set[str] = set()
+        self._unreadable_running_children: dict[
+            str, tuple[str, UnreadableChildReason]
+        ] = {}
         self._pending_resets: set[asyncio.Task[None]] = set()
         self._cached: tuple[str, FileSignature, RuntimeSessionState] | None = None
 
     def has_saved_client_hooks(self, session_id: str) -> bool:
         return self._saved_client_hooks.get(session_id, False)
+
+    def has_saved_children(self, session_id: str) -> bool:
+        return bool(self._saved_child_ids.get(session_id)) or (
+            self._saved_children_need_hook_check.get(session_id, False)
+        )
+
+    def saved_child_ids(self, session_id: str) -> tuple[str, ...]:
+        return self._saved_child_ids.get(session_id, ())
+
+    def saved_children_need_hook_check(self, session_id: str) -> bool:
+        return self._saved_children_need_hook_check.get(session_id, False)
+
+    def has_unreadable_root(self, session_id: str) -> bool:
+        return session_id in self._unreadable_roots
+
+    def unreadable_running_child(
+        self, session_id: str
+    ) -> tuple[str, UnreadableChildReason] | None:
+        return self._unreadable_running_children.get(session_id)
 
     def _root(self, member_id: str) -> Path:
         return self._sessions / member_id / "target"
@@ -180,7 +299,14 @@ class TargetRecoveryTracker:
         before_count: Callable[[bool, list[tuple[str, str]]], Awaitable[None]]
         | None = None,
     ) -> tuple[bool, list[tuple[str, str]]]:
-        left = [] if resident else await self.saved_left_turns(session_id)
+        if resident:
+            self._unreadable_roots.discard(session_id)
+            self._unreadable_running_children.pop(session_id, None)
+            left = []
+        else:
+            left = await self.saved_left_turns(
+                session_id, verify_child_checkpoints=True
+            )
         self._drop_cached(session_id)
         if not left:
             if before_count is not None:
@@ -219,13 +345,22 @@ class TargetRecoveryTracker:
     async def reset(
         self, root_id: str | None = None, *, member_ids: Iterable[str] | None = None
     ) -> None:
-        if root_id is None:
+        targets = None if member_ids is None else list(member_ids)
+        if root_id is None and targets is None:
             self._saved_client_hooks.clear()
-        else:
+            self._saved_child_ids.clear()
+            self._saved_children_need_hook_check.clear()
+            self._unreadable_roots.clear()
+            self._unreadable_running_children.clear()
+        elif root_id is not None:
             self._saved_client_hooks.pop(root_id, None)
+            self._saved_child_ids.pop(root_id, None)
+            self._saved_children_need_hook_check.pop(root_id, None)
+            self._unreadable_roots.discard(root_id)
+            self._unreadable_running_children.pop(root_id, None)
         await self._drain_resets()
-        if targets := self.forget(root_id) if member_ids is None else list(member_ids):
-            await run_to_the_end(asyncio.to_thread(self._reset_members, targets))
+        if resolved := self.forget(root_id) if targets is None else targets:
+            await run_to_the_end(asyncio.to_thread(self._reset_members, resolved))
 
     def emit(self, event: observability.ObservabilityEvent) -> None:
         if (
@@ -238,29 +373,105 @@ class TargetRecoveryTracker:
             self._pending_resets.add(task)
             task.add_done_callback(self._pending_resets.discard)
 
-    async def saved_left_turns(self, session_id: str) -> list[tuple[str, str]]:
+    def _record_unreadable_preflight(
+        self,
+        session_id: str,
+        *,
+        root_unreadable: bool,
+        unreadable_child: tuple[str, UnreadableChildReason] | None,
+        verify_child_checkpoints: bool,
+    ) -> None:
+        if not verify_child_checkpoints:
+            return
+        if root_unreadable:
+            self._unreadable_roots.add(session_id)
+        else:
+            self._unreadable_roots.discard(session_id)
+        if unreadable_child is not None:
+            self._unreadable_running_children[session_id] = unreadable_child
+        else:
+            self._unreadable_running_children.pop(session_id, None)
+
+    async def _load_saved_member_for_left_turns(
+        self,
+        member_id: str,
+        *,
+        is_root: bool,
+        strict: bool,
+        verify_child_checkpoints: bool,
+    ) -> tuple[RuntimeSessionState | None, UnreadableChildReason | None]:
+        journal = self._sessions / member_id / TARGET_JOURNAL
+        try:
+            state = (
+                await _load_and_verify_running_child_state(journal, member_id)
+                if verify_child_checkpoints and not is_root
+                else await self.load_journal_state(journal, member_id)
+            )
+        except _ChildLockError as exc:
+            if strict:
+                raise
+            return None, exc.reason
+        except (OSError, SessionControlPlaneError, RuntimeError, ValueError):
+            # A cut reader prunes on absence. Never let it mistake
+            # an unreadable member for an inspected, settled tree.
+            if strict:
+                raise
+            return None, "corrupt"
+        if state is None:
+            return None, "missing"
+        return state, None
+
+    async def saved_left_turns(
+        self,
+        session_id: str,
+        *,
+        strict: bool = False,
+        verify_child_checkpoints: bool = False,
+    ) -> list[tuple[str, str]]:
         pending, seen, left = [session_id], {session_id}, list[tuple[str, str]]()
         has_client_hooks = False
+        root_child_ids: list[str] = []
+        root_was_rebound = False
+        root_unreadable = False
+        unreadable_child: tuple[str, UnreadableChildReason] | None = None
         for member_id in pending:
-            journal = self._sessions / member_id / TARGET_JOURNAL
-            try:
-                state = (
-                    await self.load_journal_state(journal, member_id)
-                    if member_id == session_id
-                    else await load_reopen_state(journal, member_id)
-                )
-            except (OSError, SessionControlPlaneError):
-                continue
+            is_root = member_id == session_id
+            state, unreadable_reason = await self._load_saved_member_for_left_turns(
+                member_id,
+                is_root=is_root,
+                strict=strict,
+                verify_child_checkpoints=verify_child_checkpoints,
+            )
             if state is None:
+                if is_root:
+                    if unreadable_reason == "corrupt":
+                        root_unreadable = True
+                elif unreadable_child is None and unreadable_reason is not None:
+                    unreadable_child = (member_id, unreadable_reason)
                 continue
             if member_id == session_id and state.parent_session_id is not None:
                 self._saved_client_hooks.pop(session_id, None)
+                self._saved_child_ids.pop(session_id, None)
+                self._saved_children_need_hook_check.pop(session_id, None)
+                self._record_unreadable_preflight(
+                    session_id,
+                    root_unreadable=False,
+                    unreadable_child=None,
+                    verify_child_checkpoints=verify_child_checkpoints,
+                )
                 return []
-            if any(
-                binding.id.startswith("client:")
-                for binding in state.config.capabilities.hook_bindings
-            ):
+            if _state_has_client_hooks(state):
                 has_client_hooks = True
+            if member_id == session_id:
+                root_was_rebound = (
+                    state.next_capability_revision > 1
+                    or state.active_capability_revision > 0
+                )
+                root_child_ids = [
+                    str(c.session_id)
+                    for c in state.children.values()
+                    if isinstance(c, RunningChild | IdleChild | FailedChild)
+                ]
             active, done = state.event_producer.active_turn, state.terminal_turns
             if active is not None:
                 left.append((member_id, active.turn_id))
@@ -279,6 +490,16 @@ class TargetRecoveryTracker:
                     seen.add(s)
                     pending.append(s)
         self._saved_client_hooks[session_id] = has_client_hooks
+        self._saved_child_ids[session_id] = tuple(root_child_ids)
+        self._saved_children_need_hook_check[session_id] = root_unreadable or (
+            bool(root_child_ids) and (has_client_hooks or root_was_rebound)
+        )
+        self._record_unreadable_preflight(
+            session_id,
+            root_unreadable=root_unreadable,
+            unreadable_child=unreadable_child,
+            verify_child_checkpoints=verify_child_checkpoints,
+        )
         return left
 
     async def interrupted_catalog(

@@ -166,6 +166,23 @@ _MISTRAL_LARGE_4 = KnownModel(
     image_cost=_MISTRAL_IMAGE_COST,
     picks_own_sampling=True,
 )
+_MISTRAL_5_IDS: tuple[str, ...] = (
+    "mistral-5-flash",
+    "mistral-5-0-flash",
+    "mistral-flash-5-0",
+    "mistral-flash-5-0-2",
+    "mistral-5-nano",
+    "mistral-5-0-nano",
+    "mistral-nano-5-0",
+    "mistral-nano-5-0-2",
+)
+_MISTRAL_5 = KnownModel(
+    context_window=1_048_576,
+    input_modalities=TEXT_AND_IMAGE,
+    reasoning=ReasoningSupport(("low", "high", "max"), can_turn_off=False),
+    image_cost=_MISTRAL_IMAGE_COST,
+    picks_own_sampling=True,
+)
 
 # The Mistral API lists this window and no image input for GLM 5.3 and GLM 5.4, and
 # lists only the efforts low, high and max.
@@ -204,6 +221,11 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
     ),
     (("mistral-large-4", "mistral-large-4-0"), _MISTRAL_LARGE_4),
     (("mistral-large-2512",), _MISTRAL_LARGE_2512),
+    # No facts of its own: a card that names Ministral 8B 2512 must find a row, or the
+    # alias's row (Mistral Large 4's reasoning and picked sampling, say) would apply to
+    # it. Its image count is the Mistral API's, in `MISTRAL_API_MAX_IMAGES`.
+    (("ministral-8b-2512",), KnownModel()),
+    (_MISTRAL_5_IDS, _MISTRAL_5),
     (
         (
             "zai-glm-5-3",
@@ -302,6 +324,7 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
 # model, so only a route on the `mistral` format to Mistral's public API reads it.
 MISTRAL_API_MAX_IMAGES: Sequence[MistralApiImageRow] = (
     (("mistral-large-4", "mistral-large-4-0"), 100),
+    (_MISTRAL_5_IDS, 100),
     (("deepseek-v4-1-flash-1017",), 20),
     (("ministral-8b-2512",), 85),
 )
@@ -319,6 +342,7 @@ _DEFAULT_MAX_IMAGES: Mapping[WireFormat, int] = {
     WireFormat.OPENAI_CHAT: 8,
     WireFormat.OPENAI_RESPONSES: 8,
     WireFormat.OLLAMA: 8,
+    WireFormat.GEMINI: 8,
 }
 
 
@@ -362,6 +386,18 @@ def find_known_model(
 ) -> KnownModel | None:
     """Return the first row matching the model id, or `None`."""
     return _find_row(model, rows)
+
+
+INSTRUCTION_BUNDLES = (
+    (
+        ("mistral-5-flash", "mistral-5-0-flash", "mistral-5-nano", "mistral-5-0-nano"),
+        "mistral_5",
+    ),
+)
+
+
+def instruction_bundle(model: str) -> str | None:
+    return _find_row(model, INSTRUCTION_BUNDLES)
 
 
 def mistral_api_max_images(

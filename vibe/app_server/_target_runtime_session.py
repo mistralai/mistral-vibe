@@ -9,10 +9,17 @@ prompt queue: a prompt is started if the Session is idle and refused otherwise.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+    Set as AbstractSet,
+)
 from contextlib import AbstractAsyncContextManager, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Never
+from typing import TYPE_CHECKING, Any, Literal, Never
 from uuid import uuid4
 
 from mistralai.vibe.harness.app_server.session.transport import SessionTurnActiveError
@@ -67,7 +74,11 @@ from vibe.app_server._target_display_content import (
     with_block_meta,
     with_display_content,
 )
-from vibe.app_server._target_hooks import TargetHookEnv, gate_target_mcp_app_tool_call
+from vibe.app_server._target_hooks import (
+    TargetHookEnv,
+    gate_target_mcp_app_tool_call,
+    target_hook_definitions,
+)
 from vibe.app_server._target_images import inline_image_files
 from vibe.app_server._target_session_errors import session_refusals
 from vibe.app_server._time import now_ms
@@ -104,10 +115,12 @@ if TYPE_CHECKING:
         MCPReadAdmit,
         MCPToolDescriptor,
     )
+    from vibe.app_server import _session_backend_port as port
     from vibe.app_server._session_backend_port import (
         ResolvedConnectorCatalog,
         ResolvedConnectorSelection,
     )
+    from vibe.app_server._session_data_store import SessionDataStore
     from vibe.app_server._target_connectors import (
         TargetConnectorRouteSnapshot,
         TargetSessionConnectors,
@@ -126,10 +139,13 @@ _EMPTY_QUEUE = TurnQueue(items=[], paused=False, max_items=TURN_QUEUE_MAX_ITEMS)
 _FIRST_TURN_ENTRIES = 8
 
 
+type _CapabilityDirtyAttr = Literal["_mcps_dirty", "_connectors_dirty", "_hooks_dirty"]
+
+
 class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     """One root Session of the target runtime."""
 
-    def __init__(  # noqa: PLR0913 - one collaborator per concern, all keyword-only
+    def __init__(  # noqa: PLR0913, PLR0915 - one collaborator per concern, all keyword-only
         self,
         transport: TargetSessionApiTransport,
         *,
@@ -149,6 +165,8 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         workspace_roots: tuple[Path, ...] = (),
         hook_env: Callable[[], TargetHookEnv | None] | None = None,
         saved_core_mcps: Iterable[str] | None = None,
+        data_store: SessionDataStore | None = None,
+        running_turn_agent: tuple[str, str] | None = None,
     ) -> None:
         self._transport = transport
         self._attachments_root = attachments_root
@@ -161,7 +179,12 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self._on_release_plugins = on_release_plugins
         self._observations = observations
         self._pins = pins
+        self._data_store = data_store
+        self._running_turn_agent = running_turn_agent
         self._core_mcp_servers: set[str] = set()
+        self._pending_http_relist: set[str] = set()
+        self._synced_http_fingerprints: dict[str, tuple[object, ...]] = {}
+        self._http_relist_epoch = 0
         if saved_core_mcps:
             self.note_core_mcps(saved_core_mcps)
         self._derived = derived
@@ -177,18 +200,26 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self.write_mcps: (
             Callable[[Mapping[str, ApiMcpSource]], Awaitable[None]] | None
         ) = None
+        self.relist_mcps: (
+            Callable[[AbstractSet[str]], Awaitable[bool | None]] | None
+        ) = None
         self._mcps_dirty = False
         self._mcp_pins_dirty = False
         self.write_connectors: (
             Callable[[AgentConnectorConfig | None], Awaitable[None]] | None
         ) = None
         self._connectors_dirty = False
-        self._sync_locks: dict[
-            Literal["_mcps_dirty", "_connectors_dirty"], asyncio.Lock
-        ] = {"_mcps_dirty": asyncio.Lock(), "_connectors_dirty": asyncio.Lock()}
-        self._sync_revisions: dict[Literal["_mcps_dirty", "_connectors_dirty"], int] = {
+        self.write_hooks: Callable[[Sequence[Any]], Awaitable[None]] | None = None
+        self._hooks_dirty = False
+        self._sync_locks: dict[_CapabilityDirtyAttr, asyncio.Lock] = {
+            "_mcps_dirty": asyncio.Lock(),
+            "_connectors_dirty": asyncio.Lock(),
+            "_hooks_dirty": asyncio.Lock(),
+        }
+        self._sync_revisions: dict[_CapabilityDirtyAttr, int] = {
             "_mcps_dirty": 0,
             "_connectors_dirty": 0,
+            "_hooks_dirty": 0,
         }
         self.keep_host_effect: Callable[[JsonObject], Awaitable[None]] | None = None
         """Keeps a transcript row the app server authored, a public entry, and
@@ -409,6 +440,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         entry_id = entry.entry_id or str(uuid4())
         await self.push_mcp_capabilities()
         await self.push_connector_capabilities()
+        await self.push_hook_capabilities()
         try:
             with session_refusals(self.session_id):
                 await self._transport.start_queued_turn(
@@ -656,6 +688,15 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     async def persist_instructions_agent(self, agent: str | None) -> None:
         await self._pins.persist_instructions_agent(agent)
 
+    @property
+    def running_turn_agent(self) -> tuple[str, str] | None:
+        return self._running_turn_agent
+
+    async def clear_running_turn_agent(self) -> None:
+        self._running_turn_agent = None
+        if self._data_store is not None:
+            await self._data_store.persist_running_turn_agent(None)
+
     async def persist_dropped_mcp_namespaces_before_start(
         self, started_mcps: Mapping[str, object]
     ) -> None:
@@ -751,6 +792,33 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         if self.mcp.assigned_namespaces() == namespaces:
             self._mcp_pins_dirty = False
 
+    def _http_relist_fingerprints(self) -> Mapping[str, tuple[object, ...]]:
+        if hasattr(self.mcp, "http_relist_fingerprints"):
+            return self.mcp.http_relist_fingerprints()
+        return {}
+
+    def _queue_http_relist(self, names: Iterable[str]) -> None:
+        if added := set(names):
+            self._pending_http_relist.update(added)
+            self._http_relist_epoch += 1
+
+    def _queue_changed_http_relists(
+        self, before: Mapping[str, tuple[object, ...]], *, force: bool = False
+    ) -> None:
+        after = self._http_relist_fingerprints()
+        if force:
+            self._queue_http_relist(after)
+            return
+        self._queue_http_relist(
+            name
+            for name, fp in after.items()
+            if (name in before and before[name] != fp)
+            or (
+                name in self._synced_http_fingerprints
+                and self._synced_http_fingerprints[name] != fp
+            )
+        )
+
     async def reconfigure_mcp(
         self,
         configuration: ResolvedMCPCatalog,
@@ -758,13 +826,17 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         force_remote_discovery: bool,
         push_to_core: bool = True,
         cached_only: bool = False,
+        port_catalog: port.ResolvedMCPCatalog | None = None,
     ) -> MCPRouteSnapshot:
+        before_fps = self._http_relist_fingerprints()
         await self._reconcile_mcp_namespaces()
         snapshot = await self.mcp.reconfigure(
             configuration,
             force_remote_discovery=force_remote_discovery,
             cached_only=cached_only,
+            port_catalog=port_catalog,
         )
+        self._queue_changed_http_relists(before_fps, force=force_remote_discovery)
         if push_to_core:
             await self._sync_mcps()
         else:
@@ -773,12 +845,14 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         return snapshot
 
     async def discover_pending_mcp(self, *, refresh: bool = True) -> MCPRouteSnapshot:
+        before_fps = self._http_relist_fingerprints()
         await self._reconcile_mcp_namespaces()
         snapshot = await self.mcp.discover_pending(refresh=refresh)
+        self._queue_changed_http_relists(before_fps)
         await self._sync_mcps()
         return snapshot
 
-    def _mark_dirty(self, attr: Literal["_mcps_dirty", "_connectors_dirty"]) -> None:
+    def _mark_dirty(self, attr: _CapabilityDirtyAttr) -> None:
         self._sync_revisions[attr] += 1
         setattr(self, attr, True)
 
@@ -791,11 +865,10 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     def mark_capabilities_dirty(self) -> None:
         self._mark_dirty("_mcps_dirty")
         self._mark_dirty("_connectors_dirty")
+        self._mark_dirty("_hooks_dirty")
 
     async def _try_sync(
-        self,
-        attr: Literal["_mcps_dirty", "_connectors_dirty"],
-        write: Callable[[], Awaitable[None]],
+        self, attr: _CapabilityDirtyAttr, write: Callable[[], Awaitable[None]]
     ) -> None:
         self._mark_dirty(attr)
         if not self._transport.started or self.active_turn_id is not None:
@@ -811,9 +884,14 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             if self._sync_revisions[attr] == revision:
                 setattr(self, attr, False)
 
-    def note_core_mcps(self, server_names: Iterable[str]) -> None:
+    def note_core_mcps(
+        self, server_names: Iterable[str], *, sync_http: bool = True
+    ) -> None:
         self._core_mcp_servers = set(server_names)
         self.mcp.note_core_servers(self._core_mcp_servers)
+        if sync_http:
+            self._pending_http_relist.difference_update(self._core_mcp_servers)
+            self._record_synced_http_fingerprints(self._core_mcp_servers)
 
     def _is_mcp_namespace_durable(self, server_name: str) -> bool:
         return (
@@ -854,15 +932,53 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         if self._core_mcp_servers != set(self.mcp.api_sources()):
             await self._sync_mcps()
 
+    def _record_synced_http_fingerprints(self, names: Iterable[str]) -> None:
+        fps = self._http_relist_fingerprints()
+        for name in list(self._synced_http_fingerprints):
+            if name not in self._core_mcp_servers:
+                self._synced_http_fingerprints.pop(name, None)
+        for name in names:
+            if name in fps:
+                self._synced_http_fingerprints[name] = fps[name]
+
+    async def _push_core_mcps(
+        self,
+        write: Callable[[Mapping[str, ApiMcpSource]], Awaitable[None]],
+        sources: Mapping[str, ApiMcpSource],
+    ) -> None:
+        before_core = set(self._core_mcp_servers)
+        self._pending_http_relist.update(
+            name
+            for name, fp in self._http_relist_fingerprints().items()
+            if name in self._synced_http_fingerprints
+            and self._synced_http_fingerprints[name] != fp
+        )
+        pending = frozenset(self._pending_http_relist)
+        epoch = self._http_relist_epoch
+        await write(sources)
+        self.note_core_mcps(sources, sync_http=False)
+        to_relist = pending & before_core & self._core_mcp_servers
+        if self._http_relist_epoch == epoch:
+            self._pending_http_relist.difference_update(pending - to_relist)
+        self._record_synced_http_fingerprints(self._core_mcp_servers - to_relist)
+        if (relist := self.relist_mcps) is not None and to_relist:
+            if await relist(to_relist) is False:
+                self._mark_dirty("_mcps_dirty")
+                return
+        if self._http_relist_epoch == epoch:
+            self._pending_http_relist.difference_update(to_relist)
+        self._record_synced_http_fingerprints(to_relist)
+
     async def _sync_mcps(self) -> None:
         write = self.write_mcps
         if write is None:
             self._mcps_dirty = False
+            self._pending_http_relist.clear()
+            self._synced_http_fingerprints.clear()
             return
 
         async def _push_core(sources: Mapping[str, ApiMcpSource]) -> None:
-            await write(sources)
-            self.note_core_mcps(sources)
+            await self._push_core_mcps(write, sources)
 
         async def _write() -> None:
             if not await self._reconcile_mcp_namespaces():
@@ -909,6 +1025,8 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         snapshot = await self.mcp.authorization_changed(
             name=name, descriptor_revision=descriptor_revision
         )
+        if name in self._http_relist_fingerprints():
+            self._queue_http_relist((name,))
         await self._sync_mcps()
         return snapshot
 
@@ -941,6 +1059,28 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     async def push_connector_capabilities(self) -> None:
         if self._connectors_dirty:
             await self._sync_connectors()
+
+    async def push_hook_capabilities(self) -> None:
+        if self._hooks_dirty:
+            await self._sync_hooks()
+
+    async def _sync_hooks(self) -> None:
+        write = self.write_hooks
+        if write is None:
+            self._hooks_dirty = False
+            return
+
+        async def _write() -> None:
+            context = self._context
+            if context is None or context.hooks is None:
+                return
+            await write(
+                target_hook_definitions(
+                    context.hooks, client_hooks=getattr(context, "client_hooks", None)
+                )
+            )
+
+        await self._try_sync("_hooks_dirty", _write)
 
     async def _sync_connectors(self) -> None:
         write = self.write_connectors
@@ -1144,7 +1284,19 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     async def record_live_agent_change(
         self, adapter_config: LocalRuntimeAdapterConfig
     ) -> None:
-        return None
+        turn_id = self.active_turn_id
+        if turn_id is None:
+            return
+        existing = self._running_turn_agent
+        if existing is not None and existing[0] == turn_id:
+            if self._data_store is not None:
+                await self._data_store.persist_running_turn_agent(existing)
+            return
+        applied = self._derived.local.active_agent
+        if applied is not None:
+            self._running_turn_agent = (turn_id, applied)
+            if self._data_store is not None:
+                await self._data_store.persist_running_turn_agent((turn_id, applied))
 
     # Context, notices and host effects
 

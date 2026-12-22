@@ -21,7 +21,6 @@ enum InferredValueType {
     Unknown,
     Null,
     Boolean,
-    Integer,
     Number,
     String,
     Array(Option<Box<InferredValueType>>),
@@ -56,7 +55,6 @@ fn infer_value_type(value: &Value, depth: usize) -> InferredValueType {
     match value {
         Value::Null => InferredValueType::Null,
         Value::Bool(_) => InferredValueType::Boolean,
-        Value::Number(number) if number_is_integer(number) => InferredValueType::Integer,
         Value::Number(_) => InferredValueType::Number,
         Value::String(_) => InferredValueType::String,
         Value::Array(values) => {
@@ -72,14 +70,6 @@ fn infer_value_type(value: &Value, depth: usize) -> InferredValueType {
         }
         Value::Object(values) => infer_object_type(values, depth),
     }
-}
-
-fn number_is_integer(number: &serde_json::Number) -> bool {
-    number.is_i64()
-        || number.is_u64()
-        || number
-            .as_f64()
-            .is_some_and(|value| value.is_finite() && value.fract() == 0.0)
 }
 
 fn infer_object_type(values: &Map<String, Value>, depth: usize) -> InferredValueType {
@@ -142,8 +132,6 @@ fn merge_value_types(a: InferredValueType, b: InferredValueType) -> InferredValu
     match (a, b) {
         (InferredValueType::Unknown, b) => b,
         (a, InferredValueType::Unknown) => a,
-        (InferredValueType::Integer, InferredValueType::Number)
-        | (InferredValueType::Number, InferredValueType::Integer) => InferredValueType::Number,
         (InferredValueType::Array(a), InferredValueType::Array(b)) => {
             InferredValueType::Array(match (a, b) {
                 (None, None) => None,
@@ -191,13 +179,10 @@ fn can_merge_by_type(a: &InferredValueType, b: &InferredValueType) -> bool {
         (a, b),
         (InferredValueType::Null, InferredValueType::Null)
             | (InferredValueType::Boolean, InferredValueType::Boolean)
-            | (InferredValueType::Integer, InferredValueType::Integer)
             | (InferredValueType::Number, InferredValueType::Number)
             | (InferredValueType::String, InferredValueType::String)
             | (InferredValueType::Array(_), InferredValueType::Array(_))
             | (InferredValueType::Object(_), InferredValueType::Object(_))
-            | (InferredValueType::Integer, InferredValueType::Number)
-            | (InferredValueType::Number, InferredValueType::Integer)
     )
 }
 
@@ -283,7 +268,7 @@ fn render_value_type(value_type: &InferredValueType) -> String {
         InferredValueType::Unknown => "unknown".to_string(),
         InferredValueType::Null => "null".to_string(),
         InferredValueType::Boolean => "boolean".to_string(),
-        InferredValueType::Integer | InferredValueType::Number => "number".to_string(),
+        InferredValueType::Number => "number".to_string(),
         InferredValueType::String => "string".to_string(),
         InferredValueType::Array(None) => "unknown[]".to_string(),
         InferredValueType::Array(Some(items)) => {

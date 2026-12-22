@@ -305,9 +305,10 @@ fn restore_rejects_noncanonical_control_messages() {
 
 /// *Prepare*: Checkpoints with pending steering while idle and while the pre-agent hook runs.
 /// *Do*: Restore each.
-/// *Assert*: Restore rejects both, because only an active Turn past its pre-agent hook takes steering.
+/// *Assert*: Restore rejects the idle one, because only an active Turn takes steering, and keeps
+/// the steering a Turn took while its pre-agent hook runs.
 #[test]
-fn restore_rejects_pending_steering_without_a_steerable_turn() {
+fn restore_keeps_pending_steering_only_on_an_active_turn() {
     let steering = json!([{
         "type": "steering",
         "message": {
@@ -337,14 +338,18 @@ fn restore_rejects_pending_steering_without_a_steerable_turn() {
     }));
     pre_agent["pending_input"] = steering;
 
-    for (label, value) in [("idle", idle), ("pre-agent hook", pre_agent)] {
-        let checkpoint = decode_checkpoint(&value.to_string()).unwrap();
-        let error = checkpoint.restore(config()).unwrap_err();
-        assert!(
-            error.contains("pending steering requires a steerable active turn"),
-            "{label}: {error}"
-        );
-    }
+    let error = decode_checkpoint(&idle.to_string())
+        .unwrap()
+        .restore(config())
+        .unwrap_err();
+    assert!(
+        error.contains("pending steering requires an active turn"),
+        "idle: {error}"
+    );
+    let restored = decode_checkpoint(&pre_agent.to_string())
+        .unwrap()
+        .restore(config());
+    assert!(restored.is_ok(), "pre-agent hook: {:?}", restored.err());
 }
 
 #[test]

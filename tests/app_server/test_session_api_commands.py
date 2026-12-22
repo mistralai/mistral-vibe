@@ -862,6 +862,7 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "env",
     "extra_headers",
     "execution_metadata_limit",
+    "genai_span_sink",
     "helper_crashes",
     "http_transport_pool",
     "idle_starts",
@@ -869,6 +870,9 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "max_tokens",
     "model",
     "model_request_sink",
+    # The same policy in every derivation of a Session (one constant of the app server), so a
+    # model switch keeps it.
+    "oversized_results",
     "permission_resolver",
     "tool_policy",
     "process_authority",
@@ -877,6 +881,7 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "declared_tool_mode",
     "provider",
     "reasoning_field_name",
+    "refusal_under_bypass",
     "region",
     "request_sent_sink",
     "retry_max_elapsed_time_s",

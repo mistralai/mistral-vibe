@@ -127,3 +127,36 @@ async def test_only_an_app_server_crash_already_logged_there_is_not_reported_aga
 
     assert raised.value.error == error
     assert len(sentry_events) == reported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "fingerprints"),
+    [
+        ("[Errno 28] No space left on device", []),
+        (
+            "[Errno 30] Read-only file system: '/home/me/.vibe/.registry'",
+            [["acp-read-only-disk", "session/list"]],
+        ),
+        (
+            "[WinError 19] The media is write protected",
+            [["acp-read-only-disk", "session/list"]],
+        ),
+    ],
+)
+async def test_an_app_server_crash_is_skipped_on_a_full_disk_and_grouped_on_a_read_only_one(
+    sentry_events: list[dict[str, Any]], message: str, fingerprints: list[list[str]]
+) -> None:
+    error = ProtocolError(
+        code=ProtocolErrorCode.INTERNAL_ERROR,
+        message=message,
+        data={"exceptionType": "OSError"},
+    )
+    agent = _agent_whose_host_fails(error)
+    try:
+        with pytest.raises(AppServerResponseError):
+            await _list_sessions(agent)
+    finally:
+        await agent.close()
+
+    assert [event["fingerprint"] for event in sentry_events] == fingerprints

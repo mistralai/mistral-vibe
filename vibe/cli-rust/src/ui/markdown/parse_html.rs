@@ -1,4 +1,4 @@
-//! HTML in markdown: a terminal cannot render it. A block shows its source as written, since dropping it loses text; inline, only `<br>` keeps a meaning.
+//! Raw HTML blocks stay literal; only inline line breaks and explicit underlines affect rendering.
 
 /// The open raw HTML block's source, between its start and end tags.
 #[derive(Default)]
@@ -26,17 +26,28 @@ impl HtmlBlock {
     }
 }
 
+/// Whether an inline HTML tag opens an underline in answers: `<u>`, attributes or not.
+/// As in HTML, a trailing slash does not close a `u` element: `<u/>` opens one too.
+pub(super) fn is_underline_open(tag: &str) -> bool {
+    !tag.starts_with("</") && tag_name(tag) == "u"
+}
+
+/// Whether an inline HTML tag is `</u>`, which closes an underline in answers.
+pub(super) fn is_underline_close(tag: &str) -> bool {
+    tag.starts_with("</") && tag_name(tag) == "u"
+}
+
 /// Whether an inline HTML tag is a `<br>` line break, attributes or not.
 pub(super) fn is_line_break(tag: &str) -> bool {
     tag_name(tag) == "br"
 }
 
-/// A tag's lower-cased element name: `<br class="x"/>` and `</br>` give `br`.
+/// A tag's lower-cased element name, up to whitespace, `/` or `>`: `<br class="x"/>` and `</br>` give `br`, `<u-note>` gives `u-note`.
 fn tag_name(tag: &str) -> String {
     tag.trim_start_matches('<')
         .trim_start_matches('/')
         .chars()
-        .take_while(char::is_ascii_alphanumeric)
+        .take_while(|c| !c.is_whitespace() && *c != '/' && *c != '>')
         .collect::<String>()
         .to_ascii_lowercase()
 }

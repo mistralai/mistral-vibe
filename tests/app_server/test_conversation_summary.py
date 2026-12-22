@@ -5,7 +5,6 @@ from typing import NoReturn
 import pytest
 
 from mistralai_vibe_local_harness.protocol import RustTextContentBlock
-from mistralai_vibe_local_harness.vibe import UtilityCompletionError
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_utility_completion import FakeUtilityCompletion
 from vibe.app_server import _conversation_summary
@@ -33,6 +32,7 @@ from vibe.app_server.models import (
     PublicMessageEntry,
     TextContentBlock,
 )
+from vibe.core.llm.completion import UtilityCompletionError
 
 
 def _message(

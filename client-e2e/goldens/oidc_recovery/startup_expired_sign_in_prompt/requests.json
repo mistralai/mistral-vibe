@@ -1,0 +1,37 @@
+[
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_recovery.prompt_shown",
+   "properties": {
+    "reason": "expired_sign_in"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "setup/oidc-start",
+  "params": {
+   "trigger": "recovery"
+  }
+ },
+ {
+  "method": "setup/oidc-poll",
+  "params": {
+   "attemptId": "startup-rec-1"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_recovery.outcome",
+   "properties": {
+    "outcome": "completed",
+    "reason": "expired_sign_in"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

@@ -5,9 +5,9 @@ use crossterm::event::{KeyCode, KeyEvent};
 
 use super::context::{
     browser_auth_account_base, browser_auth_requires_origin_rewrite, configured_custom_api_base,
-    configured_custom_domain, default_provider, is_likely_mistral_private_cloud_domain,
-    is_valid_custom_domain, pinned_console_api_base, resolve_browser_auth_urls, OnboardingContext,
-    DEFAULT_CONSOLE_BASE_URL, DEFAULT_VIBE_BASE_URL,
+    configured_custom_domain, configured_custom_target, default_provider,
+    is_likely_mistral_private_cloud_domain, is_valid_custom_domain, pinned_console_api_base,
+    resolve_browser_auth_urls, OnboardingContext, DEFAULT_CONSOLE_BASE_URL, DEFAULT_VIBE_BASE_URL,
 };
 use super::screens::edit_key;
 use super::{Action, OnboardingState, Screen, ValidationState};
@@ -60,6 +60,20 @@ pub(super) fn handle_custom_domain(state: &mut OnboardingState, key: KeyEvent) -
                 None
             } else {
                 apply_custom_domain(&mut state.context, &domain, Some(&api_base));
+                if configured_custom_target(&state.context.provider).is_none() {
+                    if configured_custom_target(&state.config.provider).is_some() {
+                        apply_mistral_default(&mut state.context);
+                    } else {
+                        let default = default_provider();
+                        state.context.provider.browser_auth_base_url =
+                            default.browser_auth_base_url;
+                        state.context.provider.browser_auth_api_base_url =
+                            default.browser_auth_api_base_url;
+                        state.context.provider.browser_auth_allow_origin_rewrite = false;
+                        state.context.console_base_url = DEFAULT_CONSOLE_BASE_URL.into();
+                    }
+                    state.sign_in_target_selected = 0;
+                }
                 state.screen = Screen::BrowserSignIn;
                 Some(Action::StartBrowserSignIn)
             }

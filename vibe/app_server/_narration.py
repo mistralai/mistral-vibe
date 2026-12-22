@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING
 
 from vibe.app_server.protocol import NarrationSummarizeParams
 from vibe.core.config import ModelConfig, VibeConfigSchema
-from vibe.core.llm.completion import CompletionTransport, complete_once
+from vibe.core.llm.completion import (
+    CompletionTransport,
+    UtilityCompletionBackend,
+    complete_once,
+)
 from vibe.core.prompts import UtilityPrompt
 from vibe.core.telemetry.build_metadata import build_request_metadata
 from vibe.core.telemetry.types import LaunchContext
@@ -35,6 +39,7 @@ class NarrationContext:
     # The session's credential for a provider by name; None reads the API key.
     credentials: Callable[[str], ProviderCredentialProvider] | None = None
     http_transport_pool: object | None = None
+    completion_backend: UtilityCompletionBackend | None = None
 
 
 class NarrationService:
@@ -93,6 +98,7 @@ class NarrationService:
                     config, http_transport_pool=context.http_transport_pool
                 ),
                 credentials=credentials,
+                completion_backend=context.completion_backend,
             )
         except Exception as exc:
             logger.warning("Turn summary generation failed", exc_info=exc)

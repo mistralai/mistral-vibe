@@ -164,6 +164,8 @@ mod crossterm_keys;
 mod cwd_follow;
 #[path = "units/debug_console.rs"]
 mod debug_console;
+#[path = "units/denied_tool_label.rs"]
+mod denied_tool_label;
 #[path = "units/departed_session_callbacks.rs"]
 mod departed_session_callbacks;
 #[path = "units/dir_complete.rs"]
@@ -790,6 +792,10 @@ mod system_proxy;
 mod tab_bar;
 #[path = "units/tab_cells.rs"]
 mod tab_cells;
+#[path = "units/table_cell_glyphs.rs"]
+mod table_cell_glyphs;
+#[path = "units/table_cell_rectangle.rs"]
+mod table_cell_rectangle;
 #[path = "units/terminal_cwd.rs"]
 mod terminal_cwd;
 #[path = "units/terminal_notifier.rs"]

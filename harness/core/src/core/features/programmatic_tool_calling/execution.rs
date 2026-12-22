@@ -75,18 +75,6 @@ pub(super) fn start_program_execution(
     )
 }
 
-enum ProgramToolResultDisposition {
-    Commit {
-        call: ExternalToolCall,
-        duration_ms: Option<u64>,
-    },
-    AwaitPostHook {
-        call: ExternalToolCall,
-        hook_binding_ids: Vec<String>,
-        duration_ms: Option<u64>,
-    },
-}
-
 struct ClassifiedProgramInput {
     accepted_result: Option<AcceptedProgramResult>,
     transition: ProgramInputTransition,
@@ -585,17 +573,12 @@ fn unstarted_tool_result(error: &Value) -> ToolResult {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    ToolResult::Failure {
-        content: text_content(message.clone()),
-        structured_content: StructuredContent::Absent,
-        meta: None,
-        error: ProtocolError {
-            code: program_error_code(error),
-            message,
-            retryable: false,
-            details: error.get("details").cloned().unwrap_or(Value::Null),
-        },
-    }
+    hook_failure_tool_result(ProtocolError {
+        code: program_error_code(error),
+        message,
+        retryable: false,
+        details: error.get("details").cloned().unwrap_or(Value::Null),
+    })
 }
 
 /// The protocol code of a program error: a `ToolError` keeps the failed tool's code; other
@@ -1130,28 +1113,6 @@ impl ProgramExecution {
         )
     }
 
-    fn tool_result_disposition(
-        &self,
-        context: ProgramContext<'_>,
-        action_id: &str,
-        reported_duration_ms: Option<u64>,
-        now_unix_ms: u64,
-    ) -> Option<ProgramToolResultDisposition> {
-        let pending = self.pending_operation(action_id)?;
-        let call = pending.call.clone();
-        let duration_ms = pending.result_duration_ms(reported_duration_ms, now_unix_ms);
-        let hook_binding_ids = context.post_hook_binding_ids(&call);
-        Some(if hook_binding_ids.is_empty() {
-            ProgramToolResultDisposition::Commit { call, duration_ms }
-        } else {
-            ProgramToolResultDisposition::AwaitPostHook {
-                call,
-                hook_binding_ids,
-                duration_ms,
-            }
-        })
-    }
-
     fn classify_input(
         &self,
         context: ProgramContext<'_>,
@@ -1164,36 +1125,26 @@ impl ProgramExecution {
                 result,
                 reported_duration_ms,
             } => {
-                let disposition = self
-                    .tool_result_disposition(context, &action_id, reported_duration_ms, now_unix_ms)
-                    .ok_or_else(|| {
-                        CoreError::invariant("pending program tool operation was not found")
-                    })?;
-                let result = match &disposition {
-                    ProgramToolResultDisposition::Commit { call, .. } => {
-                        self.within_result_limits(call, result, false)
+                let pending = self.pending_operation(&action_id).ok_or_else(|| {
+                    CoreError::invariant("pending program tool operation was not found")
+                })?;
+                let call = pending.call.clone();
+                let duration_ms = pending.result_duration_ms(reported_duration_ms, now_unix_ms);
+                let hook_binding_ids = context.post_hook_binding_ids(&call);
+                let awaiting_post_hook = !hook_binding_ids.is_empty();
+                let result = self.within_result_limits(&call, result, awaiting_post_hook);
+                Ok(if hook_binding_ids.is_empty() {
+                    ClassifiedProgramInput {
+                        accepted_result: Some(accepted_program_result(
+                            call,
+                            result.clone(),
+                            duration_ms,
+                        )),
+                        transition: ProgramInputTransition::Resume { action_id, result },
+                        warning: None,
                     }
-                    ProgramToolResultDisposition::AwaitPostHook { call, .. } => {
-                        self.within_result_limits(call, result, true)
-                    }
-                };
-                Ok(match disposition {
-                    ProgramToolResultDisposition::Commit { call, duration_ms } => {
-                        ClassifiedProgramInput {
-                            accepted_result: Some(accepted_program_result(
-                                call,
-                                result.clone(),
-                                duration_ms,
-                            )),
-                            transition: ProgramInputTransition::Resume { action_id, result },
-                            warning: None,
-                        }
-                    }
-                    ProgramToolResultDisposition::AwaitPostHook {
-                        hook_binding_ids,
-                        duration_ms,
-                        ..
-                    } => ClassifiedProgramInput {
+                } else {
+                    ClassifiedProgramInput {
                         accepted_result: None,
                         transition: ProgramInputTransition::AwaitPostHook {
                             action_id,
@@ -1202,7 +1153,7 @@ impl ProgramExecution {
                             duration_ms,
                         },
                         warning: None,
-                    },
+                    }
                 })
             }
             ProgramInput::ApprovalResult { action_id, result } => {
@@ -1516,17 +1467,12 @@ fn within_nested_result_limit(result: ToolResult) -> ToolResult {
 }
 
 fn result_too_large(code: &str, message: String, limit_bytes: usize) -> ToolResult {
-    ToolResult::Failure {
-        content: text_content(message.clone()),
-        structured_content: StructuredContent::default(),
-        meta: None,
-        error: ProtocolError {
-            code: code.to_string(),
-            message,
-            retryable: false,
-            details: json!({ "limit_bytes": limit_bytes }),
-        },
-    }
+    hook_failure_tool_result(ProtocolError {
+        code: code.to_string(),
+        message,
+        retryable: false,
+        details: json!({ "limit_bytes": limit_bytes }),
+    })
 }
 
 pub(super) fn serialized_len(value: &impl serde::Serialize) -> usize {

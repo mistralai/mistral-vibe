@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use crate::core::config::{
@@ -40,6 +42,7 @@ impl ResolvedProgramTools {
         }
         let accepted = AcceptedProgramGroups::compose(config);
         let offers_discovery = accepted.offers_discovery();
+        let skill_groups = accepted.skill_listing_groups(config);
         let mut tool_group_inventory_prompt_section = if offers_discovery {
             render_tool_group_inventory_prompt(
                 &accepted,
@@ -103,6 +106,12 @@ impl ResolvedProgramTools {
                 notice.connector_id,
             );
         }
+        discovery.set_connector_skills(
+            &config.settings.prompts.skills.search_note,
+            config
+                .tool_groups()
+                .filter(|group| skill_groups.contains(&group.name)),
+        );
 
         (
             Self {
@@ -155,6 +164,18 @@ pub(crate) fn offers_discovery(config: &HarnessConfig) -> bool {
         && AcceptedProgramGroups::compose(config).offers_discovery()
 }
 
+/// The caller tool groups whose skills `search_tool_functions` lists: those with skills and tools
+/// the model can call, in a Session that offers discovery. The skills of another group are in no
+/// list, as the tools of a group with only direct tools are not in search results.
+pub(crate) fn skill_listing_tool_groups(config: &HarnessConfig) -> BTreeSet<String> {
+    if !config.settings.tools.programmatic.is_enabled()
+        || config.tool_groups().all(|group| group.skills.is_empty())
+    {
+        return BTreeSet::new();
+    }
+    AcceptedProgramGroups::compose(config).skill_listing_groups(config)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct AcceptedProgramGroups {
     callable: Vec<CallableProgramGroup>,
@@ -163,6 +184,23 @@ struct AcceptedProgramGroups {
 }
 
 impl AcceptedProgramGroups {
+    /// The caller's callable groups that have skills.
+    fn skill_listing_groups(&self, config: &HarnessConfig) -> BTreeSet<String> {
+        if !self.offers_discovery() {
+            return BTreeSet::new();
+        }
+        let callable = self
+            .callable
+            .iter()
+            .map(|group| group.namespace.as_str())
+            .collect::<BTreeSet<_>>();
+        config
+            .tool_groups()
+            .filter(|group| !group.skills.is_empty() && callable.contains(group.name.as_str()))
+            .map(|group| group.name.clone())
+            .collect()
+    }
+
     fn offers_discovery(&self) -> bool {
         self.callable
             .iter()

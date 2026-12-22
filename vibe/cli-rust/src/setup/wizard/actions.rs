@@ -157,10 +157,8 @@ async fn submit_api_key(
     // non-default browser auth host or split-horizon connector API base.
     let custom_domain = context::configured_custom_target(&wizard.context.provider).is_some();
     if wizard.context.provider.allow_mistral_api_key_setup == Some(false) && !custom_domain {
-        wizard.api_key_input.validation = super::ValidationState::Invalid(
-            "OIDC mode requires browser sign-in; disable VIBE_CLI_OIDC_ENABLED to use an API key"
-                .into(),
-        );
+        wizard.api_key_input.validation =
+            super::ValidationState::Invalid("OIDC mode requires browser sign-in.".into());
         return None;
     }
     let outcome = match rpc::store_credential(

@@ -39,7 +39,7 @@ pub fn footer_usage(app: &App) -> Option<Usage> {
 }
 
 /// Whether the active model's account is a Vibe key's chat plan, the one billing gauges.
-fn vibe_key(app: &App) -> bool {
+pub(crate) fn vibe_key(app: &App) -> bool {
     app.whoami
         .hit(account_model(app))
         .and_then(|reads| reads.account.pointer("/plan/kind"))

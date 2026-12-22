@@ -96,11 +96,15 @@ pub enum RunOutcome {
     },
 }
 
+/// Owned by the loop so exiting mid-connect also cancels election and fallback.
+pub type Connecting = futures::future::RemoteHandle<Result<crate::shared_server::Started>>;
+
 pub struct EventLoop {
     pub terminal: crate::terminal::Tui,
     pub terminal_guard: crate::terminal::TerminalGuard,
     pub app: App,
     pub client: Arc<Client>,
+    pub connecting: Option<Connecting>,
     /// The live app-server; the missing-key wizard replaces it with a fresh private child.
     pub server: Option<crate::server::ServerHandle>,
     /// The launch used for the first spawn; reused by that replacement.
@@ -108,7 +112,7 @@ pub struct EventLoop {
     pub config_tx: mpsc::Sender<config::Loaded>,
     pub sources: EventSources,
     pub input: mpsc::Receiver<crossterm::event::Event>,
-    /// Input the terminal sent before the loop existed, handled first, oldest first.
+    /// Pending input carried across the onboarding round.
     pub held_input: Vec<crossterm::event::Event>,
     /// Pauses `input` while the external editor owns the terminal.
     pub input_reader: crate::terminal_events::Reader,
@@ -187,9 +191,9 @@ impl EventLoop {
 
     /// Run to an exit; the summary is read only on a clean exit, the only case
     /// that prints the resume block.
-    pub async fn run(mut self) -> RunOutcome {
+    pub async fn run(mut self, timings: &mut crate::startup::StartupRecorder) -> RunOutcome {
         self.follow_width();
-        let (result, quit_reason) = match self.steady().await {
+        let (result, quit_reason) = match self.steady(timings).await {
             Ok(LoopExit::Quit(reason)) => (Ok(()), Some(reason)),
             Ok(LoopExit::NeedsOnboarding { provider, env_key }) => {
                 return RunOutcome::NeedsOnboarding {

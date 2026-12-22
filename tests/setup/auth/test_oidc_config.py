@@ -10,6 +10,7 @@ from vibe.setup.auth._oidc_config import (
     OidcConfig,
     OidcError,
     RegisteredAudienceAlias,
+    has_graphical_display,
     is_explicit_oidc_flow,
     is_ssh_session,
     oidc_enabled,
@@ -26,9 +27,8 @@ def clean_oidc_env(monkeypatch):
             monkeypatch.delenv(name)
 
 
-def test_flag_alone_selects_dedicated_production_registration(monkeypatch):
+def test_default_env_selects_dedicated_production_registration():
     # Producer: sre-infra PR #10140, docs/runbooks/vibe-oidc/vibe-code-cli-production.json.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     config = OidcConfig.from_env()
     assert config.issuer == "https://auth.mistral.ai"
     assert config.client_id == "829da7e7-628f-4795-829a-8cca609c76d4"
@@ -43,9 +43,7 @@ def test_flag_alone_selects_dedicated_production_registration(monkeypatch):
     )
 
 
-def test_prod_regional_api_origins_are_subset_of_public_regional_mistral_hosts(
-    monkeypatch,
-):
+def test_prod_regional_api_origins_are_subset_of_public_regional_mistral_hosts():
     """Prod OIDC regional origins must stay a subset of public regional routing hosts.
 
     ``_CLI_REGISTRATIONS`` is hardcoded on purpose: a region joins it only once
@@ -54,7 +52,6 @@ def test_prod_regional_api_origins_are_subset_of_public_regional_mistral_hosts(
     without pressuring future additions to ``PUBLIC_REGIONAL_MISTRAL_API_HOSTS``
     into prematurely widening the OIDC token allowlist.
     """
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     config = OidcConfig.from_env()
     assert set(config.regional_api_origins) <= {
         f"https://{host}" for host in PUBLIC_REGIONAL_MISTRAL_API_HOSTS
@@ -63,7 +60,6 @@ def test_prod_regional_api_origins_are_subset_of_public_regional_mistral_hosts(
 
 def test_staging_issuer_selects_dedicated_staging_registration(monkeypatch):
     # Producer: sre-infra PR #10140, docs/runbooks/vibe-oidc/vibe-code-cli-staging.json.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.globalaegis.net")
     config = OidcConfig.from_env()
     assert config.issuer == "https://auth.globalaegis.net"
@@ -77,7 +73,6 @@ def test_staging_issuer_selects_dedicated_staging_registration(monkeypatch):
 
 
 def test_explicit_registration_overrides_remain_available(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "another-cli")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "")
     config = OidcConfig.from_env()
@@ -118,7 +113,6 @@ def test_custom_audience_override_does_not_inherit_registration_aliases(
     expected_regional: tuple[str, ...],
     expected_web: tuple[str, ...],
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", audience)
     config = OidcConfig.from_env()
     assert config.regional_api_origins == expected_regional
@@ -226,7 +220,6 @@ def test_registered_audience_alias_maps_web_and_regional_api_origins(
     "audience", ["http://api.mistral.ai", "https://user:pw@api.mistral.ai"]
 )
 def test_audience_receiving_id_tokens_must_be_https(monkeypatch, audience):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", audience)
     with pytest.raises(OidcError, match="HTTPS"):
         OidcConfig.from_env()
@@ -234,20 +227,17 @@ def test_audience_receiving_id_tokens_must_be_https(monkeypatch, audience):
 
 @pytest.mark.parametrize("audience", ["https://[::1", "https://api.mistral.ai:99999"])
 def test_malformed_oidc_audience_url_raises_oidc_error(monkeypatch, audience):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", audience)
     with pytest.raises(OidcError, match="Invalid OIDC URL"):
         OidcConfig.from_env()
 
 
 def test_loopback_audience_may_use_http_for_local_testing(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "http://127.0.0.1:8000")
     assert OidcConfig.from_env().audience == "http://127.0.0.1:8000"
 
 
 def test_unknown_issuer_requires_explicit_client_id(monkeypatch):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
     with pytest.raises(OidcError, match="CLIENT_ID"):
         OidcConfig.from_env()
@@ -257,9 +247,10 @@ def test_unknown_issuer_requires_explicit_client_id(monkeypatch):
 
 @pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
 @pytest.mark.parametrize(
-    "raw_value", [None, "", "  ", "1", "true", "TRUE", "yes", "on", "maybe"]
+    "raw_value",
+    [None, "", "0", "false", "FALSE", "no", "off", "1", "true", "yes", "on"],
 )
-def test_oidc_enabled_by_default_and_for_non_disable_values(
+def test_oidc_enabled_ignores_removed_kill_switch_for_registered_issuers(
     monkeypatch: pytest.MonkeyPatch, platform: str, raw_value: str | None
 ) -> None:
     monkeypatch.setattr(sys, "platform", platform)
@@ -273,19 +264,28 @@ def test_oidc_enabled_by_default_and_for_non_disable_values(
     assert OidcConfig.from_env().issuer == "https://auth.mistral.ai"
 
 
-@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
-@pytest.mark.parametrize(
-    "raw_value", ["0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF"]
-)
-def test_explicit_rollback_values_disable_oidc(
-    monkeypatch: pytest.MonkeyPatch, platform: str, raw_value: str
+def test_oidc_enabled_reflects_issuer_client_registration(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sys, "platform", platform)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     assert oidc_enabled() is False
-    assert oidc_enabled(environ={"VIBE_CLI_OIDC_ENABLED": raw_value}) is False
-    with pytest.raises(OidcError, match="disabled"):
-        OidcConfig.from_env()
+    assert (
+        oidc_enabled(environ={"VIBE_CLI_OIDC_ISSUER": "https://issuer.example"})
+        is False
+    )
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "custom-client")
+    assert oidc_enabled() is True
+    assert (
+        oidc_enabled(
+            environ={
+                "VIBE_CLI_OIDC_ISSUER": "https://issuer.example",
+                "VIBE_CLI_OIDC_CLIENT_ID": "custom-client",
+            }
+        )
+        is True
+    )
 
 
 @pytest.mark.parametrize(
@@ -469,3 +469,22 @@ def test_oidc_flow_helpers_read_session_variables_over_process_environ(
     ):
         assert is_explicit_oidc_flow() is True
         assert resolve_oidc_flow(platform="darwin") == "browser"
+
+
+def test_has_graphical_display_handles_x11_wayland_whitespace_and_session_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert has_graphical_display({}) is False
+    assert has_graphical_display({"DISPLAY": "   ", "WAYLAND_DISPLAY": "\t"}) is False
+    assert has_graphical_display({"DISPLAY": ":0"}) is True
+    assert has_graphical_display({"WAYLAND_DISPLAY": "wayland-0"}) is True
+
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    assert has_graphical_display() is True
+    with using_session_environment(SessionEnvironment.from_client({})):
+        assert has_graphical_display() is False
+    with using_session_environment(
+        SessionEnvironment.from_client({"WAYLAND_DISPLAY": "wayland-0"})
+    ):
+        assert has_graphical_display() is True

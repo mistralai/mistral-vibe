@@ -94,11 +94,7 @@ from vibe.app_server._history_pages import (
     resolve_cursor,
 )
 from vibe.app_server._loop_prompt import SCHEDULED_LOOP_DISPLAY_BLOCK
-from vibe.app_server._provided_tools import (
-    USER_QUESTION,
-    VIBE_SMART_APPROVE_EXCLUDED_MODES,
-    VIBE_TOOL_GROUP,
-)
+from vibe.app_server._provided_tools import USER_QUESTION, VIBE_TOOL_GROUP
 from vibe.app_server._session_api_commands import (
     SessionApiCommands,
     SessionEventGapError,
@@ -2519,22 +2515,19 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                         # A declared subagent's calls follow its profile's
                         # rules within the root's, as a local child's do, as
                         # of the last agents rescan. ``"always"`` client tools
-                        # are pinned to ``"allow"``, while origin-scoped client
-                        # tools and Smart-Approve-excluded Vibe tools
-                        # (``web_search``, ``web_fetch``) are pinned to
-                        # ``"ask"``; tool-scoped ``"ask"`` client tools and all
-                        # other app-server tools are omitted so they take
-                        # ``provided_default``.
+                        # are pinned to ``"allow"`` and origin-scoped client
+                        # tools to ``"ask"``; tool-scoped ``"ask"`` client tools
+                        # are omitted so they take ``provided_default``. Vibe's
+                        # own tools are pinned to ``"ask"``, as the local
+                        # runtime declares them: the resolver decides each,
+                        # then the user, never Smart Approve.
                         profile_resolver=profile_resolver,
                         builtin_modes=lambda: cast(
                             Mapping[str, ToolMode], adapter._adapter_config.tool_modes
                         ),
                         provided_modes=lambda: {
                             **adapter._context.client_tools.pinned_modes(),
-                            VIBE_TOOL_GROUP: cast(
-                                Mapping[str, ToolMode],
-                                VIBE_SMART_APPROVE_EXCLUDED_MODES,
-                            ),
+                            VIBE_TOOL_GROUP: "ask",
                         },
                         provided_default=lambda: (
                             adapter._adapter_config.provided_tool_mode

@@ -27,11 +27,13 @@ fn a_pre_agent_hook_keeps_the_first_catalogs_ahead_of_the_history() {
     let hook = runtime
         .apply(
             user_message("turn", "now", "queue"),
-            running("turn").dispatch(hook_call(
-                "pre_agent_turn",
-                &["review-hook"],
-                json!({"user_content": [{"type": "text", "text": "now"}]}),
-            )),
+            running("turn")
+                .dispatch(hook_call(
+                    "pre_agent_turn",
+                    &["review-hook"],
+                    json!({"user_content": [{"type": "text", "text": "now"}]}),
+                ))
+                .observe(turn_started("turn", "now")),
         )
         .only_action();
     let action = runtime
@@ -42,8 +44,8 @@ fn a_pre_agent_hook_keeps_the_first_catalogs_ahead_of_the_history() {
                 json!({"type": "continue", "user_content": [{"type": "text", "text": "now"}]}),
             ),
             running("turn")
-                .dispatch(llm_call(0))
-                .observe(turn_started("turn", "now")),
+                .observe(turn_input_settled_committed("turn", "now"))
+                .dispatch(llm_call(0)),
         )
         .only_action();
 

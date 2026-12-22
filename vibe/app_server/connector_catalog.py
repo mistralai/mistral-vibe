@@ -92,6 +92,7 @@ from vibe.core.platform_auth import (
 )
 from vibe.core.platform_auth._mistral import (
     credential_request,
+    is_cli_oidc_sign_in_expired,
     mistral_credentials,
     resolve_snapshot,
 )
@@ -145,11 +146,17 @@ _BUILTIN_CONNECTOR_NAMES = frozenset({
     "code_interpreter",
     "image_generation",
     "unified_search",
+    "weather",
+    "finance",
 })
 # Search tools on the builtin `web_search` connector are superseded by native
 # `vibe.web_search` (Conversations API) and must never be re-exposed even when
 # native `web_search` is disabled. `open_url` stays available until native
-# `vibe.web_fetch` replaces it.
+# `vibe.web_fetch` replaces it. `weather_search` and `finance_search` move to the
+# builtin `weather` and `finance` connectors (COE-1268), which Vibe does not
+# request from bootstrap: the Conversations API's `web_search` tool reaches them,
+# so native `vibe.web_search` supersedes them too. They stay listed here while
+# the `web_search` server still serves them.
 _WEB_SEARCH_CONNECTOR_EXCLUDED_TOOLS = frozenset({
     "web_search",
     "news_search",
@@ -1036,6 +1043,16 @@ class ConnectorCatalogService:
         key = await _resolve_provider_async(
             context.orchestrator.config, self._credentials
         )
+        if (
+            key is None
+            and params.session_id is not None
+            and await asyncio.to_thread(
+                _cli_sign_in_expired, context.orchestrator.config, self._credentials
+            )
+        ):
+            raise RequestFailure(
+                ProtocolErrorCode.INTERNAL_ERROR, _CLI_SIGN_IN_EXPIRED_ERROR
+            )
         try:
             if params.session_id is None:
                 catalog = await self._shared.refresh_all(key)
@@ -1753,6 +1770,10 @@ class ConnectorCatalogService:
         """
         key = await _resolve_provider_async(orchestrator.config, self._credentials)
         if key is None:
+            if await asyncio.to_thread(
+                _cli_sign_in_expired, orchestrator.config, self._credentials
+            ):
+                raise ConnectorCatalogUnavailableError(_CLI_SIGN_IN_EXPIRED_ERROR)
             return None
         if force_refresh:
             return await self._shared.refresh(key)
@@ -2054,6 +2075,21 @@ def _resolve_provider(
         builtins=builtins,
         principal=principal,
     )
+
+
+_CLI_SIGN_IN_EXPIRED_ERROR: Final = (
+    "Your Mistral sign-in has expired. Run `/login` (or `vibe --setup`) "
+    "to sign in again."
+)
+
+
+def _cli_sign_in_expired(
+    config: VibeConfigSchema, credentials: PlatformCredentialFactory | None = None
+) -> bool:
+    """Whether connectors are off because the CLI's Mistral sign-in is gone,
+    as after a rejected refresh, rather than because none was ever needed.
+    """
+    return config.enable_connectors and is_cli_oidc_sign_in_expired(config, credentials)
 
 
 async def _resolve_provider_async(

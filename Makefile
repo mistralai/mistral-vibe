@@ -23,7 +23,13 @@ QUIET ?=
 QUIET_FLAGS = $(if $(QUIET),-q,)
 NEXTEST_QUIET = $(if $(QUIET),--status-level none --final-status-level fail,)
 
-.PHONY: start run build build_test build_debug release fmt fmt_check lint lint_test check clean sweep test test_rust test_golden store_golden profile-stress view-stress
+# CI: a `make nextest_archive` of the test binaries, which test_rust then runs
+# instead of compiling them. It is extracted into vibe/cli-rust/target, where the
+# binaries' compiled-in paths (env!("CARGO_BIN_EXE_vibe-rs")) point, so it only
+# works in a checkout at the path it was built in.
+NEXTEST_ARCHIVE ?=
+
+.PHONY: start run build build_test build_debug release fmt fmt_check lint lint_test check clean sweep test test_rust nextest_archive test_golden store_golden profile-stress view-stress
 
 # The golden snapshot pytest run, shared by `test` and `test_golden`.
 GOLDEN_CMD = uv run --no-project --with "pyte==0.8.2" --with "rich==15.0.0" --with pytest --with pytest-timeout --with pytest-xdist \
@@ -79,8 +85,21 @@ sweep:          ## Delete incremental sessions older than 7 days
 
 test_rust:      ## Rust tests: pure `units` in one libtest process, the rest via cargo-nextest
 	@cargo nextest --version >/dev/null 2>&1 || { echo "cargo-nextest missing: cargo install cargo-nextest --locked --version 0.9.146"; exit 1; }
+ifeq ($(NEXTEST_ARCHIVE),)
 	cargo nextest run $(M) $(TEST_CARGO_FLAGS) -E 'not binary(units)' $(NEXTEST_QUIET)
 	cargo test $(M) $(TEST_CARGO_FLAGS) --test units $(QUIET_FLAGS)
+else
+	mkdir -p vibe/cli-rust/target/tmp
+	cargo nextest run --archive-file $(NEXTEST_ARCHIVE) --workspace-remap vibe/cli-rust --extract-to vibe/cli-rust --extract-overwrite -E 'not binary(units)' $(NEXTEST_QUIET)
+	cd vibe/cli-rust && set -- target/debug/deps/units-*; [ $$# -eq 1 ] || { echo "expected one units test binary, found: $$*"; exit 1; }; "./$$1" $(QUIET_FLAGS)
+endif
+
+# Line tables only: a smaller archive for CI to download, while panics and
+# backtraces still carry file:line.
+nextest_archive: ## CI: archive the Rust test binaries into NEXTEST_ARCHIVE (a .tar.zst) for test_rust
+	@test -n "$(NEXTEST_ARCHIVE)" || { echo "set NEXTEST_ARCHIVE=<file>.tar.zst"; exit 1; }
+	CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only \
+		cargo nextest archive $(M) $(TEST_CARGO_FLAGS) --archive-file $(NEXTEST_ARCHIVE)
 
 test: build_test test_rust  ## Rust tests, then golden snapshots
 	rm -rf client-e2e/goldens/_live

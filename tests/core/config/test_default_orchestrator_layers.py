@@ -678,3 +678,162 @@ class TestGrowthBookTurnsOnTheSharedAppServer:
         await set_variants_and_reload(orch, layer, {})
 
         assert orch.config.experimental_shared_app_server is False
+
+
+class TestTargetRuntimeIgnoresProjectAndAgentConfigs:
+    @staticmethod
+    async def _with_growthbook(on: object) -> ConfigOrchestrator[VibeConfigSchema]:
+        orch = await build_default_orchestrator()
+        layer = orch.get_layer(GrowthbookLayer.NAME)
+        assert isinstance(layer, GrowthbookLayer)
+        await set_variants_and_reload(
+            orch, layer, {ExperimentName.TARGET_RUNTIME.value: on}
+        )
+        return orch
+
+    @pytest.mark.asyncio
+    async def test_it_is_off_by_default(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_target_runtime is False
+
+    @pytest.mark.asyncio
+    async def test_a_project_config_cannot_turn_it_on_and_is_told_so(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+        _write_project_config(
+            tmp_working_directory, {"experimental_target_runtime": True}
+        )
+        trusted_folders_manager.add_trusted(_project_vibe_dir(tmp_working_directory))
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_target_runtime is False
+        assert any(
+            "project's .vibe/config.toml sets experimental_target_runtime" in warning
+            for warning in orch.config.validation_warnings
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_project_config_cannot_turn_it_off(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+        _write_user_config(config_dir, {"experimental_target_runtime": True})
+        _write_project_config(
+            tmp_working_directory, {"experimental_target_runtime": False}
+        )
+        trusted_folders_manager.add_trusted(_project_vibe_dir(tmp_working_directory))
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_target_runtime is True
+        assert orch.config.origin_of("experimental_target_runtime") == "user-toml"
+
+    @pytest.mark.asyncio
+    async def test_the_user_config_turns_it_on(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+        _write_user_config(config_dir, {"experimental_target_runtime": True})
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_target_runtime is True
+        assert orch.config.origin_of("experimental_target_runtime") == "user-toml"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("user", "env", "expected"), [(False, "true", True), (True, "false", False)]
+    )
+    async def test_the_environment_variable_overrides_user_and_project_configs(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        user: bool,
+        env: str,
+        expected: bool,
+    ) -> None:
+        _write_user_config(config_dir, {"experimental_target_runtime": user})
+        _write_project_config(
+            tmp_working_directory, {"experimental_target_runtime": not expected}
+        )
+        trusted_folders_manager.add_trusted(_project_vibe_dir(tmp_working_directory))
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", env)
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_target_runtime is expected
+        assert orch.config.origin_of("experimental_target_runtime") == "environment"
+
+    @pytest.mark.asyncio
+    async def test_environment_keeps_target_runtime_while_dropping_shared_app_server(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true")
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_SHARED_APP_SERVER", "true")
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_target_runtime is True
+        assert orch.config.origin_of("experimental_target_runtime") == "environment"
+        assert orch.config.experimental_shared_app_server is False
+        assert orch.config.origin_of("experimental_shared_app_server") == "default"
+
+    @pytest.mark.asyncio
+    async def test_growthbook_turns_it_on(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+
+        orch = await self._with_growthbook(True)
+
+        assert orch.config.experimental_target_runtime is True
+        assert orch.config.origin_of("experimental_target_runtime") == "growthbook"
+
+    @pytest.mark.asyncio
+    async def test_runtime_overrides_still_work(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+
+        orch = await build_default_orchestrator(
+            data={"experimental_target_runtime": True}
+        )
+
+        assert orch.config.experimental_target_runtime is True
+        assert orch.config.origin_of("experimental_target_runtime") == "overrides"
+
+    @pytest.mark.asyncio
+    async def test_an_agent_profile_cannot_turn_it_on(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.core.config.layers.agent_profile import AgentProfileLayer
+
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+        orch = await build_default_orchestrator()
+        orch.replace_or_append_layer(
+            AgentProfileLayer.NAME,
+            AgentProfileLayer(
+                data={"experimental_target_runtime": True}, profile_name="x"
+            ),
+        )
+        await orch.reload()
+
+        assert orch.config.experimental_target_runtime is False
+        assert any(
+            "agent profile sets experimental_target_runtime" in warning
+            for warning in orch.config.validation_warnings
+        )

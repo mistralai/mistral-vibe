@@ -1,17 +1,27 @@
 //! Table assembly from the pulldown-cmark event stream.
 
+use pulldown_cmark::Alignment;
+
 use super::{Block, Sc};
 
-/// A table being assembled: headers, rows, the row in progress, and head flag.
+/// A table being assembled from its column alignments and cells.
 #[derive(Default)]
 pub(super) struct TableB {
-    pub headers: Vec<Vec<Sc>>,
-    pub rows: Vec<Vec<Vec<Sc>>>,
+    alignments: Vec<Alignment>,
+    headers: Vec<Vec<Sc>>,
+    rows: Vec<Vec<Vec<Sc>>>,
     row: Vec<Vec<Sc>>,
     in_head: bool,
 }
 
 impl TableB {
+    pub fn new(alignments: Vec<Alignment>) -> Self {
+        Self {
+            alignments,
+            ..Self::default()
+        }
+    }
+
     pub fn start_head(&mut self) {
         self.in_head = true;
     }
@@ -34,6 +44,7 @@ impl TableB {
 
     pub fn finish(self) -> Block {
         Block::Table {
+            alignments: self.alignments,
             headers: self.headers,
             rows: self.rows,
         }

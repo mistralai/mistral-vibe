@@ -575,6 +575,7 @@ class _RecordingSource:
         credentials=None,
         http_transport_pool=None,
         launch_context=None,
+        completion_backend=None,
     ):
         self.asked.append([model.name for model in models])
         self.launch_contexts.append(launch_context)

@@ -137,6 +137,21 @@ pub fn slash_command_clicked(app: &App, command: &str, entry_point: &str) {
     );
 }
 
+/// Note a copy of the current selection on its surface and return its `source`: the code preview, a table cell rectangle, or none.
+pub fn note_copy_source(app: &mut App) -> Option<&'static str> {
+    let preview = crate::code_preview::telemetry::note_copy(app);
+    let table_cell = app
+        .selection
+        .region
+        .as_ref()
+        .and_then(|region| region.table_cell.as_ref());
+    preview.or_else(|| {
+        table_cell
+            .filter(|cell| cell.is_rectangle())
+            .map(|_| crate::selection::TABLE_CELLS_COPY_SOURCE)
+    })
+}
+
 /// A copy; `source` names the surface it came from where one is tagged, such as `code_preview`.
 pub fn user_copied_text(app: &App, text: &str, source: Option<&str>) {
     let mut properties = bmap(json!({"text_length": text.chars().count()}));

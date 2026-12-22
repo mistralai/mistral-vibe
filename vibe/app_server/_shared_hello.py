@@ -51,8 +51,10 @@ type HelloIntent = Literal["connect", "status", "stop"]
 # ``bad_hello``: a first line that is not a hello v1 of a known intent.
 # ``overloaded``: more peers wait for their access checks than the server
 # checks in time; says nothing about who the peer is.
+# ``check_failed``: an access check raised, a bug in the server; says
+# nothing about who the peer is either.
 type HelloError = Literal[
-    "build_mismatch", "not_allowed", "busy", "bad_hello", "overloaded"
+    "build_mismatch", "not_allowed", "busy", "bad_hello", "overloaded", "check_failed"
 ]
 # A peer of another user gets no answer at all: the listener closes the
 # connection before any hello.
@@ -112,10 +114,12 @@ class PeerChecks(Protocol):
 
     Each check may read the OS (process tree, executable): it is awaited, so
     a slow one runs off the event loop and never holds up the sessions the
-    server runs. A check that raises, or does not end within the hello
-    timeout, refuses the peer with its own reason. One that raises
-    :class:`ChecksOverloaded`, because too many peers wait to be checked,
-    refuses it as ``overloaded``.
+    server runs. A check that does not end within the hello timeout refuses
+    the peer with its own reason. One that raises :class:`ChecksOverloaded`,
+    because too many peers wait to be checked, refuses it as ``overloaded``;
+    one that raises anything else refuses it as ``check_failed``. A check
+    that cannot tell, such as when it cannot read the process tree, returns
+    its own reason rather than raise.
     """
 
     async def before_hello(self, peer: HelloPeer) -> NotAllowedReason | None:
@@ -192,14 +196,17 @@ def _refusal(error: HelloError, **fields: Any) -> dict[str, Any]:
     return _answer(ok=False, error=error, **fields)
 
 
-# Why a check refused its peer: a reason about who it is, or ``overloaded``.
-type _Refused = NotAllowedReason | Literal["overloaded"]
+# Why a check refused its peer: a reason about who it is, or a hello error
+# that says nothing about it.
+type _Refused = NotAllowedReason | Literal["overloaded", "check_failed"]
 
 
 def _refused_peer(refused: _Refused) -> dict[str, Any]:
-    if refused == "overloaded":
-        return _refusal("overloaded")
-    return _refusal("not_allowed", reason=refused)
+    match refused:
+        case "overloaded" | "check_failed":
+            return _refusal(refused)
+        case _:
+            return _refusal("not_allowed", reason=refused)
 
 
 class HelloGreeter:
@@ -251,11 +258,13 @@ class HelloGreeter:
             peer, lambda: self._checks.before_hello(peer), "started_by_a_session"
         )
         if refused is not None:
-            logger.warning(
-                "Shared app server refused pid %s before its hello: %s",
-                peer.pid,
-                refused,
-            )
+            # ``_check`` logged a crash already, as a bug rather than a refusal.
+            if refused != "check_failed":
+                logger.warning(
+                    "Shared app server refused pid %s before its hello: %s",
+                    peer.pid,
+                    refused,
+                )
             await _answer_last(reader, writer, _refused_peer(refused))
             return None
         request = await self._read_hello(reader, writer, peer)
@@ -273,12 +282,13 @@ class HelloGreeter:
             peer, lambda: self._checks.for_intent(peer, intent), "not_vibe_cli"
         )
         if refused is not None:
-            logger.warning(
-                "Shared app server refused %s from pid %s: %s",
-                intent,
-                peer.pid,
-                refused,
-            )
+            if refused != "check_failed":
+                logger.warning(
+                    "Shared app server refused %s from pid %s: %s",
+                    intent,
+                    peer.pid,
+                    refused,
+                )
             await _answer_last(reader, writer, _refused_peer(refused))
             return None
         match intent:
@@ -297,11 +307,12 @@ class HelloGreeter:
         failed: NotAllowedReason,
     ) -> _Refused | None:
         """``check``'s answer; ``overloaded`` when it could not start in time;
-        ``failed`` when it raises otherwise or does not end within the hello
-        timeout.
+        ``failed`` when it does not end within the hello timeout;
+        ``check_failed`` when it raises otherwise.
         """
+        timeout = asyncio.timeout(self._timeout_s)
         try:
-            async with asyncio.timeout(self._timeout_s):
+            async with timeout:
                 return await check()
         except ChecksOverloaded as e:
             logger.warning(
@@ -309,13 +320,20 @@ class HelloGreeter:
             )
             return "overloaded"
         except Exception:
-            logger.warning(
-                "Shared app server could not check pid %s: refused as %s",
+            if timeout.expired():
+                logger.warning(
+                    "Shared app server did not check pid %s within %gs: refused as %s",
+                    peer.pid,
+                    self._timeout_s,
+                    failed,
+                )
+                return failed
+            logger.exception(
+                "Shared app server failed to check pid %s, a bug: refused as "
+                "check_failed",
                 peer.pid,
-                failed,
-                exc_info=True,
             )
-            return failed
+            return "check_failed"
 
     async def _read_hello(
         self,

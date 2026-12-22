@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
+use super::hello::{CHECK_FAILED, OVERLOADED};
+
 /// Why the CLI uses a private server although it asked for the shared one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FallbackReason {
@@ -16,7 +18,8 @@ pub enum FallbackReason {
     Refused(Option<String>),
     ServerExited(Option<i32>),
     NotResponding,
-    /// A hello error: `build_mismatch`, `bad_hello`, `overloaded`, or a `not_allowed` reason.
+    /// A hello error: `build_mismatch`, `bad_hello`, `overloaded`, `check_failed`, or a
+    /// `not_allowed` reason.
     HelloRefused(String),
     InitializeFailed(String),
     /// `ok`, then the end of the stream before `initialize`, on every server started in turn.
@@ -33,11 +36,13 @@ impl FallbackReason {
             Self::Refused(_) => "refused".into(),
             Self::ServerExited(_) => "server_exited".into(),
             Self::NotResponding => "not_responding".into(),
-            // CLIs built before `overloaded` existed (VIBE-6939) report it as `not_allowed`.
+            // CLIs built before `overloaded` (VIBE-6939) or `check_failed` (VIBE-7710) existed
+            // report them as `not_allowed`.
             Self::HelloRefused(error) => match error.as_str() {
                 "build_mismatch"
                 | "bad_hello"
-                | "overloaded"
+                | OVERLOADED
+                | CHECK_FAILED
                 | "not_vibe_cli"
                 | "started_by_a_session" => error.clone(),
                 _ => "not_allowed".into(),
@@ -68,8 +73,11 @@ impl FallbackReason {
                 "the shared app server did not answer; run `vibe stop --force` if it is stuck"
                     .into()
             }
-            Self::HelloRefused(error) if error == "overloaded" => {
+            Self::HelloRefused(error) if error == OVERLOADED => {
                 "the shared app server had too many CLIs to check at once".into()
+            }
+            Self::HelloRefused(error) if error == CHECK_FAILED => {
+                "the shared app server failed while checking this CLI (see vibe.log)".into()
             }
             Self::HelloRefused(error) => {
                 format!("the shared app server refused this CLI ({error})")

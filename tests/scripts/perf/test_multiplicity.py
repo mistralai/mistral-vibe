@@ -287,6 +287,27 @@ def test_a_missing_singleton_says_it_was_not_found_rather_than_duplicated() -> N
     )
 
 
+def test_target_mcp_stdio_pool_is_optional_but_still_capped_at_one() -> None:
+    target = _report("target")
+    counts = target["scenarios"]["empty"]["snapshots"]["3_sessions"]["class_counts"]
+    del counts["MCPStdioPool"]
+    assert multiplicity.check_report(target) == []
+
+    counts["MCPStdioPool"] = 2
+    [problem] = multiplicity.check_report(target)
+    assert problem == (
+        "[target/empty/3_sessions]: MCPStdioPool has 2 live instance(s), "
+        f"expected 0..1 ({multiplicity.LAZY_SINGLETONS['MCPStdioPool']})"
+    )
+
+    local = _report("local")
+    del local["scenarios"]["empty"]["snapshots"]["3_sessions"]["class_counts"][
+        "MCPStdioPool"
+    ]
+    [local_problem] = multiplicity.check_report(local)
+    assert "MCPStdioPool has 0 live instance(s), expected 1" in local_problem
+
+
 def test_a_local_runtime_with_sessions_open_has_a_local_host() -> None:
     report = _report()
     del report["scenarios"]["empty"]["snapshots"]["3_sessions"]["class_counts"][

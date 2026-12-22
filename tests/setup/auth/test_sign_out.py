@@ -113,18 +113,13 @@ def _seed_whoami_cache() -> Path:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("oidc_flag", ["true", "false"])
 @pytest.mark.parametrize("token_store", ["file", "memory"])
 async def test_sign_out_clears_and_revokes_oidc_in_file_or_memory_store(
-    monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
-    oidc_flag: str,
-    token_store: str,
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, token_store: str
 ) -> None:
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
     monkeypatch.setenv("VIBE_TOKEN_STORE", token_store)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", oidc_flag)
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
@@ -154,7 +149,6 @@ async def test_sign_out_clears_oidc_from_keyring_and_leftover_file(
 ) -> None:
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "false")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
@@ -207,7 +201,6 @@ async def test_windows_sign_out_revokes_the_session_but_fails_while_a_keyring_le
 ) -> None:
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
@@ -270,7 +263,6 @@ async def test_windows_sign_out_flaky_keyring_read_revokes_primary_keeps_legacy_
 ) -> None:
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
@@ -555,7 +547,6 @@ async def test_sign_out_clears_local_oidc_tokens_when_revocation_is_offline(
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
     monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
@@ -646,7 +637,6 @@ async def test_sign_out_cli_succeeds_with_skip_keyring_sign_out_when_keyring_bro
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
@@ -741,7 +731,6 @@ async def test_sign_out_cli_skip_keyring_flag_still_clears_working_keyring(
 
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.delenv("VIBE_TOKEN_STORE", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
@@ -775,3 +764,64 @@ async def test_sign_out_cli_skip_keyring_flag_still_clears_working_keyring(
     assert stored == {}
     assert not AUTH_MECHANISM_FILE.path.exists()
     assert not whoami_file.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_store", [None, "keyring"], ids=["auto", "keyring"])
+async def test_sign_out_cli_fails_closed_on_keyringrc_permission_error(
+    monkeypatch: pytest.MonkeyPatch, token_store: str | None
+) -> None:
+    """Broken ``keyringrc.cfg`` must fail closed during sign-out (pointing to
+    ``VIBE_SKIP_KEYRING_SIGN_OUT=1``) without leaking the config path, and
+    succeed when retried with ``VIBE_SKIP_KEYRING_SIGN_OUT=1``.
+    """
+    import errno
+
+    from vibe.utils.keyring import SKIP_KEYRING_SIGN_OUT_ENV_VAR
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.delenv(SKIP_KEYRING_SIGN_OUT_ENV_VAR, raising=False)
+    if token_store is None:
+        monkeypatch.delenv("VIBE_TOKEN_STORE", raising=False)
+    else:
+        monkeypatch.setenv("VIBE_TOKEN_STORE", token_store)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
+    monkeypatch.setattr("vibe.utils.keyring._should_use_macos_security", lambda: False)
+
+    def _broken_keyringrc() -> object:
+        raise PermissionError(
+            errno.EACCES,
+            "Permission denied",
+            "/home/user/.config/python_keyring/keyringrc.cfg",
+        )
+
+    monkeypatch.setattr(keyring, "get_keyring", _broken_keyringrc)
+
+    GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+    set_key(GLOBAL_ENV_FILE.path, "MISTRAL_API_KEY", "sk-dotenv")
+    write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+    whoami_file = _seed_whoami_cache()
+
+    with pytest.raises(CliSignOutError) as exc_info:
+        await sign_out_cli()
+    err_msg = str(exc_info.value)
+    assert f"{SKIP_KEYRING_SIGN_OUT_ENV_VAR}=1" in err_msg
+    assert "keyringrc.cfg" not in err_msg
+    assert "Permission denied" not in err_msg
+    if token_store == "keyring":
+        assert "Could not remove OIDC credentials from keyring" in err_msg
+    assert "MISTRAL_API_KEY" not in dotenv_values(GLOBAL_ENV_FILE.path)
+    assert not AUTH_MECHANISM_FILE.path.exists()
+    assert not whoami_file.exists()
+
+    # Retrying with VIBE_SKIP_KEYRING_SIGN_OUT=1 completes local sign-out.
+    set_key(GLOBAL_ENV_FILE.path, "MISTRAL_API_KEY", "sk-dotenv")
+    monkeypatch.setenv(SKIP_KEYRING_SIGN_OUT_ENV_VAR, "1")
+    result = await sign_out_cli()
+    assert result.signed_out is True
+    assert result.cleared_api_key is True
+    assert "MISTRAL_API_KEY" not in dotenv_values(GLOBAL_ENV_FILE.path)

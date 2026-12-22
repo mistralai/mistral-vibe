@@ -39,14 +39,20 @@ pub(crate) fn start_automatic_compaction(
     turn_id: &str,
     iterations: u32,
 ) -> Result<CompactionStartResolution, CoreError> {
-    start(state, CompactionRequest::automatic(turn_id, iterations))
+    start(
+        state,
+        CompactionRequest::Automatic {
+            turn_id,
+            iterations,
+        },
+    )
 }
 
 pub(crate) fn start_manual_compaction(
     state: &mut HarnessState,
     extra_instructions: &str,
 ) -> Result<CompactionStartResolution, CoreError> {
-    start(state, CompactionRequest::manual(extra_instructions))
+    start(state, CompactionRequest::Manual { extra_instructions })
 }
 
 fn start(

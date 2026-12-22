@@ -30,6 +30,9 @@ from vibe.core.utils._windows_file_security import (
 
 SYSTEM_SID: Final = "S-1-5-18"
 ADMINISTRATORS_SID: Final = "S-1-5-32-544"
+# OWNER RIGHTS: what its ACE grants goes to the object's current owner only.
+# Python 3.12+ puts one on what ``mkdtemp`` or ``mkdir(0o700)`` makes.
+OWNER_RIGHTS_SID: Final = "S-1-3-4"
 # Every network logon: a client on another machine. A client of this machine
 # through the redirector (\\localhost\pipe\) can keep its own token, without
 # it, which is why the pipe also rejects remote clients.
@@ -85,12 +88,13 @@ def shared_parent_problem(info: SecurityInfo, user_sid: str) -> str | None:
     files (``$VIBE_HOME\\active``): owned by ``user_sid``, and only it, SYSTEM
     and Administrators may write in it or delete what it holds, as a home
     under the user's profile inherits. Inherit-only ACEs grant nothing on it.
+    An OWNER RIGHTS ACE grants the owner, checked first to be ``user_sid``.
     """
     if info.owner != user_sid:
         return f"it belongs to {info.owner or 'an unknown owner'}, not to {user_sid}"
     if info.dacl is None:
         return "it has no access control list, so everyone may write in it"
-    trusted = {user_sid, SYSTEM_SID, ADMINISTRATORS_SID}
+    trusted = {user_sid, SYSTEM_SID, ADMINISTRATORS_SID, OWNER_RIGHTS_SID}
     for ace in info.dacl:
         if ace.denies or ace.flags & INHERIT_ONLY_ACE or ace.sid in trusted:
             continue
@@ -825,6 +829,7 @@ def pipe_client_pid(handle: int) -> int:
 __all__ = [
     "ADMINISTRATORS_SID",
     "NETWORK_SID",
+    "OWNER_RIGHTS_SID",
     "SYSTEM_SID",
     "Ace",
     "DirectoryState",

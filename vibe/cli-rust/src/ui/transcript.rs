@@ -59,12 +59,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> 
     let selected = app.queue.selected.clone();
     let rewind = app.rewind.entry_id.clone();
     let raw = app.view.raw;
-    let selected_table = app
-        .selection
-        .region
-        .as_ref()
-        .and_then(|selection| selection.table_cell.as_ref())
-        .map(|selection| (selection.key.clone(), selection.head_offset()));
+    let selected_table = table_cells::SelectedCell::of(app);
     let banner = banner(app, content_w, app.view.transcript.is_empty());
     let details = layout::DetailsContext::of(app);
     let cursor = session_cursor::Cursor::of(app);

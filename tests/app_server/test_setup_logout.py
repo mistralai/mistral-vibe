@@ -70,7 +70,6 @@ async def test_setup_logout_clears_oidc_tokens_mechanism_and_whoami_cache(
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
     monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "false")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://issuer.example")
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
@@ -280,7 +279,6 @@ async def test_setup_logout_succeeds_with_broken_config_and_rebinds_cli_mechanis
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
     monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "false")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "not-a-valid-url")
     config_path = VIBE_HOME.path / "config.toml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -328,6 +326,23 @@ async def test_setup_logout_succeeds_with_broken_config_and_rebinds_cli_mechanis
     assert not AUTH_MECHANISM_FILE.path.exists()
 
 
+_CI_AND_MECHANISM_OVERRIDE_ENV_VARS = (
+    "CI",
+    "GITHUB_ACTIONS",
+    "BUILDKITE",
+    "GITLAB_CI",
+    "JENKINS_URL",
+    "CIRCLECI",
+    "TF_BUILD",
+    "VIBE_AUTH_MECHANISM",
+)
+
+
+def _clear_ci_and_mechanism_override_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in _CI_AND_MECHANISM_OVERRIDE_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.mark.asyncio
 async def test_setup_logout_rebinds_cli_mechanism_even_on_partial_sign_out_error(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
@@ -335,10 +350,10 @@ async def test_setup_logout_rebinds_cli_mechanism_even_on_partial_sign_out_error
     import keyring
     from keyring.errors import KeyringError
 
-    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    _clear_ci_and_mechanism_override_env(monkeypatch)
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.setenv("VIBE_TOKEN_STORE", "memory")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "false")
     monkeypatch.setattr("vibe.utils.keyring._should_use_macos_security", lambda: False)
     monkeypatch.setattr("vibe.utils.token_store.has_keyring_backend", lambda: False)
     monkeypatch.setattr(
@@ -349,7 +364,7 @@ async def test_setup_logout_rebinds_cli_mechanism_even_on_partial_sign_out_error
         raise KeyringError("locked")
 
     monkeypatch.setattr(keyring, "delete_password", _boom)
-    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
 
     client_transport, server_transport = memory_transport_pair()
     server = await create_harness_server(
@@ -380,21 +395,10 @@ async def test_setup_logout_rebinds_cli_mechanism_even_on_partial_sign_out_error
 async def test_setup_logout_clears_ignore_shell_api_key_and_restores_shell_key(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    _clear_ci_and_mechanism_override_env(monkeypatch)
     monkeypatch.setenv("MISTRAL_API_KEY", "sk-shell")
     monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
     monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
-    for var in (
-        "CI",
-        "GITHUB_ACTIONS",
-        "BUILDKITE",
-        "GITLAB_CI",
-        "JENKINS_URL",
-        "CIRCLECI",
-        "TF_BUILD",
-        "VIBE_AUTH_MECHANISM",
-    ):
-        monkeypatch.delenv(var, raising=False)
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
     store = OidcCredentialStore()

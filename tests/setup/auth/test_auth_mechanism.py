@@ -41,7 +41,7 @@ def _vibe_home_env_file() -> Path:
 
 
 def _oidc_tokens_json() -> str:
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     return OidcTokens(
         issuer=config.issuer,
         client_id=config.client_id,
@@ -87,28 +87,29 @@ def test_clear_persisted_mechanism_handles_os_error(
         clear_persisted_auth_mechanism(path=path, raise_on_error=True)
 
 
-def test_persisted_mechanism_wins_over_rollout_flag(
+def test_persisted_mechanism_wins_over_default(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     path = tmp_path / "auth_mechanism.json"
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
     assert effective_cli_auth_mechanism(path) is AuthMechanism.OIDC
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    # Unregistered custom issuer falls back to API_KEY when nothing is persisted.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     assert effective_cli_auth_mechanism(path) is AuthMechanism.API_KEY
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("VIBE_CLI_OIDC_ISSUER", raising=False)
     assert effective_cli_auth_mechanism(path) is AuthMechanism.OIDC
 
-    # Persisted API-key selection stays API-key even when the rollout flag is on.
+    # Persisted API-key selection stays API-key even when OIDC is registered.
     write_persisted_auth_mechanism(AuthMechanism.API_KEY, path=path)
     assert effective_cli_auth_mechanism(path) is AuthMechanism.API_KEY
 
-    # Persisted OIDC selection stays OIDC even when the rollout flag turns off.
+    # Persisted OIDC selection stays OIDC even when issuer is unregistered.
     write_persisted_auth_mechanism(AuthMechanism.OIDC, path=path)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
     assert effective_cli_auth_mechanism(path) is AuthMechanism.OIDC
 
 
@@ -156,7 +157,6 @@ def test_legacy_upgrade_preserves_dotenv_api_key_when_oidc_flag_turns_on(
     mechanism_path = tmp_path / "auth_mechanism.json"
     env_file = _vibe_home_env_file()
     env_file.write_text("MISTRAL_API_KEY=legacy-dotenv-key\n", encoding="utf-8")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
 
     assert effective_cli_auth_mechanism(mechanism_path) is AuthMechanism.API_KEY
@@ -172,7 +172,6 @@ def test_legacy_upgrade_preserves_keyring_api_key_when_oidc_flag_turns_on(
     backend = FakeKeyring()
     backend.store[_API_KEY_SLOT] = "legacy-keyring-key"
     keyring.set_keyring(backend)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
 
     assert effective_cli_auth_mechanism(mechanism_path) is AuthMechanism.API_KEY
@@ -187,11 +186,10 @@ def test_legacy_keyring_api_key_preserved_when_oidc_slot_is_mismatched_or_corrup
     from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
 
     mechanism_path = tmp_path / "auth_mechanism.json"
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
 
     # 1. Mismatched issuer in OIDC slot.
-    config = OidcConfig.from_env(require_flag=False)
+    config = OidcConfig.from_env()
     mismatched = OidcTokens(
         issuer="https://other-issuer.example",
         client_id=config.client_id,
@@ -221,24 +219,6 @@ def test_legacy_keyring_api_key_preserved_when_oidc_slot_is_mismatched_or_corrup
     assert not mechanism_path.exists()
 
 
-def test_legacy_upgrade_preserves_stored_oidc_session_when_flag_turns_off(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Existing OIDC user without auth_mechanism.json keeps OIDC when the
-    rollout flag is rolled back, and migrates the inferred choice once to disk.
-    """
-    mechanism_path = tmp_path / "auth_mechanism.json"
-    backend = FakeKeyring()
-    backend.store[_OIDC_SLOT] = _oidc_tokens_json()
-    keyring.set_keyring(backend)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
-    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
-
-    assert effective_cli_auth_mechanism(mechanism_path) is AuthMechanism.OIDC
-    assert read_persisted_auth_mechanism(mechanism_path) is AuthMechanism.OIDC
-
-
 def test_legacy_shell_exported_api_key_stays_api_key_without_persisting(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -249,7 +229,6 @@ def test_legacy_shell_exported_api_key_stays_api_key_without_persisting(
     the inferred choice is NOT written to ``auth_mechanism.json``.
     """
     mechanism_path = tmp_path / "auth_mechanism.json"
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "shell-only-key")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
 
@@ -273,7 +252,6 @@ def test_explicit_shell_key_overrides_stored_and_persisted_oidc_without_persisti
     backend = FakeKeyring()
     backend.store[_OIDC_SLOT] = _oidc_tokens_json()
     keyring.set_keyring(backend)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-api-key")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
 
@@ -305,7 +283,6 @@ def test_persisted_oidc_ignores_dotenv_origin_api_keys(
 
     mechanism_path = tmp_path / "auth_mechanism.json"
     write_persisted_auth_mechanism(AuthMechanism.OIDC, path=mechanism_path)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "leftover-stored-key")
     record_env_value_origin(
         "MISTRAL_API_KEY", "leftover-stored-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
@@ -332,7 +309,6 @@ def test_legacy_oidc_session_ignores_a_signed_out_dotenv_key_left_in_the_environ
     backend = FakeKeyring()
     backend.store[_OIDC_SLOT] = _oidc_tokens_json()
     keyring.set_keyring(backend)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.setenv("MISTRAL_API_KEY", "signed-out-key")
     record_env_value_origin(
@@ -345,54 +321,11 @@ def test_legacy_oidc_session_ignores_a_signed_out_dotenv_key_left_in_the_environ
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
-def test_legacy_inference_never_opens_a_fifo_dotenv_loaded_at_start(
+def test_legacy_inference_never_opens_a_fifo_dotenv(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A FIFO ``$VIBE_HOME/.env`` (a 1Password environment file) loaded at
-    start is not opened again, which would block: the value loaded from it
-    answers, and keeps the API key.
-    """
-    from tests.conftest import forget_env_value_origin
-    from vibe.core.config import EnvValueOrigin, record_env_value_origin
-
-    mechanism_path = tmp_path / "auth_mechanism.json"
-    env_file = _vibe_home_env_file()
-    os.mkfifo(env_file)
-    backend = FakeKeyring()
-    backend.store[_OIDC_SLOT] = _oidc_tokens_json()
-    keyring.set_keyring(backend)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
-    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
-    monkeypatch.setenv("MISTRAL_API_KEY", "fifo-key")
-    record_env_value_origin(
-        "MISTRAL_API_KEY", "fifo-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
-    )
-    resolved: list[AuthMechanism] = []
-    check = threading.Thread(
-        target=lambda: resolved.append(effective_cli_auth_mechanism(mechanism_path)),
-        daemon=True,
-    )
-    try:
-        check.start()
-        check.join(timeout=5)
-        blocked = check.is_alive()
-    finally:
-        forget_env_value_origin("MISTRAL_API_KEY")
-        if check.is_alive():
-            with env_file.open("w"):
-                pass
-            check.join(timeout=5)
-
-    assert not blocked
-    assert resolved == [AuthMechanism.API_KEY]
-
-
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
-def test_legacy_inference_with_the_oidc_flag_never_opens_a_fifo_dotenv(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """With the rollout flag on, a FIFO ``$VIBE_HOME/.env`` loaded at start is
-    not opened again either: its start value keeps the legacy API key.
+    """A FIFO ``$VIBE_HOME/.env`` loaded at start is not opened again: its
+    start value keeps the legacy API key.
     """
     from tests.conftest import forget_env_value_origin
     from vibe.core.config import EnvValueOrigin, record_env_value_origin
@@ -401,7 +334,6 @@ def test_legacy_inference_with_the_oidc_flag_never_opens_a_fifo_dotenv(
     env_file = _vibe_home_env_file()
     os.mkfifo(env_file)
     keyring.set_keyring(FakeKeyring())
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.setenv("MISTRAL_API_KEY", "fifo-key")
     record_env_value_origin(
@@ -442,7 +374,6 @@ def test_legacy_inference_reads_an_unreadable_dotenv_as_resolution_does(
     mechanism_path = tmp_path / "auth_mechanism.json"
     os.mkfifo(_vibe_home_env_file())
     keyring.set_keyring(FakeKeyring())
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.setenv("MISTRAL_API_KEY", "   ")
     record_env_value_origin("MISTRAL_API_KEY", "   ", EnvValueOrigin.VIBE_HOME_ENV_FILE)
@@ -470,7 +401,6 @@ def test_durable_legacy_inference_migrates_once_and_skips_repeat_keyring_reads(
     backend = FakeKeyring()
     backend.store[_API_KEY_SLOT] = "legacy-keyring-key"
     keyring.set_keyring(backend)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
 
@@ -517,7 +447,6 @@ def test_legacy_inference_tells_a_legacy_keychain_key_without_reading_it(
 
     monkeypatch.setattr(keyring_utils, "_should_use_macos_security", lambda: True)
     monkeypatch.setattr(keyring_utils.subprocess, "run", _security)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     mechanism_path = tmp_path / "auth_mechanism.json"
@@ -538,7 +467,6 @@ def test_durable_legacy_inference_survives_read_only_filesystem(
     mechanism_path = tmp_path / "auth_mechanism.json"
     env_file = _vibe_home_env_file()
     env_file.write_text("MISTRAL_API_KEY=legacy-dotenv-key\n", encoding="utf-8")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
     def _fail_write(*_args: object, **_kwargs: object) -> None:
@@ -567,7 +495,6 @@ def test_locked_keyring_with_dotenv_key_does_not_persist_api_key_mechanism(
     mechanism_path = tmp_path / "auth_mechanism.json"
     env_file = _vibe_home_env_file()
     env_file.write_text("MISTRAL_API_KEY=legacy-dotenv-key\n", encoding="utf-8")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
 
@@ -605,7 +532,6 @@ def test_clear_empty_oidc_slot_with_dotenv_key_persists_api_key_mechanism(
     backend = FakeKeyring()
     keyring.set_keyring(backend)
     clear_oidc_token_cache()
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
 
@@ -627,18 +553,18 @@ def test_auth_mechanism_source_distinguishes_explicit_inferred_default_and_legac
     """
     mechanism_path = tmp_path / "auth_mechanism.json"
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
 
     assert resolve_cli_auth_mechanism(mechanism_path) == ResolvedAuthMechanism(
         mechanism=AuthMechanism.OIDC, source=AuthMechanismSource.DEFAULT
     )
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     assert resolve_cli_auth_mechanism(mechanism_path) == ResolvedAuthMechanism(
         mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.DEFAULT
     )
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("VIBE_CLI_OIDC_ISSUER", raising=False)
     assert resolve_cli_auth_mechanism(mechanism_path) == ResolvedAuthMechanism(
         mechanism=AuthMechanism.OIDC, source=AuthMechanismSource.DEFAULT
     )
@@ -675,7 +601,6 @@ def test_blank_or_whitespace_shell_api_key_does_not_override_persisted_oidc(
     """
     mechanism_path = tmp_path / "auth_mechanism.json"
     write_persisted_auth_mechanism(AuthMechanism.OIDC, path=mechanism_path)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", raw_value)
 
     assert has_explicit_shell_api_key("MISTRAL_API_KEY") is False
@@ -697,7 +622,6 @@ def test_has_configured_cli_oidc_fresh_flag_on_and_legacy_unpersisted_under_shel
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
 
     # 1. Fresh install, flag on + exported shell key.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     assert effective_cli_auth_mechanism(mechanism_path) is AuthMechanism.API_KEY
     assert has_configured_cli_oidc(mechanism_path) is True
     assert not mechanism_path.exists()
@@ -710,7 +634,6 @@ def test_has_configured_cli_oidc_fresh_flag_on_and_legacy_unpersisted_under_shel
     assert has_configured_cli_oidc(mechanism_path) is True
     assert not mechanism_path.exists()
 
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     assert effective_cli_auth_mechanism(mechanism_path) is AuthMechanism.API_KEY
     assert has_configured_cli_oidc(mechanism_path) is True
     assert not mechanism_path.exists()
@@ -727,7 +650,6 @@ def test_per_run_session_key_keeps_stored_oidc_without_mechanism_file(
     from vibe.utils.api_keys import session_credentials
 
     mechanism_path = tmp_path / "auth_mechanism.json"
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
 
@@ -748,9 +670,10 @@ def test_per_run_session_key_keeps_stored_oidc_without_mechanism_file(
     assert has_configured_cli_oidc(mechanism_path) is True
     assert not mechanism_path.exists()
 
-    # With the rollout flag explicitly disabled, a per-run session key does
-    # not mutate the default API_KEY source or re-probe OIDC storage.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    # With an unregistered custom issuer, a per-run session key does not
+    # mutate the default API_KEY source or re-probe OIDC storage.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     backend.store.clear()
     clear_oidc_token_cache()
     with session_credentials({"MISTRAL_API_KEY": "per-run-key"}):
@@ -833,7 +756,6 @@ def test_explicit_oidc_with_ignore_shell_api_key_precedence_rules(
         AUTH_MECHANISM_ENV_VAR,
     ):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
     monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
 
     write_persisted_auth_mechanism(
@@ -878,9 +800,10 @@ def test_explicit_oidc_with_ignore_shell_api_key_precedence_rules(
             ignore_shell_api_key=True,
         )
 
-    # When VIBE_CLI_OIDC_ENABLED=0, shell MISTRAL_API_KEY wins.
+    # When custom OIDC issuer has no client registration, shell MISTRAL_API_KEY wins.
     with monkeypatch.context() as mp:
-        mp.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+        mp.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+        mp.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
         assert resolve_cli_auth_mechanism(
             path, entrypoint="cli"
         ) == ResolvedAuthMechanism(

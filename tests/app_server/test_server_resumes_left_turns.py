@@ -810,6 +810,52 @@ async def test_the_server_resumes_a_left_turn_with_its_client_s_open_options(
 
 
 @pytest.mark.asyncio
+async def test_the_server_resumes_a_left_turn_without_the_folders_its_client_withdrew(
+    config_dir: Path,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: An older Desktop opened the session with its shared
+        attachments folder, which holds every session's attachments, beside
+        the session's own folder inside it; the session's turn was left
+        mid-flight.
+    *Do*: Desktop connects again, withdrawing the shared folder, and the
+        server alone carries the turn on.
+    *Assert*: The turn runs with the session's own folder but not the shared
+        one, and the saved options stay as the client chose them.
+    """
+    project = _project(tmp_path_factory)
+    shared = tmp_path_factory.mktemp("code-attachments").resolve()
+    own = shared / "session-a"
+    own.mkdir()
+    session_id = await _left_mid_turn_in(
+        project,
+        {"workspaceRoots": [str(project), str(shared), str(own)]},
+        config_dir,
+        tmp_path,
+        monkeypatch,
+        process_services,
+    )
+    saved = next((tmp_path / "dead").rglob("open_options.json"))
+    chosen = saved.read_bytes()
+    calls = _recording_model_calls(monkeypatch)
+
+    second = _Resuming(process_services)
+    await _open_resuming(
+        second, "1", DESKTOP, client_tools={"withdrawnRoots": [str(shared)]}
+    )
+    await _until_completed(second, "1", session_id)
+    await second.close()
+
+    roots = calls[0].workspace.roots
+    assert own in roots
+    assert shared not in roots
+    assert saved.read_bytes() == chosen
+
+
+@pytest.mark.asyncio
 async def test_the_server_s_own_resume_applies_the_saved_options_and_keeps_them(
     config_dir: Path,
     tmp_path: Path,
@@ -2090,14 +2136,19 @@ async def test_a_fork_of_a_live_source_keeps_the_source_s_saved_options(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    """*Prepare*: A session Desktop opened trusting its project, with
-        instructions, then closed; another channel resumes it naming nothing,
-        so it runs live without options of its own.
+    """*Prepare*: A session an older Desktop opened trusting its project,
+        with instructions and its shared attachments folder beside the
+        session's own folder inside it, then closed; another channel, which
+        withdraws the shared folder, resumes it naming nothing, so it runs
+        live without options of its own.
     *Do*: Fork it from there, plainly or by a rewind, and run a turn in the
         fork.
-    *Assert*: The fork saved its source's options.
+    *Assert*: The fork saved its source's options, without the shared folder.
     """
     project = _project(tmp_path_factory)
+    shared = tmp_path_factory.mktemp("code-attachments").resolve()
+    own = shared / "session-a"
+    own.mkdir()
     monkeypatch.setattr(_local_actions, "execute_completion", _answer_at_once)
     _persist_sessions(config_dir, tmp_path)
     server = _Multiplexed(process_services)
@@ -2110,6 +2161,7 @@ async def test_a_fork_of_a_live_source_keeps_the_source_s_saved_options(
                 "cwd": str(project),
                 "trustWorkspace": True,
                 "instructions": "Answer briefly.",
+                "workspaceRoots": [str(shared), str(own)],
             }
         },
     )
@@ -2126,7 +2178,9 @@ async def test_a_fork_of_a_live_source_keeps_the_source_s_saved_options(
         )
         await _until_completed(server, "1", source_id)
     await server.rpc("1", "session/stop", {"sessionId": source_id})
-    await server.open("2", **DESKTOP)
+    await _open_resuming(
+        server, "2", DESKTOP, client_tools={"withdrawnRoots": [str(shared)]}
+    )
     await server.rpc("2", "session/resume", {"sessionId": source_id})
 
     forked = await server.rpc(
@@ -2147,6 +2201,8 @@ async def test_a_fork_of_a_live_source_keeps_the_source_s_saved_options(
     assert fork_id != source_id
     assert saved["options"]["trust_workspace"] is True
     assert saved["options"]["instructions"] == "Answer briefly."
+    assert str(own) in saved["options"]["workspace_roots"]
+    assert str(shared) not in saved["options"]["workspace_roots"]
 
 
 @pytest.mark.asyncio
@@ -2489,6 +2545,69 @@ async def test_a_fork_naming_nothing_opens_with_its_source_s_saved_open_options(
     system = "\n".join(str(m.content) for m in messages if m.role == "system")
     assert "CUSTOM FORK PROMPT" in system
     assert all(tool.name != "todo" for tool in tools)
+
+
+@pytest.mark.asyncio
+async def test_a_fork_naming_nothing_leaves_out_the_folders_its_client_withdrew(
+    config_dir: Path,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: An older Desktop opened a session with its shared
+        attachments folder, which holds every session's attachments, beside
+        the session's own folder inside it; closed after a turn.
+    *Do*: A client withdrawing the shared folder forks it naming nothing, and
+        runs a turn in the fork.
+    *Assert*: The fork runs with the source's own folder but not the shared
+        one, and its own saved options leave the shared one out. A fork
+        naming nothing continues its source's conversation, so it keeps the
+        source's own folder (Desktop names its forks' roots).
+    """
+    project = _project(tmp_path_factory)
+    shared = tmp_path_factory.mktemp("code-attachments").resolve()
+    own = shared / "session-a"
+    own.mkdir()
+    monkeypatch.setattr(_local_actions, "execute_completion", _answer_at_once)
+    _persist_sessions(config_dir, tmp_path)
+    server = _Multiplexed(process_services)
+    await server.open("1", **DESKTOP)
+    started = await server.rpc(
+        "1",
+        "session/start",
+        {
+            "agentConfig": {
+                "cwd": str(project),
+                "workspaceRoots": [str(project), str(shared), str(own)],
+            }
+        },
+    )
+    source_id = started["state"]["session"]["id"]
+    await server.turn("1", source_id, "work on it")
+    await server.rpc("1", "session/stop", {"sessionId": source_id})
+    calls = _recording_model_calls(monkeypatch)
+
+    await _open_resuming(
+        server, "2", DESKTOP, client_tools={"withdrawnRoots": [str(shared)]}
+    )
+    forked = await server.rpc("2", "session/fork", {"sourceSessionId": source_id})
+    fork_id = forked["state"]["session"]["id"]
+    await server.turn("2", fork_id, "continue")
+    await _until_completed(server, "2", fork_id)
+    await server.close()
+
+    roots = calls[-1].workspace.roots
+    assert own in roots
+    assert shared not in roots
+    record = next(
+        path
+        for path in tmp_path.rglob("open_options.json")
+        if path.parent.name == fork_id
+    )
+    saved_roots = json.loads(record.read_bytes())["options"]["workspace_roots"]
+    assert str(own) in saved_roots
+    assert str(shared) not in saved_roots
 
 
 @pytest.mark.asyncio

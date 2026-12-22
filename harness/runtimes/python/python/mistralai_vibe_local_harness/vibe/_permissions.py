@@ -138,6 +138,9 @@ type PermissionResolver = Callable[[str, JsonObject], Awaitable[PermissionOutcom
 """Resolve one call, by its published tool name and arguments."""
 
 
+type RefusalUnderBypass = Callable[[str, JsonObject], Awaitable[str | None]]
+
+
 def approval_mode[ModeT: str](
     mode: ModeT, *, bypass_approval: bool
 ) -> ModeT | Literal["allow"]:
@@ -156,6 +159,7 @@ __all__ = [
     "GitHold",
     "PermissionOutcome",
     "PermissionResolver",
+    "RefusalUnderBypass",
     "approval_mode",
     "exact_call_key",
 ]

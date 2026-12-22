@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -24,7 +24,7 @@ from vibe.core.platform_auth import (
 )
 from vibe.core.platform_auth._mistral import MistralCredentials
 from vibe.core.telemetry.types import LaunchContext, TerminalEmulator
-from vibe.setup.auth.whoami import WhoAmIResult
+from vibe.setup.auth.whoami import NO_PLAN_DATA, WhoAmIResult
 
 
 def _mistral(provider: Any) -> MistralCredentials:
@@ -67,7 +67,7 @@ def _make_config(
     config.enable_telemetry = enable_telemetry
     config.experiments.enable = enable_experiments
     config.get_mistral_provider.return_value = MagicMock(
-        api_base="https://api.mistral.ai/v1"
+        api_base="https://api.mistral.ai/v1", browser_auth_allow_origin_rewrite=False
     )
     return config
 
@@ -965,3 +965,164 @@ async def test_a_cancelled_plan_lookup_ends_after_both_of_its_requests(
     with pytest.raises(asyncio.CancelledError):
         await lookup
     assert identity_ended
+
+
+class _SignedInOnPrem:
+    """A Desktop connection's credential, signed in to an on-prem server."""
+
+    def sign_in_endpoints(self) -> Any:
+        return MagicMock(api_base="https://api.mais.example/v1")
+
+    async def resolve(self, target: PlatformCredentialTarget) -> Any:
+        del target
+        return PlatformCredentialSnapshot(
+            kind="oidc_id_token",
+            headers={"Authorization": "Bearer <SECRET>"},
+            cache_namespace="desktop-oidc:test",
+            revision="rev-1",
+            principal="oidc:v1:user-1:personal",
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_session_signed_in_on_prem_reads_no_plan_from_the_console(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A session signed in to an on-prem server, whose console
+    would answer with a SaaS plan.
+    *Do*: Resolve the experiment attributes.
+    *Assert*: The console is not read, and the attributes and plan carry no
+    plan, as ``account/read`` reports.
+    """
+    # Prepare
+    config = _make_config()
+    config.console_base_url = "https://console.mistral.ai"
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.mistral_credentials",
+        lambda _config, _credentials=None: MistralCredentials(
+            MagicMock(api_base="https://api.mais.example/v1"),
+            cast(Any, _SignedInOnPrem()),
+        ),
+    )
+    whoami = AsyncMock(
+        return_value=WhoAmIResult(plan_type=AccountPlanKind.CHAT, plan_name="TEAM")
+    )
+
+    # Do
+    attributes, user_plan = await resolve_plan_attributes(
+        config=config,
+        launch_context=None,
+        resolve_identity=None,
+        resolve_whoami=whoami,
+        harness=ExperimentSurface.UNIFIED,
+    )
+
+    # Assert
+    whoami.assert_not_awaited()
+    assert attributes is not None
+    assert (attributes.planType, attributes.planName) == (NO_PLAN_DATA, NO_PLAN_DATA)
+    assert user_plan == NO_PLAN_DATA
+
+
+@pytest.mark.asyncio
+async def test_an_api_key_on_a_self_hosted_console_keeps_its_tenant_without_a_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: An API key, bound to one tenant, with a self-hosted console.
+    *Do*: Resolve the experiment attributes.
+    *Assert*: The console is not read and no plan is reported, but the key's
+    organization still comes from the server's identity read.
+    """
+    # Prepare
+    config = _make_config()
+    config.console_base_url = "https://console.mais.example"
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.mistral_credentials",
+        lambda _config, _credentials=None: _mistral(
+            MagicMock(api_base="https://api.mais.example/v1")
+        ),
+    )
+    identity = AsyncMock(
+        return_value=IdentityResult.model_validate({
+            "id": "user-1",
+            "organization": {"id": "org-123", "name": "Acme"},
+        })
+    )
+    whoami = AsyncMock(
+        return_value=WhoAmIResult(plan_type=AccountPlanKind.CHAT, plan_name="TEAM")
+    )
+
+    # Do
+    attributes, user_plan = await resolve_plan_attributes(
+        config=config,
+        launch_context=None,
+        resolve_identity=identity,
+        resolve_whoami=whoami,
+        harness=ExperimentSurface.UNIFIED,
+    )
+
+    # Assert
+    whoami.assert_not_awaited()
+    assert attributes is not None
+    assert attributes.organizationId == "org-123"
+    assert (attributes.planType, user_plan) == (NO_PLAN_DATA, NO_PLAN_DATA)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin_rewrite", [True, False])
+async def test_a_split_horizon_console_keeps_its_plan_in_the_attributes(
+    origin_rewrite: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A console proxied off ``mistral.ai`` (split horizon), on a
+    provider that rewrites the browser sign-in origin, or not.
+    *Do*: Resolve the experiment attributes.
+    *Assert*: With the rewrite, the plan is read through the proxy; without
+    it, the console counts as self-hosted and is not read.
+    """
+    # Prepare
+    from tests.conftest import build_test_vibe_config
+    from vibe.core.types import Backend
+
+    base = build_test_vibe_config()
+    providers = [
+        provider.model_copy(
+            update={"browser_auth_allow_origin_rewrite": origin_rewrite}
+        )
+        if provider.backend is Backend.MISTRAL
+        else provider
+        for provider in base.providers
+    ]
+    config = build_test_vibe_config(
+        console_base_url="https://connector.acme.internal:443",
+        providers=providers,
+        enable_telemetry=True,
+    )
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.is_external_monitoring_disabled", lambda: False
+    )
+    monkeypatch.setattr(
+        "vibe.core.experiments.session.mistral_credentials",
+        lambda _config, _credentials=None: _mistral(
+            MagicMock(api_base="https://api.mistral.ai/v1")
+        ),
+    )
+    whoami = AsyncMock(
+        return_value=WhoAmIResult(plan_type=AccountPlanKind.CHAT, plan_name="TEAM")
+    )
+
+    # Do
+    _, user_plan = await resolve_plan_attributes(
+        config=config,
+        launch_context=None,
+        resolve_identity=AsyncMock(return_value=None),
+        resolve_whoami=whoami,
+        harness=ExperimentSurface.UNIFIED,
+    )
+
+    # Assert
+    if origin_rewrite:
+        whoami.assert_awaited_once()
+        assert user_plan == "Team"
+    else:
+        whoami.assert_not_awaited()
+        assert user_plan == NO_PLAN_DATA

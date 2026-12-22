@@ -20,6 +20,7 @@ pub(crate) fn configuration_update_changes_system_prompt(
                 || current.settings.prompts.guidance != settings.prompts.guidance
                 || current.settings.prompts.programs != settings.prompts.programs
                 || current.settings.prompts.agent_tools != settings.prompts.agent_tools
+                || current.settings.prompts.skills != settings.prompts.skills
                 || current
                     .settings
                     .tools
@@ -84,9 +85,8 @@ fn build_generic_system_prompt(config: &HarnessConfig) -> String {
     let prompts = &config.settings.prompts;
     let programmatic = config.settings.tools.programmatic.is_enabled();
     let discovery = offers_discovery(config);
-    let skill_mode = config.settings.tools.skills;
     // Name the `skill` tool only when the Session exposes it.
-    let skills_on = skill_mode.exposes(config.skills());
+    let skills_on = skills::exposed(config);
     let mut sections = prompts.guidance.sections(skills_on, discovery);
     if discovery {
         sections.push(prompts.programs.tool_use.clone());
@@ -147,8 +147,8 @@ fn build_generic_system_prompt(config: &HarnessConfig) -> String {
                 .clone(),
         );
     }
-    if skill_mode.exposes(config.skills()) {
-        sections.push(skills::rules_prompt_section().to_string());
+    if skills_on {
+        sections.push(skills::rules_prompt_section(config));
     }
     if programmatic {
         sections.push(prompts.programs.current_time.clone());
@@ -305,6 +305,7 @@ mod tests {
             description: "Read and update calendars.".to_string(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![ProvidedToolDefinition {
                 name: "list_events".to_string(),
                 description: "List events.".to_string(),
@@ -554,6 +555,7 @@ mod tests {
                 description: "User-specific connector.".to_string(),
                 metadata: None,
                 icon_url: None,
+                skills: Vec::new(),
                 tools: vec![ProvidedToolDefinition {
                     name: "search".to_string(),
                     description: "Search records.".to_string(),

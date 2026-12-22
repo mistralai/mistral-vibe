@@ -831,3 +831,78 @@ fn shell_override_banner_clarifies_oidc_precedence_when_oidc_active() {
         "{api_key_frame}"
     );
 }
+
+#[test]
+fn custom_domain_mistral_default_routes_to_oidc_unless_split_horizon() {
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for domain in [
+        "https://console.mistral.ai",
+        "https://CONSOLE.MISTRAL.AI:443",
+        "CONSOLE.MISTRAL.AI",
+    ] {
+        let mut state = OnboardingState {
+            open: true,
+            screen: Screen::CustomDomain,
+            sign_in_target_selected: 1,
+            ..Default::default()
+        };
+        state.context.oidc_enabled = true;
+        state.custom_domain.value = domain.into();
+        assert!(matches!(
+            screens::handle_key(&mut state, enter),
+            Some(Action::StartBrowserSignIn)
+        ));
+        assert_eq!(state.sign_in_target_selected, 0, "domain={domain}");
+        assert!(
+            state.context.uses_oidc(state.sign_in_target_selected == 0),
+            "domain={domain}"
+        );
+        assert_eq!(
+            state.context.provider.browser_auth_base_url.as_deref(),
+            Some("https://console.mistral.ai"),
+            "domain={domain}"
+        );
+    }
+
+    let mut from_custom = OnboardingState {
+        open: true,
+        screen: Screen::CustomDomain,
+        sign_in_target_selected: 1,
+        ..Default::default()
+    };
+    from_custom.context.oidc_enabled = true;
+    from_custom.context.provider.api_base = "https://api.acme.internal/v1".into();
+    from_custom.context.provider.browser_auth_base_url =
+        Some("https://console.acme.internal".into());
+    from_custom.context.provider.browser_auth_api_base_url =
+        Some("https://console.acme.internal/api".into());
+    from_custom.context.vibe_base_url = "https://chat.acme.internal".into();
+    from_custom.config = from_custom.context.clone();
+    from_custom.custom_domain.value = "https://CONSOLE.MISTRAL.AI:443".into();
+    assert!(matches!(
+        screens::handle_key(&mut from_custom, enter),
+        Some(Action::StartBrowserSignIn)
+    ));
+    assert_eq!(from_custom.sign_in_target_selected, 0);
+    assert_eq!(
+        from_custom.context.provider.api_base,
+        "https://api.mistral.ai/v1"
+    );
+    assert_eq!(from_custom.context.vibe_base_url, "https://chat.mistral.ai");
+
+    let mut split = OnboardingState {
+        open: true,
+        screen: Screen::CustomDomain,
+        sign_in_target_selected: 1,
+        ..Default::default()
+    };
+    split.context.oidc_enabled = true;
+    split.custom_domain.value = "https://console.mistral.ai".into();
+    split.custom_domain_api.value = "https://connector.internal/api".into();
+    assert!(matches!(
+        screens::handle_key(&mut split, enter),
+        Some(Action::StartBrowserSignIn)
+    ));
+    assert_eq!(split.sign_in_target_selected, 1);
+    assert!(!split.context.uses_oidc(split.sign_in_target_selected == 0));
+}

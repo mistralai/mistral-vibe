@@ -6,6 +6,7 @@ mod cache;
 mod fence;
 mod heading;
 mod links;
+mod list_markers;
 mod math;
 mod parse;
 mod parse_html;
@@ -51,22 +52,22 @@ pub(crate) struct Frame {
     right_pad: usize,
     center_h1: bool,
     profile: Profile,
-    /// Renders TeX math: false for startup banners (prepared as non-command) and widgets.
-    math: bool,
+    /// Answer-only Markdown features exclude startup banners, widgets and command results.
+    answer: bool,
 }
 pub(crate) const ASSISTANT: Frame = Frame {
     pad: PAD,
     right_pad: 0,
     center_h1: true,
     profile: Profile::Assistant,
-    math: true,
+    answer: true,
 };
 pub(crate) const BANNER: Frame = Frame {
     pad: 0,
     right_pad: 0,
     center_h1: false,
     profile: Profile::Assistant,
-    math: false,
+    answer: false,
 };
 /// A standalone markdown body (onboarding preview): the default styles,
 /// without the chat overrides.
@@ -75,7 +76,7 @@ pub(crate) const WIDGET: Frame = Frame {
     right_pad: PAD,
     center_h1: true,
     profile: Profile::Widget,
-    math: false,
+    answer: false,
 };
 
 impl Frame {
@@ -205,6 +206,7 @@ pub enum Block {
     /// Thematic break `---` — a full-width horizontal rule.
     Rule,
     Table {
+        alignments: Vec<pulldown_cmark::Alignment>,
         headers: Vec<Vec<Sc>>,
         rows: Vec<Vec<Vec<Sc>>>,
     },
@@ -212,6 +214,7 @@ pub enum Block {
 
 /// One list entry: its marker row text plus any blocks nested under it.
 pub struct Item {
+    pub checked: Option<bool>,
     pub inline: Vec<Sc>,
     pub children: Vec<Block>,
 }
@@ -262,8 +265,8 @@ pub(crate) struct Out {
 
 pub(super) fn prepare(text: &str, width: u16, frame: Frame, command: bool) -> PreparedMarkdown {
     // Only answers render math: UI text escapes `(` as `\(`, which reads as TeX; `!command` excludes command results.
-    let math_width = (frame.math && !command).then_some(width.into());
-    let parsed = parse::parse_with_links(text, frame.profile, math_width);
+    let answer_width = (frame.answer && !command).then_some(width.into());
+    let parsed = parse::parse_with_links(text, frame.profile, answer_width);
     let mut out = Out {
         lines: LinkedLines::default(),
         cells: Vec::new(),

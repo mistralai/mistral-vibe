@@ -49,6 +49,8 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSuccessResult,
     RustTurnCompletedObservation,
     RustTurnFailedObservation,
+    RustTurnInputDiscarded,
+    RustTurnInputSettledObservation,
     RustTurnInterruptedObservation,
     RustTurnStartedObservation,
     RustTurnSteeredObservation,
@@ -401,15 +403,18 @@ class SessionProjector:
         context_usage = state.session.context_usage
         context_unmeasured = state.session.context_unmeasured
         preview = state.session.preview or first_user_message_preview(entries)
-        # Turns whose model call a pre_llm_call hook skipped: the Core discards
-        # that call in the transition that completes the Turn.
-        model_call_skipped: set[str] = set()
         reply_calls: dict[str, RustModelToolCallPart] = {}
         # Calls Core started for the Runtime in this transition and that no
         # committed result has settled yet.
         unsettled_calls: set[str] = set()
+        # The cause of each Turn's held input Core discarded: its end, which comes
+        # right after, drops or discards the user message.
+        discarded_inputs: dict[str, Literal["skipped", "failure", "interrupt"]] = {}
         for observation in transition.observations:
-            if isinstance(observation, RustTurnStartedObservation):
+            if isinstance(observation, RustTurnInputSettledObservation):
+                if isinstance(observation.outcome, RustTurnInputDiscarded):
+                    discarded_inputs[observation.turn_id] = observation.outcome.cause
+            elif isinstance(observation, RustTurnStartedObservation):
                 latest_turn = InProgressPublicTurn(
                     id=observation.turn_id,
                     session_id=state.session.id,
@@ -695,8 +700,6 @@ class SessionProjector:
             ):
                 # A hook retry discards a candidate mid-turn: settle its streamed
                 # entries now, not at the end of the turn.
-                if observation.cause.type == "skipped":
-                    model_call_skipped.add(observation.turn_id)
                 entries = map_entries(
                     entries,
                     partial(
@@ -735,18 +738,16 @@ class SessionProjector:
                 # Only a pre_agent_turn skip drops the user message: a skipped
                 # model call (pre_llm_call) ends a Turn the Core keeps.
                 hiding_hook: str | None = None
-                if (
-                    observation.stop_reason == "skipped"
-                    and observation.turn_id not in model_call_skipped
-                ):
+                discarded = discarded_inputs.pop(observation.turn_id, None)
+                if discarded is not None:
                     hiding_hook = message_hiding_hook(observation.output)
                     if hiding_hook is not None:
                         entries, preview = _without_hidden_message(
                             entries, observation.turn_id, preview
                         )
                     else:
-                        entries = _with_skipped_user_message(
-                            entries, observation.turn_id, observed_at
+                        entries = _with_discarded_user_message(
+                            entries, observation.turn_id, observed_at, discarded
                         )
                 latest_turn = CompletedPublicTurn(
                     id=observation.turn_id,
@@ -775,6 +776,11 @@ class SessionProjector:
                     cancelled=True,
                     reason=observation.reason or "Turn interrupted",
                 )
+                discarded = discarded_inputs.pop(observation.turn_id, None)
+                if discarded is not None:
+                    entries = _with_discarded_user_message(
+                        entries, observation.turn_id, observed_at, discarded
+                    )
                 latest_turn = InterruptedPublicTurn(
                     id=observation.turn_id,
                     session_id=state.session.id,
@@ -795,6 +801,11 @@ class SessionProjector:
                     cancelled=False,
                     reason=observation.error.message,
                 )
+                discarded = discarded_inputs.pop(observation.turn_id, None)
+                if discarded is not None:
+                    entries = _with_discarded_user_message(
+                        entries, observation.turn_id, observed_at, discarded
+                    )
                 latest_turn = FailedPublicTurn(
                     id=observation.turn_id,
                     session_id=state.session.id,
@@ -2484,11 +2495,11 @@ def _is_open_effect(entry: JsonObject, turn_id: str) -> bool:
     )
 
 
-type PublicDiscardCause = Literal["failure", "steer", "interrupt", "retry"]
+type PublicDiscardCause = Literal["failure", "skipped", "steer", "interrupt", "retry"]
 
-# The outcome of a user message whose Turn a pre_agent hook skipped: the Core keeps
-# no trace of it, so rewind and fork place it from the public history.
-SKIPPED_USER_MESSAGE_OUTCOME: JsonObject = {"type": "discarded", "cause": "skipped"}
+
+def _discarded_outcome(cause: PublicDiscardCause) -> JsonObject:
+    return {"type": "discarded", "cause": cause}
 
 
 def _is_turn_start_user_message(entry: JsonObject, turn_id: str) -> bool:
@@ -2550,22 +2561,33 @@ def _without_hidden_message(
     return kept, preview
 
 
-def _with_skipped_user_message(
-    entries: Sequence[JsonObject], turn_id: str, observed_at: int
+def _with_discarded_user_message(
+    entries: Sequence[JsonObject],
+    turn_id: str,
+    observed_at: int,
+    cause: PublicDiscardCause,
 ) -> list[JsonObject] | HistoryEntries:
-    def skipped(entry: JsonObject) -> JsonObject:
+    """``entries`` with the user message that started ``turn_id`` marked discarded.
+
+    Core says so when the Turn ended before its pre_agent hook passed the message on:
+    the hook skipped the Turn (``"skipped"``), or the Turn was interrupted
+    (``"interrupt"``) or failed (``"failure"``). No model call read the message and
+    the Core keeps no trace of it, so rewind and fork place it from the public history.
+    """
+
+    def discarded(entry: JsonObject) -> JsonObject:
         if _is_turn_start_user_message(entry, turn_id):
             return cast(
                 JsonObject,
                 {
                     **entry,
                     "updatedAt": observed_at,
-                    "outcome": dict(SKIPPED_USER_MESSAGE_OUTCOME),
+                    "outcome": _discarded_outcome(cause),
                 },
             )
         return entry
 
-    return map_entries(entries, skipped, Scope(turn_id=turn_id))
+    return map_entries(entries, discarded, Scope(turn_id=turn_id))
 
 
 def _settled_provisional_entry(
@@ -2575,7 +2597,7 @@ def _settled_provisional_entry(
     updated.update({
         "updatedAt": observed_at,
         "generationStatus": "completed",
-        "outcome": {"type": "discarded", "cause": cause},
+        "outcome": _discarded_outcome(cause),
     })
     return cast(JsonObject, updated)
 
@@ -2583,8 +2605,9 @@ def _settled_provisional_entry(
 def _public_discard_cause(cause: RustCompletionDiscardCause) -> PublicDiscardCause:
     """The public lifecycle cause for a candidate the Core discarded.
 
-    The public union has no rejection or skip cause; those read as ``failure``,
-    the cause the turn-end settle already gives such content.
+    A rejected or skipped candidate reads as ``failure``, the cause the turn-end
+    settle already gives such content. ``"skipped"`` marks only a user message no
+    model call read.
     """
     if cause.type == "interrupt":
         return "interrupt"

@@ -204,6 +204,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "mcp_catalog/refresh",
     "mcp_catalog/remove",
     "mcp_catalog/toggle",
+    "mcp_local/servers/list",
     "mcp_local/tools/call",
     "mcp_local/tools/list",
     "narration/summarize",
@@ -244,6 +245,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "session/continue",
     "session/context/inject",
     "session/context/read",
+    "session/cut/read",
     "session/delete",
     "session/fork",
     "session/history/clear",
@@ -834,6 +836,24 @@ class SessionClientLossUpdateParams(ProtocolModel):
     keep_running: StrictBool
 
 
+SERVER_CLOSING: Final = "server/closing"
+
+
+class ServerClosingParams(ProtocolModel):
+    """``server/closing``: the shared server drains. Sent once to each
+    connected client after it stops taking connections and before it ends
+    the client's connection, so the end of stream that follows is the
+    server's stop, not a crash. Best effort: a connection whose notifications
+    are withheld does not get it.
+
+    ``reason``: why it stops. A client sees ``stop`` (hello ``stop``, as
+    ``vibe stop`` sends) or ``signal`` (SIGTERM) today; values may be added,
+    and a client shows one it does not know as a stop of the server.
+    """
+
+    reason: str
+
+
 class SessionSubagentsWaitParams(ProtocolModel):
     """Experimental: wait until no subagent of the session has a turn running.
 
@@ -977,6 +997,22 @@ class StoppedLeftTurnEntry(ProtocolModel):
 class LeftTurnsInterruptResponse(ProtocolModel):
     status: LeftTurnsStatus
     turns: list[StoppedLeftTurnEntry] = Field(default_factory=list)
+
+
+class CutSessionsReadParams(ProtocolModel):
+    """Interrupted sessions in the configured user store. Never resumes them."""
+
+
+class CutSession(ProtocolModel):
+    session_id: str
+    title: str | None
+    cwd: str
+    kind: str
+    at: int
+
+
+class CutSessionsReadResponse(ProtocolModel):
+    sessions: list[CutSession] = Field(default_factory=list)
 
 
 class TurnsInFlightReadParams(ProtocolModel):

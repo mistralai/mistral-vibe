@@ -5,8 +5,9 @@ Any word is a setting. A standard one (off, low, medium, high, xhigh, max) or a
 provider's own name for one, which goes through its format's alias table, is read
 as that standard setting; any other word is a level of the model's own, kept as
 written. The user's setting goes out unchanged, and the provider says whether the
-model takes it. Only a request of the Harness's own is fit to the model's known
-levels: the lowest setting is off where the model can stop and its lowest level
+model takes it, except max on a format without a max level (Gemini), which goes
+out as the strongest level of a model whose levels are known. Otherwise only a
+request of the Harness's own is fit to the model's known levels: the lowest setting is off where the model can stop and its lowest level
 where it cannot, and a standard level the model lacks rounds down to the nearest
 one it has. Each adapter then sends the setting through its format's row of
 `REASONING_WIRE_VALUES`, and a word that row lacks as written; nothing else maps
@@ -43,6 +44,7 @@ REASONING_ALIASES: Mapping[WireFormat, Mapping[str, ReasoningSetting]] = (
             WireFormat.OPENAI_RESPONSES: MappingProxyType(_OPENAI_ALIASES),
             WireFormat.ANTHROPIC: MappingProxyType({"disabled": "off"}),
             WireFormat.OLLAMA: MappingProxyType({"false": "off", "true": "medium"}),
+            WireFormat.GEMINI: MappingProxyType({"minimal": "off"}),
         }
     )
 )
@@ -104,8 +106,11 @@ _EFFORT_WIRE: Mapping[ReasoningSetting, ReasoningWireValue] = MappingProxyType(
 )
 
 # The wire value of each standard setting, per format. Anthropic's off means no
-# thinking block; Ollama's `think` takes a boolean or low, medium and high. A
-# level outside a row goes out as written in every format.
+# thinking block; Ollama's `think` takes a boolean or low, medium and high;
+# Gemini's lowest `thinkingLevel` is `minimal`, which thinks the least it can, and
+# it has no `max`: `wire_reasoning` sends a known model's strongest level, and this
+# row's `high`, which every Gemini model takes, for another. A level outside a row
+# goes out as written in every format.
 REASONING_WIRE_VALUES: Mapping[
     WireFormat, Mapping[ReasoningSetting, ReasoningWireValue]
 ] = MappingProxyType(
@@ -133,6 +138,9 @@ REASONING_WIRE_VALUES: Mapping[
                 "max": "high",
             }
         ),
+        WireFormat.GEMINI: MappingProxyType(
+            {**_EFFORT_WIRE, "off": "minimal", "max": "high"}
+        ),
     }
 )
 
@@ -141,6 +149,13 @@ REASONING_WIRE_VALUES: Mapping[
 _OFF_NEEDS_KNOWN_REASONING = frozenset(
     {WireFormat.MISTRAL, WireFormat.OPENAI_CHAT, WireFormat.OPENAI_RESPONSES}
 )
+# Formats whose off value some reasoning models refuse (Gemini Pro refuses its
+# `minimal`): on a model whose levels are unknown, off goes out only when the
+# route sets it.
+_OFF_ONLY_WHEN_ROUTED = frozenset({WireFormat.GEMINI})
+# Formats without a max level: max goes out as the strongest level of a model whose
+# levels are known (xhigh on Gemini 4 Neon), else as the format's row says.
+_MAX_FITS_KNOWN_LEVELS = frozenset({WireFormat.GEMINI})
 
 # Thinking budgets of models that take a token budget instead of an effort. A
 # level outside this table has no budget, so a request at it does not think.
@@ -165,8 +180,9 @@ def request_reasoning(
       fit to the model's known levels.
     - Off goes out only where it means something: to a model known to reason, or,
       on effort formats, never to a model whose reasoning is unknown unless the
-      route reasons. A model known to have no reasoning gets no field for off, and
-      one that always reasons gets its lowest level, as its API refuses off.
+      route reasons, and on Gemini, unless the route sets off. A model known to
+      have no reasoning gets no field for off, and one that always reasons gets
+      its lowest level, as its API refuses off.
     """
     no_reasoning = support is not None and not support.levels
     if requested == REASONING_LOWEST:
@@ -185,6 +201,12 @@ def request_reasoning(
             support is None
             and wire in _OFF_NEEDS_KNOWN_REASONING
             and configured in (None, REASONING_OFF)
+        ):
+            return None
+        if (
+            support is None
+            and wire in _OFF_ONLY_WHEN_ROUTED
+            and configured != REASONING_OFF
         ):
             return None
     return setting
@@ -247,7 +269,16 @@ def wire_reasoning(
 ) -> ReasoningWireValue | None:
     """The reasoning field value one request sends, or `None` to leave it out."""
     setting = request_reasoning(wire, configured, support, requested)
-    return None if setting is None else reasoning_wire_value(wire, setting)
+    if setting is None:
+        return None
+    if (
+        setting == "max"
+        and wire in _MAX_FITS_KNOWN_LEVELS
+        and support is not None
+        and support.levels
+    ):
+        setting = fit_reasoning(setting, support)
+    return reasoning_wire_value(wire, setting)
 
 
 def thinking_budget_fits(max_tokens: int) -> bool:

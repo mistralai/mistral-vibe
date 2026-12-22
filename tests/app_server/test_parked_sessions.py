@@ -1842,9 +1842,9 @@ async def test_does_not_grant_resume_while_a_running_session_is_being_deleted(
     close_started = asyncio.Event()
     park_running = AppServer._park_running_session
 
-    def observe_close(server: AppServer) -> bool:
+    async def observe_close(server: AppServer) -> bool:
         try:
-            return park_running(server)
+            return await park_running(server)
         finally:
             close_started.set()
 
@@ -1908,9 +1908,9 @@ async def test_a_running_session_is_parked_while_another_session_is_being_delete
     close_started = asyncio.Event()
     park_running = AppServer._park_running_session
 
-    def observe_close(server: AppServer) -> bool:
+    async def observe_close(server: AppServer) -> bool:
         try:
-            return park_running(server)
+            return await park_running(server)
         finally:
             close_started.set()
 
@@ -2267,6 +2267,94 @@ async def test_a_parked_turn_starts_a_turn_in_a_closed_session(
     ]
     assert state["turns"][-1]["status"] == "completed"
     _no_client_peer_requests(multiplex)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.usefixtures("short_credential_wait")
+async def test_a_closed_session_a_message_opens_leaves_out_withdrawn_folders(
+    multiplex: _Multiplex,
+    peer_model: _PeerModel,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """*Prepare*: An older Desktop opened a session with its shared
+        attachments folder, which holds every session's attachments, beside
+        the session's own folder inside it; the session is closed.
+    *Do*: Desktop connects again, withdrawing the shared folder, and another
+        session's parked turn starts a turn in the closed one.
+    *Assert*: The server opens it for that turn with its own folder but not
+        the shared one.
+    """
+    project = tmp_path_factory.mktemp("project").resolve()
+    shared = tmp_path_factory.mktemp("code-attachments").resolve()
+    own = shared / "session-a"
+    own.mkdir()
+    await multiplex.initialize("3", account="alice", lends="alice-token")
+    started = await multiplex.request(
+        "3",
+        "session/start",
+        {
+            "agentConfig": {
+                "cwd": str(project),
+                "workspaceRoots": [str(project), str(shared), str(own)],
+            }
+        },
+    )
+    target = started["state"]["session"]["id"]
+    await multiplex.request(
+        "3",
+        "turn/start",
+        {"sessionId": target, "message": [{"type": "text", "text": "hello"}]},
+    )
+    await multiplex.wait_for_method("3", "turn/completed")
+    await _close(multiplex, "3")
+    peer_model.calls = [
+        {
+            "name": "send_to_session",
+            "arguments": {
+                "session_id": target,
+                "message": "Go",
+                "delivery": "start_turn",
+            },
+        }
+    ]
+    withdrawn = {"withdrawnRoots": [str(shared)]}
+
+    await multiplex.initialize(
+        "1", account="alice", lends="alice-token", client_tools=withdrawn
+    )
+    await multiplex.initialize(
+        "2", account="alice", lends=None, client_tools=withdrawn, session_peers=True
+    )
+    sender = await multiplex.request(
+        "2", "session/start", {"agentConfig": {"approvalPolicy": "auto-approve"}}
+    )
+    await multiplex.request(
+        "2",
+        "turn/start",
+        {
+            "sessionId": sender["state"]["session"]["id"],
+            "message": [{"type": "text", "text": _ORCHESTRATE}],
+        },
+    )
+    await multiplex.wait_for_method("2", "turn/started")
+    await _close(multiplex, "2")
+    await _until(lambda: peer_model.received("Go"), "the target's turn on Go")
+
+    roots = _extra_roots_told_on(peer_model, "Go")
+    assert f" - {own}" in roots
+    assert f" - {shared}" not in roots
+
+
+def _extra_roots_told_on(model: _PeerModel, text: str) -> list[str]:
+    """The extra folders the system prompt names in the model call on ``text``."""
+    for call in model.route.calls:
+        messages = json.loads(call.request.content)["messages"]
+        if any(m["role"] == "user" and text in str(m["content"]) for m in messages):
+            system = str(messages[0]["content"])
+            return [line for line in system.splitlines() if line.startswith(" - ")]
+    raise AssertionError(f"No model call on {text!r}")
 
 
 def _git_project(tmp_path: Path) -> Path:

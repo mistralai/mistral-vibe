@@ -31,6 +31,10 @@ from vibe.app_server._credential_command import (
     CredentialCommandError,
     CredentialCommandUnavailable,
 )
+from vibe.app_server._vertex_credentials import (
+    clear_vertex_credentials,
+    vertex_access_token,
+)
 from vibe.core.config.models import (
     CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE,
     CLI_OIDC_SIGN_IN_EXPIRED_SHELL_IGNORED_MESSAGE,
@@ -363,7 +367,7 @@ class ProviderCredentialService:
             # than a new configuration. Clearing the shared credentials makes
             # the next resolution produce a different revision on its own, so
             # there is nothing to record.
-            await asyncio.to_thread(_clear_vertex_credentials)
+            await asyncio.to_thread(clear_vertex_credentials)
         elif provider.uses_credential_command:
             # The next resolution runs the command again. The revision is
             # withheld too, so a command that prints the refused credential
@@ -805,7 +809,7 @@ def _resolve_snapshot(
         #
         # Bearer alone: Vertex carries the Anthropic version in the request
         # body, not in a header.
-        token = _vertex_access_token()
+        token = vertex_access_token()
         return _snapshot(
             provider, token, {"Authorization": f"Bearer {token}"}, api_key_source=None
         )
@@ -937,22 +941,3 @@ def _revision(provider_name: str, token: str | None) -> str:
     """
     material = token or ""
     return f"{provider_name}:{sha256(material.encode()).hexdigest()[:16]}"
-
-
-def _vertex_access_token() -> str:
-    # Imported lazily so ``google.auth`` stays off the CLI startup path for the
-    # users who have no Vertex provider configured. The Harness adapter sends
-    # this same process-wide token, so clearing it here is what it sends next.
-    from mistralai_vibe_local_harness.vibe.adapters.generic._vertex import (
-        VERTEX_CREDENTIALS,
-    )
-
-    return VERTEX_CREDENTIALS.access_token
-
-
-def _clear_vertex_credentials() -> None:
-    from mistralai_vibe_local_harness.vibe.adapters.generic._vertex import (
-        VERTEX_CREDENTIALS,
-    )
-
-    VERTEX_CREDENTIALS.invalidate()

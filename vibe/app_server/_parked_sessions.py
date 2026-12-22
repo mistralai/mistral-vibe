@@ -8,6 +8,11 @@ reaches its client only through the link. Attaching swaps the two channels'
 runtimes and repoints the link, so the live session moves as a whole; the
 attaching channel's own, unused host goes to the closed channel and is shut
 down.
+
+On the shared server it is how a connection takes a background session back.
+A connection that holds an idle session lets it go first, as a resume that
+replaces it does, keeping its host: the channel's host stays registered
+whichever way the attach ends.
 """
 
 from __future__ import annotations
@@ -132,6 +137,8 @@ class ParkedChannel:
     async def stop(self) -> None:
         if isinstance(self._loop_handoff, LoopHandoffProbe):
             await self._loop_handoff.stop()
+        if self.server._cuts is not None:
+            await self.server._cuts.stopping(self.server._root, parked=True)
         await self.server._close_root()
 
     def owner(self) -> tuple[str, str, str, str] | None:
@@ -213,7 +220,7 @@ async def close_parked_for_delete(open_sessions: OpenSessions, session_id: str) 
     )
 
 
-def park_running_session(
+async def park_running_session(
     server: AppServer,
     open_sessions: OpenSessions,
     *,
@@ -230,6 +237,15 @@ def park_running_session(
     )
     if not parked.keeps_running():
         return False
+    if (cuts := open_sessions.cuts) is not None and parked.runs_turn():
+        # Publish before another channel can take it back and clear the record.
+        await cuts.keep(root)
+        if cuts.drain is not None or not parked.keeps_running():
+            # The turn may have finished during the write, before the park
+            # watcher could take responsibility for its cleanup.
+            if not _has_tree_turn_work(root):
+                await cuts.remove(root)
+            return False
     open_sessions.park(root.session_id, parked)
     return True
 
@@ -318,6 +334,7 @@ async def attach_parked(
             open_sessions.take_parked(session_id)
             break
     try:
+        await _let_go_of_own_session(server)
         await _take_over(server, holder, root, params)
     except BaseException:
         open_sessions.park(params.session_id, parked)
@@ -442,16 +459,56 @@ async def _active_turn(root: SessionBackend) -> str | None:
 
 
 def _check_channel(server: AppServer, holder: AppServer) -> None:
-    if server._root is not None:
+    if server._root is not None and not server._enforces_ownership():
         raise RequestFailure(
             ProtocolErrorCode.CONFLICT,
             "Resume a session that runs with no connection on a connection of its own",
         )
+    _check_own_session_idle(server)
     if _account(holder) != _account(server):
         raise RequestFailure(
             ProtocolErrorCode.CONFLICT,
             "The session runs for another account than this connection's",
         )
+
+
+def _check_own_session_idle(server: AppServer) -> None:
+    """On the shared server, a connection takes a background session back
+    over the session it holds only when that one is idle, with no request
+    that starts or feeds a turn in flight on the channel: it is let go then.
+    """
+    own = server._root
+    # Taking over shuts down the old host. A delete of this root still needs it.
+    if own is not None and (
+        _busy(own) or server.turn_requests_in_flight or server._deleting_attached_root()
+    ):
+        raise RequestFailure(
+            ProtocolErrorCode.CONFLICT,
+            f"Session {own.session_id}, which this connection holds, is busy: "
+            "take the other session back once it is idle",
+        )
+
+
+def _busy(root: SessionBackend) -> bool:
+    """A turn (its own or a subagent's), a compaction or turn-end actions."""
+    return (
+        _has_tree_turn_work(root)
+        or _compacting(root)
+        or _keeps_open_for_turn_end_actions(root)
+    )
+
+
+async def _let_go_of_own_session(server: AppServer) -> None:
+    """Once the background session is taken for the attach: the connection's
+    own session, checked idle again, since a turn may have started during
+    the checks, then stopped as a resume that replaces it does, with no
+    await in between. If the attach fails after that, the connection holds
+    no session.
+    """
+    if server._root is None:
+        return
+    _check_own_session_idle(server)
+    await server._let_go_of_root()
 
 
 async def _check_attach(

@@ -58,6 +58,7 @@ from vibe._experimental_harness import (
     require_experimental_harness,
 )
 from vibe.app_server._channel_host import ChannelHost
+from vibe.app_server._cut_sessions import CutSessions
 from vibe.app_server._eager_imports import importing_eagerly
 from vibe.app_server._peer_process import move_to_own_cgroup
 from vibe.app_server._process_services import ProcessServices, StartupTiming
@@ -98,6 +99,7 @@ from vibe.app_server._termination import (
     InputEndingTransport,
 )
 from vibe.app_server._turns_in_flight_peers import SharedRegistration
+from vibe.app_server.protocol import SERVER_CLOSING, ServerClosingParams
 from vibe.app_server.transport import JsonRpcTransport
 from vibe.observability.logging import logger
 from vibe.utils.api_keys import process_keyring_reads
@@ -143,6 +145,7 @@ class SharedListenerServer:
         those open in the server, for hello ``status`` and ``stop``.
         """
         self._host = host
+        self.cuts = CutSessions(setup.build)
         self._on_wind_down = on_wind_down
         self._setup = setup
         self._self_check_interval_s = self_check_interval_s
@@ -208,6 +211,7 @@ class SharedListenerServer:
         """Stop taking connections now, and wind down."""
         if self._exit_reason is None:
             self._exit_reason = reason
+            self.cuts.drain = reason
         self._accepting = False
         self._stopped.set()
 
@@ -514,6 +518,20 @@ class SharedListenerServer:
     async def _end_connections(self) -> None:
         for connection in self._sockets.values():
             connection.flush_briefly_on_close()
+        # Before their input ends: once the channel closes, it sends nothing.
+        closing = {
+            "jsonrpc": "2.0",
+            "method": SERVER_CLOSING,
+            "params": ServerClosingParams(reason=self.exit_reason).model_dump(
+                mode="json", by_alias=True
+            ),
+        }
+        for transport in tuple(self._connections.values()):
+            try:
+                await transport.send(closing)
+            except Exception:
+                # Best effort: the end of the stream still tells it.
+                logger.debug("Could not tell a client the server closes", exc_info=True)
         for transport in self._connections.values():
             transport.end_input()
         # A client taken from the queue at the idle exit whose channel has not
@@ -537,6 +555,8 @@ def _registration(setup: SharedServerEndpoint) -> SharedRegistration:
 def _start_services(
     services: ProcessServices, setup: SharedServerEndpoint, *, tune_gc: bool
 ) -> None:
+    # The loopback registry is a way around the access checks.
+    services.turns_in_flight_peers.refuse_writes()
     services.worktrees.schedule_startup_sweep()
     if tune_gc:
         # The tuned collector leaves closed sessions' cycles for a long while.
@@ -641,10 +661,7 @@ async def _prepare_to_serve(
     if tune_gc:
         from vibe.app_server._gc_tuning import tune_gc_for_serving
 
-        # Only CLI terminals connect (ADR 0023), and the CLI sends its
-        # environment in ``initialize``, which keeps its Sessions on the local
-        # runtime.
-        await tune_gc_for_serving(target_sessions_possible=False)
+        await tune_gc_for_serving(target_sessions_possible=True)
     if startup_started_at is None:
         return None
     return StartupTiming(startup_started_at, "shared")
@@ -700,8 +717,6 @@ async def serve_shared(
         # have put some back: none may reach a process it starts.
         remove_private_variables()
         services = ProcessServices.create(startup_timing=startup_timing)
-        # The loopback registry is a way around the access checks.
-        services.turns_in_flight_peers.refuse_writes()
         sampling: asyncio.Task[None] | None = None
         try:
             _start_services(services, setup, tune_gc=tune_gc)
@@ -735,6 +750,8 @@ async def serve_shared(
                     peer_checks=peer_checks,
                     hello_timeout_s=hello_timeout_s,
                 )
+
+                services.open_sessions.cuts = listener.cuts
 
                 def on_sigterm() -> None:
                     logger.info("Shared app server stopping on SIGTERM")

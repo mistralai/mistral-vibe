@@ -98,7 +98,6 @@ class LoginFixture:
 
 @pytest.fixture
 def login(monkeypatch) -> LoginFixture:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     fixture = LoginFixture(
         FakeOidcIssuer(RSAKey.generate_key(2048, parameters={"kid": "lifecycle"}))

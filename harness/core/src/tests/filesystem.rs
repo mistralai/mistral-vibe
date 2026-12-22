@@ -73,23 +73,6 @@ fn filesystem_cases() -> Vec<FileSystemCase> {
     ]
 }
 
-fn direct_tool_completion(action_id: &str, call_id: &str, name: &str, arguments: &Value) -> Value {
-    json!({
-        "type": "completion_succeeded",
-        "action_id": action_id,
-        "result": {
-            "parts": [{
-                "type": "tool_call",
-                "id": call_id,
-                "name": name,
-                "arguments_json": arguments.to_string(),
-            }],
-            "finish_reason": "tool_call",
-            "usage": {"input_tokens": 0, "output_tokens": 20, "total_tokens": 20, "cached_input_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0},
-        },
-    })
-}
-
 ///
 /// *Prepare*: Each built-in filesystem tool starts from a fresh session and receives valid arguments and structured output.
 /// *Do*: Invoke every tool through its bare top-level name, then return its Runtime result.
@@ -113,11 +96,11 @@ fn direct_filesystem_route_matrix_is_step_visible() {
         // Do
         let pending = accepted_value(session.apply(input(
             2,
-            direct_tool_completion(
+            single_tool_call_completion(
                 &completion_action_id,
                 &call_id,
                 case.direct_name,
-                &case.model_arguments,
+                case.model_arguments,
             ),
         )));
         let action = &pending["transition"]["next"]["directives"][0]["action"];
@@ -177,11 +160,11 @@ fn programmatic_filesystem_route_matrix_survives_restore() {
     // Do
     let pending = accepted_value(session.apply(input(
         2,
-        direct_tool_completion(
+        single_tool_call_completion(
             &completion_action_id,
             "call-programmatic-filesystem",
             "run_typescript",
-            &json!({"code": source}),
+            json!({"code": source}),
         ),
     )));
     let actions = pending["transition"]["next"]["directives"]

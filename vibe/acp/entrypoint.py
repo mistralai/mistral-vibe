@@ -133,19 +133,38 @@ class ConfigLoadError(Exception):
 
 
 def _without_values(error: BaseException) -> ConfigLoadError:
-    """Keeps the type, and a validation error's field paths and error types."""
+    """Keeps each error's type down the cause chain, a layer error's layer, and
+    a validation error's field paths and error types.
+    """
     from pydantic import ValidationError
 
-    link: BaseException | None = error
-    while link is not None and not isinstance(link, ValidationError):
-        link = link.__cause__ or link.__context__
+    from vibe.core.config.layer import ConfigLayerError
+
     detail = type(error).__name__
-    if link is not None:
-        fields = link.errors(include_input=False, include_url=False)
+    if isinstance(error, ConfigLayerError):
+        detail += f": Layer '{error.layer_name}'"
+    elif isinstance(error, ValidationError):
+        fields = error.errors(include_input=False, include_url=False)
         detail += ": " + ", ".join(
             f"{'.'.join(map(str, field['loc']))} {field['type']}" for field in fields
         )
-    return ConfigLoadError(detail).with_traceback(error.__traceback__)
+    stripped = ConfigLoadError(detail).with_traceback(error.__traceback__)
+    cause = error.__cause__ or error.__context__
+    if cause is not None:
+        stripped.__cause__ = _without_values(cause)
+    return stripped
+
+
+def _user_can_fix(error: Exception) -> bool:
+    """Whether session start answers this config failure as the user's to fix."""
+    from vibe.app_server._config_errors import USER_CONFIG_ERRORS, user_config_error
+    from vibe.core.config.builder import InvalidConfigError
+
+    if isinstance(error, InvalidConfigError):
+        return True
+    return (
+        isinstance(error, USER_CONFIG_ERRORS) and user_config_error(error) is not None
+    )
 
 
 def _apply_held_org_config(orchestrator: ConfigOrchestrator[VibeConfigSchema]) -> bool:
@@ -224,12 +243,30 @@ def _load_config_and_start_crash_reporting() -> ConfigOrchestrator | None:
     try:
         orchestrator = asyncio.run(build_default_orchestrator())
     except Exception as error:
-        # Held, like every report of a launch whose config never loads.
-        _report_startup_failure(_without_values(error), fatal=False)
+        # Session start answers a config the user can fix as a configuration
+        # error: not a crash. Held, like every report of a launch whose config
+        # never loads.
+        if not _user_can_fix(error):
+            _report_startup_failure(_without_values(error), fatal=False)
         return None
     org_config_known = _apply_held_org_config(orchestrator)
     _start_crash_reporting(orchestrator.config, org_config_known=org_config_known)
     return orchestrator
+
+
+def _check_startup_folder() -> None:
+    try:
+        os.getcwd()
+    except FileNotFoundError:
+        print(
+            "Error: the folder vibe-acp was started in no longer exists. "
+            "Reopen your project, or restart your editor, then try again.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except OSError:
+        # Keep the existing downstream handling and reporting for other failures.
+        pass
 
 
 def main() -> None:
@@ -269,6 +306,7 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+    _check_startup_folder()
 
     from vibe._thread_stack import configure_thread_stack
 

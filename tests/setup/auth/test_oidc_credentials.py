@@ -297,7 +297,6 @@ async def test_cancelled_save_waits_for_worker_before_returning(
 async def test_cancelled_clear_holds_service_lock_until_worker_finishes(
     tokens, fake_keyring, monkeypatch, delete_fails, cancel_count
 ):
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     store = OidcCredentialStore()
     await store.save(tokens)
     service = OidcService(
@@ -2903,7 +2902,6 @@ async def test_file_store_sign_out_deletes_file_and_revokes_refresh_token(
     tokens: OidcTokens, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     keyring.set_keyring(keyring.backends.fail.Keyring())
 
     store = OidcCredentialStore()
@@ -3098,6 +3096,10 @@ async def test_locked_keyring_in_auto_mode_raises_without_file_fallback(
 ) -> None:
     monkeypatch.setattr(_oidc_credentials.sys, "platform", platform)
     monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    for ssh_var in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"):
+        monkeypatch.delenv(ssh_var, raising=False)
+    if platform == "linux":
+        monkeypatch.setenv("DISPLAY", ":0")
 
     def locked(*_args: object) -> None:
         raise error_cls("keyring is locked")
@@ -3158,15 +3160,13 @@ async def test_headless_file_store_preserves_oidc_auth_mechanism_across_flag_cha
     await OidcCredentialStore().save(tokens)
     clear_oidc_token_cache()
 
-    # Flag off with no persisted auth_mechanism.json: probe finds the file-stored session.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    # No persisted auth_mechanism.json: probe finds the file-stored session.
     assert _probe_stored_oidc_session() is True
     assert (
         effective_cli_auth_mechanism(path=tmp_path / "mech1.json") is AuthMechanism.OIDC
     )
 
-    # Flag on alongside a legacy .env key: still preserves OIDC from the file store.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    # Alongside a legacy .env key: still preserves OIDC from the file store.
     GLOBAL_ENV_FILE.path.write_text("MISTRAL_API_KEY=legacy-key\n", encoding="utf-8")
     assert (
         effective_cli_auth_mechanism(path=tmp_path / "mech2.json") is AuthMechanism.OIDC
@@ -4167,15 +4167,19 @@ async def test_linux_locked_keyring_fails_closed_with_actionable_remedy(
     store_mode: str | None,
     locked_source: str,
 ) -> None:
-    """On Linux, a locked keyring (dismissed unlock prompt or LockedException)
-    must never silently downgrade OIDC tokens to plaintext ``oidc_tokens.json``
-    in auto or forced keyring mode (VIBE-5767 invariant), and must surface an
-    actionable unlock / ``VIBE_TOKEN_STORE`` remedy.
+    """On local desktop Linux (graphical display present, non-SSH), a locked
+    keyring (dismissed unlock prompt or LockedException) must never silently
+    downgrade OIDC tokens to plaintext ``oidc_tokens.json`` in auto or forced
+    keyring mode (VIBE-5767 invariant), and must surface an actionable unlock /
+    ``VIBE_TOKEN_STORE`` remedy.
     """
     import types
 
     monkeypatch.setenv("VIBE_HOME", str(tmp_path / "linux-locked-home"))
     monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    for ssh_var in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"):
+        monkeypatch.delenv(ssh_var, raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
     if store_mode is None:
         monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
     else:
@@ -4467,7 +4471,6 @@ async def test_linux_fallback_sign_out_revokes_refresh_token_when_keyring_delete
 
     vibe_home = tmp_path / f"linux-signout-revoke-{failure_kind}"
     monkeypatch.setenv("VIBE_HOME", str(vibe_home))
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
     monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
 
@@ -4870,8 +4873,11 @@ async def test_failed_linux_sign_out_advances_session_generation_and_raises_exac
     assert not OIDC_TOKENS_FILE.path.exists()
     assert store.peek_cached() is None
 
-    # 2. clear_if_current(): exact OidcStorageError + generation advances.
+    # 2. clear_if_current(): when both keyring and fallback hold the matching
+    #    session and keyring deletion fails, exact OidcStorageError is raised,
+    #    the fallback entry is removed, and generations advance.
     await store.save(tokens)
+    fake_keyring.values[_SERVICE, _ENTRY] = tokens.model_dump_json()
     loaded, slot_gen, session_gen = await store.load_with_generations()
     assert loaded == tokens
     with pytest.raises(OidcStorageError) as clear_if_current_exc:
@@ -4884,6 +4890,7 @@ async def test_failed_linux_sign_out_advances_session_generation_and_raises_exac
     assert oidc_slot_generation() > slot_gen
     assert not OIDC_TOKENS_FILE.path.exists()
     assert store.peek_cached() is None
+    fake_keyring.values.clear()
 
     # 3. take_all(): OidcSignOutIncompleteError(taken) + generation advances.
     await store.save(tokens)
@@ -5012,7 +5019,6 @@ async def test_forced_mode_sign_out_with_empty_taken_still_clears_auth_mechanism
     )
 
     monkeypatch.setenv("VIBE_HOME", str(tmp_path / f"empty-taken-mech-{forced_mode}"))
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv(TOKEN_STORE_ENV_VAR, forced_mode)
     monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
 
@@ -6788,14 +6794,18 @@ async def test_non_macos_platforms_do_not_use_macos_ssh_fallback_with_ssh_env_va
         await store.save(tokens)
     assert not OIDC_TOKENS_FILE.path.exists()
 
-    # Linux uses its own Secret Service fallback (never macOS SSH storage_notice)
-    # and stays strictly fail-closed when the Linux keyring is locked.
+    # Linux uses its own file fallback (never macOS SSH fallback or Keychain
+    # notice), including on KeyringLocked over SSH.
     monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
     monkeypatch.setattr("vibe.utils.platform.sys.platform", "linux")
     monkeypatch.setattr(keyring, "set_password", _locked_set)
-    with pytest.raises(OidcStorageError, match="locked"):
-        await store.save(tokens)
-    assert not OIDC_TOKENS_FILE.path.exists()
+    locked_outcome = await store.save(tokens)
+    assert locked_outcome is not None
+    assert locked_outcome.token_store == "linux_file_fallback"
+    assert locked_outcome.fallback_reason == "keyring_error"
+    assert locked_outcome.storage_notice is not None
+    assert "Linux keyring is locked" in locked_outcome.storage_notice
+    assert "macOS Keychain" not in locked_outcome.storage_notice
 
     monkeypatch.setattr(keyring, "set_password", _failing_set)
     outcome = await store.save(tokens)
@@ -7392,3 +7402,545 @@ async def test_non_macos_keyring_error_messages_remain_unchanged(
         assert "Could not save OIDC credentials to keyring" in str(
             explicit_save_exc.value
         )
+
+
+def _clear_linux_display_and_ssh_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in (
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+        "SSH_CLIENT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        {},
+        {"DISPLAY": "   ", "WAYLAND_DISPLAY": "\t"},
+        {"SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22"},
+        {"SSH_TTY": "/dev/pts/0"},
+        {"SSH_CLIENT": "10.0.0.1 54321 22"},
+        {"SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22", "DISPLAY": ":10"},
+    ],
+    ids=[
+        "headless",
+        "whitespace-display",
+        "ssh-connection",
+        "ssh-tty",
+        "ssh-client",
+        "ssh-with-forwarded-display",
+    ],
+)
+@pytest.mark.parametrize("locked_source", ["keyring_locked", "secretstorage_locked"])
+async def test_linux_headless_or_ssh_locked_keyring_auto_falls_back_for_full_lifecycle(
+    tokens: OidcTokens,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    env_vars: dict[str, str],
+    locked_source: str,
+) -> None:
+    import types
+
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    monkeypatch.setattr("vibe.utils.platform.sys.platform", "linux")
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", tokens.issuer)
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", tokens.client_id)
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", tokens.audience)
+    _clear_linux_display_and_ssh_env(monkeypatch)
+    for key, value in env_vars.items():
+        monkeypatch.setenv(key, value)
+
+    class _FakeSecretStorageError(Exception):
+        pass
+
+    class _FakeLockedError(_FakeSecretStorageError):
+        pass
+
+    if locked_source == "secretstorage_locked":
+        fake_ss = types.ModuleType("secretstorage.exceptions")
+        fake_ss.SecretStorageException = _FakeSecretStorageError  # type: ignore[attr-defined]
+        fake_ss.LockedException = _FakeLockedError  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "secretstorage.exceptions", fake_ss)
+
+    def _raise_locked(*_args: object) -> None:
+        if locked_source == "secretstorage_locked":
+            raise _FakeLockedError("Collection is locked")
+        raise KeyringLocked("Failed to unlock the collection!")
+
+    monkeypatch.setattr(keyring, "get_password", _raise_locked)
+    monkeypatch.setattr(keyring, "set_password", _raise_locked)
+    monkeypatch.setattr(keyring, "delete_password", _raise_locked)
+
+    # Before sign-in (no fallback file yet), credential_presence reports None
+    # rather than False because the locked keyring cannot be inspected.
+    provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    assert provider.credential_presence() is None
+
+    # Seed an explicit file-mode entry so we verify fallback writes preserve it.
+    explicit_file_tokens = tokens.model_copy(
+        update={"refresh_token": SecretStr("explicit-file-rt")}
+    )
+    _oidc_credentials._OIDC_LOCAL_STORE.file.set(
+        _ENTRY, explicit_file_tokens.model_dump_json()
+    )
+
+    store = OidcCredentialStore()
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        outcome = await store.save(tokens)
+
+    expected_reason: OidcFallbackReason = (
+        "secret_service" if locked_source == "secretstorage_locked" else "keyring_error"
+    )
+    assert outcome is not None
+    assert outcome.token_store == "linux_file_fallback"
+    assert outcome.fallback_reason == expected_reason
+    notice = outcome.storage_notice
+    assert notice is not None
+    assert "Linux keyring is locked in this headless/SSH session" in notice
+    assert "(0600)" in notice
+    assert f"{TOKEN_STORE_ENV_VAR}=keyring" in notice
+    assert "macOS Keychain" not in notice
+    assert OIDC_TOKENS_FILE.path.is_file()
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(OIDC_TOKENS_FILE.path).st_mode) == 0o600
+    payload = json.loads(OIDC_TOKENS_FILE.path.read_text(encoding="utf-8"))
+    assert set(payload["entries"]) == {_ENTRY, _FALLBACK_ENTRY}
+    assert not any(op == "delete" for op, _, _ in fake_keyring.calls)
+
+    warning_messages = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "Linux keyring is locked in this headless/SSH session" in rec.getMessage()
+        and "mode 0600" in rec.getMessage()
+    ]
+    assert len(warning_messages) == 1
+
+    # Subsequent fallback writes keep returning the storage_notice while logging once.
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        caplog.clear()
+        second_outcome = await store.save(tokens)
+    assert second_outcome is not None
+    assert second_outcome.storage_notice == notice
+    assert not any(
+        "Linux keyring is locked in this headless/SSH session" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Cold load, reload, has_any_stored_session, and credential_presence succeed.
+    clear_oidc_token_cache()
+    assert await store.load() == tokens
+    assert await store.reload() == tokens
+    assert store.has_any_stored_session() is True
+    assert provider.credential_presence() is True
+
+    # Tenant update persists cleanly in fallback store while keyring remains locked.
+    tenant = OidcTenant(selection="", organization_id="org-1", workspace_id="ws-1")
+    assert store.save_tenant(tokens, tenant) is True
+    clear_oidc_token_cache()
+    loaded_with_tenant = await store.load()
+    assert loaded_with_tenant is not None
+    assert loaded_with_tenant.tenant == tenant
+
+    # Conditional refresh rotates tokens cleanly in fallback store while locked.
+    current, slot_gen = await store.load_with_generation()
+    assert current is not None
+    refreshed = current.model_copy(
+        update={
+            "access_token": SecretStr("refreshed-linux-access"),
+            "refresh_token": SecretStr("refreshed-linux-rt"),
+            "expires_at": current.expires_at + 3600,
+        }
+    )
+    committed = await store.save_if_current_with_generation(
+        refreshed, expected=current, expected_generation=slot_gen
+    )
+    assert committed is not None
+    _session_gen, refresh_outcome = committed
+    assert refresh_outcome is not None
+    assert refresh_outcome.token_store == "linux_file_fallback"
+    assert refresh_outcome.fallback_reason == expected_reason
+    assert refresh_outcome.storage_notice == notice
+    clear_oidc_token_cache()
+    assert await store.load() == refreshed
+
+    # Sign-out (take_all) deletes fallback + leftover file entries, advances
+    # generation, and returns taken bundles in OidcSignOutIncompleteError so the
+    # caller still revokes refresh tokens while flagging the unverified locked keyring.
+    before_session_gen = oidc_session_generation()
+    with pytest.raises(OidcSignOutIncompleteError) as exc_info:
+        await store.take_all()
+    assert {
+        t.refresh_token.get_secret_value()
+        for t in exc_info.value.taken
+        if t.refresh_token
+    } == {"refreshed-linux-rt", "explicit-file-rt"}
+    assert "locked" in str(exc_info.value).lower()
+    assert SKIP_KEYRING_SIGN_OUT_ENV_VAR in str(exc_info.value)
+    assert oidc_session_generation() > before_session_gen
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+    # clear() while locked removes fallback, advances generation, and raises exact OidcStorageError.
+    await store.save(refreshed)
+    assert OIDC_TOKENS_FILE.path.is_file()
+    before_clear_gen = oidc_session_generation()
+    with pytest.raises(OidcStorageError) as clear_exc:
+        await store.clear()
+    assert type(clear_exc.value) is OidcStorageError
+    assert oidc_session_generation() > before_clear_gen
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+    # With VIBE_SKIP_KEYRING_SIGN_OUT=1, sign-out completes cleanly and returns fallback tokens.
+    await store.save(refreshed)
+    monkeypatch.setenv(SKIP_KEYRING_SIGN_OUT_ENV_VAR, "1")
+    taken = await store.take_all()
+    assert taken == [refreshed]
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_linux_headless_locked_fallback_beats_stale_keyring_and_cleans_up_on_recovery(
+    tokens: OidcTokens,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    monkeypatch.setattr("vibe.utils.platform.sys.platform", "linux")
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    _clear_linux_display_and_ssh_env(monkeypatch)
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+
+    # Seed an older bundle in keyring (e.g. from an earlier local desktop login).
+    stale = tokens.model_copy(
+        update={
+            "refresh_token": SecretStr("stale-desktop-rt"),
+            "expires_at": tokens.expires_at - 1000,
+        }
+    )
+    fake_keyring.values[_SERVICE, _ENTRY] = stale.model_dump_json()
+
+    # Also seed an explicit file-mode entry to verify keyring recovery cleans
+    # only _FALLBACK_ENTRY and leaves explicit file entries untouched.
+    explicit_file_tokens = tokens.model_copy(
+        update={"refresh_token": SecretStr("explicit-file-rt")}
+    )
+    _oidc_credentials._OIDC_LOCAL_STORE.file.set(
+        _ENTRY, explicit_file_tokens.model_dump_json()
+    )
+
+    def _locked_set(service: str, username: str, password: str) -> None:
+        raise KeyringLocked("Collection is locked")
+
+    monkeypatch.setattr(keyring, "set_password", _locked_set)
+
+    newer = tokens.model_copy(
+        update={
+            "refresh_token": SecretStr("fresh-ssh-linux-rt"),
+            "expires_at": tokens.expires_at + 1000,
+        }
+    )
+    store = OidcCredentialStore()
+    outcome = await store.save(newer)
+    assert outcome is not None
+    assert outcome.token_store == "linux_file_fallback"
+    assert outcome.storage_notice is not None
+    assert (_SERVICE, _ENTRY) in fake_keyring.values
+
+    # Once keyring is unlocked/readable, load() still prefers the newer fallback.
+    clear_oidc_token_cache()
+    assert await store.load() == newer
+
+    # Sign-out revokes both the fresher fallback and the stale keyring copy.
+    taken = await store.take_all()
+    assert {t.refresh_token.get_secret_value() for t in taken if t.refresh_token} == {
+        "fresh-ssh-linux-rt",
+        "stale-desktop-rt",
+        "explicit-file-rt",
+    }
+    assert (_SERVICE, _ENTRY) not in fake_keyring.values
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+    # Save while locked again, then unlock keyring and save: stale fallback entry
+    # is cleaned up while any explicit file-mode entry is preserved.
+    _oidc_credentials._OIDC_LOCAL_STORE.file.set(
+        _ENTRY, explicit_file_tokens.model_dump_json()
+    )
+    await store.save(newer)
+    payload_before = json.loads(OIDC_TOKENS_FILE.path.read_text(encoding="utf-8"))
+    assert set(payload_before["entries"]) == {_ENTRY, _FALLBACK_ENTRY}
+
+    monkeypatch.setattr(keyring, "set_password", fake_keyring.set_password)
+    recovered = tokens.model_copy(
+        update={
+            "refresh_token": SecretStr("recovered-keyring-rt"),
+            "expires_at": tokens.expires_at + 2000,
+        }
+    )
+    recovered_outcome = await store.save(recovered)
+    assert recovered_outcome == OidcSaveOutcome(
+        token_store="keyring", fallback_reason=None, storage_notice=None
+    )
+    payload_after = json.loads(OIDC_TOKENS_FILE.path.read_text(encoding="utf-8"))
+    assert set(payload_after["entries"]) == {_ENTRY}
+    clear_oidc_token_cache()
+    assert await store.load() == recovered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "display_env",
+    [
+        {"DISPLAY": ":0"},
+        {"WAYLAND_DISPLAY": "wayland-0"},
+        {"DISPLAY": ":0", "SSH_CONNECTION": "   "},
+    ],
+    ids=["x11", "wayland", "x11-whitespace-ssh"],
+)
+async def test_linux_desktop_gui_refuses_locked_keyring_fallback(
+    tokens: OidcTokens,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    display_env: dict[str, str],
+) -> None:
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    monkeypatch.setattr("vibe.utils.platform.sys.platform", "linux")
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    _clear_linux_display_and_ssh_env(monkeypatch)
+    for key, value in display_env.items():
+        monkeypatch.setenv(key, value)
+
+    def _raise_locked(*_args: object) -> None:
+        raise KeyringLocked("Failed to unlock the collection!")
+
+    monkeypatch.setattr(keyring, "get_password", _raise_locked)
+    monkeypatch.setattr(keyring, "set_password", _raise_locked)
+
+    store = OidcCredentialStore()
+    with pytest.raises(OidcStorageError) as save_exc:
+        await store.save(tokens)
+    assert "locked" in str(save_exc.value).lower()
+    assert f"{TOKEN_STORE_ENV_VAR}=file" in str(save_exc.value)
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+    with pytest.raises(OidcStorageError) as load_exc:
+        await store.load()
+    assert "locked" in str(load_exc.value).lower()
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "env_vars",
+    [{}, {"SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22"}],
+    ids=["headless", "ssh"],
+)
+async def test_linux_headless_ssh_explicit_keyring_store_refuses_locked_fallback(
+    tokens: OidcTokens,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    env_vars: dict[str, str],
+) -> None:
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    monkeypatch.setattr("vibe.utils.platform.sys.platform", "linux")
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.setenv(TOKEN_STORE_ENV_VAR, "keyring")
+    _clear_linux_display_and_ssh_env(monkeypatch)
+    for key, value in env_vars.items():
+        monkeypatch.setenv(key, value)
+
+    def _raise_locked(*_args: object) -> None:
+        raise KeyringLocked("Failed to unlock the collection!")
+
+    monkeypatch.setattr(keyring, "get_password", _raise_locked)
+    monkeypatch.setattr(keyring, "set_password", _raise_locked)
+
+    store = OidcCredentialStore()
+    with pytest.raises(OidcStorageError, match="locked"):
+        await store.save(tokens)
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+    # Even if a fallback entry exists from an earlier auto-mode session,
+    # explicit VIBE_TOKEN_STORE=keyring must stay strictly fail-closed on read.
+    _oidc_credentials._OIDC_LOCAL_STORE.file.set(
+        _FALLBACK_ENTRY, tokens.model_dump_json()
+    )
+    clear_oidc_token_cache()
+    with pytest.raises(OidcStorageError, match="locked"):
+        await store.load()
+
+
+@pytest.mark.asyncio
+async def test_linux_headless_locked_fallback_respects_shared_app_server_session_variables(
+    tokens: OidcTokens,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    monkeypatch.setattr("vibe.utils.platform.sys.platform", "linux")
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    _clear_linux_display_and_ssh_env(monkeypatch)
+
+    def _locked_set(service: str, username: str, password: str) -> None:
+        raise KeyringLocked("Collection is locked")
+
+    monkeypatch.setattr(keyring, "set_password", _locked_set)
+
+    minimal_client = SessionEnvironment.from_client({})
+    x11_client = SessionEnvironment.from_client({"DISPLAY": ":0"})
+    wayland_client = SessionEnvironment.from_client({"WAYLAND_DISPLAY": "wayland-0"})
+    ssh_client = SessionEnvironment.from_client({
+        "SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22"
+    })
+    ssh_explicit_keyring_client = SessionEnvironment.from_client({
+        "SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22",
+        TOKEN_STORE_ENV_VAR: "keyring",
+    })
+
+    store = OidcCredentialStore()
+
+    # 1. Server started on a desktop (DISPLAY=:0 in os.environ):
+    #    - local client with minimal or explicitly cleared DISPLAY env stays
+    #      fail-closed (os.environ still belongs to the desktop GUI session)
+    #    - SSH client falls back cleanly
+    #    - SSH client with explicit VIBE_TOKEN_STORE=keyring stays fail-closed
+    monkeypatch.setenv("DISPLAY", ":0")
+    cleared_display_client = SessionEnvironment.from_client({"DISPLAY": ""})
+    for non_ssh_client in (minimal_client, cleared_display_client):
+        with using_session_environment(non_ssh_client):
+            with pytest.raises(OidcStorageError, match="locked"):
+                await store.save(tokens)
+            assert not OIDC_TOKENS_FILE.path.exists()
+
+    with using_session_environment(ssh_explicit_keyring_client):
+        with pytest.raises(OidcStorageError, match="locked"):
+            await store.save(tokens)
+        assert not OIDC_TOKENS_FILE.path.exists()
+
+    with using_session_environment(ssh_client):
+        outcome = await store.save(tokens)
+        assert outcome is not None
+        assert outcome.token_store == "linux_file_fallback"
+        assert outcome.storage_notice is not None
+    await store.take_all()
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+    # 2. Server started headless (no DISPLAY/WAYLAND_DISPLAY/SSH in os.environ):
+    #    - GUI X11 or Wayland client stays fail-closed (session env has display)
+    #    - headless client falls back cleanly
+    _clear_linux_display_and_ssh_env(monkeypatch)
+    for gui_client in (x11_client, wayland_client):
+        with using_session_environment(gui_client):
+            with pytest.raises(OidcStorageError, match="locked"):
+                await store.save(tokens)
+            assert not OIDC_TOKENS_FILE.path.exists()
+
+    with using_session_environment(minimal_client):
+        outcome = await store.save(tokens)
+        assert outcome is not None
+        assert outcome.token_store == "linux_file_fallback"
+        assert outcome.storage_notice is not None
+    await store.take_all()
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+    # 3. Server started over SSH (SSH_CONNECTION in os.environ):
+    #    - auto-mode client falls back even if client has DISPLAY set
+    #    - explicit VIBE_TOKEN_STORE=keyring client stays fail-closed
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+    with using_session_environment(ssh_explicit_keyring_client):
+        with pytest.raises(OidcStorageError, match="locked"):
+            await store.save(tokens)
+        assert not OIDC_TOKENS_FILE.path.exists()
+
+    with using_session_environment(x11_client):
+        outcome = await store.save(tokens)
+        assert outcome is not None
+        assert outcome.token_store == "linux_file_fallback"
+        assert outcome.storage_notice is not None
+    await store.take_all()
+    assert not OIDC_TOKENS_FILE.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_linux_headless_locked_clear_if_current_clears_only_matching_session_and_tolerates_locked_keyring(
+    tokens: OidcTokens,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    monkeypatch.setattr("vibe.utils.platform.sys.platform", "linux")
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    _clear_linux_display_and_ssh_env(monkeypatch)
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+
+    desktop_session = tokens.model_copy(
+        update={
+            "session_id": "desktop-session",
+            "refresh_token": SecretStr("desktop-rt"),
+            "expires_at": tokens.expires_at - 1000,
+        }
+    )
+    ssh_session = tokens.model_copy(
+        update={
+            "session_id": "ssh-session",
+            "refresh_token": SecretStr("ssh-rt"),
+            "expires_at": tokens.expires_at + 1000,
+        }
+    )
+    fake_keyring.values[_SERVICE, _ENTRY] = desktop_session.model_dump_json()
+    _oidc_credentials._OIDC_LOCAL_STORE.file.set(
+        _FALLBACK_ENTRY, ssh_session.model_dump_json()
+    )
+
+    store = OidcCredentialStore()
+    # Clearing a newer rejected SSH fallback session (e.g. invalid_grant during
+    # refresh) must delete only :fallback and preserve the different desktop
+    # session in the keyring for sign-out to revoke.
+    clear_oidc_token_cache()
+    assert await store.load() == ssh_session
+    before_gen = oidc_session_generation()
+    assert await store.clear_if_current(expected=ssh_session) is True
+    assert oidc_session_generation() > before_gen
+    assert not OIDC_TOKENS_FILE.path.exists()
+    assert (_SERVICE, _ENTRY) in fake_keyring.values
+    assert await store.load() == desktop_session
+
+    # When the Linux keyring is locked and only :fallback holds the rejected
+    # session, clear_if_current removes :fallback cleanly without raising so
+    # OidcService._clear_rejected_tokens still completes local cleanup.
+    _oidc_credentials._OIDC_LOCAL_STORE.file.set(
+        _FALLBACK_ENTRY, ssh_session.model_dump_json()
+    )
+
+    def _raise_locked(*_args: object) -> None:
+        raise KeyringLocked("Collection is locked")
+
+    monkeypatch.setattr(keyring, "get_password", _raise_locked)
+    monkeypatch.setattr(keyring, "delete_password", _raise_locked)
+    clear_oidc_token_cache()
+    assert await store.load() == ssh_session
+    before_locked_gen = oidc_session_generation()
+    assert await store.clear_if_current(expected=ssh_session) is True
+    assert oidc_session_generation() > before_locked_gen
+    assert not OIDC_TOKENS_FILE.path.exists()
+    assert (_SERVICE, _ENTRY) in fake_keyring.values

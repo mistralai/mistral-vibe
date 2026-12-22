@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use pulldown_cmark::Alignment;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -14,21 +15,20 @@ use crate::ui::theme;
 pub(super) fn render_table(
     headers: &[Vec<Sc>],
     rows: &[Vec<Vec<Sc>>],
+    alignments: &[Alignment],
     body: usize,
     pad: usize,
     out: &mut Out,
 ) {
-    let n = headers.len();
-    if n == 0 {
+    if headers.is_empty() {
         return;
     }
-    let table = out.table;
     let widths = super::table_layout::column_widths(headers, rows, body);
     out.lines.push(rule('┌', '┬', '┐', &widths, pad));
-    render_row(headers, &widths, true, table, 0, pad, out);
+    render_row(headers, &widths, alignments, 0, pad, out);
     for (index, r) in rows.iter().enumerate() {
         out.lines.push(rule('├', '┼', '┤', &widths, pad));
-        render_row(r, &widths, false, table, index + 1, pad, out);
+        render_row(r, &widths, alignments, index + 1, pad, out);
     }
     out.lines.push(rule('└', '┴', '┘', &widths, pad));
 }
@@ -47,31 +47,58 @@ fn rule(left: char, mid: char, right: char, widths: &[usize], pad: usize) -> Lin
     pad_line(merge(&cells), pad)
 }
 
+#[derive(Default)]
+struct CellLine {
+    content: Vec<Sc>,
+    width: usize,
+    leading: usize,
+}
+
+impl CellLine {
+    fn new(content: Vec<Sc>, region: usize, alignment: Alignment) -> Self {
+        let width = cell_width(&content);
+        let spare = region.saturating_sub(width);
+        let leading = match alignment {
+            Alignment::None | Alignment::Left => 0,
+            Alignment::Center => spare / 2,
+            Alignment::Right => spare,
+        };
+        Self {
+            content,
+            width,
+            leading,
+        }
+    }
+}
+
 /// A logical row: equally tall wrapped cells with one column of horizontal padding.
 fn render_row(
     cells: &[Vec<Sc>],
     widths: &[usize],
-    header: bool,
-    table: usize,
+    alignments: &[Alignment],
     row: usize,
     pad: usize,
     out: &mut Out,
 ) {
     let empty = Vec::new();
-    let fill = if header {
+    let fill = if row == 0 {
         theme::md_table_header()
     } else {
         Style::default()
     };
-    let wrapped: Vec<Vec<Vec<Sc>>> = widths
+    let wrapped: Vec<Vec<CellLine>> = widths
         .iter()
         .enumerate()
         .map(|(column, width)| {
             let region = width.saturating_sub(2);
-            match region {
-                0 => vec![Vec::new()],
-                _ => wrap_chars(cells.get(column).unwrap_or(&empty), region),
+            if region == 0 {
+                return vec![CellLine::default()];
             }
+            let alignment = alignments.get(column).copied().unwrap_or(Alignment::None);
+            wrap_chars(cells.get(column).unwrap_or(&empty), region)
+                .into_iter()
+                .map(|content| CellLine::new(content, region, alignment))
+                .collect()
         })
         .collect();
     let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
@@ -87,7 +114,7 @@ fn render_row(
             .into();
         let spans = cell_spans(lines, cells.get(column).unwrap_or(&empty), x, y);
         out.cells.push(TableCell {
-            table,
+            table: out.table,
             row,
             column,
             area: Rect::new(x as u16, y, width as u16, height as u16),
@@ -96,18 +123,18 @@ fn render_row(
         });
         x += width + 1;
     }
+    let blank = CellLine::default();
     for line in 0..height {
         let mut rendered: Vec<Sc> = vec![('│', border(), None)];
         for (&width, lines) in widths.iter().zip(&wrapped) {
             let region = width.saturating_sub(2);
-            let cell = lines.get(line).map(Vec::as_slice).unwrap_or_default();
+            let cell = lines.get(line).unwrap_or(&blank);
             if width > 0 {
                 rendered.push((' ', Style::default(), None));
             }
-            for &(character, style, link) in cell {
-                rendered.push((character, style, link));
-            }
-            for _ in cell_width(cell)..region {
+            rendered.extend(std::iter::repeat_n((' ', fill, None), cell.leading));
+            rendered.extend_from_slice(&cell.content);
+            for _ in cell.leading + cell.width..region {
                 rendered.push((' ', fill, None));
             }
             if width > 1 {
@@ -119,12 +146,13 @@ fn render_row(
     }
 }
 
-fn cell_spans(lines: &[Vec<Sc>], text: &[Sc], x: usize, y: u16) -> Vec<TableCellSpan> {
+fn cell_spans(lines: &[CellLine], text: &[Sc], x: usize, y: u16) -> Vec<TableCellSpan> {
     let mut text_offset = 0;
     lines
         .iter()
         .enumerate()
-        .filter_map(|(line, content)| {
+        .filter_map(|(line, cell)| {
+            let content = &cell.content;
             while text_offset < text.len()
                 && text[text_offset].0 == ' '
                 && content.first() != Some(&text[text_offset])
@@ -138,8 +166,8 @@ fn cell_spans(lines: &[Vec<Sc>], text: &[Sc], x: usize, y: u16) -> Vec<TableCell
             text_offset += content.len();
             let span = TableCellSpan {
                 y: y + line as u16,
-                x0: (x + 1) as u16,
-                x1: (x + cell_width(content)) as u16,
+                x0: (x + cell.leading + 1) as u16,
+                x1: (x + cell.leading + cell.width) as u16,
                 text_start,
                 text_end: text_offset,
             };

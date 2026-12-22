@@ -80,7 +80,6 @@ async def test_setup_status_seeds_the_wizard_from_the_resolved_config(
 async def test_setup_status_has_api_key_true_from_process_env(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "env-key")
 
     def _fail(service: str, username: str) -> str | None:
@@ -89,7 +88,7 @@ async def test_setup_status_has_api_key_true_from_process_env(
     monkeypatch.setattr(keyring, "get_password", _fail)
     clear_api_key_keyring_cache()
     client, client_transport, server_transport = await setup_client(
-        process_services=process_services
+        entrypoint="cli", process_services=process_services
     )
     try:
         response = await _status(client)

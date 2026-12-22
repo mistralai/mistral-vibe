@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from vibe import __version__
 from vibe.core.config._external_monitoring import is_external_monitoring_disabled
-from vibe.core.config._self_hosted import experiments_allowed
+from vibe.core.config._self_hosted import experiments_allowed, skips_console_reads
 from vibe.core.experiments.active import ExperimentSurface
 from vibe.core.experiments.cache import (
     clear_cached_eval_responses,
@@ -76,6 +76,9 @@ async def _fetch_plan_attributes(
         return None, None
     _resolve_identity = resolve_identity or fetch_identity
     _resolve_whoami = resolve_whoami or fetch_whoami
+    # A self-hosted server serves no console account read: no plan, as
+    # ``account/read`` reports, and its credential stays off the console.
+    skip_console = skips_console_reads(config, mistral.credentials)
     # Not gather: cancelled, it returns before its requests end, which outlive
     # the session that awaited them.
     async with asyncio.TaskGroup() as lookups:
@@ -86,21 +89,31 @@ async def _fetch_plan_attributes(
                 timeout=EXPERIMENT_IDENTITY_TIMEOUT_S,
             )
         )
-        whoami_lookup = lookups.create_task(
-            _resolve_whoami(
-                base_url=config.console_base_url,
-                credentials=mistral.credentials,
-                timeout=EXPERIMENT_IDENTITY_TIMEOUT_S,
+        whoami_lookup = (
+            None
+            if skip_console
+            else lookups.create_task(
+                _resolve_whoami(
+                    base_url=config.console_base_url,
+                    credentials=mistral.credentials,
+                    timeout=EXPERIMENT_IDENTITY_TIMEOUT_S,
+                )
             )
         )
-    identity, whoami = identity_lookup.result(), whoami_lookup.result()
+    identity = identity_lookup.result()
+    whoami = whoami_lookup.result() if whoami_lookup is not None else None
+    # Judged on the credential alone; the base URL only picks which one to
+    # resolve, so a self-hosted server's API stands in for the console.
     trust_identity_tenant = await trusts_identity_tenant(
-        mistral.credentials, base_url=config.console_base_url
+        mistral.credentials,
+        base_url=mistral.provider.api_base if skip_console else config.console_base_url,
     )
     logger.debug(
-        "GrowthBook experiment attributes: identity_fetched=%s whoami_fetched=%s",
+        "GrowthBook experiment attributes: identity_fetched=%s whoami_fetched=%s "
+        "console_skipped=%s",
         identity is not None,
         whoami is not None,
+        skip_console,
     )
     attributes = _build_attributes(
         config,
@@ -111,6 +124,9 @@ async def _fetch_plan_attributes(
         trust_identity_tenant=trust_identity_tenant,
         experiment_system_prompt_id=experiment_system_prompt_id,
     )
+    if skip_console:
+        no_plan = {"planType": NO_PLAN_DATA, "planName": NO_PLAN_DATA}
+        return attributes.model_copy(update=no_plan), NO_PLAN_DATA
     return attributes, derive_user_plan(whoami)
 
 

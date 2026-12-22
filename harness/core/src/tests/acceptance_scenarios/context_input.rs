@@ -112,7 +112,9 @@ fn the_pre_agent_hook_reads_context_sent_alone_as_context_messages() {
     let hook = runtime
         .apply(
             context_input(turn_id, "queue", Some("CI log: 3 failures")),
-            running(turn_id).dispatch(call.clone()),
+            running(turn_id)
+                .dispatch(call.clone())
+                .observe(context_turn_started(turn_id, log.clone())),
         )
         .only_action();
     runtime.restart_from_checkpoint();
@@ -124,8 +126,12 @@ fn the_pre_agent_hook_reads_context_sent_alone_as_context_messages() {
                 json!({"type": "continue", "user_content": []}),
             ),
             running(turn_id)
-                .dispatch(llm_call(0))
-                .observe(context_turn_started(turn_id, log.clone())),
+                .observe(turn_input_settled(
+                    turn_id,
+                    json!({"type": "committed"}),
+                    json!([]),
+                ))
+                .dispatch(llm_call(0)),
         )
         .only_action();
 

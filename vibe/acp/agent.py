@@ -113,9 +113,12 @@ from vibe.acp.exceptions import (
     SessionOpenElsewhereError,
     TurnAlreadyRunningError,
     UnauthenticatedError,
+    budget_denial_message,
     from_app_server_error,
     from_public_error,
-    is_disk_unwritable,
+    is_aborted_model_stream,
+    is_disk_full,
+    is_disk_read_only,
     is_network_failure,
     is_prompt_input_refusal,
     is_session_busy,
@@ -258,6 +261,7 @@ _RESET_AT_LOOKUP_TIMEOUT_SECONDS = 2.0
 # busy while no other turn shows.
 _TURN_CONFLICT_ATTEMPTS = 3
 _TURN_CONFLICT_BACKOFF_SECONDS = 0.2
+_COMPACTION_RECHECK_SECONDS = 1.0
 type SessionStarter = Callable[[LocalHarnessOptions], Awaitable[AppServerSession]]
 
 
@@ -275,15 +279,23 @@ async def _turn_error_reply(
     session: AcpSession, failure: AppServerTurnError
 ) -> RequestError:
     error = failure.error
-    if is_usage_limit(error):
+    # Billing's own sentence says what ran out and what to do: a week's reset, or
+    # an admin's spending limit. The month's reset date would be the wrong answer.
+    if is_usage_limit(error) and budget_denial_message(error) is None:
         return from_public_error(error, await _allowance_reset_at(session))
     reply = from_public_error(error)
     if not isinstance(reply, InternalError):
         return reply
     if is_network_failure(error):
         logger.warning(
-            "ACP turn failed, the model API is unreachable: %s", error.message
+            "ACP turn failed, the model API connection failed: %s", error.message
         )
+    elif is_aborted_model_stream(error):
+        logger.warning(
+            "ACP turn failed, the provider aborted the model stream: %s", error.message
+        )
+    elif is_disk_full(error):
+        logger.warning("ACP turn failed, the disk is full: %s", error.message)
     else:
         _report_unmapped_turn_error(failure)
     return reply
@@ -299,6 +311,13 @@ def _logged_by_app_server(error: AppServerResponseError) -> bool:
     )
 
 
+def _read_only_disk_fingerprint(error: Exception, scope: str) -> list[str] | None:
+    # Grouped by stack, they would join the catch-all issue of the same call site.
+    if isinstance(error, AppServerResponseError) and is_disk_read_only(error.error):
+        return ["acp-read-only-disk", scope]
+    return None
+
+
 def _report_unexpected_error(error: Exception, acp_method: str) -> None:
     # RequestError and ValidationError are answers to the editor, not crashes.
     if isinstance(error, RequestError | ValidationError):
@@ -306,18 +325,23 @@ def _report_unexpected_error(error: Exception, acp_method: str) -> None:
     if isinstance(error, ConnectionError):
         logger.info("ACP %s stopped, client disconnected: %s", acp_method, error)
         return
-    if isinstance(error, AppServerResponseError) and is_disk_unwritable(error.error):
-        logger.warning(
-            "ACP %s failed, the disk is full or read-only: %s", acp_method, error
-        )
+    if isinstance(error, AppServerResponseError) and is_disk_full(error.error):
+        logger.warning("ACP %s failed, the disk is full: %s", acp_method, error)
         return
-    if isinstance(error, AppServerResponseError) and _logged_by_app_server(error):
+    # Sentry drops the app server's own log of an EROFS, EACCES or ENOSPC as
+    # environmental; of these, only a read-only disk is reported here.
+    if (
+        isinstance(error, AppServerResponseError)
+        and _logged_by_app_server(error)
+        and not is_disk_read_only(error.error)
+    ):
         logger.warning("ACP %s failed in the app server: %s", acp_method, error)
         return
     capture_sentry_exception(
         error,
         fatal=False,
         tags={"vibe_boundary": "acp_request_handler", "acp_method": acp_method},
+        fingerprint=_read_only_disk_fingerprint(error, acp_method),
     )
 
 
@@ -329,19 +353,21 @@ def _report_background_failure(
             "%s, connection closed session_id=%s: %s", message, session.id, error
         )
         return
-    if isinstance(error, AppServerResponseError) and is_disk_unwritable(error.error):
+    if isinstance(error, AppServerResponseError) and is_disk_full(error.error):
         logger.warning(
-            "%s, the disk is full or read-only session_id=%s: %s",
-            message,
-            session.id,
-            error,
+            "%s, the disk is full session_id=%s: %s", message, session.id, error
         )
         return
     logger.warning("%s session_id=%s: %s", message, session.id, error, exc_info=error)
     # RequestError and ValidationError are answers from the editor, not crashes.
     if isinstance(error, RequestError | ValidationError):
         return
-    capture_sentry_exception(error, fatal=False, tags=tags)
+    capture_sentry_exception(
+        error,
+        fatal=False,
+        tags=tags,
+        fingerprint=_read_only_disk_fingerprint(error, tags["vibe_boundary"]),
+    )
 
 
 async def _deny_unanswered_callback(
@@ -525,6 +551,14 @@ def _is_turn_conflict(exc: AppServerResponseError) -> bool:
         exc.error.code is ProtocolErrorCode.CONFLICT
         and isinstance(exc.error.data, dict)
         and exc.error.data.get("harnessCode") == "turn_conflict"
+    )
+
+
+def _is_compaction_conflict(exc: AppServerResponseError) -> bool:
+    # The app server refuses turn/start while the session compacts its context.
+    return (
+        exc.error.code is ProtocolErrorCode.CONFLICT
+        and exc.error.message == "Context compaction is already running"
     )
 
 
@@ -1480,6 +1514,10 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                             session, event, omit_user_message_id=omit_user_message_id
                         )
             except AppServerResponseError as exc:
+                if _is_compaction_conflict(exc):
+                    # A /compact, even one whose prompt was cancelled, still runs.
+                    backoff = _COMPACTION_RECHECK_SECONDS
+                    continue
                 if not _is_turn_conflict(exc):
                     raise
                 # The turn holding the session may not show here yet, or the
@@ -1541,18 +1579,23 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             if callback.session_id == session.app_server.session_id
             else permission_tool_call(tool_call_id, callback.title, detail.effect)
         )
+        options = build_permission_options(detail)
         response = await self.client.request_permission(
-            session_id=session.id,
-            tool_call=tool_call,
-            options=build_permission_options(detail),
+            session_id=session.id, tool_call=tool_call, options=options
         )
         decision = ApprovalDecisionType.DENY
         path_scope: PathGrantScope | None = None
+        allows_outside_once = False
         feedback: str | None = None
-        if isinstance(response.outcome, AllowedOutcome):
+        if isinstance(response.outcome, AllowedOutcome) and any(
+            option.option_id == response.outcome.option_id for option in options
+        ):
             match response.outcome.option_id:
                 case ToolOption.ALLOW_ONCE:
                     decision = ApprovalDecisionType.APPROVE
+                case ToolOption.ALLOW_ONCE_OUTSIDE_WORKSPACE:
+                    decision = ApprovalDecisionType.APPROVE
+                    allows_outside_once = True
                 case ToolOption.ALLOW_ALWAYS:
                     decision = ApprovalDecisionType.APPROVE_FOR_SESSION
                 case ToolOption.ALLOW_ALWAYS_PERMANENT:
@@ -1585,7 +1628,11 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         await session.app_server.respond_to_callback(
             callback.callback_id,
             ApprovalCallbackOutput(
-                decision=ApprovalDecision(type=decision, path_scope=path_scope),
+                decision=ApprovalDecision(
+                    type=decision,
+                    path_scope=path_scope,
+                    allow_outside_default_scope=allows_outside_once,
+                ),
                 feedback=feedback,
             ),
         )

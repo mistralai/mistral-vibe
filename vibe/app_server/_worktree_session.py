@@ -18,8 +18,10 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._http_pool import utility_completion_backend_for
 from vibe.app_server._worktree_housekeeping import WorktreeHousekeeping
 from vibe.app_server.protocol import ProtocolErrorCode, SessionOptions
 from vibe.core.config.harness_files import HarnessFilesManager
@@ -34,6 +36,7 @@ from vibe.core.git.worktree import (
     access_roots_at,
 )
 from vibe.core.git.worktree.naming import worktree_name_from_text
+from vibe.core.git.worktree.naming_model import CompletionBackendInput
 from vibe.core.llm.utility_credentials import UtilityCredentialsFactory
 from vibe.core.paths import dedup_paths
 from vibe.core.session.worktrees import (
@@ -47,7 +50,24 @@ from vibe.core.session.worktrees import (
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.trusted_folders import TrustedFoldersManager, is_in_scratch_dir
 from vibe.core.utils.slug import create_slug
-from vibe.utils.session_environment import fallback_cwd
+from vibe.utils.session_environment import current_session_environment, fallback_cwd
+
+if TYPE_CHECKING:
+    from vibe.app_server._http_pool import SharedHttpTransportPool
+    from vibe.core.config import VibeConfigSchema
+    from vibe.core.llm.completion import UtilityCompletionBackend
+
+
+def worktree_completion_backend_for_config(
+    config: VibeConfigSchema, *, http_pool: SharedHttpTransportPool | None = None
+) -> UtilityCompletionBackend | None:
+    if (
+        getattr(config, "experimental_target_runtime", False)
+        and current_session_environment() is None
+    ):
+        return utility_completion_backend_for("target", http_pool)
+    return None
+
 
 type MoveSession = Callable[[SessionOptions], Awaitable[None]]
 type AnnounceWorktree = Callable[
@@ -123,6 +143,7 @@ class SessionWorktrees:
         *,
         trust_store: TrustedFoldersManager | None = None,
         copy_on_write: bool = False,
+        completion_backend: CompletionBackendInput = None,
     ) -> WorktreeResolution:
         """Resolve off the event loop, cleaning up if the start is cancelled."""
         request = _requested(options)
@@ -149,6 +170,7 @@ class SessionWorktrees:
             on_progress,
             trust_store=trust_store,
             copy_on_write=copy_on_write,
+            completion_backend=completion_backend,
         )
         return _rewritten(options, resolved)
 
@@ -179,6 +201,7 @@ class SessionWorktrees:
         *,
         trust_store: TrustedFoldersManager | None = None,
         copy_on_write: bool = False,
+        completion_backend: CompletionBackendInput = None,
     ) -> WorktreeResolution:
         """Raise the worktree the session asked for and move it in.
 
@@ -188,7 +211,11 @@ class SessionWorktrees:
         """
         previous = _base_cwd(started_in)
         resolution = await self.resolve_for_start(
-            requested, on_progress, trust_store=trust_store, copy_on_write=copy_on_write
+            requested,
+            on_progress,
+            trust_store=trust_store,
+            copy_on_write=copy_on_write,
+            completion_backend=completion_backend,
         )
         cwd = _base_cwd(resolution.options)
         announced = False
@@ -235,6 +262,7 @@ class SessionWorktrees:
         prompt: str | None = None,
         trust_store: TrustedFoldersManager | None = None,
         copy_on_write: bool = False,
+        completion_backend: CompletionBackendInput = None,
     ) -> ResolvedWorktree:
         """Raise a worktree the agent asked for.
 
@@ -251,7 +279,11 @@ class SessionWorktrees:
             else CreateWorktreeForPrompt(prompt=prompt, name=name)
         )
         return await self._lifecycle.resolve_for_start(
-            request, base_cwd, trust_store=trust_store, copy_on_write=copy_on_write
+            request,
+            base_cwd,
+            trust_store=trust_store,
+            copy_on_write=copy_on_write,
+            completion_backend=completion_backend,
         )
 
     async def discard(self, resolved: ResolvedWorktree) -> None:

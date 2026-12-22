@@ -18,17 +18,18 @@ use crate::setup::auth::oidc::OidcCancel;
 use crate::setup::auth::sign_in_flow::{OidcFallbackReason, SignInEvent};
 use crate::telemetry;
 
-pub use flow::apply_event;
+pub use flow::{apply_event, dismiss, start_manual_login};
 
 /// Brief grace period after opening during which Enter, Esc, arrows, and clicks are ignored.
 pub const INPUT_GUARD: Duration = Duration::from_millis(400);
 
-/// Server-classified reason for offering 401 -> OIDC sign-in recovery.
+/// Server-classified reason for offering 401 -> OIDC sign-in recovery, or manual `/login`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RecoveryReason {
     #[default]
     StoredApiKey,
     ExpiredSignIn,
+    ManualLogin,
 }
 
 impl RecoveryReason {
@@ -46,7 +47,13 @@ impl RecoveryReason {
         match self {
             Self::StoredApiKey => "stored_api_key",
             Self::ExpiredSignIn => "expired_sign_in",
+            Self::ManualLogin => "manual_login",
         }
+    }
+
+    /// Whether the flow was started directly by the user via `/login`.
+    pub fn is_manual_login(self) -> bool {
+        matches!(self, Self::ManualLogin)
     }
 }
 
@@ -54,7 +61,7 @@ impl RecoveryReason {
 pub fn choice_count(reason: RecoveryReason) -> usize {
     match reason {
         RecoveryReason::StoredApiKey => 2,
-        RecoveryReason::ExpiredSignIn => 1,
+        RecoveryReason::ExpiredSignIn | RecoveryReason::ManualLogin => 1,
     }
 }
 
@@ -94,6 +101,7 @@ pub struct OidcRecoveryApp {
     pub generation: u64,
     pub cancel: Option<OidcCancel>,
     pub offered_from_account: bool,
+    pub opened_from_account: bool,
 }
 
 /// Whether `now` is still within the post-open input guard window.
@@ -117,15 +125,18 @@ pub fn recovery_reason_from_turn(turn: &PublicTurn) -> Option<RecoveryReason> {
         .and_then(RecoveryReason::from_wire)
 }
 
-/// Extract a recovery reason from an unauthorized `account/read`, if marked eligible.
+/// Extract a recovery reason from an eligible `account/read` payload.
 pub fn recovery_reason_from_account(account: &Value) -> Option<RecoveryReason> {
-    if account.get("status").and_then(Value::as_str) != Some("unauthorized") {
-        return None;
-    }
-    account
+    let status = account.get("status").and_then(Value::as_str)?;
+    let reason = account
         .get("oidcRecovery")
         .and_then(Value::as_str)
-        .and_then(RecoveryReason::from_wire)
+        .and_then(RecoveryReason::from_wire)?;
+    match (status, reason) {
+        ("unauthorized", _) => Some(reason),
+        ("unavailable" | "missing_key", RecoveryReason::ExpiredSignIn) => Some(reason),
+        _ => None,
+    }
 }
 
 /// Whether the recovery prompt may open right now on this surface.
@@ -166,6 +177,7 @@ pub fn maybe_open_from_account_with_tty(app: &mut App, account: &Value, is_termi
     };
     if open_with_tty(app, reason, is_terminal) {
         app.oidc_recovery.offered_from_account = true;
+        app.oidc_recovery.opened_from_account = true;
         return true;
     }
     false
@@ -187,6 +199,7 @@ pub fn open_with_reason(app: &mut App, reason: RecoveryReason) {
     app.oidc_recovery.list.select(0);
     app.oidc_recovery.opened_at = Some(crate::clock::now());
     app.oidc_recovery.cancel = None;
+    app.oidc_recovery.opened_from_account = false;
     telemetry::record(
         app,
         telemetry::event::OIDC_RECOVERY_PROMPT_SHOWN,
@@ -255,7 +268,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
 pub fn choose(app: &mut App, client: &Arc<Client>, index: usize) {
     match index {
         0 => flow::start_sign_in(app, client),
-        1 if app.oidc_recovery.reason == RecoveryReason::StoredApiKey => enter_api_key(app),
+        1 if app.oidc_recovery.reason == RecoveryReason::StoredApiKey => flow::enter_api_key(app),
         _ => {}
     }
 }
@@ -265,18 +278,6 @@ pub fn select(app: &mut App, client: &Arc<Client>) {
     if matches!(app.oidc_recovery.phase, Phase::Prompt) && !input_guarded(app) {
         choose(app, client, app.oidc_recovery.list.selected());
     }
-}
-
-/// Dismiss the prompt without touching local credentials.
-pub fn dismiss(app: &mut App) {
-    flow::record_outcome(app, "dismissed", None, None);
-    close(app);
-}
-
-fn enter_api_key(app: &mut App) {
-    flow::record_outcome(app, "entered_api_key", None, None);
-    close(app);
-    crate::provider_key::ask_for_mistral(app);
 }
 
 pub(super) fn close(app: &mut App) {

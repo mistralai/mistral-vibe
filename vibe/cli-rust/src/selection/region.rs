@@ -222,7 +222,7 @@ pub fn spans(app: &App, buf: &Buffer, chat: Rect) -> Vec<RowSpan> {
 pub fn extract_document(app: &App) -> Option<String> {
     let selection = app.selection.region.as_ref()?;
     if let Some(table_cell) = &selection.table_cell {
-        return Some(table_cell.selected_text(app.selection.granularity));
+        return Some(table_cell.selected_text(&app.view.table_hitmap, app.selection.granularity));
     }
     let region = get(app, selection.owner);
     if selection.owner == RegionId::Main && app.trust.details.is_some() {

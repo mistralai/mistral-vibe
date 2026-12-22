@@ -3,8 +3,6 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::core::features::compaction::{CompactionRequestKind, CompactionTrigger};
-use crate::core::features::permissions::GrantKey;
-use crate::core::features::permissions::PublicArguments;
 use crate::core::hooks::HookCall;
 use crate::core::tools::external::{
     ExternalTool, ExternalToolCall, ProvidedToolCall, RuntimeBuiltinToolCall,
@@ -173,24 +171,6 @@ impl Action {
             | Self::ProvidedTool { effect_id, .. }
             | Self::Hook { effect_id, .. }
             | Self::Filesystem { effect_id, .. } => effect_id,
-        }
-    }
-
-    pub(crate) fn approval(
-        effect_id: String,
-        turn_id: &str,
-        grant_key: &GrantKey,
-        call: &ExternalToolCall,
-        display_name: String,
-    ) -> Self {
-        Self::Approval {
-            effect_id,
-            turn_id: turn_id.to_string(),
-            call_id: call.call_id.clone(),
-            grant_key: grant_key.as_str().to_string(),
-            tool_id: call.hook_tool_key().qualified_name,
-            display_name,
-            input: PublicArguments::from_call(call).to_value(),
         }
     }
 
