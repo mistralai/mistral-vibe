@@ -631,6 +631,7 @@ class SetupOidcHandler:
         environ: Mapping[str, str] | None = None,
     ) -> OidcStartResponse:
         from vibe.core.config._defaults import DEFAULT_MISTRAL_API_ENV_KEY
+        from vibe.setup.auth._oidc_migration import is_vscode_migration_entrypoint
         from vibe.utils.session_environment import current_session_environment
 
         params = validate_params(OidcStartParams, raw_params)
@@ -648,7 +649,12 @@ class SetupOidcHandler:
         is_migration_request = (
             params.remove_stored_api_key
             and client_info is not None
-            and client_info.entrypoint == "cli"
+            and (
+                client_info.entrypoint == "cli"
+                or is_vscode_migration_entrypoint(
+                    client_info.entrypoint, environ=client_environ
+                )
+            )
         )
         prior_auth_mechanism = (
             read_persisted_auth_mechanism_with_source()

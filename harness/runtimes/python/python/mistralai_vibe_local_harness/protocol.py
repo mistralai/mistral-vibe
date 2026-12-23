@@ -263,6 +263,15 @@ class RustEnabledAgentTools(RustEnabledRuntimeToolFeature):
     children_wake_idle_parent: bool = Field(
         default=False, exclude_if=lambda value: not value
     )
+    concurrent_child_turn_limit: Annotated[int, Field(gt=0)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    max_depth: Annotated[int, Field(gt=0)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    current_depth: Annotated[int, Field(ge=0)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 RustAgentToolFeature = Annotated[

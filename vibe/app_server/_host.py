@@ -552,13 +552,21 @@ class HostRequestHandler:
         # Cached layers only: the slash menu waits on this list, and fetching
         # the remote config the picker lacks would hold it for seconds.
         orchestrator = await self._load_orchestrator(session_files)
-        from vibe.app_server._plugins import resolve_plugin_skills
+        from vibe.app_server._plugins import (
+            resolve_plugin_skills,
+            session_builtin_plugin_roots,
+        )
         from vibe.app_server._skills import discover_session_skills
 
         plugin_skills, plugin_contexts = await resolve_plugin_skills(
             session_files,
             config_orchestrator=orchestrator,
-            builtin_plugin_roots=self._builtin_plugin_roots,
+            builtin_plugin_roots=session_builtin_plugin_roots(
+                self._resolved_builtin_plugin_roots(),
+                minimal_harness_prompt=(
+                    orchestrator.config.experimental_minimal_harness_prompt
+                ),
+            ),
             credentials=self._credentials,
             workspace_assets=self._workspace_assets,
         )
@@ -1088,12 +1096,21 @@ class HostRequestHandler:
         self, session_files: HarnessFilesManager
     ) -> tuple[RuntimeHookDefinition, ...]:
         """The hooks the plugins a session with *session_files* loads ship."""
-        from vibe.app_server._plugins import resolve_plugin_hooks
+        from vibe.app_server._plugins import (
+            resolve_plugin_hooks,
+            session_builtin_plugin_roots,
+        )
 
+        orchestrator = await self._load_orchestrator(session_files)
         return await resolve_plugin_hooks(
             session_files,
-            config_orchestrator=await self._load_orchestrator(session_files),
-            builtin_plugin_roots=self._resolved_builtin_plugin_roots(),
+            config_orchestrator=orchestrator,
+            builtin_plugin_roots=session_builtin_plugin_roots(
+                self._resolved_builtin_plugin_roots(),
+                minimal_harness_prompt=(
+                    orchestrator.config.experimental_minimal_harness_prompt
+                ),
+            ),
             credentials=self._credentials,
             workspace_assets=self._workspace_assets,
         )

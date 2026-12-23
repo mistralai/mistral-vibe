@@ -43,9 +43,9 @@ if TYPE_CHECKING:
     from vibe.core.telemetry.send import TelemetryClient
     from vibe.core.telemetry.types import LaunchContext
 
-# Only interactive clients show titles: the terminal, Desktop, and the VS Code
-# extension's ACP surface, whose sessions list renders them.
-_TITLED_ENTRYPOINTS = frozenset({"cli", "desktop", "acp"})
+# Only interactive clients show titles: the terminal, Desktop, VS Code, and
+# ACP editor surfaces, whose sessions lists render them.
+_TITLED_ENTRYPOINTS = frozenset({"cli", "desktop", "acp", "vscode"})
 _DISABLE_ENV_VAR = "VIBE_TEST_DISABLE_AUTO_TITLE"
 
 

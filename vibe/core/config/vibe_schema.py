@@ -1382,6 +1382,16 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             ),
         )
     )
+    experimental_minimal_harness_prompt: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Experimental: omit the harness's stock guidance block, the client"
+            " surface wrapper, and packaged Vibe/CLI self-help plugins while"
+            " keeping user, project, and client-supplied feature plugins intact."
+            " Set by the vibe_cli_minimal_harness_prompt experiment. Read when a"
+            " session opens."
+        ),
+    )
     experimental_enable_storage_usage: Annotated[bool, WithReplaceMerge()] = Field(
         default=False,
         description=(
@@ -1687,6 +1697,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         default_factory=dict
     )
     managed_shell_tools_enabled: Annotated[bool, WithReplaceMerge()] = False
+    headless_keep_processes: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True,
+        description="Leave local Unix background services running after a successful headless run.",
+    )
     enable_background_processes: Annotated[bool, WithReplaceMerge()] = Field(
         default=True,
         description=(

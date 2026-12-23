@@ -421,6 +421,14 @@ _SYSTEM_INSTRUCTIONS_TEMPLATES: Final[dict[str, str]] = {
 }
 
 
+HEADLESS_PROCESS_HANDOFF_GUIDANCE = (
+    "\n\nServices you launch with tools.process.start stay running after this "
+    "headless run completes successfully. Stop temporary jobs before you finish. "
+    "Report the service PID. If logs are needed afterward, configure the service "
+    "to write them to a file; session output ends when you finish."
+)
+
+
 def with_shell_guidance(
     instructions: str, *, background_processes: bool, command_environment: str
 ) -> str:

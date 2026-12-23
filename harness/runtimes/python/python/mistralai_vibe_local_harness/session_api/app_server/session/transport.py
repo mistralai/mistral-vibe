@@ -437,6 +437,39 @@ class SessionForkRejectedError(RuntimeError):
         """A machine-readable refusal code."""
 
 
+TOOL_CALL_REFUSED: Final = "tool_call_refused"
+TOOL_CALL_NEEDS_APPROVAL: Final = "tool_call_needs_approval"
+
+type SessionToolCallRejectedCode = Annotated[
+    Literal["tool_call_refused", "tool_call_needs_approval"],
+    Field(json_schema_extra=EXPERIMENTAL),
+]
+"""Experimental: a minor release may change or remove them. Why a Session refused an app's tool
+call, before the tool ran.
+
+``tool_call_refused``: the Session has no plugin tool by that name that an app may call, or its
+permission policy denies the call. ``tool_call_needs_approval``: its permission policy would ask
+before the call, and no one approves a call outside a Turn; ask for the action in a Turn, where
+the model's own call of the tool can be approved.
+Accept codes outside this set too, and treat an unknown code as a refusal without further detail.
+"""
+
+
+class SessionToolCallRejectedError(RuntimeError):
+    """Experimental: the Session refused an app's tool call, and the tool did not run.
+
+    Args:
+        message: The refusal reason.
+        code: A machine-readable refusal code. Hosts may add codes, so treat an unknown code
+            as a refusal without further detail.
+    """
+
+    def __init__(self, message: str, *, code: SessionToolCallRejectedCode | str) -> None:
+        super().__init__(message)
+        self.code: SessionToolCallRejectedCode | str = code
+        """A machine-readable refusal code."""
+
+
 class SessionRewindPendingError(RuntimeError):
     """The Session saved the rewind, but cannot answer it yet.
 
@@ -602,6 +635,8 @@ __all__ = [
     "SessionRewindRejectedCode",
     "SessionRewindRejectedError",
     "SessionTerminatedError",
+    "SessionToolCallRejectedCode",
+    "SessionToolCallRejectedError",
     "SessionTransport",
     "SessionTurnActiveError",
     "SessionTurnConflictError",

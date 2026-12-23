@@ -109,9 +109,10 @@ fn render_code(lang: &str, lines: &[Vec<Span<'static>>], width: u16, frame: Fram
         out.lines.push(pad_line(row, frame.pad));
     }
     let hang = (frame.pad + indent) as u16;
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
+        let next = (index > 0).then(|| Fold::block(hang));
         if line.iter().all(|span| span.content.trim().is_empty()) {
-            out.lines.push(Line::default());
+            out.lines.push_folded(Line::default(), next);
             continue;
         }
         for (row, gap) in styled_text::wrap_hard_folded(line, wrap) {
@@ -131,7 +132,7 @@ fn render_code(lang: &str, lines: &[Vec<Span<'static>>], width: u16, frame: Fram
                 wash(&mut spans, content.saturating_sub(used));
             }
             out.lines
-                .push_folded(pad_line(spans, frame.pad), Fold::hung(gap, hang));
+                .push_folded(pad_line(spans, frame.pad), Fold::hung(gap, hang).or(next));
         }
     }
     if widget {
@@ -167,14 +168,16 @@ fn boxed_code(
     let inner = content.saturating_sub(4);
     let hang = (frame.pad + 2) as u16;
     out.lines.push(rule('┌', &fence_label(lang, content), '┐'));
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
+        let next = (index > 0).then(|| Fold::block(hang));
         if line.iter().all(|span| span.content.trim().is_empty()) {
-            out.lines.push(Line::from(vec![
+            let rails = Line::from(vec![
                 pad(frame.pad),
                 Span::styled("│", border),
                 Span::raw(" ".repeat(inner + 2)),
                 Span::styled("│", border),
-            ]));
+            ]);
+            out.lines.push_folded(rails, next);
             continue;
         }
         for (row, gap) in styled_text::wrap_hard_folded(line, inner) {
@@ -187,7 +190,7 @@ fn boxed_code(
             spans.push(pad(inner.saturating_sub(used)));
             spans.push(Span::styled(" │", border));
             out.lines
-                .push_folded(Line::from(spans), Fold::hung(gap, hang));
+                .push_folded(Line::from(spans), Fold::hung(gap, hang).or(next));
         }
     }
     out.lines.push(rule('└', "", '┘'));

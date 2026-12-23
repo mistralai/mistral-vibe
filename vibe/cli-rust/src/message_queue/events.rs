@@ -160,7 +160,8 @@ fn apply(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Option<Strin
                         if app.queue.items[index].server_message_id == server_message_id
                             && app.queue.items[index].prompt.text == text
                         {
-                            local::set_prompt(
+                            // The answer can land after the server's echo: it refreshes the client's copy, never text a snapshot gave the row.
+                            local::set_sent_prompt(
                                 &mut app.view.transcript,
                                 &message_id,
                                 &text,

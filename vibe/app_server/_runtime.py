@@ -590,6 +590,14 @@ def _shows_images(config: VibeConfigSchema, model: ModelConfig | None) -> bool:
     return model.supports_images is True
 
 
+def _with_process_lifecycle_guidance(text: str, release: bool, wake: bool) -> str:
+    if release:
+        from mistralai_vibe_local_harness.vibe import HEADLESS_PROCESS_HANDOFF_GUIDANCE
+
+        return text + HEADLESS_PROCESS_HANDOFF_GUIDANCE
+    return f"{text}\n\n{_PROCESS_END_WAKE_INSTRUCTIONS}" if wake else text
+
+
 def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt section
     config: VibeConfigSchema,
     harness_files: HarnessFilesManager,
@@ -605,12 +613,14 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
     command_environment: str = "unix",
     local_desktop: bool = False,
     process_end_wake: bool = False,
+    release_processes: bool = False,
     todo_plan: bool = False,
     worktree_rule: bool = False,
     orchestration: bool = False,
     loadable_skills: Collection[str] = (),
     model: ModelConfig | None = None,
     apply_shell_guidance: bool = True,
+    minimal_harness_prompt: bool | None = None,
     workspace_assets: WorkspaceAssetsCache | None = None,
 ) -> str:
     """The session's system instructions.
@@ -652,6 +662,11 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
     sorted_skills = tuple(sorted(set(loadable_skills)))
     auto_worktree = config.auto_worktree if worktree_rule else False
     shows_images = _shows_images(config, model)
+    use_minimal_harness_prompt = (
+        config.experimental_minimal_harness_prompt
+        if minimal_harness_prompt is None
+        else minimal_harness_prompt
+    )
 
     def build_base_instructions() -> str:
         if growthbook_behavior is None:
@@ -664,12 +679,16 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
         behavior = with_image_guidance(behavior, shows_images=shows_images)
         if model_prompt:
             behavior = f"{behavior}\n\n{model_prompt}"
-        root_instructions = base or with_surface_instructions(
-            behavior,
-            variant=variant,
-            surface=surface,
-            loadable_skills=sorted_skills,
-            final_message=config.experimental_enable_final_message_guidance,
+        root_instructions = base or (
+            behavior
+            if use_minimal_harness_prompt
+            else with_surface_instructions(
+                behavior,
+                variant=variant,
+                surface=surface,
+                loadable_skills=sorted_skills,
+                final_message=config.experimental_enable_final_message_guidance,
+            )
         )
         text = (
             with_shell_guidance(
@@ -680,8 +699,9 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
             if apply_shell_guidance
             else root_instructions
         )
-        if process_end_wake:
-            text = f"{text}\n\n{_PROCESS_END_WAKE_INSTRUCTIONS}"
+        text = _with_process_lifecycle_guidance(
+            text, release_processes, process_end_wake
+        )
         if local_desktop:
             text = f"{text}\n\n{_DESKTOP_FILE_LINK_INSTRUCTIONS.strip()}"
         if todo_plan:
@@ -705,11 +725,13 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
             surface,
             sorted_skills,
             config.experimental_enable_final_message_guidance,
+            use_minimal_harness_prompt,
             background_processes,
             command_environment,
             apply_shell_guidance,
             local_desktop,
             process_end_wake,
+            release_processes,
             todo_plan,
             extra,
             config.include_commit_signature,
@@ -848,6 +870,26 @@ def _process_end_wake_offered(
         and config.enable_background_processes
         and entrypoint == "desktop"
         and not sandboxed
+    )
+
+
+def _release_processes_offered(
+    config: VibeConfigSchema,
+    *,
+    entrypoint: AgentEntrypoint,
+    headless: bool,
+    runtime_type: RuntimeType,
+    sandboxed: bool,
+    command_environment: _CommandEnvironmentMode,
+) -> bool:
+    return (
+        entrypoint == "programmatic"
+        and headless
+        and runtime_type == "local"
+        and config.headless_keep_processes
+        and not sandboxed
+        and command_environment == "unix"
+        and config.enable_background_processes
     )
 
 
@@ -2088,7 +2130,10 @@ class HarnessProcess:
         stdio pool. Client information is read after the connection initializes.
         """
         from vibe.app_server._local_mcp_tools import LocalMCPDependencies, LocalMCPTools
-        from vibe.app_server._plugins import resolve_plugin_mcp_servers
+        from vibe.app_server._plugins import (
+            resolve_plugin_mcp_servers,
+            session_builtin_plugin_roots,
+        )
 
         services = self.services
 
@@ -2098,7 +2143,12 @@ class HarnessProcess:
             return await resolve_plugin_mcp_servers(
                 self.host_handler.user_config_files(),
                 config_orchestrator=orchestrator,
-                builtin_plugin_roots=self._builtin_plugin_roots,
+                builtin_plugin_roots=session_builtin_plugin_roots(
+                    self._builtin_plugin_roots,
+                    minimal_harness_prompt=(
+                        orchestrator.config.experimental_minimal_harness_prompt
+                    ),
+                ),
                 credentials=self.credentials,
                 workspace_assets=services.workspace_assets,
             )
@@ -2447,6 +2497,7 @@ class HarnessProcess:
         from vibe.app_server._unified_harness_backend_adapter import (
             CompletionBudgetSlot,
             CorrelationIdHolder,
+            HeadlessRunConfirmation,
             MalformedToolCallsQueue,
             OrgConfigKeySlot,
             RequestSentQueue,
@@ -2783,8 +2834,12 @@ class HarnessProcess:
         sandbox_workspace: SandboxWorkspaceContext | None = None
         sandbox_roots: tuple[Path, ...] = ()
         surface = client_surface(entrypoint)
+        # Read once when the session opens so surface, guidance, and plugins
+        # stay atomic across any mid-session GrowthBook refresh.
+        minimal_harness_prompt = config.experimental_minimal_harness_prompt
 
         # A headless run or a session no one watches has no turn to show the plan in.
+        run_confirmation = HeadlessRunConfirmation()
         plans_offered = todo_plan and not options.headless and options.todo_plan
 
         def inherited_child_instructions(
@@ -2835,6 +2890,7 @@ class HarnessProcess:
                 background_processes=current.enable_background_processes,
                 command_environment=command_environment_mode,
                 local_desktop=entrypoint == "desktop" and sandbox is None,
+                minimal_harness_prompt=minimal_harness_prompt,
                 worktree_rule=may_leave_for_a_worktree
                 and not workspace_slot.moved
                 and enter_worktree_offered(
@@ -2876,6 +2932,7 @@ class HarnessProcess:
                     user_agent=mcp_agent,
                     client_info=mcp_client_info,
                     supported_parts=supported_plugin_parts,
+                    minimal_harness_prompt=minimal_harness_prompt,
                     # Its plugins' stdio servers are discovered as the session
                     # starts them: with the client's variables and ``PATH``.
                     stdio_defaults=mcp_stdio_defaults(
@@ -3156,6 +3213,14 @@ class HarnessProcess:
                 credentials=session_utility_credentials,
             )
             # Both routes run on the active model's provider.
+            release_processes = _release_processes_offered(
+                config,
+                entrypoint=entrypoint,
+                headless=options.headless,
+                runtime_type=runtime_type,
+                sandboxed=sandbox is not None,
+                command_environment=command_environment_mode,
+            )
             with self._session_api_key_policy(entrypoint):
                 model_facts = compile_session_model_facts(
                     provider,
@@ -3467,16 +3532,20 @@ class HarnessProcess:
                         background_processes=config.enable_background_processes,
                         command_environment=command_environment_mode,
                         local_desktop=entrypoint == "desktop" and sandbox is None,
+                        release_processes=release_processes,
                         process_end_wake=_process_end_wake_offered(
                             config, entrypoint=entrypoint, sandboxed=sandbox is not None
                         ),
                         todo_plan=plans_offered and TODO_TOOL_NAME in available_tools,
                         worktree_rule=worktree_rule,
                         orchestration=orchestration,
+                        minimal_harness_prompt=minimal_harness_prompt,
                         workspace_assets=self.services.workspace_assets,
                     ),
                     settings=RustHarnessSettings(
-                        prompts=RustPromptSettings(guidance="stock"),
+                        prompts=RustPromptSettings(
+                            guidance="none" if minimal_harness_prompt else "stock"
+                        ),
                         turn=RustTurnSettings(
                             max_iterations=max_iterations,
                             # A cut-off answer is discarded and asked for again
@@ -3683,6 +3752,9 @@ class HarnessProcess:
                     shell=getattr(
                         derived_tools.get_tool_config(command_tool_name), "shell", None
                     ),
+                    release_processes_on_completion=run_confirmation.finished
+                    if release_processes
+                    else None,
                     process_authority=(
                         "host_shell" if workspace.path_space == "host" else "sandbox"
                     ),
@@ -3797,6 +3869,7 @@ class HarnessProcess:
                     self.services.plugin_stores.get, Path(storage_root)
                 )
         return UnifiedSessionContext(
+            headless_run_confirmation=run_confirmation,
             storage_root=storage_root,
             session_logging_enabled=config.session_logging.enabled,
             session_web_fetch_sources=session_web_fetch_sources,
@@ -4207,7 +4280,7 @@ class HarnessProcess:
 
         return agent_tools
 
-    async def _build_plugins(
+    async def _build_plugins(  # noqa: PLR0913 - session plugin dependencies
         self,
         session_config: _SessionConfig,
         cwd: Path,
@@ -4221,6 +4294,7 @@ class HarnessProcess:
         user_agent: str,
         client_info: MCPClientInfo | None,
         supported_parts: frozenset[UnsupportedPart] = frozenset(),
+        minimal_harness_prompt: bool = False,
         stdio_defaults: MCPStdioDefaults | None = None,
     ) -> tuple[SessionPlugins, UnifiedPluginProvider, PluginMCPCatalog]:
         """The Host's own resolve, and the provider the Runtime binds through.
@@ -4234,6 +4308,7 @@ class HarnessProcess:
             plugin_scan_inputs,
             requested_plugin_definitions,
             resolve_session_plugins,
+            session_builtin_plugin_roots,
         )
         from vibe.core.plugins.remote import refresh_remote_plugins
 
@@ -4253,12 +4328,15 @@ class HarnessProcess:
         connector_registry = await self._build_connector_registry(
             session_config.config_orchestrator
         )
+        builtin_plugin_roots = session_builtin_plugin_roots(
+            self._builtin_plugin_roots, minimal_harness_prompt=minimal_harness_prompt
+        )
         plugins = await resolve_session_plugins(
             session_config.harness_files,
             config_orchestrator=session_config.config_orchestrator,
             plugin_mcp=plugin_mcp,
             connector_registry=connector_registry,
-            builtin_plugin_roots=self._builtin_plugin_roots,
+            builtin_plugin_roots=builtin_plugin_roots,
             credentials=self.credentials,
             workspace_assets=self.services.workspace_assets,
         )
@@ -4285,7 +4363,7 @@ class HarnessProcess:
             # walked elsewhere would report the session's plugins uninstalled.
             harness_files=session_config.harness_files,
             agent_tools=agent_tools,
-            builtin_plugin_roots=self._builtin_plugin_roots,
+            builtin_plugin_roots=builtin_plugin_roots,
             # Read per bind for the same reason as the catalogue above: an
             # agent file edited mid-session reaches the next bind.
             agent_types=lambda: workspace_agent_types(agents),

@@ -896,6 +896,8 @@ class ManagedProcessV1(_StoredModel):
     start_outcome: Literal["accepted", "failed"]
     start_failure_stage: Literal["post_spawn", "persistence", "recovery"] | None
     status: Literal["running", "completed", "failed", "stopped", "orphaned"]
+    # Older readers understand loss of ownership, but not the reason for it.
+    released: bool = Field(default=False, exclude_if=lambda value: not value)
     exit_code: int | None = None
     created_at: Timestamp
     started_at: Timestamp | None

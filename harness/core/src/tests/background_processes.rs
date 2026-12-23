@@ -15,7 +15,7 @@ fn process_cases() -> Vec<ProcessCase> {
                 "cwd": "/workspace",
                 "env": {"MODE": "test"},
             }),
-            result: json!({"processId": "process-1", "status": "running"}),
+            result: json!({"processId": "process-1", "status": "running", "pid": 1234}),
         },
         ProcessCase {
             runtime_name: "process.output",

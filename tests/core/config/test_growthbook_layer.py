@@ -426,6 +426,21 @@ async def test_maps_the_final_message_guidance_experiment_to_its_config_field(
     )
 
 
+@pytest.mark.parametrize(
+    ("variant", "expected"), [(True, True), ("on", True), (False, None), ("off", None)]
+)
+@pytest.mark.asyncio
+async def test_maps_the_minimal_harness_prompt_experiment_to_its_config_field(
+    variant: object, expected: bool | None
+) -> None:
+    layer = GrowthbookLayer()
+    layer.set_variants({ExperimentName.MINIMAL_HARNESS_PROMPT.value: variant})
+
+    data = await layer.load()
+
+    assert data.model_dump().get("experimental_minimal_harness_prompt") == expected
+
+
 @pytest.mark.parametrize(("variant", "expected"), [(True, True), ("off", None)])
 @pytest.mark.asyncio
 async def test_maps_the_pr_auto_fix_experiment_to_its_config_field(

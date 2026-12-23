@@ -96,6 +96,7 @@ fn a_mouse_selection_not_painted_yet_keeps_ctrl_y_from_yanking() {
         edge_scroll: 0,
         scroll_target: ScrollTarget::Transcript,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
 

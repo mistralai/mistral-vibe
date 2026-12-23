@@ -588,6 +588,23 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
             )
         return _ACCEPTED
 
+    async def steer_context(self, session_id: str, turn_id: str, text: str) -> None:
+        if await self.is_unstarted_on_target():
+            raise HarnessStaleTurnError(None)
+        await self.ensure_open()
+        async with self.refusals(self._active_turn_id):
+            await self.transport.request(
+                "app_server/session/turn/steer",
+                ApiTurnSteerParams(
+                    session_id=session_id,
+                    expected_turn_id=turn_id,
+                    context_messages=[
+                        ContextMessage(content=[TextContentBlock(text=text)])
+                    ],
+                ),
+                ApiTurnSteerResponse,
+            )
+
     async def start_scheduled_turn(
         self, params: TurnStartParams, loop_id: str, *, content_meta: JsonObject | None
     ) -> CommandResult[StartedTurn]:

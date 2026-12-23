@@ -49,7 +49,7 @@ jobs:
               {"runner": "windows-11-arm", "os": "windows", "arch": "aarch64"}
             ]
           }'
-          # Intel macOS is the slowest build: pull requests skip it, the release PR and releases build it. Same rule as ci.yml.
+          # Intel macOS is the slowest build: pull requests skip it, the release PR and releases build it.
           if [ "$EVENT_NAME" = "pull_request" ] && [[ "$HEAD_REF" != release/v* ]]; then
             matrix=$(echo "$matrix" | jq -c '.include |= map(select(.runner != "macos-15-intel"))')
           fi

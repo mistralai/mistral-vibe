@@ -561,6 +561,7 @@ class LocalRuntimeAdapterConfig:
     command_environment: CommandEnvironment = "unix"
     shell: str | None = None
     process_authority: ProcessAuthority = "disabled"
+    release_processes_on_completion: Callable[[str], bool] | None = None
     bypass_approval: bool = False
     # "classify" routes the call through the smart-approve risk classifier at
     # dispatch time; unlike the frozen ask/allow/deny gates it can be flipped on
@@ -783,6 +784,7 @@ class LocalRuntimeAdapterConfig:
         return replace(
             self,
             workspace=workspace,
+            release_processes_on_completion=None,
             credentials=ports.credentials,
             classifier_provider=ports.classifier_provider,
             affinity_id=ports.affinity_id,
@@ -838,6 +840,7 @@ _LOCAL_RUNTIME_ADAPTER_BEHAVIOR_FIELDS = frozenset({
     "command_environment",
     "shell",
     "process_authority",
+    "release_processes_on_completion",
     "bypass_approval",
     "tool_modes",
     "provided_tool_mode",
@@ -962,6 +965,9 @@ def keeping_creation_agent_tools(
         update={
             "idle_message_starts": wanted.idle_message_starts,
             "children_wake_idle_parent": wanted.children_wake_idle_parent,
+            "concurrent_child_turn_limit": wanted.concurrent_child_turn_limit,
+            "max_depth": wanted.max_depth,
+            "current_depth": wanted.current_depth,
         }
     )
     if kept == wanted:

@@ -6,7 +6,7 @@ use serde_json::json;
 use vibe_rs::app::App;
 use vibe_rs::server::{SkillScope, SkillUpdate};
 use vibe_rs::skills_browser::page::Property;
-use vibe_rs::skills_browser::{self, Event, Failure, Outcome};
+use vibe_rs::skills_browser::{self, Event, Failure, Opening, Outcome, Tab};
 
 use crate::skills_browser_support::{
     catalog_row, highlight, highlight_row, highlighted, installed_row, notice, open, open_page,
@@ -48,6 +48,50 @@ fn an_install_keeps_the_highlight_where_install_was() {
     let installed = vec![registry("deploy", "global", 3, Some("latest"))];
     skills_browser::apply_event(&mut app, &client, changed(installed));
     assert_eq!(page_row(&app), Some(Property::Scope(SkillScope::Global)));
+}
+
+#[test]
+fn back_from_an_added_shared_skill_stays_on_shared_whenever_the_add_answers() {
+    let client = stub();
+    for esc_first in [true, false] {
+        let mut app = opened(Vec::new(), Some(shared()));
+        open_page(&mut app, catalog_row("id-deploy"));
+        let added = changed(vec![registry("deploy", "project", 3, Some("latest"))]);
+        if esc_first {
+            press(&mut app, &client, KeyCode::Esc);
+            skills_browser::apply_event(&mut app, &client, added);
+        } else {
+            skills_browser::apply_event(&mut app, &client, added);
+            press(&mut app, &client, KeyCode::Esc);
+        }
+        assert!(app.skills_browser.page.is_none());
+        assert_eq!(
+            app.skills_browser.tab,
+            Tab::Shared,
+            "esc first: {esc_first}"
+        );
+        assert_eq!(highlighted(&app), Some(catalog_row("id-zeta")));
+    }
+}
+
+#[test]
+fn back_from_an_added_shared_skill_lands_by_its_row_though_the_list_moved_while_it_loaded() {
+    let client = stub();
+    let mut app = opened(Vec::new(), Some(shared()));
+    let row = catalog_row("id-deploy");
+    highlight(&mut app, &row);
+    app.skills_browser.opening = Some(Opening::Page {
+        row: row.clone(),
+        label: String::new(),
+        searched: false,
+    });
+    highlight(&mut app, &catalog_row("id-alpha"));
+    let versions = Ok(versions());
+    skills_browser::apply_event(&mut app, &client, Event::Page { row, versions });
+    let added = changed(vec![registry("deploy", "project", 3, Some("latest"))]);
+    skills_browser::apply_event(&mut app, &client, added);
+    press(&mut app, &client, KeyCode::Esc);
+    assert_eq!(highlighted(&app), Some(catalog_row("id-zeta")));
 }
 
 #[tokio::test]

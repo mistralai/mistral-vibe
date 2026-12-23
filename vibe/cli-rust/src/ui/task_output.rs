@@ -260,8 +260,7 @@ pub fn selection_document(
             let gap = u16::try_from(gap).unwrap_or(0);
             let fold = Fold {
                 gap,
-                hang: 0,
-                breaks: false,
+                ..Fold::default()
             };
             folds.rows.push((y, fold));
         }

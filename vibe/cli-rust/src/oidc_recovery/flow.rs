@@ -1,25 +1,29 @@
-//! Live OIDC sign-in event folding and cancellation for 401 recovery.
+//! Live OIDC sign-in event folding and flow switching for 401 recovery and `/login`.
 
 use std::sync::Arc;
 
-use serde_json::json;
-
 use crate::app::{App, Severity};
-use crate::clipboard;
-use crate::external_url;
 use crate::server::{CliAuthMechanism, Client};
-use crate::setup::auth::oidc;
+use crate::setup::auth::oidc::{self, OidcCancel, OidcDone};
+use crate::setup::auth::rpc::OidcFlow;
 use crate::setup::auth::sign_in_flow::{SignInEvent, SignInStatus};
-use crate::telemetry;
 use crate::transcript::local;
 
+use super::outcome::{record_action, record_outcome, COMPLETED_NOTICE_SECS};
 use super::{close, Event, Phase, RecoveryReason, SignInView};
 
-const COMPLETED_NOTICE_SECS: u64 = 4;
+impl SignInView {
+    /// Whether the user can switch this in-flight browser OIDC attempt to device-code flow.
+    pub fn can_switch_to_device_flow(&self) -> bool {
+        !self.is_device_flow && !self.finishing && self.sign_in_url.is_some()
+    }
+}
 
 /// Start the OIDC sign-in recovery flow inside the bottom app.
 pub(super) fn start_sign_in(app: &mut App, client: &Arc<Client>) {
-    begin_sign_in(app, client, false);
+    app.oidc_recovery.retry_message = None;
+    let prev_done = take_prev_done(app);
+    begin_sign_in(app, client, None, prev_done);
 }
 
 /// Start an interactive `/login` OIDC sign-in flow directly in the bottom app.
@@ -28,60 +32,66 @@ pub fn start_manual_login(app: &mut App, client: &Arc<Client>) {
     app.oidc_recovery.reason = RecoveryReason::ManualLogin;
     app.oidc_recovery.opened_at = None;
     app.oidc_recovery.opened_from_account = false;
-    begin_sign_in(app, client, true);
+    app.oidc_recovery.retry_message = None;
+    let prev_done = take_prev_done(app);
+    begin_sign_in(app, client, None, prev_done);
 }
 
-fn begin_sign_in(app: &mut App, client: &Arc<Client>, manual_login: bool) {
+/// Cancel an in-flight browser recovery attempt and start an explicit device-code attempt.
+pub(super) fn switch_to_device_flow(app: &mut App, client: &Arc<Client>) {
+    if !matches!(
+        &app.oidc_recovery.phase,
+        Phase::SigningIn(view) if view.can_switch_to_device_flow()
+    ) {
+        return;
+    }
+    record_action(app, "switch_to_device");
+    let prev_done = take_prev_done(app);
+    begin_sign_in(app, client, Some(OidcFlow::Device), prev_done);
+}
+
+fn take_prev_done(app: &mut App) -> Option<OidcDone> {
+    app.oidc_recovery
+        .cancel
+        .take()
+        .and_then(OidcCancel::cancel_and_take_done)
+}
+
+fn begin_sign_in(
+    app: &mut App,
+    client: &Arc<Client>,
+    flow: Option<OidcFlow>,
+    prev_done: Option<OidcDone>,
+) {
     let Some(tx) = app.events.clone() else {
         close(app);
         return;
     };
     app.oidc_recovery.generation = app.oidc_recovery.generation.wrapping_add(1);
     let generation = app.oidc_recovery.generation;
+    let is_device = flow == Some(OidcFlow::Device);
     app.oidc_recovery.phase = Phase::SigningIn(SignInView {
-        status: "Starting sign-in...".to_owned(),
+        is_device_flow: is_device,
+        status: if is_device {
+            "Starting device sign-in...".to_owned()
+        } else {
+            "Starting sign-in...".to_owned()
+        },
         ..Default::default()
     });
-    let trigger = if manual_login { "login" } else { "recovery" };
-    app.oidc_recovery.cancel = Some(oidc::spawn_recovery(
+    let trigger = if app.oidc_recovery.reason.is_manual_login() {
+        "login"
+    } else {
+        "recovery"
+    };
+    app.oidc_recovery.cancel = Some(oidc::spawn_recovery_with_trigger(
         client.clone(),
         tx,
         generation,
+        flow,
         trigger,
+        prev_done,
     ));
-}
-
-/// Dismiss the prompt without touching local credentials.
-pub fn dismiss(app: &mut App) {
-    let expired = app.oidc_recovery.reason == RecoveryReason::ExpiredSignIn;
-    record_outcome(app, "dismissed", None, None);
-    close(app);
-    if expired {
-        crate::ui::notice::show(
-            app,
-            Severity::Information,
-            "Dismissed — run /login anytime to sign in",
-            COMPLETED_NOTICE_SECS,
-        );
-    }
-}
-
-pub(super) fn enter_api_key(app: &mut App) {
-    record_outcome(app, "entered_api_key", None, None);
-    close(app);
-    crate::provider_key::ask_for_mistral(app);
-}
-
-/// Cancel an in-flight sign-in cleanly, leaving any local key untouched.
-pub(super) fn cancel_sign_in(app: &mut App) {
-    record_outcome(app, "cancelled", None, None);
-    close(app);
-    let id = format!("rs-oidc-recovery-{}", app.view.transcript.revision());
-    local::add_warning(
-        &mut app.view.transcript,
-        &id,
-        "Sign-in cancelled. Your existing credentials were left untouched.",
-    );
 }
 
 /// Apply one streamed OIDC sign-in event on the main thread.
@@ -159,6 +169,8 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
         }
         SignInEvent::StatusChanged(status) => {
             if let Phase::SigningIn(view) = &mut app.oidc_recovery.phase {
+                view.finishing =
+                    matches!(status, SignInStatus::Exchanging | SignInStatus::Completed);
                 view.status = status_label(&status, view.is_device_flow).to_owned();
             }
         }
@@ -167,6 +179,14 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
             error_type,
             error_reason,
         } => {
+            if error_reason.as_deref() == Some(oidc::CANCEL_TIMEOUT_REASON) {
+                return_to_prompt(
+                    app,
+                    format!("{message} Press Enter to retry, or Esc to dismiss."),
+                    true,
+                );
+                return;
+            }
             let manual_login = app.oidc_recovery.reason.is_manual_login();
             record_outcome(
                 app,
@@ -192,36 +212,14 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
     }
 }
 
-pub(super) fn copy_active_link(app: &mut App) {
-    let target = match &app.oidc_recovery.phase {
-        Phase::SigningIn(view) => view
-            .verification_uri_complete
-            .as_deref()
-            .or(view.sign_in_url.as_deref())
-            .or(view.verification_uri.as_deref())
-            .map(str::to_owned),
-        Phase::Prompt => None,
-    };
-    let Some(url) = target else {
-        return;
-    };
-    let verified = clipboard::copy_to_clipboard(&url);
-    crate::ui::notice::copied_as(
-        app,
-        "Sign-in URL copied to clipboard",
-        "Sign-in URL copied",
-        verified,
-    );
-}
-
-pub(super) fn reopen_browser(app: &mut App) {
-    let url = match &app.oidc_recovery.phase {
-        Phase::SigningIn(view) if !view.is_device_flow => view.sign_in_url.clone(),
-        _ => None,
-    };
-    if let Some(url) = url {
-        external_url::open(&url);
+fn return_to_prompt(app: &mut App, message: String, keep_cancel: bool) {
+    if !keep_cancel {
+        app.oidc_recovery.cancel = None;
     }
+    app.oidc_recovery.phase = Phase::Prompt;
+    app.oidc_recovery.list.select(0);
+    app.oidc_recovery.opened_at = None;
+    app.oidc_recovery.retry_message = Some(message);
 }
 
 fn status_label(status: &SignInStatus, is_device_flow: bool) -> &'static str {
@@ -232,32 +230,4 @@ fn status_label(status: &SignInStatus, is_device_flow: bool) -> &'static str {
         SignInStatus::Exchanging => "Completing sign-in...",
         SignInStatus::Completed => "Sign-in completed.",
     }
-}
-
-pub(super) fn record_outcome(
-    app: &App,
-    outcome: &str,
-    error_type: Option<&str>,
-    error_reason: Option<&str>,
-) {
-    if app.oidc_recovery.reason.is_manual_login() {
-        return;
-    }
-    let mut props = json!({
-        "reason": app.oidc_recovery.reason.as_wire(),
-        "outcome": outcome,
-    });
-    if let Some(map) = props.as_object_mut() {
-        if let Some(error_type) = error_type {
-            map.insert("error_type".into(), json!(error_type));
-        }
-        if let Some(error_reason) = error_reason {
-            map.insert("error_reason".into(), json!(error_reason));
-        }
-    }
-    telemetry::record(
-        app,
-        telemetry::event::OIDC_RECOVERY_OUTCOME,
-        telemetry::bmap(props),
-    );
 }

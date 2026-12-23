@@ -1139,6 +1139,8 @@ markdown/markdown_wrap 4dd8cc4af131
 
 markdown/math 3e218df99e0b
 
+markdown/math_inline_display c774d4977819
+
 markdown/math_layout c774d4977819
 
 markdown/nested_list da9e505dc65c
@@ -1465,6 +1467,8 @@ oidc_migration/prompt_forced 2219c9fb61c9
 
 oidc_migration/prompt_forced_after_turn bbc727a6aa30
 
+oidc_migration/prompt_forced_switch_to_device 79d26f6414d4
+
 oidc_migration/prompt_forced_unavailable_bypass 4137d2f82879
 
 oidc_migration/prompt_later 980800db3054
@@ -1474,6 +1478,8 @@ oidc_migration/prompt_payg_copy f017ea2887ed
 oidc_migration/prompt_payg_non_deprecation ebfc58729cb4
 
 oidc_migration/prompt_ssh_storage_fallback_notice 0f8b255ebbc5
+
+oidc_migration/prompt_switch_to_device a8e04ee47268
 
 oidc_migration/prompt_typing_dismisses ca367f8881bd
 
@@ -1488,6 +1494,8 @@ oidc_recovery/turn_401_dismiss_esc e9420bac878b
 oidc_recovery/turn_401_enter_api_key c774d4977819
 
 oidc_recovery/turn_401_sign_in_complete c7c5de4e06a8
+
+oidc_recovery/turn_401_switch_to_device 74a3d7d59165
 
 oidc_recovery/turn_401_typing_dismisses 49ee1d1d61f0
 
@@ -1513,13 +1521,13 @@ onboarding/onboarding_oidc_browser_fallback_device 2bbe8df18799
 
 onboarding/onboarding_oidc_browser_fallback_device_early_failed 30b7a4e8f490
 
-onboarding/onboarding_oidc_cancel de3e5c306bd7
+onboarding/onboarding_oidc_cancel 4deaf8033b65
 
 onboarding/onboarding_oidc_complete 1c01c74fe863
 
 onboarding/onboarding_oidc_device_complete b599d43d5a23
 
-onboarding/onboarding_oidc_device_copy db805ddc6f05
+onboarding/onboarding_oidc_device_copy c5b2bfcd388d
 
 onboarding/onboarding_oidc_device_early_failed bb10fbed267f
 
@@ -1529,11 +1537,11 @@ onboarding/onboarding_oidc_device_storage_notice 1a0449103e3f
 
 onboarding/onboarding_oidc_device_waiting 907d9229a5c0
 
-onboarding/onboarding_oidc_failed b465106661aa
+onboarding/onboarding_oidc_failed 4ce3e4e9e77f
 
 onboarding/onboarding_oidc_finishing_esc c0de075ae2e5
 
-onboarding/onboarding_oidc_gateway 70a1ecedc0a8
+onboarding/onboarding_oidc_gateway fdf9f2cfe2d3
 
 onboarding/onboarding_oidc_gateway_manual 039805ebdcbe
 
@@ -1543,6 +1551,8 @@ onboarding/onboarding_oidc_manual_allowed 8b9e1d952a3e
 
 onboarding/onboarding_oidc_shell_key_override 5977ea140361
 
+onboarding/onboarding_oidc_switch_to_device 87973c0fb3cd
+
 onboarding/onboarding_preview_track_click 5977ea140361
 
 onboarding/onboarding_setup_complete 8b9e1d952a3e
@@ -1550,6 +1560,8 @@ onboarding/onboarding_setup_complete 8b9e1d952a3e
 onboarding/onboarding_setup_configured_console 4677939ea399
 
 onboarding/onboarding_setup_custom_domain bdd2d308a336
+
+onboarding/onboarding_setup_device_code_option e719c36e1754
 
 onboarding/onboarding_setup_pinned_console 7e08486aff2a
 
@@ -1877,6 +1889,8 @@ rail/tasks_output_selection_scroll f701f5ac837a
 
 rail/tasks_output_tall_command db6c631a3501
 
+rail/tasks_output_triple_click_wrapped c774d4977819
+
 rail/tasks_panel 89f9377184a4
 
 rail/tasks_panel_scrollbar_drag c774d4977819
@@ -2150,6 +2164,8 @@ skills/error c8bad83d44c7
 skills/failed_to_load 46ff105282b1
 
 skills/install 0db292f71103
+
+skills/install_back 6f491ab87855
 
 skills/install_events d7b0ab324b0d
 
@@ -2725,6 +2741,8 @@ text_selection/code_block_clipboard c774d4977819
 
 text_selection/code_block_triple_click c774d4977819
 
+text_selection/code_block_triple_click_bounds c774d4977819
+
 text_selection/combined_selection_scroll d812a2703c2e
 
 text_selection/composer_double_click_word 201c3b57cb01
@@ -2800,6 +2818,8 @@ text_selection/question_app_other_arrow_selection c774d4977819
 text_selection/question_app_other_wrapped_copy c774d4977819
 
 text_selection/question_app_transcript_selection c774d4977819
+
+text_selection/question_app_triple_click_wrapped c774d4977819
 
 text_selection/question_app_wrapped_copy c774d4977819
 
@@ -2882,6 +2902,10 @@ text_selection/transcript_copy_key c774d4977819
 text_selection/transcript_multi_click 65a0cc509eed
 
 text_selection/transcript_multiline_selection 51037b7fc63c
+
+text_selection/transcript_triple_click_drag_wrapped c774d4977819
+
+text_selection/transcript_triple_click_wrapped a902c5b5423c
 
 text_selection/unicode_input_selection 67b13fc10dbb
 
@@ -3027,6 +3051,10 @@ trusted_folders/repo_gate bb714255aada
 
 trusted_folders/repo_untrusted 361b026289c6
 
+trusted_folders/scrolling_footer_triple_click f017ea2887ed
+
+trusted_folders/scrolling_triple_click f017ea2887ed
+
 trusted_folders/selection_autoscroll f017ea2887ed
 
 trusted_folders/small_terminal d25869583c13
@@ -3036,6 +3064,8 @@ trusted_folders/trust_scrollbar_drag f017ea2887ed
 trusted_folders/wrapped_path_partial_selection f017ea2887ed
 
 trusted_folders/wrapped_path_selection f017ea2887ed
+
+trusted_folders/wrapped_path_triple_click f017ea2887ed
 
 trusted_folders_command/add 1b82c529fe69
 

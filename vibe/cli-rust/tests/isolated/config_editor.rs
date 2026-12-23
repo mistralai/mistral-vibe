@@ -544,6 +544,7 @@ fn screen_selection(app: &mut App, target: MouseTarget, area: ratatui::layout::R
         edge_scroll: 0,
         scroll_target: vibe_rs::selection::ScrollTarget::None,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
 }

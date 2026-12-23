@@ -17,17 +17,29 @@ pub(in crate::setup::wizard::paint) enum Hint {
 
 impl Hint {
     /// Centered sign-in hint matching the active phase: quit while finalizing, keys otherwise.
-    pub fn for_sign_in(state: &BrowserSignInState) -> Self {
+    pub fn for_sign_in(state: &BrowserSignInState, can_switch_to_device: bool) -> Self {
+        const DEVICE_CODE: hints::Hint = ("d", action::USE_DEVICE_CODE);
         const API_KEY: hints::Hint = ("m", action::API_KEY);
         const FINISHING: &[hints::Hint] = &[(key::CTRL_C, action::QUIT)];
         const PENDING: &[hints::Hint] = &[API_KEY, hints::BACK];
+        const PENDING_OIDC: &[hints::Hint] = &[DEVICE_CODE, API_KEY, hints::BACK];
         const ERROR: &[hints::Hint] = &[("r", action::RETRY), API_KEY, hints::BACK];
+        const ERROR_OIDC: &[hints::Hint] =
+            &[("r", action::RETRY), DEVICE_CODE, API_KEY, hints::BACK];
         if state.is_finishing() {
             Self::CenteredKeys(FINISHING)
         } else if state.variant == SignInVariant::Error {
-            Self::CenteredKeys(ERROR)
+            Self::CenteredKeys(if can_switch_to_device {
+                ERROR_OIDC
+            } else {
+                ERROR
+            })
         } else {
-            Self::CenteredKeys(PENDING)
+            Self::CenteredKeys(if can_switch_to_device {
+                PENDING_OIDC
+            } else {
+                PENDING
+            })
         }
     }
 

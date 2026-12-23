@@ -32,7 +32,9 @@ logger = logging.getLogger("vibe.unified_harness.processes")
 _TERMINATION_TIMEOUT_SECONDS = 2.0
 _READER_DRAIN_TIMEOUT_SECONDS = 2.0
 
-type ProcessStatus = Literal["running", "completed", "failed", "stopped", "orphaned"]
+type StoredTerminalStatus = Literal["completed", "failed", "stopped", "orphaned"]
+type TerminalStatus = StoredTerminalStatus | Literal["released"]
+type ProcessStatus = TerminalStatus | Literal["running"]
 type OperationName = Literal["start", "write", "stop"]
 
 
@@ -60,6 +62,7 @@ class ProcessStarted:
     process_id: str
     pty_backend: PtyBackend
     started_at: str
+    pid: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,9 +85,13 @@ class ProcessTerminalSnapshot:
     pty_backend: PtyBackend
     started_at: str
     finished_at: str
-    status: Literal["completed", "failed", "stopped", "orphaned"]
+    status: TerminalStatus
     exit_code: int | None
     output_available: bool
+
+    @property
+    def stored_status(self) -> StoredTerminalStatus:
+        return "orphaned" if self.status == "released" else self.status
 
 
 @dataclass(slots=True)
@@ -113,6 +120,7 @@ class _ProcessEntry:
     started_at: str
     reader_generation: int = 1
     reader: threading.Thread | None = None
+    handing_off: bool = False
     stopping: bool = False
     finishing: bool = False
     terminal_snapshot: ProcessTerminalSnapshot | None = None
@@ -302,7 +310,7 @@ class SessionProcessManager:
                     return True
         return False
 
-    def _begin_shutdown_locked(self) -> asyncio.Future[object]:
+    def _begin_shutdown_locked(self, *, release: bool) -> asyncio.Future[object]:
         if self._shutdown_future is not None:
             return self._shutdown_future
         self._accepting = False
@@ -318,22 +326,23 @@ class SessionProcessManager:
             request_sha256=self.manager_instance_id,
             future=future,
         )
-        for entry in tuple(self._entries.values()):
-            self._mark_stopping(entry)
+        if not release:
+            for entry in tuple(self._entries.values()):
+                self._mark_stopping(entry)
         shutdown_queue = self._terminations or self._operations
         self._ensure_runner_locked(shutdown_queue)
         shutdown_queue.put(
             _QueuedOperation(
-                call=self._shutdown_all,
+                call=lambda: self._shutdown_all(release=release),
                 receipt=receipt,
                 process_id=self.manager_instance_id,
             )
         )
         return future
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, release: bool = False) -> None:
         with self._lock:
-            future = self._begin_shutdown_locked()
+            future = self._begin_shutdown_locked(release=release)
         error: BaseException | None = None
         try:
             await asyncio.shield(future)
@@ -543,7 +552,9 @@ class SessionProcessManager:
                 {"processId": request.process_id, "stage": "post_spawn"},
             ) from error
         logger.info("background_process.started")
-        return ProcessStarted(request.process_id, terminal.pty_backend, started_at)
+        return ProcessStarted(
+            request.process_id, terminal.pty_backend, started_at, terminal.pid
+        )
 
     def _write(self, process_id: str, data: bytes) -> ProcessWriteResult:
         entry = self._get_entry(process_id)
@@ -638,12 +649,14 @@ class SessionProcessManager:
             )
         return ProcessStopResult(process_id, snapshot.status, snapshot.exit_code)
 
-    def _shutdown_all(self) -> None:
+    def _shutdown_all(self, *, release: bool) -> None:
         with self._lock:
             entries = [
                 self._entries[process_id] for process_id in sorted(self._entries)
             ]
         if self._backend.command_environment == "unix":
+            if release:
+                entries = [entry for entry in entries if not self._release_posix(entry)]
             self._shutdown_posix(entries)
             return
         for entry in entries:
@@ -655,6 +668,42 @@ class SessionProcessManager:
             except Exception:
                 logger.warning("background_process.operation_failed")
                 self._finish(entry, "orphaned")
+
+    def _release_posix(self, entry: _ProcessEntry) -> bool:
+        from mistralai_vibe_local_harness.vibe._processes._posix import PosixTerminal
+
+        if not isinstance(entry.terminal, PosixTerminal):
+            return False
+        if _root_exit_code(entry.terminal) is not None and not _group_is_alive(
+            entry.terminal
+        ):
+            if entry.reader is not None:
+                entry.reader.join(timeout=_READER_DRAIN_TIMEOUT_SECONDS)
+            self._finish(entry, "completed")
+            return True
+        with entry.condition:
+            if entry.terminal_snapshot is not None or entry.finishing:
+                return False
+            entry.handing_off = True
+        if entry.reader is not None:
+            entry.reader.join(timeout=_READER_DRAIN_TIMEOUT_SECONDS)
+            if entry.reader.is_alive():
+                return False
+        with entry.condition:
+            finished = entry.terminal_snapshot is not None
+        if not finished:
+            if _root_exit_code(entry.terminal) is not None and not _group_is_alive(
+                entry.terminal
+            ):
+                self._finish(entry, "completed")
+            else:
+                try:
+                    entry.terminal.release()
+                except OSError:
+                    logger.warning("background_process.handoff_failed")
+                    return False
+                self._finish(entry, "released")
+        return True
 
     def _shutdown_posix(self, entries: list[_ProcessEntry]) -> None:
         live: list[_ProcessEntry] = []
@@ -697,6 +746,9 @@ class SessionProcessManager:
         drain_deadline: float | None = None
         try:
             while True:
+                with entry.condition:
+                    if entry.handing_off:
+                        return
                 if entry.terminal.wait_readable(0.1):
                     chunk = entry.terminal.read(64 * 1024)
                     if chunk:
@@ -765,7 +817,7 @@ class SessionProcessManager:
     def _finish(
         self,
         entry: _ProcessEntry,
-        status: Literal["completed", "failed", "stopped", "orphaned"],
+        status: TerminalStatus,
         *,
         reader_generation: int | None = None,
     ) -> ProcessTerminalSnapshot:
@@ -788,14 +840,15 @@ class SessionProcessManager:
                 status = "stopped"
         output_available = entry.output.state.output_available
         try:
-            if status == "orphaned":
+            if status in {"released", "orphaned"}:
                 entry.output.mark_unavailable()
                 output_available = False
             else:
                 output_available = entry.output.finalize().output_available
         except Exception:
             output_available = False
-            status = "failed" if _root_is_terminal(entry.terminal) else "orphaned"
+            if status != "released":
+                status = "failed" if _root_is_terminal(entry.terminal) else "orphaned"
         exit_code = _root_exit_code(entry.terminal) if status == "completed" else None
         if status == "completed" and exit_code is None:
             status = "orphaned"

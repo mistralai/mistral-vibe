@@ -27,7 +27,7 @@ pub fn copy(app: &App, buf: &Buffer) -> Option<String> {
     let view = &app.sessions_page.preview.view;
     let region = view.selection;
     let flow = Flow {
-        selection: (selection.anchor, selection.head),
+        selection: selection.endpoints(),
         origin: region.origin(ScrollTarget::None),
         end_exclusive: region.end_exclusive,
         chrome: true,

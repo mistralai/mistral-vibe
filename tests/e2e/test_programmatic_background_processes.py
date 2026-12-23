@@ -128,3 +128,78 @@ def test_background_process_surface_follows_the_switch(
     if server is not None:
         assert server.sandbox is not None
         assert ("process" in server.sandbox.helper_operations) is enabled
+
+
+def _serve_one_request_then_answer(
+    request_index: int, _payload: ChatCompletionsRequestPayload
+) -> list[dict[str, object]]:
+    if request_index:
+        return assistant_text_chunks("Ready.")
+    return single_tool_call_chunks(
+        call_id="call_service",
+        tool_name="run_typescript",
+        arguments={
+            "code": (
+                "async function main(){const p = await tools.process.start({command:'exec ./serve'});"
+                "await tools.process.output({processId:p.processId,from:'start',waitMs:5000});return p;}"
+            )
+        },
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local Unix process handoff")
+@pytest.mark.parametrize(
+    ("keep", "limit"), [(True, False), (False, False), (True, True)]
+)
+@pytest.mark.parametrize(
+    "streaming_mock_server", [_serve_one_request_then_answer], indirect=True
+)
+def test_service_after_headless_cli_exits(
+    streaming_mock_server: StreamingMockServer,
+    e2e_workdir: Path,
+    keep: bool,
+    limit: bool,
+) -> None:
+    """The first client connects after the CLI exits. The service bounds its own lifetime."""
+    import socket
+    import sys
+
+    service = e2e_workdir / "serve"
+    service.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, socket\n"
+        "with socket.socket() as sock:\n"
+        "    sock.bind(('127.0.0.1', 0))\n"
+        "    sock.listen()\n"
+        "    sock.settimeout(30)\n"
+        "    pathlib.Path('port').write_text(str(sock.getsockname()[1]))\n"
+        "    print('ready', flush=True)\n"
+        "    with sock.accept()[0] as conn:\n"
+        "        conn.sendall(b'ready')\n"
+    )
+    service.chmod(0o700)
+    write_e2e_config(
+        Path(os.environ["VIBE_HOME"]),
+        streaming_mock_server.api_base,
+        settings=[] if keep else ["headless_keep_processes = false"],
+    )
+    result = run_vibe_headless(
+        e2e_workdir,
+        [
+            "-p",
+            "Start the service.",
+            "--auto-approve",
+            *(["--max-turns", "1"] if limit else []),
+        ],
+    )
+    assert result.returncode == (3 if limit else 0), result.stderr
+    if not limit:
+        [receipt] = _tool_results(streaming_mock_server.requests[1])
+        assert '"processId"' in receipt, receipt
+    endpoint = ("127.0.0.1", int((e2e_workdir / "port").read_text()))
+    if keep and not limit:
+        with socket.create_connection(endpoint, timeout=3) as client:
+            assert client.makefile("rb").read() == b"ready"
+    else:
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(endpoint, timeout=3)

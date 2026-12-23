@@ -26,10 +26,16 @@ from vibe.core.tools.builtins._shell_permission_analysis import (
 from vibe.core.tools.builtins.bash import (
     BashToolConfig,
     _collect_sensitive_files,
+    _entries_change_elsewhere,
     _expand_guardrail_command_inputs,
+    _expand_guardrail_command_origins,
     _expand_guardrail_commands,
     _git_repository_permission_pattern,
+    _glob_may_expand_to_option,
+    _glob_outside_matches,
     _is_working_directory_command,
+    _live_glob_words,
+    _new_walk_budget,
     _split_command_tokens,
     _unreadable_wrapper_needs_approval,
     _update_guardrail_cwds,
@@ -286,8 +292,17 @@ def _collect_outside_paths(
 
     # A relative operand is read from every directory an earlier ``cd`` may
     # have moved to, as the Git guardrail does, not only from the command's.
+    def is_outside(path: str) -> bool:
+        return not (
+            is_path_within_workdir(path, workspace=workspace)
+            or is_scratchpad_path(path, scratchpad_dir=scratchpad_dir)
+        )
+
     possible_cwds = {command_cwd}
-    for part in _expand_guardrail_commands(command_parts):
+    budget = _new_walk_budget()
+    expanded = _expand_guardrail_commands(command_parts)
+    entries_change_elsewhere = _entries_change_elsewhere(expanded)
+    for part, from_wrapper in _expand_guardrail_command_origins(command_parts):
         tokens = _split_command_tokens(part)
         command = Path(tokens[0]).name if tokens else None
         if not command:
@@ -298,11 +313,22 @@ def _collect_outside_paths(
         # A bare name is a path when it is a cd's operand, or once a cd may
         # have left the command's directory: there it names something else.
         bare_is_path = moves or any(cwd != command_cwd for cwd in cwds)
-        for token in path_candidates(
+        candidates = path_candidates(
             tokens,
             inspect_positional_paths=command_name in path_commands or moves,
             grep_pattern_may_be_omitted=grep_pattern_may_be_omitted,
-        ):
+        )
+        for word in _live_glob_words(part, from_wrapper=from_wrapper):
+            if word in candidates:
+                for path, supplied in _glob_outside_matches(
+                    word,
+                    cwds,
+                    budget,
+                    is_outside,
+                    entries_may_change=entries_change_elsewhere(part),
+                ).items():
+                    paths.setdefault(path, supplied)
+        for token in candidates:
             if is_stream_device_path(token) or not (
                 bare_is_path or any(_looks_like_path(token, cwd) for cwd in cwds)
             ):
@@ -605,6 +631,8 @@ class BashLogFileResult(BaseModel):
 
 
 class _BashPermissionMixin[ConfigT: BashToolConfig]:
+    # PowerShell and cmd hand wildcards to the command unexpanded.
+    _EXPANDS_POSIX_GLOBS: ClassVar[bool] = True
     # Command prefixes and typed path grants are what a shell reads back.
     allowlist_scopes: ClassVar[frozenset[PermissionScope]] = frozenset({
         PermissionScope.COMMAND_PATTERN,
@@ -705,10 +733,13 @@ class _BashPermissionMixin[ConfigT: BashToolConfig]:
         option_required_by_command: dict[str, RequiredPermission] = {}
         possible_cwds = {command_cwd}
         cwd_is_unknown = False
+        budget = _new_walk_budget()
+        expanded = _expand_guardrail_command_inputs(command_parts)
+        entries_change_elsewhere = _entries_change_elsewhere([
+            part for part, _ in expanded
+        ])
 
-        for part, operands_from_input in _expand_guardrail_command_inputs(
-            command_parts
-        ):
+        for part, operands_from_input in expanded:
             if matched := self._find_denylist_match(part):
                 return PermissionContext(
                     permission=ToolPermission.NEVER,
@@ -737,6 +768,15 @@ class _BashPermissionMixin[ConfigT: BashToolConfig]:
                 or repository_requires_approval
                 or _unreadable_wrapper_needs_approval(
                     part, self.config.sensitive_file_patterns
+                )
+                or (
+                    self._EXPANDS_POSIX_GLOBS
+                    and _glob_may_expand_to_option(
+                        part,
+                        possible_cwds,
+                        cwd_is_unknown=cwd_is_unknown or entries_change_elsewhere(part),
+                        budget=budget,
+                    )
                 )
             ):
                 continue

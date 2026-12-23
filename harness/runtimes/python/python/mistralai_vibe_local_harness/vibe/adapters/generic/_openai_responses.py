@@ -119,10 +119,10 @@ class _ResponsesMessageItem(TypedDict, total=False):
 class _ResponsesReasoningItem(TypedDict, total=False):
     type: str
     id: str
-    encrypted_content: str
+    encrypted_content: str | None
     summary: list[_ResponsesSummaryBlock]
-    content: list[dict[str, Any]]
-    status: str
+    content: list[dict[str, Any]] | None
+    status: str | None
 
 
 class _ResponsesErrorData(TypedDict, total=False):

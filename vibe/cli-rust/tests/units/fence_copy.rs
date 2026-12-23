@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use serde_json::json;
 
 use vibe_rs::app::{App, Selection};
-use vibe_rs::selection::{region, RegionId, ScrollTarget};
+use vibe_rs::selection::{self, region, RegionId, ScrollTarget};
 use vibe_rs::ui::markdown;
 use vibe_rs::utils::transcript_cache::LayoutEntry;
 
@@ -21,7 +21,11 @@ const CODE: &str = concat!(
 );
 
 fn fenced_app(code: &str) -> App {
-    let text = format!("```rust\n{code}\n```");
+    markdown_app(&format!("```rust\n{code}\n```"))
+}
+
+/// An assistant message holding `text`, selected from its third row to its last.
+fn markdown_app(text: &str) -> App {
     let mut app = App::default();
     app.view.transcript.add(&json!({
         "entry": {
@@ -32,7 +36,7 @@ fn fenced_app(code: &str) -> App {
             "turnId": "t1", "relatedEntryId": null,
         }
     }));
-    let height = markdown::render(&text, WIDTH).len() as u16;
+    let height = markdown::render(text, WIDTH).len() as u16;
     app.view
         .transcript_cache
         .ensure_context(WIDTH, 0, false, false);
@@ -66,6 +70,7 @@ fn fenced_app(code: &str) -> App {
         edge_scroll: 0,
         scroll_target: ScrollTarget::Transcript,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     app
@@ -88,6 +93,51 @@ fn a_boxed_fence_renders_rails_and_rules() {
 #[test]
 fn copying_a_boxed_fence_copies_only_its_code() {
     assert_eq!(region::extract_document(&fenced_app(CODE)).unwrap(), CODE);
+}
+
+#[test]
+fn a_triple_click_on_a_code_row_copies_the_whole_fence_as_written() {
+    let long = "word ".repeat(30);
+    let long = long.trim_end();
+    for (case, text, (col, row), want) in [
+        (
+            "indented, with a blank line",
+            "```\n    if ready:\n        start()\n\n    stop()\n```".to_owned(),
+            (12, 2),
+            "    if ready:\n        start()\n\n    stop()".to_owned(),
+        ),
+        (
+            "on the wrapped row of a long line",
+            format!("```\nfirst\n{long}\n```"),
+            (12, 3),
+            format!("first\n{long}"),
+        ),
+        (
+            "opening with a blank line",
+            "```\n\n    body\n```".to_owned(),
+            (9, 2),
+            "\n    body".to_owned(),
+        ),
+        (
+            "inside a quote",
+            "> ```\n> one\n>     two\n> ```".to_owned(),
+            (11, 2),
+            "one\n    two".to_owned(),
+        ),
+    ] {
+        let mut app = markdown_app(&text);
+        // The fence's top rule.
+        let rule = app.selection.region.take().unwrap().anchor.1;
+        let region = &mut app.view.selection_region;
+        region.scroll_area = region.area;
+        region.scroll_target = ScrollTarget::Transcript;
+        let row = u16::try_from(rule + row).unwrap();
+        for _ in 0..3 {
+            selection::release(&mut app);
+            selection::press_owned(&mut app, (col, row), RegionId::Main);
+        }
+        assert_eq!(region::extract_document(&app).unwrap(), want, "{case}");
+    }
 }
 
 #[test]
@@ -134,6 +184,7 @@ fn copying_keeps_rail_colored_content_inside_a_fence() {
         edge_scroll: 0,
         scroll_target: ScrollTarget::Transcript,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     let copied = region::extract(&buf, &region::spans(&app, &buf, area));
@@ -170,6 +221,7 @@ fn copying_the_warnings_box_skips_its_warning_colored_frame() {
         edge_scroll: 0,
         scroll_target: ScrollTarget::Transcript,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     let spans = region::spans(&app, &buf, area);
@@ -206,6 +258,7 @@ fn copying_a_warning_row_keeps_its_box_glyphs() {
         edge_scroll: 0,
         scroll_target: ScrollTarget::Transcript,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     let copied = region::extract(&buf, &region::spans(&app, &buf, area));

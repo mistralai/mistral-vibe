@@ -385,6 +385,7 @@ async fn the_wheel_over_the_preview_clears_its_selection() {
         edge_scroll: 0,
         scroll_target: Default::default(),
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     let over = crossterm::event::MouseEvent {

@@ -25,6 +25,7 @@ pub fn press(app: &mut App, at: (u16, u16), pane: Option<(MouseTarget, Rect)>) {
         edge_scroll: 0,
         scroll_target: ScrollTarget::None,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     let point = region::get(app, RegionId::Screen).point(at, ScrollTarget::None);
@@ -32,6 +33,7 @@ pub fn press(app: &mut App, at: (u16, u16), pane: Option<(MouseTarget, Rect)>) {
         selection.anchor = point;
         selection.head = point;
     }
+    super::paragraph::update(app);
 }
 
 /// Whether a press at `at` can start a screen selection: on the frame, off its structure.

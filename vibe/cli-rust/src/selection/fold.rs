@@ -1,11 +1,11 @@
-//! Soft-wrap folds: rows that continue the line above, so a copy rejoins them.
+//! Folds: rows tied to the row above, a soft-wrap continuation a copy rejoins or a code block's next line.
 
 use ratatui::buffer::Buffer;
 use unicode_width::UnicodeWidthStr;
 
 use crate::selection::region::RowSpan;
 
-/// A painted row that continues the logical line above it instead of opening one.
+/// A painted row tied to the row above: it continues its logical line, or opens a line `breaks` and `block` describe.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fold {
     /// Spaces the wrap swallowed between the previous row's last glyph and this row.
@@ -14,6 +14,8 @@ pub struct Fold {
     pub hang: u16,
     /// The row opens its own line: only its hang is dropped, nothing rejoins.
     pub breaks: bool,
+    /// The row's line stays in the block above (a code block's next line): a triple click takes both.
+    pub block: bool,
 }
 
 impl Fold {
@@ -21,16 +23,24 @@ impl Fold {
         gap.map(|gap| Self {
             gap,
             hang,
-            breaks: false,
+            ..Self::default()
         })
     }
 
     /// A row opening its own line whose leading `hang` cells are indentation, not content.
     pub fn indented(hang: u16) -> Self {
         Self {
-            gap: 0,
             hang,
             breaks: true,
+            ..Self::default()
+        }
+    }
+
+    /// A code block row opening the block's next line: copied as its own line, selected with the block.
+    pub fn block(hang: u16) -> Self {
+        Self {
+            block: true,
+            ..Self::indented(hang)
         }
     }
 }
@@ -46,6 +56,16 @@ impl Folds {
     pub fn at(&self, y: u16) -> Option<Fold> {
         let index = self.rows.binary_search_by_key(&y, |(row, _)| *row).ok()?;
         Some(self.rows[index].1)
+    }
+
+    /// Whether row `y` goes on with the logical line above it.
+    pub fn continues(&self, y: u16) -> bool {
+        self.at(y).is_some_and(|fold| !fold.breaks)
+    }
+
+    /// Whether a triple click on row `y` also takes the row above: same logical line or same code block.
+    pub fn joins(&self, y: u16) -> bool {
+        self.at(y).is_some_and(|fold| !fold.breaks || fold.block)
     }
 }
 

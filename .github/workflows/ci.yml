@@ -183,9 +183,6 @@ jobs:
     steps:
       - name: Set matrix
         id: set-matrix
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          HEAD_REF: ${{ github.head_ref }}
         run: |
           # This gate builds the real wheel (non-editable, so
           # the combined build backend bundles both native components), installs
@@ -199,17 +196,13 @@ jobs:
             "include": [
               {"runner": "ubuntu-22.04", "os": "linux", "arch": "x86_64"},
               {"runner": "ubuntu-22.04-arm", "os": "linux", "arch": "aarch64"},
-              {"runner": "macos-15-intel", "os": "darwin", "arch": "x86_64"},
               {"runner": "macos-15", "os": "darwin", "arch": "aarch64"},
               {"runner": "windows-2022", "os": "windows", "arch": "x86_64"},
               {"runner": "ubuntu-22.04", "os": "linux", "arch": "x86_64", "from_sdist": true},
               {"runner": "macos-15", "os": "darwin", "arch": "aarch64", "from_sdist": true}
             ]
           }'
-          # Intel macOS is the slowest leg: only the release PR builds it. Same rule as build-and-upload.yml.
-          if [ "$EVENT_NAME" != "pull_request" ] || [[ "$HEAD_REF" != release/v* ]]; then
-            matrix=$(echo "$matrix" | jq -c '.include |= map(select(.runner != "macos-15-intel"))')
-          fi
+          # No Intel macOS leg: release.yml builds and validates that wheel on every release PR.
           echo "matrix=$(echo $matrix | jq -c .)" >> $GITHUB_OUTPUT
 
   build-install-smoke:

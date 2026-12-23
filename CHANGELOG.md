@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.9] - 2026-12-23
+
+### Added
+
+- Sign in with a device code from its own option in `vibe --setup`, or press `d` on any browser sign-in waiting screen to switch to it in place
+
+### Changed
+
+- On Unix, services started through the local background process tool survive a successful headless CLI run. Set `headless_keep_processes = false` to stop them on exit.
+- Display math (`$$…$$`) written inside a sentence now renders as inline math instead of raw TeX
+
+### Fixed
+
+- Sessions on Mistral models that hold an animated GIF, such as one an MCP tool returned, no longer fail every later turn: the model sees a placeholder instead
+- A `/goal` keeps working through long tasks instead of stopping as blocked after a few automatic turns that only report progress.
+- Fall back to the private local token file when the Linux keyring is locked in headless or SSH sessions
+- Allowlisted `git log -L`, `git log --stdin` and `git diff` or `git log` with pathspec wildcards or `attr:` magic now ask before running, as they can read `.env` without naming it
+- `git diff`, `git log` and `git show` after value-less global options such as `--no-pager` now get the same sensitive-file checks
+- Allowlisted `git diff`, `git log` and `git show` now ask before reading a sensitive file such as `.env` or a file outside the working directory
+- `diff` and `git diff` comparing two directories now ask for approval of the exact command
+- Triple-clicking a wrapped paragraph selects and copies all of its rows, not only the clicked one
+- Esc from a shared skill's page in `/skills` goes back to the Shared tab after adding it, instead of jumping to My Skills
+- With the experimental target runtime and Smart Approve, a call held for a protected file, a write outside the writable roots or a secret print asks every time, as on the default runtime: "Allow for this session" no longer covers it later, and an allowlist or session grant no longer runs a shell write outside the writable roots unasked.
+- The bash tool asks before running a glob that expands to an option-like file name or to a path outside the working directory.
+
 ## [3.2.8] - 2026-12-22
 
 ### Added

@@ -417,6 +417,30 @@ def _tool_call(
     }
 
 
+def _tools_until_seen(
+    text: str,
+    build: Callable[..., httpx.Response],
+    *,
+    first: httpx.Response | None = None,
+) -> Callable[[httpx.Request], httpx.Response]:
+    """A model that calls ``get_goal`` until a request carries ``text``, then
+    answers. It waits on the hidden note itself, not on a timer.
+    """
+    held = [] if first is None else [first]
+    count = 0
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        nonlocal count
+        count += 1
+        if held:
+            return held.pop()
+        if text in request.content.decode() or count > 200:
+            return build("Wrapped up.")
+        return build("", tool_calls=[_tool_call(f"get-{count}", "get_goal", {})])
+
+    return reply
+
+
 def _notices(session: AppServerSession, event: str) -> list[PublicNoticeEntry]:
     return [
         entry
@@ -506,6 +530,103 @@ async def test_continuations_run_until_the_model_completes_the_goal(
 
 @pytest.mark.both_paths
 @pytest.mark.asyncio
+async def test_continuations_that_only_report_keep_the_goal_running(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    """*Prepare*: A model that answers four continuations with a report and no
+    tool call, then completes the goal.
+    *Do*: Set a goal and let the session run on its own.
+    *Assert*: The reports do not block the goal: it runs until the model
+    completes it, with no "Goal blocked" notice.
+    """
+    # Prepare
+    session = backend_contract_persistent_session
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("stored")
+    )
+    _ = [event async for event in session.act("persist")]
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            *(
+                backend_contract_mistral_response(
+                    f"Status: item {index} of 4 is next. Which one should I tackle?"
+                )
+                for index in range(1, 5)
+            ),
+            backend_contract_mistral_response(
+                "",
+                tool_calls=[
+                    _tool_call("goal-1", "update_goal", {"status": "complete"})
+                ],
+            ),
+            backend_contract_mistral_response("Done."),
+        ]
+    )
+
+    # Do
+    await session.resources.goal.set(objective="Work through the four items")
+    async with asyncio.timeout(15):
+        while not _notices(session, "completed"):
+            await asyncio.sleep(0.02)
+
+    # Assert
+    events = [event for event, _ in _goal_notices(session)]
+    assert "blocked" not in events
+    assert events.count("continued") == 5
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_empty_continuations_block_the_goal_and_say_why(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    """*Prepare*: A model that answers every continuation with nothing.
+    *Do*: Set a goal and let it run.
+    *Assert*: After three empty continuations the goal is blocked for lack of
+    progress, no continuation follows, and the notice says why and how to
+    resume.
+    """
+    # Prepare
+    session = backend_contract_persistent_session
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("stored")
+    )
+    _ = [event async for event in session.act("persist")]
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("")
+    )
+
+    # Do
+    await session.resources.goal.set(objective="Keep going")
+    await _wait_for_status(session, GoalStatus.BLOCKED)
+    async with asyncio.timeout(5):
+        while not _notices(session, "blocked"):
+            await asyncio.sleep(0.02)
+    calls = len(backend_contract_mistral_api.calls)
+    await asyncio.sleep(1.5)
+
+    # Assert
+    goal = session.state.session.goal
+    assert goal is not None
+    assert goal.status_reason is GoalStatusReason.NO_PROGRESS
+    assert len(backend_contract_mistral_api.calls) == calls
+    events = [event for event, _ in _goal_notices(session)]
+    assert events == ["set", "continued", "continued", "continued", "blocked"]
+    [blocked] = _notices(session, "blocked")
+    assert blocked.message == (
+        "Goal blocked: the last 3 automatic turns ended without an answer or a "
+        "tool call. Run /goal resume to continue."
+    )
+    assert isinstance(blocked.detail, GoalNoticeDetail)
+    assert blocked.detail.error is not None
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
 async def test_interrupting_a_goal_turn_pauses_the_goal(
     backend_contract_gated_mistral_response: Callable[..., httpx.Response],
     backend_contract_mistral_api: respx.Route,
@@ -585,6 +706,124 @@ async def test_a_goal_stops_at_its_token_budget(
     goal = session.state.session.goal
     assert goal is not None
     assert goal.tokens_used >= 10
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_turn_that_reaches_the_budget_is_asked_to_wrap_up(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    """*Prepare*: A goal whose budget is smaller than one model call, and a
+    model that keeps calling a tool until it reads the wrap-up note.
+    *Do*: Let the goal run until the budget stops it mid-turn.
+    *Assert*: A later model call of that same turn carries the hidden wrap-up
+    note, and the transcript shows no message for it.
+    """
+    # Prepare
+    session = backend_contract_persistent_session
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("stored")
+    )
+    _ = [event async for event in session.act("persist")]
+    note = "Wrap up this turn soon"
+    backend_contract_mistral_api.mock(
+        side_effect=_tools_until_seen(note, backend_contract_mistral_response)
+    )
+
+    # Do
+    await session.resources.goal.set(objective="Big work", token_budget=10)
+    async with asyncio.timeout(20):
+        while not _notices(session, "budget_limited"):
+            await asyncio.sleep(0.02)
+
+    # Assert
+    requests = [
+        call.request.content.decode() for call in backend_contract_mistral_api.calls[1:]
+    ]
+    # The budget stops the goal on the first call, and no continuation
+    # follows a budget stop: a call that carries the note is of that turn.
+    assert note not in requests[0]
+    carried = next(request for request in requests if note in request)
+    assert "reached its token budget" in carried
+    assert len(requests) < 200
+    assert not any(
+        isinstance(entry, PublicMessageEntry) and note in entry.text
+        for entry in session.history
+    )
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_new_objective_reaches_the_running_turn(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    """*Prepare*: A goal whose first turn calls a tool, its first reply held,
+    and a model that keeps calling a tool until it reads the new objective.
+    *Do*: Change the objective while the reply is held, then release it.
+    *Assert*: A later model call of that same turn carries the new
+    objective's hidden note, which the transcript does not show.
+    """
+    # Prepare
+    session = backend_contract_persistent_session
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("stored")
+    )
+    _ = [event async for event in session.act("persist")]
+    note = "The objective below replaces the previous one"
+    started, release = asyncio.Event(), asyncio.Event()
+    backend_contract_mistral_api.mock(
+        side_effect=_tools_until_seen(
+            note,
+            backend_contract_mistral_response,
+            first=backend_contract_gated_mistral_response(
+                "",
+                started=started,
+                release=release,
+                tool_calls=[_tool_call("get-0", "get_goal", {})],
+            ),
+        )
+    )
+    created = await session.resources.goal.set(objective="Port the parser")
+    async with asyncio.timeout(10):
+        await started.wait()
+
+    # Do
+    await session.resources.goal.set(
+        objective="Port the parser and the lexer", expected_revision=created.revision
+    )
+    release.set()
+    async with asyncio.timeout(20):
+        while not any(
+            note in call.request.content.decode()
+            for call in backend_contract_mistral_api.calls
+        ):
+            await asyncio.sleep(0.02)
+    goal = await session.resources.goal.get()
+    assert goal is not None
+    await session.resources.goal.clear(goal.goal_id)
+
+    # Assert
+    seen = next(
+        json.loads(call.request.content)["messages"]
+        for call in backend_contract_mistral_api.calls
+        if note in call.request.content.decode()
+    )
+    [steered] = [m for m in seen if note in str(m.get("content"))]
+    assert "Port the parser and the lexer" in str(steered["content"])
+    # It reached the first turn after a tool result, not the next turn's start.
+    assert sum("Continue working toward" in str(m.get("content")) for m in seen) == 1
+    assert seen.index(steered) > next(
+        i for i, m in enumerate(seen) if m["role"] == "tool"
+    )
+    assert not any(
+        isinstance(entry, PublicMessageEntry) and note in entry.text
+        for entry in session.history
+    )
 
 
 @pytest.mark.both_paths

@@ -48,6 +48,11 @@ ALLOWED_LAYERS_BY_KEY: Mapping[str, _KeyRestriction] = {
         key: _KeyRestriction(USER_CONFIG_ONLY_LAYERS, _USER_OR_ORG_SOURCES)
         for key in USER_CONFIG_ONLY_KEYS
     },
+    # A project or agent profile cannot opt a user back into persistent processes.
+    "headless_keep_processes": _KeyRestriction(
+        USER_CONFIG_ONLY_LAYERS | {"environment"},
+        f"{_USER_OR_ORG_SOURCES}, or VIBE_HEADLESS_KEEP_PROCESSES",
+    ),
     TARGET_RUNTIME_KEY: _KeyRestriction(
         TARGET_RUNTIME_ALLOWED_LAYERS, _TARGET_RUNTIME_SOURCES
     ),

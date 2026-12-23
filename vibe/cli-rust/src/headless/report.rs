@@ -48,7 +48,7 @@ pub(super) async fn build_report(
     let mut warnings = None;
     let mut rt_config = None;
     let mut subagents = Vec::new();
-    if let (Some(client), Some(session_id)) = (client, session_id.clone()) {
+    if let (Some(client), Some(session_id)) = (&client, &session_id) {
         // Read runtime for final stats and session log path.
         let runtime_params = RuntimeReadParams {
             session_id: session_id.clone(),
@@ -84,14 +84,7 @@ pub(super) async fn build_report(
         }
 
         // Read while the session is live: stopping it closes its subagents.
-        subagents = read_subagents(&client, &session_id, grace_ends).await;
-
-        // Stop the session (persistence boundary), within the grace.
-        let _ = tokio::time::timeout_at(
-            grace_ends,
-            client.request(method::SESSION_STOP, json!({ "sessionId": session_id })),
-        )
-        .await;
+        subagents = read_subagents(client, session_id, grace_ends).await;
     }
 
     // The run's own warnings come after the runtime's.
@@ -109,6 +102,16 @@ pub(super) async fn build_report(
         None => (outcome, error),
     };
     let outcome = final_outcome(outcome, &error, stop);
+
+    if let (Some(client), Some(id)) = (client, &session_id) {
+        let params = if outcome == RunOutcome::Finished && error.is_none() {
+            json!({ "sessionId": id, "reason": "headless_run_finished" })
+        } else {
+            json!({ "sessionId": id })
+        };
+        let _ =
+            tokio::time::timeout_at(grace_ends, client.request(method::SESSION_STOP, params)).await;
+    }
 
     RunReport {
         result: RunResult {

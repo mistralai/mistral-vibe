@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import sys
 from typing import NamedTuple
 import unicodedata
 
@@ -102,6 +103,8 @@ class ShellCommandPolicy:
     reads_recursively: bool = False
     """Whether the reader descends into directories, where it can open files the
     command never names. Only the sensitive-file check acts on this."""
+    compares_directories: bool = False
+    first_compared_path: str | None = None
 
 
 def _matches_long_option(token: str, option: str) -> bool:
@@ -543,6 +546,7 @@ def _diff_policy(args: list[str]) -> ShellCommandPolicy:
     )
     return ShellCommandPolicy(
         reads_recursively=recursive,
+        compares_directories=True,
         option_path_values=(
             *_long_option_values(
                 args, frozenset({"--exclude-from", "--from-file", "--to-file"})
@@ -955,21 +959,29 @@ def _rg_policy(args: list[str]) -> ShellCommandPolicy:
 
 
 def _git_policy(args: list[str]) -> ShellCommandPolicy:
-    if not args or args[0] not in {"diff", "log", "status"}:
+    global_flags = args[: len(args) - len(_without_git_global_flags(args))]
+    args = _without_git_global_flags(args)
+    if not args or args[0] not in {"diff", "log", "show", "status"}:
         return ShellCommandPolicy()
     subcommand = args[0]
     subcommand_args = args[1:]
-    options = _option_tokens(subcommand_args)
+    # A "--" may be an option's value (--grep --), so every word is checked.
+    options = subcommand_args
     risky_options = {
         "--ext-diff",
         "--help",
         "--output",
         "--remerge-diff",
         "--show-signature",
+        "--stdin",
         "--textconv",
     }
     requires_approval = any(
         any(_matches_long_option(token, option) for option in risky_options)
+        # git-log(1): -L<start>,<end>:<file> and -L:<funcname>:<file> read a file.
+        or _contains_short_option(
+            token, frozenset("L"), preceding_value_options=frozenset("GIOSUX")
+        )
         for token in options
     )
     diff_merge_values = {
@@ -980,13 +992,31 @@ def _git_policy(args: list[str]) -> ShellCommandPolicy:
     option_paths = _long_option_values(
         subcommand_args, frozenset({"--pathspec-from-file"})
     )
-    if subcommand in {"diff", "log"}:
+    if subcommand in {"diff", "log", "show"}:
         option_paths += _short_option_values(
             subcommand_args, frozenset({"O"}), preceding_value_options=frozenset()
         )
     return ShellCommandPolicy(
         requires_approval=requires_approval,
-        inspect_positional_paths=(subcommand == "diff" and "--no-index" in options),
+        # git-diff(1): git diff compares two paths outside the index without
+        # --no-index too, when one is outside the work tree or no work tree
+        # holds the cwd. Given two directories it prints every file under them.
+        # Option values are not parsed: every other word counts as a path, and
+        # the first word is git's first path only when no option precedes it.
+        inspect_positional_paths=subcommand in {"diff", "log", "show"},
+        reads_recursively=subcommand in {"diff", "log", "show"}
+        and (
+            bool(set(global_flags) & _GIT_PATHSPEC_GLOBAL_FLAGS)
+            or any(
+                _git_pathspec_matches_many(word)
+                for word in _git_pathspec_words(subcommand_args)
+            )
+        ),
+        compares_directories=subcommand == "diff"
+        and not _git_diff_reads_the_index(subcommand_args),
+        first_compared_path=(
+            _git_diff_first_path(subcommand_args) if subcommand == "diff" else None
+        ),
         # Plain commands stay auto-approved for ordinary repositories. The
         # permission resolver separately checks local Git configuration for
         # executable helpers before granting ALWAYS.
@@ -996,7 +1026,29 @@ def _git_policy(args: list[str]) -> ShellCommandPolicy:
 
 
 _FALSE_GIT_CONFIG_VALUES = frozenset({"", "0", "false", "no", "off"})
-_GIT_SUBCOMMAND_INDEX = 1
+_GIT_PATHSPEC_GLOBAL_FLAGS = frozenset({"--glob-pathspecs", "--icase-pathspecs"})
+_GIT_GLOBAL_FLAGS = _GIT_PATHSPEC_GLOBAL_FLAGS | {
+    "-P",
+    "-p",
+    "--literal-pathspecs",
+    "--no-advice",
+    "--no-lazy-fetch",
+    "--no-optional-locks",
+    "--no-pager",
+    "--no-replace-objects",
+    "--noglob-pathspecs",
+    "--paginate",
+}
+
+
+def _without_git_global_flags(args: list[str]) -> list[str]:
+    index = 0
+    # PowerShell drops its stop-parsing word "--%" before git runs.
+    while index < len(args) and args[index] in _GIT_GLOBAL_FLAGS | {"--%"}:
+        index += 1
+    return args[index:]
+
+
 _WINDOWS_EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
 
 
@@ -1221,10 +1273,11 @@ def _git_value_is_active(value: str) -> bool:
 def git_repository_requires_approval(tokens: list[str], *, cwd: Path) -> bool:
     """Whether an otherwise-benign Git reader can run repository-owned code."""
     policy = analyze_shell_command_policy(tokens)
-    if not policy.inspect_git_repository or len(tokens) <= _GIT_SUBCOMMAND_INDEX:
+    git_args = _without_git_global_flags(tokens[1:])
+    if not policy.inspect_git_repository or not git_args:
         return False
 
-    subcommand = tokens[_GIT_SUBCOMMAND_INDEX].casefold()
+    subcommand = git_args[0].casefold()
     entries = _git_config_entries(cwd)
     if any(
         # Includes can hide any of the executable settings checked below.
@@ -1247,7 +1300,7 @@ def git_repository_requires_approval(tokens: list[str], *, cwd: Path) -> bool:
         ):
             return True
 
-    if subcommand in {"diff", "log", "status"} and any(
+    if subcommand in {"diff", "log", "show", "status"} and any(
         section == "diff"
         and key in {"command", "external", "textconv"}
         and _git_value_is_active(value)
@@ -1255,7 +1308,7 @@ def git_repository_requires_approval(tokens: list[str], *, cwd: Path) -> bool:
     ):
         return True
 
-    if subcommand == "log":
+    if subcommand in {"log", "show"}:
         # Remerge output can invoke repository-owned merge drivers. A verifier
         # can likewise be activated by local options/config or a user's global
         # log.showSignature setting.
@@ -2011,12 +2064,8 @@ def _git_reads_only(args: list[str]) -> bool:
         return False
     subcommand, rest = args[0], args[1:]
     match subcommand:
-        case "status" | "diff" | "log":
+        case "status" | "diff" | "log" | "show":
             return not _git_policy([subcommand, *rest]).requires_approval
-        case "show":
-            # ``show`` takes ``log``'s options, ``--output`` and ``--ext-diff``
-            # included.
-            return not _git_policy(["log", *rest]).requires_approval
         case "grep":
             return not any(map(_git_grep_runs_program, rest))
     return False
@@ -2041,6 +2090,8 @@ def _parsed_file_operands(command: str, args: list[str]) -> list[str] | None:
     ``None`` for any other command.
     """
     match command:
+        case "git":
+            return git_operands(args)
         case "jq":
             return list(_jq_operands(args).files)
         case "rg":
@@ -2048,6 +2099,132 @@ def _parsed_file_operands(command: str, args: list[str]) -> list[str] | None:
         case "sed":
             parsed = _sed_arguments(args)
             return None if parsed is None else parsed[1]
+    return None
+
+
+def git_operands(args: list[str]) -> list[str]:
+    operands: list[str] = []
+    options_ended = False
+    for token in _without_git_global_flags(args)[1:]:
+        if token == "--" and not options_ended:
+            options_ended = True
+        elif options_ended or not token.startswith("-"):
+            operands.append(token)
+            operands.extend(_git_revision_paths(token))
+    return operands
+
+
+_GIT_PATTERN_VALUE_OPTIONS = frozenset({
+    "-G",
+    "-I",
+    "-S",
+    "--after",
+    "--anchored",
+    "--author",
+    "--before",
+    "--committer",
+    "--date",
+    "--find-object",
+    "--grep",
+    "--ignore-matching-lines",
+    "--line-prefix",
+    "--since",
+    "--until",
+    "--word-diff-regex",
+})
+# Git for Windows reads a backslash in a pathspec as a directory separator.
+_GIT_WILDCARD = re.compile(r"[*?\[]" if sys.platform == "win32" else r"[*?\[\\]")
+
+
+def _git_pathspec_words(args: list[str]) -> list[str]:
+    words: list[str] = []
+    options_ended = False
+    pattern_follows = False
+    for token in args:
+        if pattern_follows:
+            pattern_follows = False
+        elif token == "--" and not options_ended:
+            options_ended = True
+        elif options_ended or not token.startswith("-"):
+            words.append(token)
+        else:
+            pattern_follows = token in _GIT_PATTERN_VALUE_OPTIONS
+    return words
+
+
+def _git_pathspec_matches_many(token: str) -> bool:
+    # gitglossary(7): git matches wildcards in a pathspec itself, after the
+    # shell, and attr: magic selects files by attribute, not by name.
+    if token.startswith(":"):
+        magic = _GIT_PATHSPEC_PREFIX.match(token)
+        assert magic is not None
+        long_magic = [word.strip() for word in (magic["long"] or "").split(",")]
+        if set(magic["short"] or "") & {"!", "^"} or "exclude" in long_magic:
+            return False
+        if any(word.startswith("attr") or word == "icase" for word in long_magic):
+            return True
+        if "literal" in long_magic:
+            return False
+    return bool(_GIT_WILDCARD.search(token))
+
+
+_GIT_INDEX_STAGE = re.compile(r":[0-3]:")
+_GIT_PATHSPEC_PREFIX = re.compile(r":(?:\((?P<long>[^)]*)\)|(?P<short>[/!^]*):?)")
+
+
+def _git_revision_paths(token: str) -> list[str]:
+    # gitrevisions(7): <rev>:<path> and :[<n>:]<path> name a file's committed
+    # or staged copy, and <rev> may hold colons itself (HEAD@{<date>}, ^{/<text>}).
+    # gitglossary(7): a pathspec may start with magic, :/:<path> or
+    # :(top)<path>, while !, ^ and exclude magic leave the path out.
+    if not token.startswith(":"):
+        return [
+            token[index + 1 :]
+            for index, char in enumerate(token)
+            if char == ":" and token[index + 1 :]
+        ]
+    if stage := _GIT_INDEX_STAGE.match(token):
+        start = stage.end()
+    else:
+        magic = _GIT_PATHSPEC_PREFIX.match(token)
+        assert magic is not None
+        if set(magic["short"] or "") & {"!", "^"} or "exclude" in (
+            magic["long"] or ""
+        ).split(","):
+            return []
+        start = magic.end()
+    return [token[start:]] if token[start:] else []
+
+
+_GIT_DIFF_FLAGS = frozenset({
+    "--cached",
+    "--name-only",
+    "--name-status",
+    "--staged",
+    "--stat",
+    "-p",
+    "-w",
+})
+
+
+def _git_diff_reads_the_index(args: list[str]) -> bool:
+    if "--no-index" in args:
+        return False
+    for token in args:
+        if token not in _GIT_DIFF_FLAGS:
+            return False
+        if token in {"--cached", "--staged"}:
+            return True
+    return False
+
+
+def _git_diff_first_path(args: list[str]) -> str | None:
+    while args[:1] and args[0] in _GIT_DIFF_FLAGS:
+        args = args[1:]
+    if args[:1] == ["--"]:
+        return args[1] if len(args) > 1 else None
+    if args and not args[0].startswith("-"):
+        return args[0]
     return None
 
 

@@ -694,6 +694,14 @@ expression: reviewable(snapshot)
               "stopped",
               "orphaned"
             ]
+          },
+          "pid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "OS process ID when the runtime supports handing this process to the caller."
           }
         },
         "required": [

@@ -224,7 +224,9 @@ prompt for the current session without setting a 7-day cooldown and forwards
 the input straight to the composer:
 
 - **`Enter` (`Switch now`)** — starts browser or device-code OIDC sign-in in
-  place of the composer (`Esc` cancels the sign-in; if it had already
+  place of the composer (`Enter` reopens the browser link, `c` copies the URL,
+  `d` cancels an in-flight browser attempt and switches to device-code sign-in
+  in place, `Esc` cancels the sign-in; if it had already
   completed, the switch still applies). Explicit OIDC sign-in persists
   `ignore_shell_api_key: true` in `$VIBE_HOME/auth_mechanism.json` so
   interactive Vibe stays on OIDC while leaving any exported shell
@@ -284,7 +286,9 @@ and forwards the input straight to the composer:
 - **`Sign in with Mistral`** (`Enter` on Option 0) — starts inline browser or
   device-code OIDC sign-in without deleting local API keys; on completion, the
   live session immediately rebinds to OIDC (`Enter` reopens the browser link,
-  `c` copies the URL, `Esc` cancels without touching local credentials).
+  `c` copies the URL, `d` cancels an in-flight browser attempt and switches to
+  device-code sign-in in place, `Esc` cancels without touching local
+  credentials).
 - **`Enter a new API key`** (`↑`/`↓` then `Enter` on Option 1, shown for
   `stored_api_key` recovery) — closes the recovery prompt and opens the inline
   masked API-key prompt so users who rotated or must stay on an API key can
@@ -383,7 +387,7 @@ on; `/raw` shows the TeX source.
 ### Copy and Text Selection
 
 - **Copy shortcuts**: `Ctrl+Y` and `Ctrl+Shift+C` both copy the current selection to the clipboard. On macOS and Linux, with nothing selected, `Ctrl+Y` yanks (pastes back) the text the last `Ctrl+K`, `Ctrl+Shift+K`, `Ctrl+U`, `Ctrl+W`, `Alt+D` or word delete removed from the input box. Each kill replaces the previous one. When autocopy is enabled (default), releasing the mouse over a selection also copies automatically, as does a drag that ends without a release (the terminal losing focus, or a key other than `Esc`, which aborts the drag without copying). Each successful copy flashes a brief inline "Copied to clipboard" notice, on the blank row above the status row.
-- **Multi-click selection**: Double-click selects a word, triple-click selects the current paragraph; dragging extends the selection at the same granularity. Clicking a collapsible transcript entry (tool group, tool call, reasoning) toggles it on every click; drag to select its text. Any text on screen can be selected with a drag, links and buttons included (the input box's model and mode, the footer's working directory, rail chips), without clicking them: a button acts on release, only when nothing was selected. While a selection covers a link, a fold or a button, the pointer is the default arrow and the next click on it only clears the selection. The left outline of an expanded tool group or `Worked for` group folds that group, not the entry beside it, and the pointer turns into a hand over it.
+- **Multi-click selection**: Double-click selects a word, triple-click selects the current paragraph, or, on a code row, the whole code block with its indentation; dragging extends the selection at the same granularity. Clicking a collapsible transcript entry (tool group, tool call, reasoning) toggles it on every click; drag to select its text. Any text on screen can be selected with a drag, links and buttons included (the input box's model and mode, the footer's working directory, rail chips), without clicking them: a button acts on release, only when nothing was selected. While a selection covers a link, a fold or a button, the pointer is the default arrow and the next click on it only clears the selection. The left outline of an expanded tool group or `Worked for` group folds that group, not the entry beside it, and the pointer turns into a hand over it.
 - **Table cells**: In a markdown table, a drag inside one cell selects text in that cell, and double- and triple-click select a word or the whole cell. Dragging into another cell selects the rectangle of whole cells between the two; its copy is tab-separated values, one line per row, ready to paste into a spreadsheet. The selection holds while the table scrolls out of view during the drag.
 - **Code link preview**: Resting the pointer on a transcript link to a local file (a path, `file://` or editor link such as `vscode://file/...:12`) for 300 ms opens a popup with the file's code around the linked lines, as it is on disk. The wheel and scrollbar scroll it, its code can be selected and copied without line numbers, and moving off the link, `Esc`, any other key or a click outside it closes it.
 - **Terminal-native selection**: `enable_mouse_capture = false` (or `VIBE_ENABLE_MOUSE_CAPTURE=false`) turns mouse capture off, so the terminal's own selection and copy work instead of in-app selection; depending on the terminal, some other mouse interactions such as clicks are disabled too. It applies live from `/config` or `/reload`. Inside a tmux session whose `mouse` option is off (the default before tmux 3.8), Vibe behaves as if this setting were `false`, re-reading the option at startup and when resuming from suspend or an external editor. At startup it also shows a warning explaining that the wheel then scrolls the terminal instead of the conversation (fix with `set -g mouse on` in `~/.tmux.conf`, or scroll with `Shift+Up/Down`); `Ctrl+X` then `h` removes it, with the Shift+Enter warning when both show, and stores the dismissal in `cache.toml` (`[tmux_mouse_hint]`), so it never shows again. The warning also goes away when tmux's `mouse` is found on after a suspend or the external editor, or when `enable_mouse_capture` is turned off. Native selection only covers the visible screen; `Shift+Up/Down` always scrolls the transcript. In some terminals the mouse wheel then sends Up/Down keys, which recall prompt history in the input box.
@@ -792,9 +796,9 @@ A text run whose agent finishes without an answer says so on stderr.
     when the user asked); everything else is the user's.
   - The goal stops when it is complete, and is then cleared: only the
     transcript keeps its summary. It also stops when it is blocked (the model says so,
-    3 goal turns in a row make no tool call, 3 in a row have only failed tool
-    calls, or a goal turn fails); when its token or cost budget is reached (soft: the
-    running turn finishes, and no new goal turn starts); when the account runs out of
+    3 goal turns in a row end with no answer text and no tool call, 3 in a row
+    have only failed tool calls, or a goal turn fails); when its token or cost budget is reached (soft: the
+    running turn is asked to wrap up with a summary and finishes, and no new goal turn starts); when the account runs out of
     credit (HTTP 402); or when the user presses `Esc`, which pauses it.
     `/goal resume` restarts a paused, blocked or credit-limited goal; raise or
     remove the reached budget with `/goal edit` to restart a budget-limited one.

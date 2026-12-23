@@ -110,6 +110,7 @@ pub mod action {
     pub const SUBMIT: &str = "submit";
     pub const CONTINUE: &str = "continue";
     pub const API_KEY: &str = "enter API key manually";
+    pub const USE_DEVICE_CODE: &str = "use device code";
     pub const INTERRUPT: &str = "interrupt";
     pub const STEER: &str = "steer";
     pub const SEND: &str = "send";

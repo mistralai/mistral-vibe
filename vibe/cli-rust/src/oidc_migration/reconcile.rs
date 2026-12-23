@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::app::{App, Severity};
 use crate::commands::CommandEvent;
 use crate::server::{CliAuthMechanism, Client, RequestFailure};
-use crate::setup::auth::oidc::{self, CancelCompletion};
+use crate::setup::auth::oidc::{self, CancelCompletion, OidcDone};
 use crate::setup::auth::sign_in_flow::StoredApiKeyRemoval;
 use crate::transcript::local;
 
@@ -24,7 +24,7 @@ type PostReadyTarget = (String, mpsc::Sender<CommandEvent>, String);
 /// In-flight exit-time OIDC cancel waited on (bounded) during `EventLoop` teardown.
 pub enum ExitCancel {
     Tenant(oneshot::Receiver<Result<Value, RequestFailure>>),
-    SignIn(oneshot::Receiver<()>),
+    SignIn(OidcDone),
 }
 
 /// Reconcile result emitted back to the main thread after forced tenant-selection bypass.
@@ -236,7 +236,7 @@ pub async fn await_exit_cancel(app: &mut App, client: &Arc<Client>, timeout: Dur
             finish_exit_cancel(app, client, done);
         }
         ExitCancel::SignIn(done) => {
-            let _ = tokio::time::timeout(timeout, done).await;
+            let _ = tokio::time::timeout(timeout, done.wait()).await;
         }
     }
 }
@@ -261,7 +261,7 @@ pub async fn await_exit(
         }
         ExitCancel::SignIn(done) => {
             tokio::select! {
-                _ = tokio::time::timeout(EXIT_RECONCILE_TIMEOUT, done) => {}
+                _ = tokio::time::timeout(EXIT_RECONCILE_TIMEOUT, done.wait()) => {}
                 _ = shutdown.wait() => {}
             }
         }

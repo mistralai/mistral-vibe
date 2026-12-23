@@ -174,6 +174,42 @@ mod tests {
     }
 
     #[test]
+    fn an_override_validates_agent_limit_prompt_templates() {
+        assert!(
+            read(json!({"agent_tools": {"concurrency_limit_guidance": "No placeholder."}}))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            read(json!({"agent_tools": {"nested_depth_guidance": "No placeholder."}}))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            read(json!({"agent_tools": {"depth_limit_reached_guidance": "Bad {unknown}."}}))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        let valid = read(json!({
+            "agent_tools": {
+                "concurrency_limit_guidance": "At most {limit}.",
+                "children_cannot_spawn_guidance": "Depth {max_depth}.",
+                "nested_depth_guidance": "Nested {max_depth}.",
+                "depth_limit_reached_guidance": "Reached {max_depth}.",
+            }
+        }))
+        .unwrap();
+        assert!(valid.validate().is_ok());
+        assert_eq!(
+            valid.agent_tools.concurrency_limit_guidance,
+            "At most {limit}."
+        );
+    }
+
+    #[test]
     fn guidance_defaults_to_none_and_an_override_picks_any_choice() {
         assert_eq!(PromptSettings::default().guidance, GuidanceSettings::None);
         assert_eq!(

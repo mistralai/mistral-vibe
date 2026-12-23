@@ -230,6 +230,7 @@ from mistralai_vibe_local_harness.vibe._summary_checkpoint import (
     summary_checkpoint_details,
 )
 from mistralai_vibe_local_harness.vibe._system_instructions import (
+    HEADLESS_PROCESS_HANDOFF_GUIDANCE,
     IMAGE_GUIDANCE,
     build_vibe_code_system_instructions,
     with_image_guidance,
@@ -258,6 +259,7 @@ __all__ = [
     "DEFAULT_SMART_APPROVE_MODEL",
     "FILE_SYSTEM",
     "GATE_EVENT_TYPE",
+    "HEADLESS_PROCESS_HANDOFF_GUIDANCE",
     "IMAGE_GUIDANCE",
     "INVALID_API_KEY_MESSAGE",
     "MCP_DISCOVERY_PENDING",

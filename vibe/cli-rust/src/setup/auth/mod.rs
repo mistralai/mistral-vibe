@@ -4,6 +4,8 @@
 
 pub mod browser_sign_in;
 pub mod oidc;
+mod oidc_cancel;
+mod oidc_poll;
 mod oidc_sink;
 pub mod oidc_tenants;
 pub mod rpc;

@@ -42,6 +42,8 @@ from vibe.setup.auth._auth_mechanism import (
 from vibe.setup.auth._oidc_migration import (
     OIDC_MIGRATION_ENV_VAR,
     OIDC_MIGRATION_MODE_ENV_VAR,
+    VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR,
+    VSCODE_OIDC_MIGRATION_MODE_ENV_VAR,
     OidcMigrationEligibility,
 )
 from vibe.setup.auth.whoami import NO_PLAN_DATA, WhoAmIResult
@@ -131,6 +133,8 @@ def _clean_account_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "MISTRAL_API_KEY",
         OIDC_MIGRATION_ENV_VAR,
         OIDC_MIGRATION_MODE_ENV_VAR,
+        VSCODE_OIDC_MIGRATION_MODE_ENV_VAR,
+        VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR,
     ):
         monkeypatch.delenv(var, raising=False)
     clear_auth_mechanism_cache()
@@ -3509,3 +3513,251 @@ async def test_migration_legacy_api_key_cleanup_ignores_skip_keyring_sign_out(
         on_api_key_migrated=None,
     )
     assert removal_failed == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entrypoint", "fallback_env"), [("vscode", None), ("desktop", "true")]
+)
+async def test_account_controller_exposes_vscode_forced_migration_live_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    entrypoint: AgentEntrypoint,
+    fallback_env: str | None,
+) -> None:
+    """VS Code connections (dedicated ``"vscode"`` or transitional
+    ``"desktop"`` + ``VIBE_EXTENSION_KEY_FALLBACK``) expose
+    ``offerOidcMigration=True`` and ``oidcMigrationMode="forced"`` on
+    ``account/read`` only when ``vibe_vscode_oidc_migration_mode="forced"``
+    evaluates live (never from cache, never from CLI flags, and never on
+    Electron Desktop or PAYG keys).
+    """
+    _clean_account_env(monkeypatch, tmp_path)
+    if fallback_env is not None:
+        monkeypatch.setenv(VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR, fallback_env)
+    config = build_test_vibe_config()
+    vibe_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        customer_id="cust-vscode-1",
+        is_vibe_api_key=True,
+        api_key_scope="vibe",
+    )
+    creds = lambda _env: ApiKeyPlatformCredentialProvider.from_api_key(
+        "vibe-secret-key-012345"
+    )
+
+    with patch(
+        "vibe.app_server._provider_auth.active_credential_source",
+        return_value=ProviderCredentialSourceKind.OS_KEYRING,
+    ):
+        # Live forced eval activates migration on account/read and eligibility check.
+        live_host = _FakeAccountHost(
+            config,
+            growthbook_variants={
+                ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"
+            },
+        )
+        controller = AccountController(
+            live_host,
+            _StubGateway(vibe_whoami),
+            billing_gateway=_NoBilling(),
+            credentials=creds,
+            client_entrypoint=lambda: entrypoint,
+        )
+        view = await controller.read()
+        wire = view.model_dump(mode="json", by_alias=True)
+        assert wire["offerOidcMigration"] is True
+        assert wire["oidcMigrationMode"] == "forced"
+        eligibility = await controller.check_oidc_migration_eligibility()
+        assert eligibility.eligible is True
+        assert eligibility.expected_customer_id == "cust-vscode-1"
+
+        # Cached "forced" is NEVER honored for VS Code.
+        cached_host = _FakeAccountHost(config)
+        cached_layer = GrowthbookLayer()
+        cached_layer.set_variants(
+            {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"}, from_cache=True
+        )
+        cached_host.config_orchestrator.insert_layer(cached_layer, 0)
+        cached_controller = AccountController(
+            cached_host,
+            _StubGateway(vibe_whoami),
+            billing_gateway=_NoBilling(),
+            credentials=creds,
+            client_entrypoint=lambda: entrypoint,
+        )
+        cached_view = await cached_controller.read()
+        assert cached_view.offer_oidc_migration is False
+        assert cached_view.oidc_migration_mode is None
+        assert (
+            await cached_controller.check_oidc_migration_eligibility()
+        ).eligible is False
+
+        # CLI flag alone never triggers VS Code forced migration.
+        cli_flag_host = _FakeAccountHost(
+            config,
+            growthbook_variants={ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+        )
+        cli_flag_controller = AccountController(
+            cli_flag_host,
+            _StubGateway(vibe_whoami),
+            billing_gateway=_NoBilling(),
+            credentials=creds,
+            client_entrypoint=lambda: entrypoint,
+        )
+        cli_flag_view = await cli_flag_controller.read()
+        assert cli_flag_view.offer_oidc_migration is False
+        assert cli_flag_view.oidc_migration_mode is None
+
+        # PAYG workspace key is excluded even when live forced flag is on.
+        payg_whoami = WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAYG",
+            customer_id="cust-payg",
+            is_vibe_api_key=False,
+            api_key_scope="workspace",
+        )
+        payg_controller = AccountController(
+            live_host,
+            _StubGateway(payg_whoami),
+            billing_gateway=_NoBilling(),
+            credentials=creds,
+            client_entrypoint=lambda: entrypoint,
+        )
+        payg_view = await payg_controller.read()
+        assert payg_view.offer_oidc_migration is False
+        assert payg_view.oidc_migration_mode is None
+
+
+@pytest.mark.asyncio
+async def test_vscode_migration_removes_api_key_emits_vscode_telemetry_and_rolls_back_on_mismatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """End-to-end ``SetupOidcHandler`` migration for ``entrypoint="vscode"``:
+    - Matching ``customer_id`` removes stored API key, rebinds to OIDC, and
+      emits ``vibe.onboarding_sign_in.done`` with ``agent_entrypoint="vscode"``
+      and ``trigger="migration"``.
+    - Mismatched ``customer_id`` preserves stored API key, rolls back OIDC
+      tokens and ``auth_mechanism.json``, and rebinds back to ``api_key``.
+    """
+    from vibe.app_server._credential_selection import ConnectionCredentialSelection
+    from vibe.core.paths import GLOBAL_ENV_FILE
+    from vibe.core.telemetry.send import TelemetryClient
+    from vibe.core.telemetry.types import LaunchContext
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    _clean_account_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    env_file = GLOBAL_ENV_FILE.path
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text("MISTRAL_API_KEY=sk-vscode-legacy\n", encoding="utf-8")
+
+    client_info = ClientInfo(
+        name="mistral-vibe-vscode", version="2.0.0", entrypoint="vscode"
+    )
+    selection = ConnectionCredentialSelection(
+        client=client_info, connection=None, tenants=OidcTenantResolver()
+    )
+    sent_events: list[tuple[str, dict[str, Any]]] = []
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def _telemetry_factory(info: ClientInfo) -> TelemetryClient:
+        tc = TelemetryClient(
+            config_getter=lambda: config,
+            launch_context=LaunchContext(
+                agent_entrypoint=info.entrypoint,
+                agent_version="3.2.7",
+                client_name=info.name,
+                client_version=info.version,
+            ),
+            credentials=selection,
+        )
+
+        def _capture(
+            event_name: str, properties: dict[str, Any], **_kwargs: Any
+        ) -> None:
+            merged = (
+                tc.build_client_event_metadata(
+                    auth_telemetry=tc.current_auth_telemetry()
+                )
+                | properties
+            )
+            sent_events.append((event_name, merged))
+
+        monkeypatch.setattr(tc, "send_telemetry_event", _capture)
+        return tc
+
+    # 1. Matching account ownership: removes stored API key & emits vscode telemetry.
+    attempt = _FakeAttempt(attempt_id="vscode-match", status="waiting")
+    service = _FakeOidcService(attempt)
+    handler = SetupOidcHandler(
+        telemetry_factory=_telemetry_factory,
+        on_auth_mechanism_selected=selection.select_mechanism,
+        check_migration_eligibility=_eligible_check("cust-vscode"),
+        fetch_oidc_customer_id=_oidc_customer("cust-vscode"),
+    )
+    handler._service = service  # type: ignore[assignment]
+
+    started = await handler.dispatch(
+        "setup/oidc-start", {"removeStoredApiKey": True}, client_info=client_info
+    )
+    assert isinstance(started, OidcStartResponse)
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+    attempt.status = "completed"
+    if service.on_attempt_done is not None:
+        service.on_attempt_done(attempt, "success")
+
+    polled = await handler.dispatch("setup/oidc-poll", {"attemptId": "vscode-match"})
+    assert isinstance(polled, OidcPollResponse)
+    assert polled.cli_auth_mechanism is AuthMechanism.OIDC
+    assert polled.stored_api_key_removal == "removed"
+    assert "MISTRAL_API_KEY" not in env_file.read_text(encoding="utf-8")
+
+    done_events = [
+        props for name, props in sent_events if name == "vibe.onboarding_sign_in.done"
+    ]
+    assert len(done_events) == 1
+    assert done_events[0]["agent_entrypoint"] == "vscode"
+    assert done_events[0]["trigger"] == "migration"
+    assert done_events[0]["status"] == "success"
+    assert done_events[0]["auth_mechanism"] == "oidc"
+
+    # 2. Mismatched account ownership: rolls back OIDC & preserves API key.
+    monkeypatch.setattr(
+        "vibe.setup.auth._oidc_credentials.is_oidc_storage_disabled", lambda: False
+    )
+    env_file.write_text("MISTRAL_API_KEY=sk-vscode-keep\n", encoding="utf-8")
+    write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+    cleared_sessions: list[bool] = []
+
+    class _ClearTrackingService(_FakeOidcService):
+        async def clear_session(self, *, cancel_attempt: bool = True) -> bool:
+            cleared_sessions.append(cancel_attempt)
+            return True
+
+    mismatch_attempt = _FakeAttempt(attempt_id="vscode-mismatch", status="waiting")
+    mismatch_service = _ClearTrackingService(mismatch_attempt)
+    mismatch_handler = SetupOidcHandler(
+        on_auth_mechanism_selected=selection.select_mechanism,
+        check_migration_eligibility=_eligible_check("cust-expected"),
+        fetch_oidc_customer_id=_oidc_customer("cust-wrong"),
+    )
+    mismatch_handler._service = mismatch_service  # type: ignore[assignment]
+
+    await mismatch_handler.dispatch(
+        "setup/oidc-start", {"removeStoredApiKey": True}, client_info=client_info
+    )
+    write_persisted_auth_mechanism(AuthMechanism.OIDC, ignore_shell_api_key=True)
+    mismatch_attempt.status = "completed"
+
+    polled_mismatch = await mismatch_handler.dispatch(
+        "setup/oidc-poll", {"attemptId": "vscode-mismatch"}
+    )
+    assert isinstance(polled_mismatch, OidcPollResponse)
+    assert polled_mismatch.cli_auth_mechanism is AuthMechanism.API_KEY
+    assert polled_mismatch.stored_api_key_removal == "account_mismatch"
+    assert cleared_sessions == [False]
+    assert read_persisted_auth_mechanism() is AuthMechanism.API_KEY
+    assert "sk-vscode-keep" in env_file.read_text(encoding="utf-8")

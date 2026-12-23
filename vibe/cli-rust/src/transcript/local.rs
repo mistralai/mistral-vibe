@@ -161,7 +161,7 @@ pub fn set_prompt(transcript: &mut Transcript, id: &str, text: &str, images: &[I
     });
 }
 
-/// Show a sent prompt's prepared attachments; once the server has echoed it, the shown text stays.
+/// Show a sent prompt's text and prepared attachments; once the row shows the server's own text, that text stays.
 pub fn set_sent_prompt(
     transcript: &mut Transcript,
     id: &str,
@@ -171,7 +171,11 @@ pub fn set_sent_prompt(
     let Some(&index) = transcript.indices.get(id) else {
         return;
     };
-    if transcript.entries[index].local {
+    let stored = &transcript.entries[index];
+    // An echo keeps showing the client's projection until a snapshot, and that projection may predate an edit.
+    if stored.local
+        || shown_text(&stored.typed) != shown_text(&HistoryEntry::from_value(&stored.raw))
+    {
         set_prompt(transcript, id, text, images);
         return;
     }
@@ -183,6 +187,13 @@ pub fn set_sent_prompt(
             .retain(|block| !matches!(block, MessageContent::Image { .. }));
         message.content.extend(image_blocks(images));
         stored.rev = transcript.next_rev;
+    }
+}
+
+fn shown_text(entry: &HistoryEntry) -> Option<String> {
+    match entry {
+        HistoryEntry::Message(message) => Some(message.text("\n")),
+        _ => None,
     }
 }
 

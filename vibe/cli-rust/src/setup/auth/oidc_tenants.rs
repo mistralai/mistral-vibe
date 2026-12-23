@@ -2,11 +2,9 @@
 
 use serde::Deserialize;
 use serde_json::json;
-use tokio::time::{timeout_at, Instant};
 
-use super::oidc::{start_params, start_with_options, OidcStart, SETUP_OIDC_START};
 use super::oidc_sink::{EventSink, OidcFailure, PollCompletion};
-use super::rpc::{call, into_setup_error, is_unknown_param, SetupError};
+use super::rpc::{call, SetupError};
 use super::sign_in_flow::{SignInEvent, StoredApiKeyRemoval};
 use crate::server::{CliAuthMechanism, Client};
 
@@ -161,46 +159,6 @@ pub async fn select_tenant(
     serde_json::from_value(value).map_err(|error| SetupError::Failed(error.to_string()))
 }
 
-/// Start OIDC sign-in with ADR 0014 version-skew fallback when an older app-server
-/// rejects the additive `deferApiKeyCleanup` parameter.
-pub(super) async fn start_for_run(
-    client: &Client,
-    deadline: Instant,
-    remove_stored_api_key: bool,
-    defer_api_key_cleanup: bool,
-    trigger: Option<&str>,
-) -> Result<(OidcStart, bool), OidcFailure> {
-    let params = start_params(None, remove_stored_api_key, defer_api_key_cleanup, trigger);
-    let first = timeout_at(deadline, client.request_err(SETUP_OIDC_START, params))
-        .await
-        .map_err(|_| OidcFailure::expired(false))?;
-    match first {
-        Ok(value) => serde_json::from_value(value)
-            .map(|resp| (resp, defer_api_key_cleanup))
-            .map_err(|e| OidcFailure::from_setup_error(SetupError::Failed(e.to_string()))),
-        Err(ref err) if defer_api_key_cleanup && is_unknown_param(err, "deferApiKeyCleanup") => {
-            let fallback = timeout_at(
-                deadline,
-                start_with_options(client, None, remove_stored_api_key, false, trigger),
-            )
-            .await
-            .map_err(|_| OidcFailure::expired(false))?
-            .map_err(OidcFailure::from_setup_error)?;
-            Ok((fallback, false))
-        }
-        Err(err)
-            if (err.code.as_str() == Some("invalid_params")
-                || err.code.as_i64() == Some(-32602))
-                && !err.message.is_empty() =>
-        {
-            Err(OidcFailure::from_setup_error(SetupError::Failed(
-                err.message,
-            )))
-        }
-        Err(err) => Err(OidcFailure::from_setup_error(into_setup_error(err))),
-    }
-}
-
 /// Post-sign-in tenant resolution for deferred OIDC migration: auto-selects when a single
 /// tenant or suggested match exists (or env override is active), else asks the UI to pick.
 pub(super) async fn finalize_migration_tenants(
@@ -208,7 +166,7 @@ pub(super) async fn finalize_migration_tenants(
     attempt_id: &str,
     fallback: PollCompletion,
     tx: &EventSink,
-) -> Result<(), OidcFailure> {
+) -> Result<Vec<SignInEvent>, OidcFailure> {
     let (org_id, ws_id, retry_list) = match list_tenants(client).await {
         Ok(list) => {
             if list.env_override.is_some() || list.tenants.is_empty() {
@@ -221,23 +179,27 @@ pub(super) async fn finalize_migration_tenants(
                 let (org, ws) = (only.organization_id.clone(), only.workspace_id.clone());
                 (org, ws, Some(list))
             } else {
-                return tx
-                    .send(SignInEvent::OidcTenantSelectionRequired {
-                        attempt_id: attempt_id.to_owned(),
-                        tenants: list.tenants,
-                        current: list.current,
-                        suggested: list.suggested,
-                        storage_notice: fallback.storage_notice,
-                    })
-                    .await;
+                let ev = SignInEvent::OidcTenantSelectionRequired {
+                    attempt_id: attempt_id.to_owned(),
+                    tenants: list.tenants,
+                    current: list.current,
+                    suggested: list.suggested,
+                    storage_notice: fallback.storage_notice,
+                };
+                tx.send(ev.clone()).await?;
+                return Ok(vec![ev]);
             }
         }
-        Err(SetupError::Unavailable) => return tx.send_completed(fallback).await,
+        Err(SetupError::Unavailable) => {
+            let ev = fallback.into_event();
+            tx.send(ev.clone()).await?;
+            return Ok(vec![ev]);
+        }
         Err(_) => (String::new(), String::new(), None),
     };
     match select_tenant(client, &org_id, &ws_id, Some(attempt_id)).await {
         Ok(res) => {
-            tx.send_completed(PollCompletion {
+            let ev = PollCompletion {
                 cli_auth_mechanism: res
                     .cli_auth_mechanism
                     .as_deref()
@@ -251,30 +213,38 @@ pub(super) async fn finalize_migration_tenants(
                     .shell_api_key_preserved
                     .unwrap_or(fallback.shell_api_key_preserved),
                 storage_notice: fallback.storage_notice,
-            })
-            .await
+            }
+            .into_event();
+            tx.send(ev.clone()).await?;
+            Ok(vec![ev])
         }
-        Err(SetupError::Unavailable) => tx.send_completed(fallback).await,
+        Err(SetupError::Unavailable) => {
+            let ev = fallback.into_event();
+            tx.send(ev.clone()).await?;
+            Ok(vec![ev])
+        }
         Err(SetupError::Failed(message)) => {
             if let Some(list) = retry_list {
-                tx.send(SignInEvent::OidcTenantSelectionRequired {
+                let req = SignInEvent::OidcTenantSelectionRequired {
                     attempt_id: attempt_id.to_owned(),
                     tenants: list.tenants,
                     current: list.current,
                     suggested: list.suggested,
                     storage_notice: fallback.storage_notice,
-                })
-                .await?;
-                return tx
-                    .send(SignInEvent::OidcTenantSelectionFailed { message })
-                    .await;
+                };
+                let failed = SignInEvent::OidcTenantSelectionFailed { message };
+                tx.send(req.clone()).await?;
+                tx.send(failed.clone()).await?;
+                return Ok(vec![req, failed]);
             }
             // Poll already bound OIDC on the server; keep client synced instead of reporting failure.
-            tx.send_completed(PollCompletion {
+            let ev = PollCompletion {
                 stored_api_key_removal: Some(StoredApiKeyRemoval::Failed),
                 ..fallback
-            })
-            .await
+            }
+            .into_event();
+            tx.send(ev.clone()).await?;
+            Ok(vec![ev])
         }
     }
 }

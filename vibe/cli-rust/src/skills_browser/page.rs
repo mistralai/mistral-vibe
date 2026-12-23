@@ -160,6 +160,8 @@ fn show(state: &mut State, opened: Opened, versions: Vec<SkillVersion>) {
     state.search.focused = false;
     state.confirm = None;
     state.opening = None;
+    // The list may have moved while the page loaded: back under the page's row, so Esc lands by it.
+    list::focus(state, &opened.from);
     let mut page = Page {
         subject: opened.subject,
         description: opened.description,

@@ -38,8 +38,6 @@ from vibe.core.paths import API_KEY_SCOPE_CACHE_FILE, WHOAMI_CACHE_FILE
 from vibe.core.platform_auth import (
     ApiKeyPlatformCredentialProvider,
     AuthTelemetry,
-    AuthTelemetryProvider,
-    CachedPrincipal,
     PlatformCredentialProvider,
     PlatformCredentialRequired,
     PlatformCredentialSnapshot,
@@ -47,6 +45,8 @@ from vibe.core.platform_auth import (
     PrincipalInvalidationTracker,
     ResolvedCredentialProvider,
     ScopeKey,
+    auth_telemetry_for,
+    cached_principal_for,
     credential_scope,
 )
 from vibe.core.platform_auth._mistral import (
@@ -878,9 +878,8 @@ async def credential_principal(
     credentials: PlatformCredentialProvider, base_url: str
 ) -> str | None:
     """The cache identity of ``credentials``; ``None`` when not known in time."""
-    if isinstance(credentials, CachedPrincipal):
-        if (principal := credentials.cached_principal()) is not None:
-            return principal
+    if (principal := cached_principal_for(credentials, base_url)) is not None:
+        return principal
     try:
         async with asyncio.timeout(_PRINCIPAL_TIMEOUT_SECONDS):
             snapshot = await resolve_snapshot(credentials, base_url)
@@ -1081,18 +1080,13 @@ async def trusts_identity_tenant(
         return True
     if isinstance(credentials, ResolvedCredentialProvider):
         return credentials.snapshot.kind == "api_key"
-    if isinstance(credentials, AuthTelemetryProvider):
-        telemetry = credentials.auth_telemetry()
-        if isinstance(telemetry, AuthTelemetry):
-            return telemetry.auth_mechanism == "api_key"
+    telemetry = auth_telemetry_for(credentials, base_url)
+    if isinstance(telemetry, AuthTelemetry):
+        return telemetry.auth_mechanism == "api_key"
     resolved_principal = (
         principal
         if isinstance(principal, str)
-        else (
-            credentials.cached_principal()
-            if isinstance(credentials, CachedPrincipal)
-            else None
-        )
+        else cached_principal_for(credentials, base_url)
     )
     if isinstance(resolved_principal, str) and is_user_principal(resolved_principal):
         return False

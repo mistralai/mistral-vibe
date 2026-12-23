@@ -1,0 +1,83 @@
+[
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.prompt_shown",
+   "properties": {
+    "mode": "soft"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "setup/oidc-start",
+  "params": {
+   "deferApiKeyCleanup": true,
+   "removeStoredApiKey": true
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.prompt_action",
+   "properties": {
+    "action": "accept",
+    "mode": "soft"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "setup/oidc-poll",
+  "params": {
+   "attemptId": "mig-browser-1"
+  }
+ },
+ {
+  "method": "setup/oidc-cancel",
+  "params": {
+   "attemptId": "mig-browser-1"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.prompt_action",
+   "properties": {
+    "action": "switch_to_device",
+    "mode": "soft"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "setup/oidc-start",
+  "params": {
+   "deferApiKeyCleanup": true,
+   "flow": "device",
+   "removeStoredApiKey": true
+  }
+ },
+ {
+  "method": "setup/oidc-poll",
+  "params": {
+   "attemptId": "mig-device-2"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.oidc_migration.outcome",
+   "properties": {
+    "api_key_removal": "removed",
+    "mode": "soft",
+    "outcome": "completed"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

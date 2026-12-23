@@ -99,6 +99,12 @@ class QueueRuntime(Protocol):
         """
         ...
 
+    async def steer_taken(self, entry_id: str, turn_id: str) -> bool:
+        """Whether the runtime added the user entry ``entry_id`` to the Turn
+        ``turn_id`` as a steer.
+        """
+        ...
+
 
 class QueueHost(Protocol):
     """What the Session around the queue does for it."""

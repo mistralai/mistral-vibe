@@ -71,6 +71,9 @@ pub fn choose(state: &mut OnboardingState, mistral: bool) {
         choice.active_sign_in_urls_derived
     };
     state.context = state.config.clone();
+    state.auth_method_selected = state.default_auth_method_selected();
+    state.oidc_flow_override = None;
+    state.direct_device_sign_in = false;
 }
 
 pub(super) fn handle_key(state: &mut OnboardingState, key: KeyEvent) -> Option<Action> {

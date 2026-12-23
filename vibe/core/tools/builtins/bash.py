@@ -221,17 +221,40 @@ def _expand_guardrail_commands(command_parts: list[str]) -> list[str]:
 def _expand_guardrail_command_inputs(
     command_parts: list[str],
 ) -> list[tuple[str, bool]]:
-    """Each expanded command, and whether a wrapper appends input operands to it.
+    """Each expanded command, and whether a wrapper appends input operands to it."""
+    return [
+        (part, operands_from_input)
+        for part, operands_from_input, _ in _expand_guardrail_command_tree(
+            command_parts
+        )
+    ]
+
+
+def _expand_guardrail_command_origins(
+    command_parts: list[str],
+) -> list[tuple[str, bool]]:
+    """Each expanded command, and whether a wrapper re-quoted it."""
+    return [
+        (part, from_wrapper)
+        for part, _, from_wrapper in _expand_guardrail_command_tree(command_parts)
+    ]
+
+
+def _expand_guardrail_command_tree(
+    command_parts: list[str],
+) -> list[tuple[str, bool, bool]]:
+    """Each expanded command, whether a wrapper appends input operands to it,
+    and whether it comes from a wrapper.
 
     Repository guardrails depend on the directory reached at each occurrence,
     so equal command text cannot be deduplicated globally. The ancestry set only
     prevents a pathological wrapper expansion from cycling within one branch.
     """
-    expanded: list[tuple[str, bool]] = []
+    expanded: list[tuple[str, bool, bool]] = []
     pending = [(part, frozenset[str](), False, False) for part in command_parts]
     while pending:
         part, ancestors, operands_from_input, under_xargs = pending.pop(0)
-        expanded.append((part, operands_from_input))
+        expanded.append((part, operands_from_input, bool(ancestors)))
         if part in ancestors:
             continue
         next_ancestors = ancestors | {part}
@@ -359,8 +382,18 @@ def _collect_outside_paths(
     def is_within_workdir(path: str) -> bool:
         return is_path_within_workdir(path, workspace=workspace)
 
+    def is_outside(path: str) -> bool:
+        return not (
+            is_within_workdir(path)
+            or is_scratchpad_path(path, scratchpad_dir=scratchpad_dir)
+        )
+
     paths: dict[str, str] = {}
-    for part in _expand_guardrail_commands(command_parts):
+    budget = _new_walk_budget()
+    entries_change_elsewhere = _entries_change_elsewhere(
+        _expand_guardrail_commands(command_parts)
+    )
+    for part, from_wrapper in _expand_guardrail_command_origins(command_parts):
         tokens = _split_command_tokens(part)
         command = Path(tokens[0]).name if tokens else None
         if not command:
@@ -370,11 +403,22 @@ def _collect_outside_paths(
         # A bare name is a path when it is a cd's operand, or once a cd may
         # have left the workdir: there it names something outside.
         bare_is_path = moves or any(cwd != workspace.cwd for cwd in cwds)
-        for token in path_candidates(
+        candidates = path_candidates(
             tokens,
             inspect_positional_paths=command in _PATH_COMMANDS or moves,
             grep_pattern_may_be_omitted=grep_pattern_may_be_omitted,
-        ):
+        )
+        for word in _live_glob_words(part, from_wrapper=from_wrapper):
+            if word in candidates:
+                for path, supplied in _glob_outside_matches(
+                    word,
+                    cwds,
+                    budget,
+                    is_outside,
+                    entries_may_change=entries_change_elsewhere(part),
+                ).items():
+                    paths.setdefault(path, supplied)
+        for token in candidates:
             # Only consider tokens that look like paths
             if not (
                 bare_is_path
@@ -1373,18 +1417,135 @@ def _sensitive_read_targets(
     unresolved = resolve_tool_path(candidate, cwd)
     if not candidate.glob_positions:
         return {unresolved}
-    pattern = "".join(
-        glob.escape(char)
-        if char in "*?[" and index not in candidate.glob_positions
-        else char
-        for index, char in enumerate(candidate)
-    )
-    if any(form in pattern for form in _UNSUPPORTED_BRACKET_FORMS):
-        return None
-    matches = _bounded_glob(str(resolve_tool_path(pattern, cwd)), budget)
+    matches = _glob_matches(candidate, cwd, budget)
     if matches is None:
         return None
     return {Path(match).resolve() for match in matches} or {unresolved}
+
+
+def _glob_matches(
+    word: ShellArgument, cwd: Path, budget: _WalkBudget
+) -> list[str] | None:
+    """The paths the shell expands ``word`` to from ``cwd``, ``None`` when unknowable."""
+    pattern = "".join(
+        glob.escape(char)
+        if char in _SHELL_GLOB_CHARACTERS and index not in word.glob_positions
+        else char
+        for index, char in enumerate(word)
+    )
+    if any(form in pattern for form in _UNSUPPORTED_BRACKET_FORMS):
+        return None
+    return _bounded_glob(str(resolve_tool_path(pattern, cwd)), budget)
+
+
+def _live_glob_words(part: str, *, from_wrapper: bool) -> list[ShellArgument]:
+    """The words of ``part`` the shell expands before its command runs.
+
+    A wrapper's operand is re-quoted when it is extracted, so its quoting no
+    longer says which glob is live: every glob character counts there.
+    """
+    if not from_wrapper:
+        return [
+            word
+            for word in shell_arguments(part)
+            if isinstance(word, ShellArgument) and word.glob_positions
+        ]
+    return [
+        ShellArgument(
+            token,
+            frozenset(
+                index
+                for index, char in enumerate(token)
+                if char in _SHELL_GLOB_CHARACTERS
+            ),
+            index,
+        )
+        for index, token in enumerate(_split_command_tokens(part))
+        if _SHELL_GLOB_CHARACTERS & set(token)
+    ]
+
+
+def _glob_may_expand_to_option(
+    part: str, possible_cwds: set[Path], *, cwd_is_unknown: bool, budget: _WalkBudget
+) -> bool:
+    """Whether a glob in ``part`` may reach its command as an option.
+
+    The option guardrails read the words as written, so ``sort *`` next to a
+    file named ``--compress-program=sh`` runs a program the policy never saw.
+    """
+    for word in shell_arguments(part)[1:]:
+        if not isinstance(word, ShellArgument) or not word.glob_positions:
+            continue
+        if word.startswith("-"):
+            return True
+        if 0 not in word.glob_positions:
+            # A literal head such as ``./`` keeps every match from reading as one.
+            continue
+        if cwd_is_unknown:
+            return True
+        for cwd in possible_cwds:
+            matches = _glob_matches(word, cwd, budget)
+            if matches is None:
+                return True
+            base = resolve_tool_path(".", cwd)
+            if any(os.path.relpath(match, base).startswith("-") for match in matches):
+                return True
+    return False
+
+
+def _glob_outside_matches(
+    word: ShellArgument,
+    cwds: tuple[Path, ...],
+    budget: _WalkBudget,
+    is_outside: Callable[[str], bool],
+    *,
+    entries_may_change: bool = False,
+) -> dict[str, str]:
+    """Each match of ``word`` that resolves outside, mapped to ``word``.
+
+    A path check on the pattern as written misses ``*/secret.txt`` reaching
+    through a link out of the workdir. An unknowable walk counts the pattern
+    itself as outside, so the command asks.
+    """
+    outside: dict[str, str] = {}
+    for cwd in cwds:
+        matches = None if entries_may_change else _glob_matches(word, cwd, budget)
+        if matches is None:
+            outside.setdefault(str(resolve_tool_path(word, cwd)), word)
+            continue
+        for match in matches:
+            if is_outside(match):
+                outside.setdefault(str(Path(match).resolve()), word)
+    return outside
+
+
+# Commands that add no directory entry for a glob elsewhere on the line.
+_ADDS_NO_ENTRIES = (
+    ONLY_READING_COMMANDS_POSIX
+    | _OPERAND_PASSING_COMMANDS
+    | {"[", "cd", "echo", "false", "printf", "pwd", "test", "true"}
+)
+_GIT_READS = frozenset({"diff", "log", "show", "status"})
+
+
+def _may_add_entries(part: str) -> bool:
+    tokens = _split_command_tokens(part)
+    name = Path(tokens[0]).name if tokens else ""
+    if name == "git":
+        return not _GIT_READS.intersection(tokens[1:2]) or any(
+            token == "--output" or token.startswith("--output=") for token in tokens
+        )
+    return name not in _ADDS_NO_ENTRIES
+
+
+def _entries_change_elsewhere(parts: list[str]) -> Callable[[str], bool]:
+    """Whether a part other than the given one may add directory entries.
+
+    The glob walk reads the directory before the line runs: ``touch -- -x &&
+    sort *`` expands a name the walk never saw.
+    """
+    adders = [part for part in parts if _may_add_entries(part)]
+    return lambda part: any(adder != part for adder in adders)
 
 
 _GLOB_WALK_BUDGET = 20_000
@@ -1402,6 +1563,10 @@ class _WalkBudget:
         self.remaining -= 1
         if self.remaining < 0:
             raise _GlobUnknowable
+
+
+def _new_walk_budget() -> _WalkBudget:
+    return _WalkBudget(_GLOB_WALK_BUDGET)
 
 
 def _bounded_glob(pattern: str, budget: _WalkBudget) -> list[str] | None:
@@ -1490,6 +1655,43 @@ def _sensitive_operand_files(
     return sensitive
 
 
+def _compares_two_directories(
+    known_first_targets: set[Path] | None, operand_targets: list[set[Path]]
+) -> bool:
+    if known_first_targets is not None and not any(
+        os.path.isdir(path) for path in known_first_targets
+    ):
+        return False
+    directories = {
+        path for paths in operand_targets for path in paths if os.path.isdir(path)
+    }
+    return len(directories) > 1
+
+
+def _names_two_directories(
+    candidates: tuple[str, ...],
+    first: str | None,
+    possible_cwds: set[Path],
+    budget: _WalkBudget,
+) -> bool:
+    return any(
+        _compares_two_directories(
+            None if first is None else _known_read_targets(first, cwd, budget),
+            [
+                _known_read_targets(candidate, cwd, budget) or set()
+                for candidate in candidates
+            ],
+        )
+        for cwd in possible_cwds
+    )
+
+
+def _known_read_targets(word: str, cwd: Path, budget: _WalkBudget) -> set[Path] | None:
+    if not isinstance(word, ShellArgument) or word.dynamic:
+        return None
+    return _sensitive_read_targets(word, cwd, budget)
+
+
 def _collect_sensitive_files(
     command_parts: list[str],
     *,
@@ -1527,15 +1729,17 @@ def _collect_sensitive_files(
             or _update_guardrail_cwds(tokens, possible_cwds)
         )
         glob_options_changed = glob_options_changed or command in _GLOB_OPTION_COMMANDS
-        if command not in ONLY_READING_COMMANDS_POSIX:
+        policy = analyze_shell_command_policy(tokens)
+        if (
+            command not in ONLY_READING_COMMANDS_POSIX
+            and not policy.inspect_positional_paths
+        ):
             continue
         if queued.operands_from_input:
             # xargs supplies this reader's file operands at run time.
             requires_exact_command = True
             continue
 
-        path_tokens = tokens
-        policy = analyze_shell_command_policy(path_tokens)
         if policy.reads_recursively:
             # A recursive reader can open sensitive files it never names.
             requires_exact_command = True
@@ -1548,11 +1752,17 @@ def _collect_sensitive_files(
         }
         option_sources = {source for source, _ in option_spans}
 
-        for candidate in path_candidates(
-            path_tokens,
+        candidates = path_candidates(
+            tokens,
             inspect_positional_paths=True,
             grep_pattern_may_be_omitted=grep_pattern_may_be_omitted,
+        )
+        if policy.compares_directories and _names_two_directories(
+            candidates, policy.first_compared_path, possible_cwds, budget
         ):
+            requires_exact_command = True
+            continue
+        for candidate in candidates:
             if (
                 isinstance(candidate, ShellArgument)
                 and candidate.source_index in option_sources
@@ -1818,10 +2028,13 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
         option_required_by_command: dict[str, RequiredPermission] = {}
         possible_cwds = {command_cwd}
         cwd_is_unknown = False
+        budget = _new_walk_budget()
+        expanded = _expand_guardrail_command_inputs(command_parts)
+        entries_change_elsewhere = _entries_change_elsewhere([
+            part for part, _ in expanded
+        ])
 
-        for part, operands_from_input in _expand_guardrail_command_inputs(
-            command_parts
-        ):
+        for part, operands_from_input in expanded:
             if matched := self._find_denylist_match(part):
                 return PermissionContext(
                     permission=ToolPermission.NEVER,
@@ -1850,6 +2063,12 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
                 or repository_requires_approval
                 or _unreadable_wrapper_needs_approval(
                     part, self.config.sensitive_file_patterns
+                )
+                or _glob_may_expand_to_option(
+                    part,
+                    possible_cwds,
+                    cwd_is_unknown=cwd_is_unknown or entries_change_elsewhere(part),
+                    budget=budget,
                 )
             ):
                 continue

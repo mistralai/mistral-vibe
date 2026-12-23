@@ -240,13 +240,10 @@ impl ToolName {
         }
     }
 
-    fn spec(
-        self,
-        conversation_forking: bool,
-        list_configs: bool,
-        prompts: &super::Prompts,
-    ) -> ToolSpec {
-        let (description, mut input_schema, output_schema) = match self {
+    fn spec(self, mode: &super::Mode, prompts: &super::Prompts) -> ToolSpec {
+        let conversation_forking = mode.supports_conversation_forking();
+        let list_configs = mode.can_list_configs();
+        let (mut description, mut input_schema, output_schema) = match self {
             Self::ListConfigs => (
                 prompts.list_configs.clone(),
                 ListInput::tool_schema(),
@@ -256,6 +253,17 @@ impl ToolName {
                 prompts.list.clone(),
                 ListInput::tool_schema(),
                 ListOutput::tool_schema(),
+            ),
+            Self::Spawn if mode.at_depth_limit() => (
+                prompts
+                    .spawn_limits_guidance(mode)
+                    .expect("at_depth_limit produces depth_limit_reached_guidance"),
+                if conversation_forking {
+                    ConversationSpawnInput::tool_schema()
+                } else {
+                    SpawnInput::tool_schema()
+                },
+                OperationResult::tool_schema(),
             ),
             Self::Spawn if conversation_forking => (
                 prompts.spawn_with_conversation.clone(),
@@ -278,8 +286,16 @@ impl ToolName {
                 OperationResult::tool_schema(),
             ),
         };
-        if self == Self::Spawn && !list_configs {
-            describe_config_name_without_list_configs(&mut input_schema);
+        if self == Self::Spawn {
+            if !mode.at_depth_limit()
+                && let Some(limits) = prompts.spawn_limits_guidance(mode)
+            {
+                description.push(' ');
+                description.push_str(&limits);
+            }
+            if !list_configs {
+                describe_config_name_without_list_configs(&mut input_schema);
+            }
         }
         ToolSpec {
             name: self,
@@ -330,13 +346,7 @@ pub(crate) struct ToolSpec {
 pub(crate) fn tools(mode: &super::Mode, prompts: &super::Prompts) -> Vec<ToolSpec> {
     ToolName::ALL
         .into_iter()
-        .map(|name| {
-            name.spec(
-                mode.supports_conversation_forking(),
-                mode.can_list_configs(),
-                prompts,
-            )
-        })
+        .map(|name| name.spec(mode, prompts))
         .collect()
 }
 
@@ -934,5 +944,87 @@ mod tests {
             error.starts_with("Additional properties are not allowed ('context' was unexpected)"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn spawn_tool_details_include_configured_concurrency_and_depth_limits() {
+        let details_for = |subagents: Value| {
+            let mut config = crate::core::testing::config();
+            config.settings.tools.subagents = serde_json::from_value(subagents).unwrap();
+            crate::core::tools::resolved::testing::search(
+                &config,
+                crate::core::features::tool_discovery::SearchRequest {
+                    mode: crate::core::features::tool_discovery::SearchMode::Details,
+                    functions: vec!["agents.spawn".to_string()],
+                    ..Default::default()
+                },
+            )
+        };
+
+        let shallow = details_for(serde_json::json!({
+            "mode": "enabled",
+            "conversation_forking": true,
+            "concurrent_child_turn_limit": 3,
+            "max_depth": 1,
+            "current_depth": 0,
+        }));
+        let deep = details_for(serde_json::json!({
+            "mode": "enabled",
+            "conversation_forking": true,
+            "concurrent_child_turn_limit": 7,
+            "max_depth": 2,
+            "current_depth": 0,
+        }));
+        let lowered = details_for(serde_json::json!({
+            "mode": "enabled",
+            "conversation_forking": true,
+            "concurrent_child_turn_limit": 7,
+            "max_depth": 1,
+            "current_depth": 1,
+        }));
+        let omitted = details_for(serde_json::json!({
+            "mode": "enabled",
+            "conversation_forking": true,
+        }));
+
+        assert!(
+            shallow.contains("Limit on concurrent subagents in this Session Tree: 3."),
+            "{shallow}"
+        );
+        assert!(
+            shallow.contains(
+                "Subagent depth limit below '/root': 1. Subagents you start cannot start subagents of their own."
+            ),
+            "{shallow}"
+        );
+        assert!(
+            deep.contains("Limit on concurrent subagents in this Session Tree: 7."),
+            "{deep}"
+        );
+        assert!(
+            deep.contains(
+                "Subagent depth limit below '/root': 2. Subagents at depth 2 below '/root' cannot start subagents of their own."
+            ),
+            "{deep}"
+        );
+        assert!(
+            lowered.contains(
+                "Subagent depth limit below '/root': 1. You are at the depth limit and cannot start subagents"
+            ),
+            "{lowered}"
+        );
+        assert!(
+            !lowered.contains("Create an independent child"),
+            "{lowered}"
+        );
+        assert!(
+            !lowered.contains("Limit on concurrent subagents"),
+            "{lowered}"
+        );
+        assert!(
+            !omitted.contains("Limit on concurrent subagents"),
+            "{omitted}"
+        );
+        assert!(!omitted.contains("Subagent depth limit"), "{omitted}");
     }
 }

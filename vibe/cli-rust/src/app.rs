@@ -21,7 +21,7 @@ use crate::config_edit::ConfigEdit;
 use crate::feedback::Feedback;
 use crate::message_queue::QueueController;
 use crate::selection::{
-    BottomBarSelection, ClickChain, Granularity, Region, RegionId, RowSpan, ScrollTarget,
+    BottomBarSelection, ClickChain, Granularity, Lines, Region, RegionId, RowSpan, ScrollTarget,
     TableCellHit, TableCellSelection,
 };
 use crate::transcript::Transcript;
@@ -59,7 +59,9 @@ impl Status {
 #[derive(Clone)]
 pub struct Selection {
     pub owner: RegionId,
+    /// Where the press landed; resolve the selected rows through [`Selection::endpoints`].
     pub anchor: (u16, i32),
+    /// Where the drag is; resolve the selected rows through [`Selection::endpoints`].
     pub head: (u16, i32),
     /// Set on release: the next render extracts the selected text and copies it.
     pub pending_copy: bool,
@@ -69,9 +71,21 @@ pub struct Selection {
     pub scroll_target: ScrollTarget,
     /// Logical markdown table-cell range owning this gesture, if any.
     pub table_cell: Option<TableCellSelection>,
+    /// The rows of the logical lines a paragraph gesture covers, soft wraps included.
+    pub lines: Option<Lines>,
     /// Selected text cached at paint time so a copy key can read it without the
     /// frame buffer.
     pub text: String,
+}
+
+impl Selection {
+    /// The points the selection flows between: a paragraph gesture runs from its first line's first row to its last line's last row.
+    pub fn endpoints(&self) -> ((u16, i32), (u16, i32)) {
+        let Some(Lines { anchor, head }) = self.lines else {
+            return (self.anchor, self.head);
+        };
+        ((0, anchor.0.min(head.0)), (u16::MAX, anchor.1.max(head.1)))
+    }
 }
 
 /// The surface owning a mouse selection; each maps screen cells its own way.

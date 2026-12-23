@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::work::Work;
 
+use super::oidc_cancel::OidcDone;
 use super::sign_in_flow::{run_sign_in, SignInEvent};
 use super::sign_in_gateway::SignInGateway;
 
@@ -18,6 +19,7 @@ pub struct SignInHandle {
     abort: Option<tokio::task::AbortHandle>,
     /// Carries a guard so the flow's cleanup counts as work until it has sent its cancel.
     cancel: Option<oneshot::Sender<Work>>,
+    done: Option<OidcDone>,
 }
 
 impl SignInHandle {
@@ -36,11 +38,22 @@ impl SignInHandle {
         self.stop();
     }
 
-    pub(super) fn oidc(rx: mpsc::Receiver<SignInEvent>, cancel: oneshot::Sender<Work>) -> Self {
+    /// Stop the background flow and return its completion handoff for flow switching.
+    pub fn cancel_and_take_done(mut self) -> Option<OidcDone> {
+        self.stop();
+        self.done.take()
+    }
+
+    pub(super) fn oidc(
+        rx: mpsc::Receiver<SignInEvent>,
+        cancel: oneshot::Sender<Work>,
+        done: OidcDone,
+    ) -> Self {
         Self {
             rx,
             abort: None,
             cancel: Some(cancel),
+            done: Some(done),
         }
     }
 
@@ -109,5 +122,6 @@ pub fn spawn(
         rx,
         abort: Some(task.abort_handle()),
         cancel: None,
+        done: None,
     }
 }

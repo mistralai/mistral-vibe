@@ -62,6 +62,7 @@ from pydantic import ValidationError
 
 from vibe.app_server._vertex_credentials import (
     GOOGLE_TOKEN_CREDENTIAL,
+    GoogleTokenCredential,
     target_vertex_refusal,
 )
 from vibe.core.llm.completion import (
@@ -434,7 +435,11 @@ class _TargetRunner:
         if endpoint_type == "vertex_anthropic" and resolved is None:
             # The app server's Google token, which the Session's calls send
             # too, rather than the runtime's own: one token per process.
-            credential_source = GOOGLE_TOKEN_CREDENTIAL
+            credential_source = (
+                GoogleTokenCredential(extra_headers=headers)
+                if headers
+                else GOOGLE_TOKEN_CREDENTIAL
+            )
         credentials = PerProviderCredentials(
             for_completion=lambda _config: credential_source
         )

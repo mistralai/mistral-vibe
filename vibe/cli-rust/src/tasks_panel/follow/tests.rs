@@ -84,6 +84,7 @@ fn select_rows(app: &mut App, anchor: i32, head: i32) {
         edge_scroll: 0,
         scroll_target: crate::selection::ScrollTarget::Output,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
 }

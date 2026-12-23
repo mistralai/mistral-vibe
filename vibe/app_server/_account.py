@@ -567,24 +567,34 @@ class AccountController:
         whoami: WhoAmIResult,
         credential_source: ProviderCredentialSourceKind | None = None,
     ) -> OidcMigrationMode | None:
-        if self._client_entrypoint is None or self._client_entrypoint() != "cli":
+        entrypoint = (
+            self._client_entrypoint() if self._client_entrypoint is not None else None
+        )
+        env = _client_environ()
+        from vibe.setup.auth._oidc_migration import (
+            evaluate_oidc_migration_mode,
+            is_vscode_migration_entrypoint,
+        )
+
+        if entrypoint != "cli" and not is_vscode_migration_entrypoint(
+            entrypoint, environ=env
+        ):
             return None
         from vibe.setup.auth._auth_mechanism import AuthMechanism
         from vibe.setup.auth._oidc_config import oidc_enabled
 
         if not oidc_enabled():
             return None
-        from vibe.setup.auth._oidc_migration import evaluate_oidc_migration_mode
 
         return await evaluate_oidc_migration_mode(
-            client_entrypoint="cli",
+            client_entrypoint=entrypoint,
             config=config,
             provider=provider,
             whoami=whoami,
             auth_mechanism=AuthMechanism.API_KEY,
             credential_source=credential_source,
             orchestrator=self._agent_loop.config_orchestrator,
-            environ=_client_environ(),
+            environ=env,
         )
 
     async def _prepare_unauthorized_recovery_evidence(
@@ -711,17 +721,26 @@ class AccountController:
         from vibe.setup.auth._oidc_config import oidc_enabled
         from vibe.setup.auth._oidc_migration import (
             OidcMigrationEligibility,
+            is_vscode_migration_entrypoint,
             oidc_migration_rollout_enabled,
         )
 
         ineligible = OidcMigrationEligibility(eligible=False)
         runtime_config = self._agent_loop.config
+        entrypoint = (
+            self._client_entrypoint() if self._client_entrypoint is not None else None
+        )
+        env = _client_environ()
         if (
-            self._client_entrypoint is None
-            or self._client_entrypoint() != "cli"
+            (
+                entrypoint != "cli"
+                and not is_vscode_migration_entrypoint(entrypoint, environ=env)
+            )
             or not oidc_enabled()
             or not oidc_migration_rollout_enabled(
-                self._agent_loop.config_orchestrator, environ=_client_environ()
+                self._agent_loop.config_orchestrator,
+                client_entrypoint=entrypoint,
+                environ=env,
             )
         ):
             return ineligible

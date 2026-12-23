@@ -20,6 +20,7 @@ fn question_selection(anchor: (u16, i32), head: (u16, i32)) -> Selection {
         edge_scroll: 0,
         scroll_target: Default::default(),
         table_cell: None,
+        lines: None,
         text: String::new(),
     }
 }

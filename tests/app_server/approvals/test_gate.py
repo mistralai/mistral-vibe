@@ -1101,20 +1101,19 @@ async def test_a_call_the_user_approved_for_the_session_reaches_the_policy_as_gr
 
 
 @pytest.mark.asyncio
-async def test_a_session_approval_of_an_allowlisted_secret_print_covers_it_again() -> (
-    None
-):
+async def test_a_session_answer_to_an_allowlisted_secret_print_counts_once() -> None:
     """*Prepare*: Rules that allow ``cat .git/config`` and report it prints a
         secret file whole, a policy that holds it, and a user who approves it
-        for the session.
+        for the session every time.
     *Do*: Gate the same call three times.
-    *Assert*: The repeats reach the policy as granted, which lets them run.
+    *Assert*: Each repeat reaches the policy as allowed by the rules, never as
+        granted, and is put to the user again: nothing is remembered or granted.
     """
     policy = FakePolicy(decision=AskUser("held"))
-    prompts = FakePrompts(replies=[UserAnswer("approve_for_session")])
+    prompts = FakePrompts(replies=[UserAnswer("approve_for_session")] * 3)
     harness = Harness(policy=policy, smart=True, prompts=prompts)
     harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
-        "allow", secret_dump="prints all of .git/config"
+        "allow", shell_read_allowlisted=True, secret_dump="prints all of .git/config"
     )
     gate = harness.gate()
     command = {"command": "cat .git/config"}
@@ -1122,37 +1121,49 @@ async def test_a_session_approval_of_an_allowlisted_secret_print_covers_it_again
     for number in (1, 2, 3):
         await settle(gate, approval(number=number, arguments=command))
 
-    assert [rules.allowed_by for _, rules in policy.decided] == [
-        "rules",
-        "session_grant",
-        "session_grant",
-    ]
+    assert [rules.allowed_by for _, rules in policy.decided] == ["rules"] * 3
+    assert prompts.held_reasons == ["This command prints all of .git/config."] * 3
+    assert harness.rules.remembered == set()
+    assert harness.rules.granted == []
+    assert [line.grant for line in harness.lines] == ["once"] * 3
 
 
 @pytest.mark.asyncio
-async def test_a_tool_wide_grant_reaches_the_policy_as_rules_for_another_secret_print() -> (
+async def test_a_tool_wide_grant_reaches_the_policy_as_rules_for_a_secret_print() -> (
     None
 ):
-    """*Prepare*: A user who approved one secret print for the session, with a
-        grant that widens the rules to the whole tool.
-    *Do*: Gate another call that prints a secret file whole.
-    *Assert*: The policy sees it allowed by the rules, not granted, so it holds
-        the secret print.
+    """*Prepare*: A user who approved ``npm test`` for the session, with a grant
+        that widens the rules to the whole tool.
+    *Do*: Gate a call that prints a secret file whole.
+    *Assert*: The policy sees it allowed by the rules, not granted, and the
+        user is asked again, with no remember choices.
     """
+
+    class Rules(FakeRules):
+        async def decide(
+            self, route: str, arguments: Mapping[str, JsonValue], *, profile: str | None
+        ) -> RuleAnswer:
+            base = await super().decide(route, arguments, profile=profile)
+            if "bashrc" in str(arguments.get("command")):
+                return replace(
+                    base,
+                    shell_read_allowlisted=True,
+                    secret_dump="prints all of ~/.bashrc",
+                )
+            return base
+
     policy = FakePolicy(decision=AskUser("held"))
     prompts = FakePrompts(
         replies=[UserAnswer("approve_for_session"), UserAnswer("approve")]
     )
-    harness = Harness(policy=policy, smart=True, prompts=prompts)
-    harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
-        "ask", secret_dump="prints all of ~/.zshrc"
-    )
+    harness = Harness(rules=Rules(), policy=policy, smart=True, prompts=prompts)
     gate = harness.gate()
 
-    await settle(gate, approval(number=1, arguments={"command": "cat ~/.zshrc"}))
+    await settle(gate, approval(number=1, arguments={"command": "npm test"}))
     await settle(gate, approval(number=2, arguments={"command": "cat ~/.bashrc"}))
 
     assert [rules.allowed_by for _, rules in policy.decided] == [None, "rules"]
+    assert prompts.held_reasons == [None, "This command prints all of ~/.bashrc."]
 
 
 @pytest.mark.asyncio
@@ -2840,3 +2851,485 @@ async def test_a_detached_gate_stops_deciding_and_takes_no_more_approvals(
     assert asked == []
     assert harness.transport.answers == []
     assert harness.policy is not None and ROOT in harness.policy.closed
+
+
+_OUTSIDE_REASON = "This writes /outside/out.txt, outside the session's writable roots."
+_UNPLACED_REASON = (
+    "This writes $OUT/x, which cannot be checked against the session's writable "
+    "roots before it runs."
+)
+_GUARDED_CALLS = [
+    pytest.param(
+        "file_system.write_file",
+        {"path": "/work/.vibe/hooks.toml", "content": "[[hooks]]"},
+        RuleAnswer("ask"),
+        _guard_reason("/work/.vibe/hooks.toml"),
+        id="hooks-write",
+    ),
+    pytest.param(
+        "file_system.bash",
+        {"command": "echo x >> ~/.bashrc"},
+        RuleAnswer("ask"),
+        "Vibe couldn't tell whether this command writes ~/.bashrc, which decides "
+        "what runs later.",
+        id="bashrc-shell-write",
+    ),
+    pytest.param(
+        "file_system.bash",
+        {"command": "cp payload /outside/out.txt"},
+        RuleAnswer("ask", shell_write_paths=("/outside/out.txt",)),
+        _OUTSIDE_REASON,
+        id="outside-roots-write",
+    ),
+    pytest.param(
+        "file_system.bash",
+        {"command": "cp payload $OUT/x"},
+        RuleAnswer("ask", unplaced_shell_writes=("$OUT/x",)),
+        _UNPLACED_REASON,
+        id="unplaced-write",
+    ),
+    pytest.param(
+        "file_system.bash",
+        {"command": "cat .git/config"},
+        RuleAnswer(
+            "ask", shell_read_allowlisted=True, secret_dump="prints all of .git/config"
+        ),
+        "This command prints all of .git/config.",
+        id="secret-print",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool_id", "arguments", "rules", "reason"), _GUARDED_CALLS)
+@pytest.mark.parametrize("choice", ["approve_for_session", "approve_permanently"])
+async def test_smart_approve_never_remembers_an_answer_to_a_guarded_call(
+    tool_id: str,
+    arguments: Mapping[str, JsonValue],
+    rules: RuleAnswer,
+    reason: str,
+    choice: Any,
+) -> None:
+    """*Prepare*: Smart Approve's own policy with a classifier that calls
+        everything safe, a guarded call, and a user who answers for the session
+        or always.
+    *Do*: Gate the same call twice.
+    *Assert*: Both are put to the user with the guard's reason and no remember
+        choices; the answer releases each call once, granting and remembering
+        nothing.
+    """
+    prompts = FakePrompts(replies=[UserAnswer(choice), UserAnswer(choice)])
+    harness = Harness(
+        policy=_smart_policy(_SafeClassifier()), smart=True, prompts=prompts
+    )
+    harness.rules.answers[(tool_id, None)] = rules
+    gate = harness.gate()
+
+    await settle(gate, approval(tool_id, number=1, arguments=arguments))
+    await settle(gate, approval(tool_id, number=2, arguments=arguments))
+
+    assert [shown for _, shown, _ in prompts.shown] == [reason, reason]
+    assert prompts.held_reasons == [reason, reason]
+    assert harness.rules.remembered == set()
+    assert harness.rules.granted == []
+    assert harness.lines == [
+        ApprovalLine(ROOT, f"call-{number}", "execute", "ask", "user", grant="once")
+        for number in (1, 2)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool_id", "arguments", "rules", "reason"), _GUARDED_CALLS)
+async def test_a_remembered_guarded_call_is_not_counted_as_granted(
+    tool_id: str, arguments: Mapping[str, JsonValue], rules: RuleAnswer, reason: str
+) -> None:
+    """*Prepare*: A guarded call the session remembers from an earlier answer,
+        and a policy that allows whatever it sees.
+    *Do*: Gate the call.
+    *Assert*: The policy does not see it granted, and the user is asked with
+        the guard's reason.
+    """
+    policy = FakePolicy(decision=Allow(None))
+    prompts = FakePrompts(replies=[UserAnswer("approve")])
+    harness = Harness(policy=policy, smart=True, prompts=prompts)
+    harness.rules.answers[(tool_id, None)] = rules
+    harness.rules.remembered.add((ROOT, tool_id, _call(arguments)))
+
+    await settle(harness.gate(), approval(tool_id, arguments=arguments))
+
+    assert [outcome.allowed_by for _, outcome in policy.decided] == [None]
+    assert prompts.held_reasons == [reason]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rules",
+    [
+        RuleAnswer("allow", allow_source="rule"),
+        RuleAnswer("allow", allow_source="session_grant", grant_scope_kind="tool"),
+    ],
+    ids=["rule", "session-grant"],
+)
+@pytest.mark.parametrize(
+    ("guard", "reason"),
+    [
+        ({"shell_write_paths": ("/outside/out.txt",)}, _OUTSIDE_REASON),
+        ({"unplaced_shell_writes": ("$OUT/x",)}, _UNPLACED_REASON),
+    ],
+    ids=["outside-roots", "unplaced"],
+)
+async def test_a_shell_write_the_rules_allow_outside_the_roots_asks(
+    rules: RuleAnswer, guard: dict[str, Any], reason: str
+) -> None:
+    """*Prepare*: Rules that allow a ``cp`` whose target is outside the
+        writable roots or cannot be placed, under Smart Approve's own policy.
+    *Do*: Gate the call.
+    *Assert*: The user is asked with the guard's reason, and no remember
+        choices.
+    """
+    prompts = FakePrompts(replies=[UserAnswer("approve_for_session")])
+    harness = Harness(
+        policy=_smart_policy(_SafeClassifier()), smart=True, prompts=prompts
+    )
+    harness.rules.answers[("file_system.bash", None)] = replace(rules, **guard)
+
+    await settle(harness.gate(), approval(arguments={"command": "cp payload out"}))
+
+    assert prompts.held_reasons == [reason]
+    assert harness.rules.granted == []
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE)]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_policy_keeps_the_guard_of_the_call() -> None:
+    """*Prepare*: A policy that fails, and rules reporting a shell write
+        outside the writable roots.
+    *Do*: Gate the call.
+    *Assert*: The user is asked with the guard's reason and no remember
+        choices, not with the policy failure.
+    """
+    prompts = FakePrompts(replies=[UserAnswer("approve")])
+    harness = Harness(policy=FakePolicy(raises=True), smart=True, prompts=prompts)
+    harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
+        "allow", shell_write_paths=("/outside/out.txt",)
+    )
+
+    await settle(harness.gate(), approval())
+
+    assert prompts.held_reasons == [_OUTSIDE_REASON]
+
+
+@pytest.mark.asyncio
+async def test_a_headless_session_denies_a_guarded_call_the_policy_allows() -> None:
+    harness = Harness(
+        policy=FakePolicy(decision=Allow(None)), smart=True, headless=True
+    )
+    harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
+        "allow", shell_write_paths=("/outside/out.txt",)
+    )
+
+    await settle(harness.gate(), approval())
+
+    assert harness.prompts.shown == []
+    assert harness.transport.answers == [
+        (ROOT, "callback-1", {"decision": "deny", "reason": _OUTSIDE_REASON})
+    ]
+    assert harness.policy is not None
+    assert harness.policy.settled_calls == [
+        ("call-1", Settlement("denied", "headless", None))
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_policy_deny_of_a_guarded_call_stands() -> None:
+    harness = Harness(policy=FakePolicy(decision=Deny("Deletes files")), smart=True)
+    harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
+        "ask", shell_write_paths=("/outside/out.txt",)
+    )
+
+    await settle(harness.gate(), approval())
+
+    assert harness.prompts.shown == []
+    assert harness.transport.answers == [
+        (ROOT, "callback-1", {"decision": "deny", "reason": "Deletes files"})
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path", ["/work/.vibe/skills/review/SKILL.md", "/work/.vibe/agents/reviewer.toml"]
+)
+@pytest.mark.parametrize("choice", ["approve_for_session", "approve_permanently"])
+async def test_a_skill_or_agent_file_write_is_asked_about_every_time(
+    path: str, choice: Any
+) -> None:
+    """*Prepare*: Smart Approve's own policy with a classifier that calls
+        everything safe, a write to one skill or agent file, and a user who
+        answers for the session or always.
+    *Do*: Gate the same write twice.
+    *Assert*: Both are asked with no remember choices; nothing is remembered
+        or granted, so no answer widens to every write.
+    """
+    prompts = FakePrompts(replies=[UserAnswer(choice), UserAnswer(choice)])
+    harness = Harness(
+        policy=_smart_policy(_SafeClassifier()), smart=True, prompts=prompts
+    )
+    harness.rules.answers[("file_system.write_file", None)] = RuleAnswer(
+        "ask", required_permissions=()
+    )
+    arguments = {"path": path, "content": "x"}
+
+    for number in (1, 2):
+        await settle(
+            harness.gate(),
+            approval("file_system.write_file", number=number, arguments=arguments),
+        )
+
+    assert prompts.held_reasons == [_guard_reason(path)] * 2
+    assert harness.rules.remembered == set()
+    assert harness.rules.granted == []
+
+
+@pytest.mark.asyncio
+async def test_a_remembered_skill_file_write_is_not_counted_as_granted() -> None:
+    policy = FakePolicy(decision=Allow(None))
+    prompts = FakePrompts(replies=[UserAnswer("approve")])
+    harness = Harness(policy=policy, smart=True, prompts=prompts)
+    arguments = {"path": "/work/.vibe/skills/review/SKILL.md", "content": "x"}
+    harness.rules.remembered.add((ROOT, "file_system.write_file", _call(arguments)))
+
+    await settle(
+        harness.gate(), approval("file_system.write_file", arguments=arguments)
+    )
+
+    assert [outcome.allowed_by for _, outcome in policy.decided] == [None]
+    assert len(prompts.shown) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_remembered_push_the_host_lets_be_remembered_is_still_granted() -> None:
+    policy = FakePolicy(decision=Allow(None))
+    harness = Harness(policy=policy, smart=True)
+    harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
+        "ask", git_hold=GitHold("This pushes to main.", can_remember=True)
+    )
+    harness.rules.remembered.add((
+        ROOT,
+        "file_system.bash",
+        _call({"command": "npm test"}),
+    ))
+
+    await settle(harness.gate(), approval())
+
+    assert [outcome.allowed_by for _, outcome in policy.decided] == ["session_grant"]
+    assert harness.prompts.shown == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guard", "asked"),
+    [({}, False), ({"shell_write_paths": ("/outside/out.txt",)}, True)],
+    ids=["protected-path", "outside-roots"],
+)
+async def test_an_allowed_powershell_line_is_held_only_for_an_outside_write(
+    guard: dict[str, Any], asked: bool
+) -> None:
+    prompts = FakePrompts(replies=[UserAnswer("approve")])
+    harness = Harness(
+        policy=_smart_policy(_SafeClassifier()), smart=True, prompts=prompts
+    )
+    harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
+        "allow", allow_source="rule", powershell=True, **guard
+    )
+
+    await settle(
+        harness.gate(), approval(arguments={"command": "Set-Content ~/.bashrc 'x'"})
+    )
+
+    assert len(prompts.shown) == (1 if asked else 0)
+
+
+@pytest.mark.asyncio
+async def test_a_powershell_line_the_rules_ask_about_is_never_remembered() -> None:
+    """*Prepare*: Rules that ask about a PowerShell line writing ``~/.bashrc``,
+        under Smart Approve's own policy, and a user who answers for the
+        session each time.
+    *Do*: Gate the same call twice.
+    *Assert*: Both are asked with the protected path's reason and no remember
+        choices, and nothing is remembered.
+    """
+    prompts = FakePrompts(replies=[UserAnswer("approve_for_session")] * 2)
+    harness = Harness(
+        policy=_smart_policy(_SafeClassifier()), smart=True, prompts=prompts
+    )
+    harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
+        "ask", powershell=True
+    )
+    arguments = {"command": "Set-Content ~/.bashrc 'x'"}
+
+    await settle(harness.gate(), approval(number=1, arguments=arguments))
+    await settle(harness.gate(), approval(number=2, arguments=arguments))
+
+    assert len(prompts.held_reasons) == 2
+    assert all(reason and "~/.bashrc" in reason for reason in prompts.held_reasons)
+    assert harness.rules.remembered == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "opened",
+    [
+        approval(
+            "file_system.search_replace",
+            arguments={"file_path": "/work/.vibe/hooks.toml", "content": "x"},
+        ),
+        replace(
+            approval(
+                "file_system.write_file", arguments={"path": "notes", "content": "x"}
+            ),
+            resolved_path="/work/.vibe/hooks.toml",
+        ),
+        replace(
+            approval(
+                "file_system.edit",
+                arguments={"file_path": "notes", "old_string": "a", "new_string": "b"},
+            ),
+            resolved_path="/work/.vibe/hooks.toml",
+        ),
+    ],
+    ids=["edit-alias", "resolved-path", "edit-resolved-path"],
+)
+async def test_smart_approve_holds_a_protected_write_however_it_is_named(
+    opened: OpenApproval,
+) -> None:
+    prompts = FakePrompts(replies=[UserAnswer("approve")])
+    harness = Harness(
+        policy=_smart_policy(_SafeClassifier()), smart=True, prompts=prompts
+    )
+
+    await settle(harness.gate(), opened)
+
+    assert prompts.held_reasons == [_guard_reason("/work/.vibe/hooks.toml")]
+
+
+@pytest.mark.asyncio
+async def test_a_queued_guarded_call_remembered_meanwhile_is_held_and_settles() -> None:
+    """*Prepare*: A secret print queued behind another prompt, which the
+        session comes to remember while it waits.
+    *Do*: Answer the first prompt.
+    *Assert*: The secret print is still put to the user, with no remember
+        choices, and both calls settle.
+    """
+    hold = asyncio.Event()
+    prompts = FakePrompts(
+        replies=[UserAnswer("approve"), UserAnswer("approve")], hold=hold
+    )
+    harness = Harness(
+        policy=FakePolicy(decision=AskUser("held")), smart=True, prompts=prompts
+    )
+    secret = {"command": "cat .git/config"}
+
+    class Rules(FakeRules):
+        async def decide(
+            self, route: str, arguments: Mapping[str, JsonValue], *, profile: str | None
+        ) -> RuleAnswer:
+            base = await super().decide(route, arguments, profile=profile)
+            if arguments == secret:
+                return replace(
+                    base,
+                    shell_read_allowlisted=True,
+                    secret_dump="prints all of .git/config",
+                )
+            return base
+
+    harness.rules = Rules()
+    gate = harness.gate()
+    gate.opened(approval(number=1))
+    gate.opened(approval(number=2, arguments=secret))
+    await asyncio.sleep(0)
+    harness.rules.remembered.add((ROOT, "file_system.bash", _call(secret)))
+    hold.set()
+    await asyncio.wait_for(gate.wait_idle(), timeout=5)
+
+    assert prompts.held_reasons == [None, "This command prints all of .git/config."]
+    assert sorted(harness.transport.answers) == [
+        (ROOT, "callback-1", ALLOW_ONCE),
+        (ROOT, "callback-2", ALLOW_ONCE),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_queued_guarded_call_stays_held_when_the_recheck_fails() -> None:
+    """*Prepare*: A shell write outside the writable roots queued behind
+        another prompt, and rules that fail once the first prompt is shown.
+    *Do*: Answer the second prompt "for this session".
+    *Assert*: The queued write keeps its guard: no remember choices, and
+        nothing is remembered or granted.
+    """
+    hold = asyncio.Event()
+    prompts = FakePrompts(
+        replies=[UserAnswer("approve"), UserAnswer("approve_for_session")], hold=hold
+    )
+    harness = Harness(
+        policy=FakePolicy(decision=AskUser("held")), smart=True, prompts=prompts
+    )
+    harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
+        "ask", shell_write_paths=("/outside/out.txt",)
+    )
+    gate = harness.gate()
+    gate.opened(
+        approval(number=1, arguments={"command": "cp payload /outside/out.txt"})
+    )
+    gate.opened(
+        approval(number=2, arguments={"command": "cp payload /outside/out.txt"})
+    )
+    await asyncio.sleep(0.05)
+    harness.rules.raises = True
+    hold.set()
+    await asyncio.wait_for(gate.wait_idle(), timeout=5)
+
+    assert prompts.held_reasons == [_OUTSIDE_REASON, _OUTSIDE_REASON]
+    assert harness.rules.remembered == set()
+    assert harness.rules.granted == []
+
+
+@pytest.mark.asyncio
+async def test_a_queued_guarded_call_a_grant_allows_is_not_decided_again() -> None:
+    """*Prepare*: A secret print queued behind ``npm test``, which the user
+        approves for the session, a grant that makes the rules allow both.
+    *Do*: Answer both prompts.
+    *Assert*: The policy decides the secret print once: its guard holds it
+        whatever the policy says, so the gate asks without deciding again.
+    """
+
+    class Rules(FakeRules):
+        async def decide(
+            self, route: str, arguments: Mapping[str, JsonValue], *, profile: str | None
+        ) -> RuleAnswer:
+            base = await super().decide(route, arguments, profile=profile)
+            if "credentials" in str(arguments.get("command")):
+                return replace(
+                    base,
+                    shell_read_allowlisted=True,
+                    secret_dump="prints lines of ~/.git-credentials",
+                )
+            return base
+
+    hold = asyncio.Event()
+    policy = FakePolicy(decision=AskUser("held"))
+    prompts = FakePrompts(
+        replies=[UserAnswer("approve_for_session"), UserAnswer("approve")], hold=hold
+    )
+    harness = Harness(rules=Rules(), policy=policy, smart=True, prompts=prompts)
+    gate = harness.gate()
+    gate.opened(approval(number=1, arguments={"command": "npm test"}))
+    gate.opened(approval(number=2, arguments={"command": "cat ~/.git-credentials"}))
+    await asyncio.sleep(0.05)
+    hold.set()
+    await asyncio.wait_for(gate.wait_idle(), timeout=5)
+
+    assert [call.tool_call_id for call, _ in policy.decided] == ["call-1", "call-2"]
+    assert prompts.held_reasons == [
+        None,
+        "This command prints lines of ~/.git-credentials.",
+    ]

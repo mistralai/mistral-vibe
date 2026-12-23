@@ -63,12 +63,18 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
                 _ => {}
             }
         }
-        Phase::SigningIn(_) => match key.code {
-            KeyCode::Esc => flow::cancel_sign_in(app),
-            KeyCode::Char('c') if plain => copy_active_link(app),
-            KeyCode::Enter if key.modifiers == KeyModifiers::NONE => reopen_browser(app),
-            _ => {}
-        },
+        Phase::SigningIn(view) => {
+            let can_switch = view.can_switch_to_device_flow();
+            match key.code {
+                KeyCode::Esc => flow::cancel_sign_in(app),
+                KeyCode::Char('c') if plain => copy_active_link(app),
+                KeyCode::Char('d') if plain && can_switch => {
+                    flow::switch_to_device_flow(app, client);
+                }
+                KeyCode::Enter if key.modifiers == KeyModifiers::NONE => reopen_browser(app),
+                _ => {}
+            }
+        }
         Phase::SelectTenant(view) => {
             if view.submitting {
                 return;

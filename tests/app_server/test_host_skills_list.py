@@ -144,3 +144,64 @@ async def test_a_named_session_is_not_the_hosts_to_answer(
                 mode="json", by_alias=True
             ),
         )
+
+
+@pytest.mark.asyncio
+async def test_minimal_harness_prompt_hides_packaged_self_help_skills_without_a_session(
+    tmp_path: Path, config_dir: Path, process_services: ProcessServices
+) -> None:
+    """Prepare user config with `experimental_minimal_harness_prompt = true`
+    and a client-supplied built-in plugin alongside the packaged self-help roots.
+
+    Do list skills without an active session.
+
+    Assert packaged Vibe/CLI self-help skills are withheld while the client
+    built-in plugin skill stays offered.
+    """
+    from vibe.app_server._plugins import (
+        packaged_builtin_plugin_roots,
+        packaged_cli_plugin_root,
+    )
+
+    client_root = tmp_path / "client-plugins"
+    plugin_dir = client_root / "desktop-feature"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text(
+        '{"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", '
+        '"name": "desktop-feature", "version": "1.0.0", "description": "Desktop feature"}',
+        encoding="utf-8",
+    )
+    skill_dir = plugin_dir / "skills" / "feature-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: feature-skill\ndescription: Client skill.\n---\n\nRun it.\n",
+        encoding="utf-8",
+    )
+
+    import tomllib
+
+    import tomli_w
+
+    config_file = config_dir / "config.toml"
+    cfg = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    cfg["experimental_minimal_harness_prompt"] = True
+    config_file.write_text(tomli_w.dumps(cfg), encoding="utf-8")
+
+    handler = HostRequestHandler(
+        HarnessFilesManager(sources=("user",)),
+        builtin_plugin_roots=[
+            *packaged_builtin_plugin_roots(),
+            packaged_cli_plugin_root(),
+            client_root,
+        ],
+        org_config=process_services.org_config,
+        worktrees=process_services.worktrees,
+        experiments=process_services.experiments,
+        model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
+    )
+
+    names = await _list(handler, SkillsListParams(cwd=str(tmp_path)))
+
+    assert "vibe:vibe" not in names
+    assert "desktop-feature:feature-skill" in names

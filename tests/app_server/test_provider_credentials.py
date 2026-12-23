@@ -414,6 +414,28 @@ async def test_a_vertex_rejection_drops_the_shared_google_credential(
 
 
 @pytest.mark.asyncio
+async def test_vertex_auth_error_maps_transient_failures_to_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.auth.exceptions import DefaultCredentialsError, TransportError
+
+    from vibe.app_server import _vertex_credentials
+
+    svc = ProviderCredentialService(_orchestrator(_config(_vertex_provider())))
+    for exc, reason in (
+        (TransportError("net"), "unavailable"),
+        (DefaultCredentialsError("none"), "missing"),
+    ):
+        monkeypatch.setattr(
+            _vertex_credentials,
+            "vertex_access_token",
+            lambda e=exc: (_ for _ in ()).throw(e),
+        )
+        res = await svc.resolve()
+        assert isinstance(res, ProviderAuthRequired) and res.reason == reason
+
+
+@pytest.mark.asyncio
 async def test_a_vertex_credential_needs_no_local_runtime_adapter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::CoreError;
-use crate::core::features::subagents::AgentTypeDefinition;
+use crate::core::features::subagents::{AgentTypeDefinition, Mode};
+use crate::core::helpers::{render_template, validate_template};
 
 /// Agent tool text. Core's defaults live in `default_prompts.json`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -17,6 +18,10 @@ pub(crate) struct Prompts {
     pub config_catalog_more: String,
     /// Follows the intro for an agent that can create children: how spawn and results work.
     pub guidance: String,
+    pub concurrency_limit_guidance: String,
+    pub children_cannot_spawn_guidance: String,
+    pub nested_depth_guidance: String,
+    pub depth_limit_reached_guidance: String,
     /// Follows `guidance` when a child's result waits for its parent's next Turn.
     pub wait_guidance: String,
     /// Follows `guidance` instead of `wait_guidance` when a child's result starts a Turn in
@@ -84,7 +89,89 @@ impl Prompts {
                 "agent prompts must not be empty",
             ));
         }
+        for (template, tokens, path) in [
+            (
+                &self.concurrency_limit_guidance,
+                &["limit"][..],
+                "settings.prompts.agent_tools.concurrency_limit_guidance",
+            ),
+            (
+                &self.children_cannot_spawn_guidance,
+                &["max_depth"][..],
+                "settings.prompts.agent_tools.children_cannot_spawn_guidance",
+            ),
+            (
+                &self.nested_depth_guidance,
+                &["max_depth"][..],
+                "settings.prompts.agent_tools.nested_depth_guidance",
+            ),
+            (
+                &self.depth_limit_reached_guidance,
+                &["max_depth"][..],
+                "settings.prompts.agent_tools.depth_limit_reached_guidance",
+            ),
+        ] {
+            validate_template(template, tokens, path)?;
+        }
         Ok(())
+    }
+
+    pub(crate) fn spawn_limits_guidance(&self, mode: &Mode) -> Option<String> {
+        if mode.at_depth_limit() {
+            let max_depth_str = mode
+                .max_depth()
+                .expect("at_depth_limit requires max_depth")
+                .to_string();
+            return Some(
+                render_template(
+                    &self.depth_limit_reached_guidance,
+                    &[("max_depth", &max_depth_str)],
+                )
+                .expect("validated depth_limit_reached_guidance template"),
+            );
+        }
+        let mut parts = Vec::new();
+        if let Some(limit) = mode.concurrent_child_turn_limit() {
+            let limit = limit.to_string();
+            parts.push(
+                render_template(&self.concurrency_limit_guidance, &[("limit", &limit)])
+                    .expect("validated concurrency_limit_guidance template"),
+            );
+        }
+        if let Some(max_depth) = mode.max_depth() {
+            let max_depth_str = max_depth.to_string();
+            let template = if max_depth.get() == 1 {
+                &self.children_cannot_spawn_guidance
+            } else {
+                &self.nested_depth_guidance
+            };
+            parts.push(
+                render_template(template, &[("max_depth", &max_depth_str)])
+                    .expect("validated depth guidance template"),
+            );
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
+
+    pub(crate) fn messaging_depth_limit_guidance(&self, mode: &Mode) -> Option<String> {
+        if !mode.at_depth_limit() {
+            return None;
+        }
+        let max_depth_str = mode
+            .max_depth()
+            .expect("at_depth_limit requires max_depth")
+            .to_string();
+        Some(
+            render_template(
+                &self.depth_limit_reached_guidance,
+                &[("max_depth", &max_depth_str)],
+            )
+            .expect("validated depth_limit_reached_guidance template"),
+        )
     }
 }
 

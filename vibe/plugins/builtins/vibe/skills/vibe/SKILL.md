@@ -523,9 +523,13 @@ runs under Vibe. Commands in a sandbox use the sandbox's own environment.
 POSIX `bash` reads permissions, allowlists, and denylists from `[tools.bash]`.
 Allowlisted shell readers also apply `sensitive_file_patterns` (the `.env`
 family by default) and require file-scoped approval before reading a match.
+The path operands of `git diff`, `git log` and `git show`, including the path
+of a `<rev>:<path>` operand, count as reads, also after value-less global
+options such as `--no-pager`. Their `-L` and `--stdin` options, and pathspecs with wildcards or
+`attr:` magic, require approval for the exact command.
 Wrappers such as `env`, `nice`, `nohup`, `stdbuf`, `time` and `timeout` are read
-through to the command they run. Recursive readers, dynamic, brace-expanded or
-unsupported-glob operands, opaque interpreters (`sh -c`, `xargs`), sensitive
+through to the command they run. Recursive readers, `diff` or `git diff` given
+two directories, dynamic, brace-expanded or unsupported-glob operands, opaque interpreters (`sh -c`, `xargs`), sensitive
 reads after a `cd` and reads after an opaque directory change require approval
 for the exact command. PowerShell readers distinguish wildcard `-Path` from
 literal `-LiteralPath`; ambiguous reader options, interpreter invocations and
@@ -546,8 +550,8 @@ Vibe detects `-exec`, `-execdir`, `-ok`, and `-okdir` predicates and will
 prompt for user permission before running the command.
 
 **Outside paths:** a shell command naming a path outside the working directory
-(`cat /etc/hosts`, `ls ../other`, or a workdir symlink pointing out such as
-`cat link`) asks for that path, even when the command is allowlisted or the
+(`cat /etc/hosts`, `ls ../other`, `git diff /dev/null ../notes.txt`, or a
+workdir symlink pointing out such as `cat link`) asks for that path, even when the command is allowlisted or the
 shell is `permission = "always"`; `outside_workdir = "deny"` refuses it instead.
 `/dev/null` and the standard streams do not count.
 
@@ -816,7 +820,12 @@ by default (including the device authorization flow over SSH, on headless Linux,
 or automatically when the local callback port cannot be bound; set
 `VIBE_CLI_OIDC_FLOW=browser` to opt out of automatic device fallback or
 `VIBE_CLI_OIDC_FLOW=device` to force device sign-in) instead of minting a
-long-lived API key. Existing API-key setups (keys saved in
+long-lived API key. When OIDC is active, `vibe --setup` also exposes
+**Sign in with a device code** directly alongside **Launch browser** and
+**Use an API key** (highlighting the auto-detected default), and pressing `d`
+on any browser OIDC waiting screen (onboarding/`--setup`, migration, or 401
+recovery) cancels the in-flight browser attempt and switches to device-code
+sign-in in place. Existing API-key setups (keys saved in
 the OS keyring or `$VIBE_HOME/.env`, or an explicit `MISTRAL_API_KEY` shell
 variable), third-party providers, and custom/on-prem consoles continue using
 their existing authentication unchanged. Interactive CLI and `vibe-acp` setup also allows choosing
@@ -931,11 +940,10 @@ memory, without writing `config.toml`: a Mistral provider whose `api_base` is on
 
 Interactive setup can target a Mistral-compatible deployment instead of the
 default `console.mistral.ai` / `api.mistral.ai`. The final credential is always a
-Mistral API key. On the auth-method screen choose the recommended sign-in option
-(**Launch browser** by default, or **Sign in with a device code** when OIDC
-device flow is active for Mistral AI), then pick **Other** on the sign-in-target
-screen and enter a login domain — **Other** always uses browser sign-in rather
-than a device code. This sets `browser_auth_base_url` (the entered domain) and
+Mistral API key. On the auth-method screen choose **Launch browser** (or the
+recommended sign-in option during first-time onboarding), then pick **Other** on
+the sign-in-target screen and enter a login domain — **Other** always uses
+browser sign-in rather than a device code. This sets `browser_auth_base_url` (the entered domain) and
 derives `browser_auth_api_base_url` (`DOMAIN/api`). The overridden `mistral`
 provider is persisted to user config so subsequent runs reuse it, unless the
 domain is the one `console_base_url` already gives.

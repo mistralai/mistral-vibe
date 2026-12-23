@@ -1,17 +1,24 @@
 name: Release to PyPI
 
+# The release PR builds the distributions; publishing the release reuses
+# them when the released tree matches, so PyPI does not wait for a rebuild.
 on:
   release:
     types: [published]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
   configure:
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      build: ${{ steps.plan.outputs.build }}
+      reuse_run_id: ${{ steps.reuse.outputs.run_id }}
     steps:
       - name: Set matrix
         id: set-matrix
@@ -21,15 +28,50 @@ jobs:
             "include": [
               {"runner": "ubuntu-22.04", "os": "linux", "arch": "x86_64", "container": "quay.io/pypa/manylinux_2_28_x86_64@sha256:65140ef21cef92d0c13d001708afd7d304d7a154f7120d039df99dac708f3ffb"},
               {"runner": "ubuntu-22.04-arm", "os": "linux", "arch": "aarch64", "container": "quay.io/pypa/manylinux_2_28_aarch64@sha256:360bf4ec4349372e9bcfb123bf11bcc4f085072bfa4f3b946d98f5a28f9c03b0"},
-              {"runner": "macos-15-intel", "os": "darwin", "arch": "x86_64"},
+              {"runner": "macos-15", "os": "darwin", "arch": "x86_64", "target": "x86_64-apple-darwin"},
               {"runner": "macos-15", "os": "darwin", "arch": "aarch64"},
               {"runner": "windows-2022", "os": "windows", "arch": "x86_64"}
             ]
           }'
           echo "matrix=$(echo $matrix | jq -c .)" >> $GITHUB_OUTPUT
 
+      - name: Checkout repository
+        if: github.event_name == 'release'
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      # Any failure here falls back to building the release from scratch.
+      - name: Find the release PR build
+        id: reuse
+        if: github.event_name == 'release'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/find_release_pr_build.py
+
+      - name: Decide whether to build
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REUSE_RUN_ID: ${{ steps.reuse.outputs.run_id }}
+        run: |
+          build=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # Only same-repo release PRs build: the release publishes their distributions.
+            if [[ "$HEAD_REF" != release/v* ]] || [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+              build=false
+            fi
+          elif [ -n "$REUSE_RUN_ID" ]; then
+            build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   build-wheels:
     needs: configure
+    if: needs.configure.outputs.build == 'true'
     name: "Build wheel: ${{ matrix.os }}-${{ matrix.arch }}"
     permissions:
       contents: read
@@ -46,6 +88,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Install uv with caching
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
@@ -76,6 +120,7 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.channel }}
           components: rustfmt, clippy
+          targets: ${{ matrix.target || '' }}
 
       - name: Inject Sentry DSN
         shell: bash
@@ -85,11 +130,20 @@ jobs:
           REQUIRE_SENTRY_DSN: "true"
         run: bash ./scripts/ci/inject-sentry-dsn.sh
 
+      # Intel macOS is cross-built on Apple silicon, twice as fast as the Intel
+      # runners; validate-intel-macos-wheel checks it on Intel.
       - name: Build wheel
         shell: bash
-        run: uv build --wheel --out-dir dist
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ -n "$TARGET" ]; then
+            export CARGO_BUILD_TARGET="$TARGET"
+          fi
+          uv build --wheel --out-dir dist
 
       - name: Validate installed wheel
+        if: ${{ !matrix.target }}
         shell: bash
         run: |
           uv venv .release-smoke
@@ -112,7 +166,59 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  validate-intel-macos-wheel:
+    needs: build-wheels
+    name: "Validate wheel: darwin-x86_64"
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install uv with caching
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          version: "latest"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Read the pinned Rust toolchain
+        id: rust
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      # cryptography has no macOS x86_64 wheel, so installing builds it.
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+
+      - name: Download wheel
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: wheel-darwin-x86_64
+          path: dist
+
+      - name: Validate installed wheel
+        shell: bash
+        run: |
+          uv venv .release-smoke
+          uv pip install --python .release-smoke/bin/python dist/*.whl
+          .release-smoke/bin/python scripts/ci/validate-combined-wheel.py
+          .release-smoke/bin/vibe --version
+
   build-musl-wheel:
+    needs: configure
+    if: needs.configure.outputs.build == 'true'
     name: Build musllinux x86_64 wheel
     runs-on: ubuntu-22.04
     permissions:
@@ -122,6 +228,7 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Inject Sentry DSN
         shell: bash
@@ -142,6 +249,8 @@ jobs:
           if-no-files-found: error
 
   build-sdist:
+    needs: configure
+    if: needs.configure.outputs.build == 'true'
     name: Build sdist
     runs-on: ubuntu-latest
     permissions:
@@ -150,6 +259,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
@@ -181,6 +292,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Download sdist
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -219,7 +332,25 @@ jobs:
 
   release-pypi:
     name: Release to PyPI
-    needs: [build-wheels, build-musl-wheel, build-sdist, check-sdist]
+    needs:
+      [
+        configure,
+        build-wheels,
+        validate-intel-macos-wheel,
+        build-musl-wheel,
+        build-sdist,
+        check-sdist,
+      ]
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request' && (
+        needs.configure.outputs.reuse_run_id != '' || (
+          needs.build-wheels.result == 'success' &&
+          needs.validate-intel-macos-wheel.result == 'success' &&
+          needs.build-musl-wheel.result == 'success' &&
+          needs.build-sdist.result == 'success' &&
+          needs.check-sdist.result == 'success'
+        )
+      ) }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -227,6 +358,7 @@ jobs:
     permissions:
       id-token: write
       contents: read
+      actions: read
 
     steps:
       - name: Checkout release validation
@@ -234,18 +366,35 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Download the release PR's distributions
+        if: needs.configure.outputs.reuse_run_id != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          run-id: ${{ needs.configure.outputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+          path: dist
+          pattern: "{wheel-*,sdist}"
+          merge-multiple: true
+
       - name: Download all distributions
+        if: needs.configure.outputs.reuse_run_id == ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: dist
           pattern: "{wheel-*,sdist}"
           merge-multiple: true
 
+      # Releases and recovery dispatches publish only from the matching vX.Y.Z tag.
       - name: List distributions
         shell: bash
         run: |
           ls -l dist
-          python3 scripts/ci/validate-release-tags.py dist
+          version=$(python3 scripts/ci/validate-release-tags.py dist)
+          echo "$version"
+          if [ "$GITHUB_REF_TYPE" != "tag" ] || [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Distributions are $version, the ref is $GITHUB_REF_TYPE $GITHUB_REF_NAME: publish only from tag v$version" >&2
+            exit 1
+          fi
 
       - name: Publish distribution to PyPI
         if: github.repository == 'mistralai/mistral-vibe'

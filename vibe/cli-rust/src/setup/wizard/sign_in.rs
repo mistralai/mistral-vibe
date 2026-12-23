@@ -6,13 +6,25 @@ use crate::clock::UiInstant;
 
 use crate::setup::auth::sign_in_flow::{OidcFallbackReason, SignInEvent, SignInStatus};
 
-use super::Action;
+use super::{Action, OnboardingState, Screen};
 
 /// How long "Sign-in complete" shows before the wizard moves on.
 pub const SUCCESS_DWELL: Duration = Duration::from_secs(2);
 
+/// Fold one sign-in event into the wizard only while it is still on `Screen::BrowserSignIn`.
+pub fn apply_wizard_sign_in_event(wizard: &mut OnboardingState, event: SignInEvent) -> bool {
+    if wizard.screen != Screen::BrowserSignIn {
+        return false;
+    }
+    apply_sign_in_event(&mut wizard.browser_sign_in, event);
+    true
+}
+
 /// Fold one browser sign-in event into the wizard state.
 pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
+    if state.completed || state.finished.is_some() {
+        return;
+    }
     match event {
         SignInEvent::Started { sign_in_url } => {
             state.sign_in_url = Some(sign_in_url);
@@ -117,6 +129,8 @@ pub struct BrowserSignInState {
     /// When the sign-in URL landed; the copy help appears 4s later unless the
     /// copy key set `show_url_help` already.
     pub sign_in_started_at: Option<UiInstant>,
+    /// Whether a terminal completion already landed for this attempt (persists past the dwell).
+    pub completed: bool,
     /// The completed sign-in's action and the UI time it runs at, once the success dwell ends.
     pub finished: Option<(UiInstant, Action)>,
 }
@@ -141,6 +155,7 @@ impl BrowserSignInState {
 
     fn finish(&mut self, action: Action) {
         self.mark_complete();
+        self.completed = true;
         self.finished = Some((crate::clock::now() + SUCCESS_DWELL, action));
     }
 
@@ -170,6 +185,7 @@ impl Default for BrowserSignInState {
             show_url_help: false,
             reveal_sign_in_url: false,
             sign_in_started_at: None,
+            completed: false,
             finished: None,
         }
     }

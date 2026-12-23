@@ -106,7 +106,7 @@ pub async fn run_wizard(
             }
             // The success dwell is UI time: it runs before the next key's fence, so a scenario advances past it.
             _ = crate::clock::sleep_until(wizard.browser_sign_in.finished_at()),
-                if wizard.open =>
+                if wizard.open && wizard.screen == Screen::BrowserSignIn =>
             {
                 let (_, action) = wizard.browser_sign_in.finished.take().expect("armed");
                 let client = client.as_ref().expect("the sign-in flow is past the gate");
@@ -120,11 +120,11 @@ pub async fn run_wizard(
             }
             // Fold sign-in transitions before reading keys so Esc cannot act on stale state.
             event = async { sign_in_rx.as_mut().expect("armed").recv().await },
-                if wizard.open && sign_in_rx.is_some() =>
+                if wizard.open && wizard.screen == Screen::BrowserSignIn && sign_in_rx.is_some() =>
             {
                 match event {
                     Some(event) => {
-                        super::sign_in::apply_sign_in_event(&mut wizard.browser_sign_in, event);
+                        super::sign_in::apply_wizard_sign_in_event(wizard, event);
                         state.redraw_pending = true;
                     }
                     None => sign_in_rx = None,

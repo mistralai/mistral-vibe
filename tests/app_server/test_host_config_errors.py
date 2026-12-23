@@ -194,3 +194,48 @@ async def test_config_fragments_that_cannot_combine_are_a_configuration_error(
     assert str(error).startswith("Cannot load the Vibe config.")
     assert str(fragments) in str(error)
     assert "'providers' in the 20-typo.toml layer" in str(error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _SESSIONLESS_READS)
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        (
+            "[mcp_servers.docs]",
+            "Invalid configuration: mcp_servers from user-toml must be a list, not"
+            " a dictionary. Use [[mcp_servers]] instead of [mcp_servers.<name>].",
+        ),
+        (
+            "[connectors.docs]",
+            "Invalid configuration for 'connectors' in the user-toml layer: it is a"
+            " dict, which cannot be combined with the value another layer provides."
+            " Fix or remove that setting.",
+        ),
+    ],
+)
+async def test_a_list_setting_written_as_a_table_is_a_configuration_error(
+    config_dir: Path,
+    method: str,
+    table: str,
+    message: str,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A user config that writes a list setting as a TOML table.
+    *Do*: Make a read without a session.
+    *Assert*: Invalid params of kind configuration, not an internal error.
+    """
+    # Prepare
+    config_file = config_dir / "config.toml"
+    config_file.write_text(
+        config_file.read_text(encoding="utf-8") + f"\n{table}\nenabled = true\n",
+        encoding="utf-8",
+    )
+
+    # Do
+    error = await _sessionless_read_error(method, process_services=process_services)
+
+    # Assert
+    assert error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert error.data == {"kind": "configuration"}
+    assert str(error) == f"Cannot load the Vibe config. {message}"

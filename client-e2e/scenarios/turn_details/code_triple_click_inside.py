@@ -1,4 +1,4 @@
-"""A triple click on a code row in an expanded group copies the row, as outside a group."""
+"""A triple click on a code row in an expanded group copies the whole block, as outside a group."""
 
 from __future__ import annotations
 
@@ -14,4 +14,4 @@ _CLICK = "\x1b[<0;12;23M\x1b[<0;12;23m"
 
 timeline: Timeline = [*markdown_turn(), _EXPAND, _CLICK * 3]
 
-expected_clipboard = "let value = 1;"
+expected_clipboard = "fn main() {\n    let value = 1;\n}"

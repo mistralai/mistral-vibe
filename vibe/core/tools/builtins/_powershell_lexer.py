@@ -67,6 +67,13 @@ class PowerShellArgument(str):
             else value
         )
 
+    def partition(self, sep: str) -> tuple[str, str, str]:
+        before, separator, after = super().partition(sep)
+        if not separator:
+            return self, separator, after
+        start = len(before)
+        return self[:start], self[start : start + len(sep)], self[start + len(sep) :]
+
     @classmethod
     def join_parts(cls, parts: list[str]) -> PowerShellArgument:
         return cls(

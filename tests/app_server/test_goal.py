@@ -7,7 +7,12 @@ from typing import Any
 
 import pytest
 
-from vibe.app_server._goal import GoalChange, GoalController
+from vibe.app_server._goal import (
+    UPDATE_GOAL_TOOL_DESCRIPTION,
+    GoalChange,
+    GoalController,
+    UpdateGoalArgs,
+)
 from vibe.app_server._goal_cost import GoalSpend, ModelSpend
 from vibe.app_server._goal_state import GoalError
 from vibe.app_server._goal_store import GoalTurn, UnifiedGoalStore
@@ -378,7 +383,32 @@ async def test_completing_asks_the_model_for_a_final_report(tmp_path: Path) -> N
     assert result.goal.status is GoalStatus.COMPLETE
     assert result.goal.status_reason is GoalStatusReason.MODEL
     assert result.instructions is not None
+    assert "the tokens and time used" in result.instructions
+    assert "cost budget" in result.instructions
     assert host.changes[-1].source == "model"
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "never because the budget is nearly spent",
+        "instead of reporting the blocker again",
+        "After the user resumes a blocked goal, the count starts again",
+        "would benefit from clarification",
+        "then stop working on the goal",
+    ],
+)
+def test_the_update_goal_description_states_each_rule(rule: str) -> None:
+    # Assert
+    assert rule in UPDATE_GOAL_TOOL_DESCRIPTION
+
+
+def test_the_update_goal_status_restarts_the_block_count_after_a_resume() -> None:
+    # Do
+    schema = UpdateGoalArgs.model_json_schema()
+
+    # Assert
+    assert "the count starts again" in schema["properties"]["status"]["description"]
 
 
 @pytest.mark.asyncio

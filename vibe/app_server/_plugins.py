@@ -151,6 +151,23 @@ def packaged_cli_plugin_root() -> Path:
     return Path(_pkg.__file__).parent
 
 
+def session_builtin_plugin_roots(
+    builtin_plugin_roots: Sequence[Path], *, minimal_harness_prompt: bool
+) -> list[Path]:
+    """Built-in plugin roots for one session or picker query.
+
+    When ``minimal_harness_prompt`` is active, drop only the packaged Vibe/CLI
+    self-help roots so client-supplied feature plugin roots remain intact.
+    """
+    if not minimal_harness_prompt:
+        return list(builtin_plugin_roots)
+    excluded = {
+        root.resolve()
+        for root in (*packaged_builtin_plugin_roots(), packaged_cli_plugin_root())
+    }
+    return [root for root in builtin_plugin_roots if root.resolve() not in excluded]
+
+
 @dataclass(frozen=True, slots=True)
 class SessionPlugins:
     """Everything one session needs to know about its plugins."""

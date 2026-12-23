@@ -87,6 +87,7 @@ fn is_unavailable_failure_classifies_outage_vs_user_errors() {
         (Some("oidc_error"), Some("cancelled")),
         (Some("cancelled"), Some("cancelled")),
         (Some("cancelled"), None),
+        (Some("client_error"), Some("cancel_timeout")),
     ] {
         assert!(
             !oidc_migration::is_unavailable_failure(error_type, error_reason),

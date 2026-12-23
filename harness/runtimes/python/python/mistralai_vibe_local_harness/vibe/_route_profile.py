@@ -2,7 +2,8 @@
 
 A Host compiles each route once per session: its explicit settings, plus what the
 selected adapter can send and report, give the model facts Core reads. The adapter
-table below is the only place this Runtime states its capabilities.
+table below says what each adapter can send and report, and ``reads_animated_gifs``
+whether the destination server reads an animated GIF.
 """
 
 from __future__ import annotations
@@ -75,6 +76,22 @@ def adapter_capabilities(config: LocalRuntimeAdapterConfig) -> AdapterCapabiliti
         reports_usage=True,
         structured_output=False,
         max_tokens_required=wire is WireFormat.ANTHROPIC,
+    )
+
+
+def reads_animated_gifs(config: LocalRuntimeAdapterConfig) -> bool:
+    """Whether the server ``config`` sends to reads an animated GIF.
+
+    The Mistral API refuses a request holding one, in its own format and in its
+    OpenAI-compatible one; other providers read it. A provider named ``mistral``
+    is that API wherever it points, also on the generic adapter, which a
+    ``mistral`` provider set without a backend runs on: the name stands in for
+    what the Host knows of the provider.
+    """
+    return (
+        config.backend != "mistral"
+        and config.provider != "mistral"
+        and not is_public_mistral_api(config.base_url)
     )
 
 
@@ -156,6 +173,7 @@ __all__ = [
     "default_model_facts",
     "generic_wire",
     "is_public_mistral_api",
+    "reads_animated_gifs",
     "rust_input_modalities",
     "rust_model_facts",
 ]

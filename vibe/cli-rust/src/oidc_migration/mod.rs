@@ -53,12 +53,20 @@ pub struct Event {
 #[derive(Default)]
 pub struct SignInView {
     pub is_device_flow: bool,
+    pub finishing: bool,
     pub sign_in_url: Option<String>,
     pub verification_uri: Option<String>,
     pub verification_uri_complete: Option<String>,
     pub user_code: Option<String>,
     pub fallback_reason: Option<OidcFallbackReason>,
     pub status: String,
+}
+
+impl SignInView {
+    /// Whether the user can switch this in-flight browser OIDC attempt to device-code flow.
+    pub fn can_switch_to_device_flow(&self) -> bool {
+        !self.is_device_flow && !self.finishing && self.sign_in_url.is_some()
+    }
 }
 
 /// State while the user picks an organization and workspace after OIDC sign-in.

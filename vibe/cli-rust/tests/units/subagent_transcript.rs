@@ -559,6 +559,7 @@ fn copying_a_child_view_selection_extracts_the_child_transcript() {
         edge_scroll: 0,
         scroll_target: vibe_rs::selection::ScrollTarget::Transcript,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     let copied = vibe_rs::selection::region::extract_document(&app).unwrap();

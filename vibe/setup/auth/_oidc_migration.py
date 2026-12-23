@@ -1,4 +1,4 @@
-"""Server-owned eligibility rules for CLI OIDC migration (soft and forced modes)."""
+"""Server-owned eligibility rules for CLI and VS Code OIDC migration."""
 
 from __future__ import annotations
 
@@ -51,6 +51,8 @@ type OidcMigrationRolloutMode = Literal["off", "soft", "forced"]
 OIDC_MIGRATION_ENV_VAR = "VIBE_CLI_OIDC_MIGRATION_ENABLED"
 OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR = "VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG"
 OIDC_MIGRATION_MODE_ENV_VAR = "VIBE_CLI_OIDC_MIGRATION_MODE"
+VSCODE_OIDC_MIGRATION_MODE_ENV_VAR = "VIBE_VSCODE_OIDC_MIGRATION_MODE"
+VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR = "VIBE_EXTENSION_KEY_FALLBACK"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true"})
 _TRUTHY_VARIANT_VALUES = frozenset({"1", "true", "on"})
 _ELIGIBLE_API_KEY_SOURCES = frozenset({
@@ -205,6 +207,26 @@ def _boolean_rollout_flag(
     return False
 
 
+def _has_extension_key_fallback(environ: Mapping[str, str] | None = None) -> bool:
+    env = session_variables() if environ is None else environ
+    raw = env.get(VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR, "")
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def is_vscode_migration_entrypoint(
+    client_entrypoint: str | None, *, environ: Mapping[str, str] | None = None
+) -> bool:
+    """Whether ``client_entrypoint`` identifies a VS Code extension connection
+    eligible for the VS Code OIDC forced-migration rollout (either dedicated
+    ``"vscode"`` or transitional ``1.30.x`` ``"desktop"`` +
+    ``VIBE_EXTENSION_KEY_FALLBACK``). Electron Desktop without that env gate is
+    never matched.
+    """
+    if client_entrypoint == "vscode":
+        return True
+    return client_entrypoint == "desktop" and _has_extension_key_fallback(environ)
+
+
 def _parse_rollout_mode(value: object) -> OidcMigrationMode | None:
     if not isinstance(value, str):
         return None
@@ -214,6 +236,53 @@ def _parse_rollout_mode(value: object) -> OidcMigrationMode | None:
     if normalized == "soft":
         return "soft"
     return None
+
+
+def _parse_vscode_rollout_mode(value: object) -> Literal["forced"] | None:
+    if not isinstance(value, str):
+        return None
+    return "forced" if value.strip().lower() == "forced" else None
+
+
+def vscode_oidc_migration_rollout_mode(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
+    *,
+    variants: Mapping[str, object] | None = None,
+    variants_from_cache: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> Literal["off", "forced"]:
+    """Resolve the VS Code OIDC forced-migration rollout mode (``"off" | "forced"``).
+
+    Resolution precedence (highest first):
+    1. Explicit non-empty ``VIBE_VSCODE_OIDC_MIGRATION_MODE`` env var:
+       ``"forced"`` enables forced migration; ``"off"`` or any other non-empty
+       value disables it (overriding GrowthBook).
+    2. GrowthBook ``vibe_vscode_oidc_migration_mode`` variant when ``"forced"``
+       AND evaluated live (``variants_from_cache=False``). A cached ``"forced"``
+       variant is never honored so a kill-switch rollback takes effect
+       immediately without lagging behind a stale disk cache.
+    3. Default: ``"off"``. Completely isolated from CLI
+       ``vibe_cli_oidc_migration*`` flags.
+    """
+    env = session_variables() if environ is None else environ
+    mode_override = env.get(VSCODE_OIDC_MIGRATION_MODE_ENV_VAR)
+    if mode_override is not None and mode_override.strip():
+        return _parse_vscode_rollout_mode(mode_override) or "off"
+
+    if variants is not None:
+        resolved_variants: Mapping[str, object] | None = variants
+        is_cached = variants_from_cache
+    else:
+        resolved_variants, is_cached = _growthbook_state_from_orchestrator(orchestrator)
+
+    if resolved_variants and not is_cached:
+        gb_mode = _parse_vscode_rollout_mode(
+            resolved_variants.get(ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value)
+        )
+        if gb_mode is not None:
+            return gb_mode
+
+    return "off"
 
 
 def oidc_migration_rollout_mode(
@@ -282,6 +351,35 @@ def oidc_migration_rollout_mode(
     )
 
 
+def _has_unoverridden_forced_variant(
+    *, is_cli: bool, variants: Mapping[str, object], env: Mapping[str, str]
+) -> bool:
+    if is_cli:
+        mode_override = env.get(OIDC_MIGRATION_MODE_ENV_VAR)
+        if mode_override is not None and mode_override.strip():
+            return False
+        legacy_override = env.get(OIDC_MIGRATION_ENV_VAR)
+        if (
+            legacy_override is not None
+            and legacy_override.strip()
+            and legacy_override.strip().lower() not in _TRUTHY_ENV_VALUES
+        ):
+            return False
+        return (
+            _parse_rollout_mode(variants.get(ExperimentName.OIDC_MIGRATION_MODE.value))
+            == "forced"
+        )
+    vscode_override = env.get(VSCODE_OIDC_MIGRATION_MODE_ENV_VAR)
+    if vscode_override is not None and vscode_override.strip():
+        return False
+    return (
+        _parse_vscode_rollout_mode(
+            variants.get(ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value)
+        )
+        == "forced"
+    )
+
+
 def should_confirm_live_forced_migration(
     *,
     client_entrypoint: str | None,
@@ -289,35 +387,28 @@ def should_confirm_live_forced_migration(
     whoami: WhoAmIResult | None,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    """Whether an unmigrated CLI session holding ``"forced"`` variants should
-    confirm a live GrowthBook eval before ``account/read`` evaluates mode.
+    """Whether an unmigrated CLI or VS Code session holding ``"forced"``
+    variants should confirm a live GrowthBook eval before ``account/read``
+    evaluates mode.
 
     Requires a cached ``whoami`` explicitly identifying a legacy ``"vibe"``
     API key so PAYG ``workspace``, ``codestral``, and other non-``vibe``
     keys never pay the live GrowthBook confirmation timeout at startup.
     """
-    if client_entrypoint != "cli":
-        return False
-    if whoami is None or not _is_explicit_vibe_api_key(whoami):
+    is_cli = client_entrypoint == "cli"
+    is_vscode = not is_cli and is_vscode_migration_entrypoint(
+        client_entrypoint, environ=environ
+    )
+    if (
+        (not is_cli and not is_vscode)
+        or whoami is None
+        or not _is_explicit_vibe_api_key(whoami)
+    ):
         return False
     env = session_variables() if environ is None else environ
-    mode_override = env.get(OIDC_MIGRATION_MODE_ENV_VAR)
-    if mode_override is not None and mode_override.strip():
-        return False
-    legacy_override = env.get(OIDC_MIGRATION_ENV_VAR)
-    if (
-        legacy_override is not None
-        and legacy_override.strip()
-        and legacy_override.strip().lower() not in _TRUTHY_ENV_VALUES
-    ):
-        return False
-    if (
-        _parse_rollout_mode(variants.get(ExperimentName.OIDC_MIGRATION_MODE.value))
-        != "forced"
-    ):
-        return False
     return (
-        oidc_enabled()
+        _has_unoverridden_forced_variant(is_cli=is_cli, variants=variants, env=env)
+        and oidc_enabled()
         and not is_ci_env(env)
         and env_auth_mechanism_override(env) is not AuthMechanism.API_KEY
         and read_persisted_auth_mechanism() is not AuthMechanism.OIDC
@@ -327,20 +418,33 @@ def should_confirm_live_forced_migration(
 def oidc_migration_rollout_enabled(
     orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
     *,
+    client_entrypoint: str | None = "cli",
     variants: Mapping[str, object] | None = None,
     variants_from_cache: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    """Whether any OIDC migration rollout mode (``"soft"`` or ``"forced"``) is enabled."""
-    return (
-        oidc_migration_rollout_mode(
-            orchestrator,
-            variants=variants,
-            variants_from_cache=variants_from_cache,
-            environ=environ,
+    """Whether any OIDC migration rollout mode is enabled for ``client_entrypoint``."""
+    if client_entrypoint == "cli":
+        return (
+            oidc_migration_rollout_mode(
+                orchestrator,
+                variants=variants,
+                variants_from_cache=variants_from_cache,
+                environ=environ,
+            )
+            != "off"
         )
-        != "off"
-    )
+    if is_vscode_migration_entrypoint(client_entrypoint, environ=environ):
+        return (
+            vscode_oidc_migration_rollout_mode(
+                orchestrator,
+                variants=variants,
+                variants_from_cache=variants_from_cache,
+                environ=environ,
+            )
+            != "off"
+        )
+    return False
 
 
 def oidc_migration_include_payg_enabled(
@@ -441,7 +545,7 @@ def _has_other_provider_reusing_mistral_api_key(
 
 def _passes_sync_eligibility(
     *,
-    client_entrypoint: str | None,
+    is_vscode: bool,
     config: VibeConfigSchema,
     provider: ProviderConfig,
     whoami: WhoAmIResult | None,
@@ -451,21 +555,25 @@ def _passes_sync_eligibility(
     growthbook_variants: Mapping[str, object] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    return (
-        rollout_mode != "off"
-        and client_entrypoint == "cli"
-        and oidc_enabled()
-        and not is_ci_env(environ)
-        and env_auth_mechanism_override(environ) is not AuthMechanism.API_KEY
-        and auth_mechanism is AuthMechanism.API_KEY
-        and read_persisted_auth_mechanism() is not AuthMechanism.OIDC
-        and whoami is not None
-        and _is_eligible_api_key(
+    if rollout_mode == "off" or whoami is None:
+        return False
+    key_eligible = (
+        _is_explicit_vibe_api_key(whoami)
+        if is_vscode
+        else _is_eligible_api_key(
             whoami,
             include_payg=oidc_migration_include_payg_enabled(
                 orchestrator, variants=growthbook_variants, environ=environ
             ),
         )
+    )
+    return (
+        oidc_enabled()
+        and not is_ci_env(environ)
+        and env_auth_mechanism_override(environ) is not AuthMechanism.API_KEY
+        and auth_mechanism is AuthMechanism.API_KEY
+        and read_persisted_auth_mechanism() is not AuthMechanism.OIDC
+        and key_eligible
         and (whoami.organization_kind or "").strip().upper() != "P"
         and _is_public_mistral_saas_provider(
             config, provider, whoami, pinned_console_url=pinned_console_url_from_env()
@@ -489,25 +597,48 @@ async def evaluate_oidc_migration_mode(
     growthbook_variants_from_cache: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> OidcMigrationMode | None:
-    """Return ``"forced"``, ``"soft"``, or ``None`` for this CLI user's OIDC migration.
+    """Return ``"forced"``, ``"soft"``, or ``None`` for this user's OIDC migration.
 
-    Forced mode activates only when the resolved rollout mode is ``"forced"``
-    AND ``whoami`` explicitly identifies a legacy Vibe API key
-    (``is_vibe_api_key is True``, or ``api_key_scope == "vibe"`` when
-    ``is_vibe_api_key`` is absent — never ``is_vibe_api_key is False``, never
-    ``workspace`` PAYG keys even when ``vibe_cli_oidc_migration_include_payg``
-    is enabled, and never when both ``is_vibe_api_key`` and ``api_key_scope``
-    are ``None`` on older/MAIS backends). Other eligible keys under a
-    ``"forced"`` rollout downgrade safely to ``"soft"``.
+    CLI connections evaluate against ``vibe_cli_oidc_migration_mode`` /
+    ``vibe_cli_oidc_migration``. Forced mode activates only when the resolved
+    rollout mode is ``"forced"`` AND ``whoami`` explicitly identifies a legacy
+    Vibe API key (``is_vibe_api_key is True``, or ``api_key_scope == "vibe"``
+    when ``is_vibe_api_key`` is absent — never ``is_vibe_api_key is False``,
+    never ``workspace`` PAYG keys even when
+    ``vibe_cli_oidc_migration_include_payg`` is enabled, and never when both
+    ``is_vibe_api_key`` and ``api_key_scope`` are ``None`` on older/MAIS
+    backends). Other eligible CLI keys under a ``"forced"`` rollout downgrade
+    safely to ``"soft"``.
+
+    VS Code connections (``entrypoint == "vscode"`` or transitional
+    ``"desktop"`` + ``VIBE_EXTENSION_KEY_FALLBACK``) evaluate strictly against
+    ``vibe_vscode_oidc_migration_mode`` (live-eval only) and reuse all CLI
+    safety gates, returning ``"forced"`` only for explicit legacy Vibe API keys
+    (never PAYG, never soft downgrade, never cached ``"forced"``).
     """
-    rollout_mode = oidc_migration_rollout_mode(
-        orchestrator,
-        variants=growthbook_variants,
-        variants_from_cache=growthbook_variants_from_cache,
-        environ=environ,
+    is_cli = client_entrypoint == "cli"
+    is_vscode = not is_cli and is_vscode_migration_entrypoint(
+        client_entrypoint, environ=environ
+    )
+    if not is_cli and not is_vscode:
+        return None
+    rollout_mode: OidcMigrationRolloutMode = (
+        oidc_migration_rollout_mode(
+            orchestrator,
+            variants=growthbook_variants,
+            variants_from_cache=growthbook_variants_from_cache,
+            environ=environ,
+        )
+        if is_cli
+        else vscode_oidc_migration_rollout_mode(
+            orchestrator,
+            variants=growthbook_variants,
+            variants_from_cache=growthbook_variants_from_cache,
+            environ=environ,
+        )
     )
     if not _passes_sync_eligibility(
-        client_entrypoint=client_entrypoint,
+        is_vscode=is_vscode,
         config=config,
         provider=provider,
         whoami=whoami,
@@ -531,7 +662,7 @@ async def evaluate_oidc_migration_mode(
         and _is_explicit_vibe_api_key(whoami)
     ):
         return "forced"
-    return "soft"
+    return None if is_vscode else "soft"
 
 
 async def evaluate_oidc_migration_eligibility(
@@ -569,14 +700,18 @@ __all__ = [
     "OIDC_MIGRATION_ENV_VAR",
     "OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR",
     "OIDC_MIGRATION_MODE_ENV_VAR",
+    "VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR",
+    "VSCODE_OIDC_MIGRATION_MODE_ENV_VAR",
     "OidcMigrationEligibility",
     "OidcMigrationMode",
     "OidcMigrationRolloutMode",
     "evaluate_oidc_migration_eligibility",
     "evaluate_oidc_migration_mode",
     "is_ci_env",
+    "is_vscode_migration_entrypoint",
     "oidc_migration_include_payg_enabled",
     "oidc_migration_rollout_enabled",
     "oidc_migration_rollout_mode",
     "should_confirm_live_forced_migration",
+    "vscode_oidc_migration_rollout_mode",
 ]

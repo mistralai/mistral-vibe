@@ -60,6 +60,7 @@ from vibe.app_server.approvals.policy import (
     Settlement,
     ToolCallPolicy,
 )
+from vibe.app_server.smart_approve._guards import Guard, guard_of
 from vibe.app_server.smart_approve._protected_paths import (
     protected_target,
     protected_write_reason,
@@ -630,24 +631,13 @@ class ApprovalGate:
     ) -> _Decided | None:
         assert self.policy is not None
         call = self._gated_call(approval)
-        memorable = rules.git_hold is None or rules.git_hold.can_remember
+        guard = self._guard(approval, rules)
         allowed_by: Literal["rules", "session_grant"] | None = None
-        if memorable and approval.session_id in rules.remembered_by:
+        if _remembers(approval, rules, guard):
             allowed_by = "session_grant"
         elif rules.decision == "allow":
             allowed_by = "rules"
-        writable, project = self.rules.roots
-        outcome = RuleOutcome(
-            allowed_by=allowed_by,
-            shell_write_paths=rules.shell_write_paths,
-            unplaced_shell_writes=rules.unplaced_shell_writes,
-            writable_roots=writable,
-            project_roots=project,
-            shell_read_allowlisted=rules.shell_read_allowlisted,
-            secret_dump=rules.secret_dump,
-            powershell=rules.powershell,
-            git_hold=rules.git_hold,
-        )
+        outcome = self._rule_outcome(rules, allowed_by)
         try:
             answer = await self.policy.decide(
                 call, outcome, self.facts(approval.session_id)
@@ -660,6 +650,19 @@ class ApprovalGate:
             )
             answer = PolicyAnswer(AskUser(POLICY_FAILURE_REASON), None)
         line = _LineFor(approval)
+        if guard is not None and (
+            isinstance(answer.decision, AskUser)
+            or (isinstance(answer.decision, Allow) and allowed_by != "session_grant")
+        ):
+            if not call.can_ask_user:
+                return _Decided(
+                    _deny(guard.reason),
+                    line.make("skip", "ask", "smart"),
+                    Settlement("denied", "headless", None),
+                )
+            return await self._ask_user(
+                approval, tool, _hold(rules, guard), guard.reason
+            )
         match answer.decision:
             case Allow(note=note):
                 return _Decided(
@@ -731,7 +734,7 @@ class ApprovalGate:
             )
             if early is not None:
                 return early
-            if rules.held_reason is not None:
+            if rules.held_reason is not None and not uses_policy:
                 line = _LineFor(approval, _asked_reason(rules))
             if allowed is None:
                 if not uses_policy and rules.git_hold is not None:
@@ -853,8 +856,8 @@ class ApprovalGate:
         recheck_memorable_allow = (
             uses_policy
             and rules.decision == "allow"
-            and rules.git_hold is not None
-            and rules.git_hold.can_remember
+            and (guard := self._guard(approval, rules)) is not None
+            and guard.can_remember
         )
         if tool.gate is ToolGate.UNKNOWN or not (
             (rules.decision == "ask" and rules.grantable) or recheck_memorable_allow
@@ -884,15 +887,17 @@ class ApprovalGate:
                 else None
             )
             return early, None, again if held is None else held
-        remembered = approval.session_id in again.remembered_by and (
-            again.git_hold is None or again.git_hold.can_remember
-        )
+        guard = self._guard(approval, again)
         allowed = (
             (again, profile)
-            if remembered or (rules.decision == "ask" and again.decision == "allow")
+            if _remembers(approval, again, guard)
+            or (guard is None and rules.decision == "ask" and again.decision == "allow")
             else None
         )
-        return None, allowed, again
+        held = _hold(again, guard)
+        if held.held_reason is None and rules.held_reason is not None:
+            held = replace(held, held_reason=rules.held_reason)
+        return None, allowed, held
 
     async def _deliver_user_answer(
         self,
@@ -1095,6 +1100,29 @@ class ApprovalGate:
             and pinned_provided_mode(tool.route, self.rules.provided_modes) == "ask"
         )
 
+    def _guard(self, approval: OpenApproval, rules: RuleAnswer) -> Guard | None:
+        return guard_of(
+            self._gated_call(approval),
+            self._rule_outcome(rules, "rules" if rules.decision == "allow" else None),
+            resolved_path=approval.resolved_path,
+        )
+
+    def _rule_outcome(
+        self, rules: RuleAnswer, allowed_by: Literal["rules", "session_grant"] | None
+    ) -> RuleOutcome:
+        writable, project = self.rules.roots
+        return RuleOutcome(
+            allowed_by=allowed_by,
+            shell_write_paths=rules.shell_write_paths,
+            unplaced_shell_writes=rules.unplaced_shell_writes,
+            writable_roots=writable,
+            project_roots=project,
+            shell_read_allowlisted=rules.shell_read_allowlisted,
+            secret_dump=rules.secret_dump,
+            powershell=rules.powershell,
+            git_hold=rules.git_hold,
+        )
+
     def _gated_call(self, approval: OpenApproval) -> GatedCall:
         return GatedCall(
             session_id=approval.session_id,
@@ -1102,7 +1130,7 @@ class ApprovalGate:
             turn_id=approval.turn_id,
             tool_call_id=approval.tool_call_id,
             tool_name=vibe_tool_name(approval.tool_id),
-            tool_id=approval.tool_id,
+            tool_id=gated_tool(approval.tool_id, builtin=approval.builtin).route,
             arguments=approval.arguments,
             can_ask_user=self.mode.can_ask_user(),
         )
@@ -1159,6 +1187,18 @@ def _allowlisted_unguarded(
         == os.path.normcase(approval.resolved_path)
         and _protected_write(tool, approval) is None
     )
+
+
+def _remembers(approval: OpenApproval, rules: RuleAnswer, guard: Guard | None) -> bool:
+    return approval.session_id in rules.remembered_by and (
+        guard is None or guard.can_remember
+    )
+
+
+def _hold(rules: RuleAnswer, guard: Guard | None) -> RuleAnswer:
+    if guard is None or guard.can_remember:
+        return rules
+    return replace(rules, held_reason=guard.reason)
 
 
 def _held(

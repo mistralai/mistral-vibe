@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,19 +20,9 @@ _PLATFORMS = [
 ]
 
 
-@pytest.mark.parametrize(
-    "replacement,accepted",
-    [
-        (None, True),
-        ("cp312-abi3-linux_x86_64", False),
-        ("cp312-abi3-manylinux_2_35_x86_64", False),
-        ("cp312-cp312-manylinux_2_28_x86_64", False),
-        ("py3-none-any", False),
-    ],
-)
-def test_release_rejects_unexpected_wheel_tags(
-    tmp_path: Path, replacement: str | None, accepted: bool
-) -> None:
+def _run_validation(
+    tmp_path: Path, replacement: str | None, ref_type: str, ref_name: str
+) -> subprocess.CompletedProcess[str]:
     dist = tmp_path / "dist"
     dist.mkdir()
     for index, platform in enumerate(_PLATFORMS):
@@ -51,15 +42,44 @@ def test_release_rejects_unexpected_wheel_tags(
     )
     assert validation is not None, "List distributions step missing from release.yml"
 
-    result = subprocess.run(
+    return subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", validation],
         cwd=tmp_path,
+        env={**os.environ, "GITHUB_REF_TYPE": ref_type, "GITHUB_REF_NAME": ref_name},
         capture_output=True,
         text=True,
         timeout=10,
     )
 
+
+@pytest.mark.parametrize(
+    "replacement,accepted",
+    [
+        (None, True),
+        ("cp312-abi3-linux_x86_64", False),
+        ("cp312-abi3-manylinux_2_35_x86_64", False),
+        ("cp312-cp312-manylinux_2_28_x86_64", False),
+        ("py3-none-any", False),
+    ],
+)
+def test_release_rejects_unexpected_wheel_tags(
+    tmp_path: Path, replacement: str | None, accepted: bool
+) -> None:
+    result = _run_validation(tmp_path, replacement, "tag", "v1.0.0")
+
     assert (result.returncode == 0) == accepted, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "ref_type,ref_name", [("branch", "main"), ("tag", "v1.0.1"), ("tag", "1.0.0")]
+)
+def test_release_publishes_only_from_the_matching_version_tag(
+    tmp_path: Path, ref_type: str, ref_name: str
+) -> None:
+    result = _run_validation(tmp_path, None, ref_type, ref_name)
+
+    assert result.returncode != 0
+    assert "publish only from tag v1.0.0" in result.stderr
 
 
 @pytest.mark.parametrize("mutation", ["missing-musl", "extra", "wrong-version"])

@@ -4,34 +4,57 @@ use std::sync::Arc;
 
 use crate::app::App;
 use crate::server::{CliAuthMechanism, Client};
-use crate::setup::auth::oidc;
-use crate::setup::auth::sign_in_flow::{SignInEvent, StoredApiKeyRemoval};
+use crate::setup::auth::oidc::{self, OidcCancel, OidcDone};
+use crate::setup::auth::rpc::OidcFlow;
+use crate::setup::auth::sign_in_flow::{SignInEvent, SignInStatus, StoredApiKeyRemoval};
 use crate::transcript::local;
 
 use super::outcome::{
-    finish_completed, finish_rolled_back, is_unavailable_failure,
-    record_forced_unavailable_and_maybe_bypass, record_outcome, status_label,
-    MISMATCH_BYPASS_THRESHOLD,
+    apply_failed, finish_completed, finish_rolled_back, record_action, record_outcome,
+    return_to_prompt, status_label, MISMATCH_BYPASS_THRESHOLD,
 };
-use super::{cache, close, reconcile, tenant, Event, Phase, SignInView, DEFAULT_CHOICE};
-
-fn return_to_forced_prompt(app: &mut App, message: String) {
-    app.oidc_migration.cancel = None;
-    app.oidc_migration.phase = Phase::Prompt;
-    app.oidc_migration.list.select(DEFAULT_CHOICE);
-    app.oidc_migration.deferred_open = false;
-    app.oidc_migration.opened_at = None;
-    app.oidc_migration.retry_message = Some(message);
-}
+use super::{cache, close, reconcile, tenant, Event, Phase, SignInView};
 
 /// Start the OIDC migration flow inside the bottom app.
 pub(super) fn start_sign_in(app: &mut App, client: &Arc<Client>) {
     app.oidc_migration.retry_message = None;
+    let prev_done = app
+        .oidc_migration
+        .cancel
+        .take()
+        .and_then(OidcCancel::cancel_and_take_done);
+    spawn_sign_in(app, client, None, prev_done);
+}
+
+/// Cancel an in-flight browser migration attempt and start an explicit device-code attempt.
+pub(super) fn switch_to_device_flow(app: &mut App, client: &Arc<Client>) {
+    if !matches!(
+        &app.oidc_migration.phase,
+        Phase::SigningIn(view) if view.can_switch_to_device_flow()
+    ) {
+        return;
+    }
+    record_action(app, "switch_to_device");
+    let prev_done = app
+        .oidc_migration
+        .cancel
+        .take()
+        .and_then(OidcCancel::cancel_and_take_done);
+    spawn_sign_in(app, client, Some(OidcFlow::Device), prev_done);
+}
+
+fn spawn_sign_in(
+    app: &mut App,
+    client: &Arc<Client>,
+    flow: Option<OidcFlow>,
+    prev_done: Option<OidcDone>,
+) {
     let Some(tx) = app.events.clone() else {
         if app.oidc_migration.mode.is_forced() {
-            return_to_forced_prompt(
+            return_to_prompt(
                 app,
                 "Sign-in unavailable. Press Enter to retry, or Ctrl+C to quit.".to_owned(),
+                false,
             );
         } else {
             close(app);
@@ -40,20 +63,33 @@ pub(super) fn start_sign_in(app: &mut App, client: &Arc<Client>) {
     };
     app.oidc_migration.generation = app.oidc_migration.generation.wrapping_add(1);
     let generation = app.oidc_migration.generation;
+    let is_device = flow == Some(OidcFlow::Device);
     app.oidc_migration.phase = Phase::SigningIn(SignInView {
-        status: "Starting sign-in...".to_owned(),
+        is_device_flow: is_device,
+        status: if is_device {
+            "Starting device sign-in...".to_owned()
+        } else {
+            "Starting sign-in...".to_owned()
+        },
         ..Default::default()
     });
-    app.oidc_migration.cancel = Some(oidc::spawn_migration(client.clone(), tx, generation));
+    app.oidc_migration.cancel = Some(oidc::spawn_migration_with_flow(
+        client.clone(),
+        tx,
+        generation,
+        flow,
+        prev_done,
+    ));
 }
 
 /// Cancel an in-flight sign-in: soft mode snoozes for 7 days; forced mode returns to the prompt.
 pub(super) fn cancel_sign_in(app: &mut App) {
     record_outcome(app, "cancelled", None, None, None);
     if app.oidc_migration.mode.is_forced() {
-        return_to_forced_prompt(
+        return_to_prompt(
             app,
             "Sign-in cancelled. Press Enter to retry, or Ctrl+C to quit.".to_owned(),
+            false,
         );
         return;
     }
@@ -143,6 +179,8 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
         }
         SignInEvent::StatusChanged(status) => {
             if let Phase::SigningIn(view) = &mut app.oidc_migration.phase {
+                view.finishing =
+                    matches!(status, SignInStatus::Exchanging | SignInStatus::Completed);
                 view.status = status_label(&status, view.is_device_flow).to_owned();
             }
         }
@@ -210,9 +248,10 @@ fn apply_completed(
                 .consecutive_account_mismatches
                 .saturating_add(1);
             if app.oidc_migration.consecutive_account_mismatches < MISMATCH_BYPASS_THRESHOLD {
-                return_to_forced_prompt(
+                return_to_prompt(
                     app,
                     "Sign-in resolved a different organization than your Vibe API key. Press Enter to retry with the Mistral account matching your API key, or Ctrl+C to quit.".to_owned(),
+                    false,
                 );
                 return;
             }
@@ -230,52 +269,5 @@ fn apply_completed(
         stored_api_key_removal,
         shell_api_key_preserved,
         storage_notice,
-    );
-}
-
-fn apply_failed(
-    app: &mut App,
-    client: &Arc<Client>,
-    message: String,
-    error_type: Option<String>,
-    error_reason: Option<String>,
-) {
-    let reason = error_reason.as_deref().or(error_type.as_deref());
-    if app.oidc_migration.mode.is_forced() {
-        if is_unavailable_failure(error_type.as_deref(), error_reason.as_deref()) {
-            let warning = format!(
-                "Mistral account sign-in is currently unavailable ({message}). Continuing this session with your existing API key; you will be prompted again next session."
-            );
-            if record_forced_unavailable_and_maybe_bypass(
-                app,
-                error_type.as_deref(),
-                reason,
-                &warning,
-            ) {
-                crate::post_ready::fetch(app, client);
-                return;
-            }
-        } else if matches!(error_type.as_deref(), Some("access_denied"))
-            || matches!(error_reason.as_deref(), Some("access_denied"))
-        {
-            app.oidc_migration.consecutive_unavailable_failures = 0;
-        }
-        record_outcome(app, "failed", None, error_type.as_deref(), reason);
-        return_to_forced_prompt(
-            app,
-            format!(
-                "Sign-in did not complete ({message}). Press Enter to retry, or Ctrl+C to quit."
-            ),
-        );
-        return;
-    }
-    record_outcome(app, "failed", None, error_type.as_deref(), reason);
-    cache::record_cooldown(crate::utils::now_unix());
-    close(app);
-    let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
-    local::add_warning(
-        &mut app.view.transcript,
-        &id,
-        &format!("Sign-in did not complete ({message}). Continuing with your existing API key."),
     );
 }

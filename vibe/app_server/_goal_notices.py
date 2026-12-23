@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from vibe.app_server._goal_engine import STREAK_LIMIT
 from vibe.app_server._goal_state import budget_name
 from vibe.app_server.models import (
     GoalNoticeDetail,
@@ -82,6 +83,20 @@ _MESSAGES: dict[GoalNoticeEvent, str] = {
     "budget_limited": "Goal stopped: budget reached",
     "usage_limited": "Goal stopped: out of usage",
     "interrupted": "Goal paused: turn interrupted",
+}
+
+# Why a goal was blocked, after its title. A failed turn says it with the
+# turn's error instead (``with_turn_failure``, ``with_block_cause``).
+_BLOCK_REASONS: dict[GoalStatusReason, str] = {
+    GoalStatusReason.NO_PROGRESS: (
+        f"the last {STREAK_LIMIT} automatic turns ended without an answer or a "
+        "tool call. Run /goal resume to continue."
+    ),
+    GoalStatusReason.TOOL_FAILURES: (
+        f"every tool call failed in the last {STREAK_LIMIT} automatic turns. "
+        "Run /goal resume to try again."
+    ),
+    GoalStatusReason.MODEL: "the agent marked it blocked. Run /goal resume to continue.",
 }
 
 
@@ -186,9 +201,17 @@ def _notice(
     message = _MESSAGES[event]
     if event == "budget_limited":
         message = f"Goal stopped: {budget_name(goal.reached_budget)} reached"
+    block_reason = (
+        _BLOCK_REASONS.get(goal.status_reason)
+        if event == "blocked" and goal.status_reason is not None
+        else None
+    )
+    if block_reason is not None:
+        message = f"{message}: {block_reason}"
     if objective:
         message = f"{message}: {goal.objective}"
     level = "warning" if event in {"blocked", "usage_limited"} else "info"
+    # Clients show a blocked notice's reason only when ``error`` is set.
     return GoalNotice(
         message=message,
         level=level,
@@ -205,5 +228,6 @@ def _notice(
             cost=goal.cost,
             cost_budget_usd=goal.cost_budget_usd,
             reached_budget=goal.reached_budget,
+            error=block_reason,
         ),
     )

@@ -34,7 +34,7 @@ from mistralai_vibe_local_harness.vibe._credentials import (
     ProviderCredentialSnapshot,
     ProviderRejectionReason,
 )
-from mistralai_vibe_local_harness.vibe._request_images import without_oversized_images
+from mistralai_vibe_local_harness.vibe._request_images import without_refused_images
 from mistralai_vibe_local_harness.vibe._request_size import request_json_bytes
 from mistralai_vibe_local_harness.vibe._route_profile import adapter_capabilities
 from mistralai_vibe_local_harness.vibe._runtime_config import (
@@ -260,7 +260,7 @@ async def execute_completion(
     if isinstance(credential, ProviderAuthRequired):
         return _auth_required_event(action, credential)
 
-    messages = without_oversized_images(messages)
+    messages = without_refused_images(messages, request_config)
 
     # Emit before the provider call and outside the try so a sink error is not
     # misclassified as a provider stream failure.

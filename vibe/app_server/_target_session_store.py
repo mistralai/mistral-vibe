@@ -5448,8 +5448,6 @@ def _endpoint(provider: ProviderConfig) -> dict[str, JsonValue]:
         if provider.api_key_env_var:
             completion["api_key_env_var"] = provider.api_key_env_var
     elif completion_type == "vertex_anthropic":
-        if provider.extra_headers or provider.env_http_headers:
-            target_unsupported(f"Extra headers (provider '{provider.name}')")
         refusal = target_vertex_refusal(
             provider.project_id, provider.region, provider.name
         )
@@ -5998,20 +5996,20 @@ def _by_completion(
     | target_credentials.PerProviderCredentials
     | None,
 ) -> target_credentials.PerProviderCredentials:
-    """The credential each completion sends: Vertex AI's is the app server's
-    Google token (``GOOGLE_TOKEN_CREDENTIAL``), whatever provider the Session
-    runs on; a ``PerProviderCredentials`` delegates every other completion to
-    its own lookup; a plain ``ProviderCredentialProvider`` is sent on Mistral
-    calls only, and the others read their key variable.
+    """The credential each completion sends: a ``PerProviderCredentials``
+    routes every completion itself; otherwise Vertex AI uses the app server's
+    Google token (``GOOGLE_TOKEN_CREDENTIAL``), a plain
+    ``ProviderCredentialProvider`` is sent on Mistral calls only, and the
+    others read their key variable.
     """
+    if isinstance(credentials, target_credentials.PerProviderCredentials):
+        return credentials
 
     def for_completion(
         config: CompletionConfig,
     ) -> target_credentials.ProviderCredentialProvider | None:
         if isinstance(config, VertexAnthropicCompletionConfig):
             return GOOGLE_TOKEN_CREDENTIAL
-        if isinstance(credentials, target_credentials.PerProviderCredentials):
-            return credentials.for_completion(config)
         if isinstance(config, MistralCompletionConfig):
             return credentials
         return None
@@ -6382,8 +6380,6 @@ class _SessionCredentials:
     def for_completion(
         self, config: CompletionConfig
     ) -> target_credentials.ProviderCredentialProvider:
-        if isinstance(config, VertexAnthropicCompletionConfig):
-            return GOOGLE_TOKEN_CREDENTIAL
         return _RouteCredentials(self, config)
 
     def _provider_for(self, config: CompletionConfig) -> _TargetCredentials | None:

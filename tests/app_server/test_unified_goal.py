@@ -3,27 +3,34 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
 from vibe.app_server._goal_cost import GoalSpend, ModelSpend
 from vibe.app_server._goal_engine import TurnEnd, TurnOrigin, TurnOutcome
 from vibe.app_server._goal_notices import GoalNotice
+from vibe.app_server._goal_store import GoalStoreError
 from vibe.app_server._unified_goal import (
     GoalTurnClock,
     UnifiedSessionGoal,
     goal_turn_outcome,
+    turn_wrote_text,
 )
 from vibe.app_server.models import (
+    DiscardedGenerationOutcome,
+    GenerationOutcome,
     GoalBudget,
     GoalNoticeDetail,
     GoalStatus,
     GoalStatusReason,
     JsonPatchOperation,
+    PublicEntryGenerationStatus,
     PublicError,
+    PublicMessageEntry,
     PublicTurn,
     PublicTurnStatus,
+    TextContentBlock,
 )
 
 
@@ -108,6 +115,12 @@ class _FakeGoalHooks:
         self.notice_turns: list[str | None] = []
         self.events: list[tuple[str, dict[str, Any]]] = []
         self.on_notice: Callable[[GoalNotice], Awaitable[None]] | None = None
+        # Notes sent into the running turn, and how such a send goes.
+        self.steered: list[str] = []
+        self.running_turn: str | None = None
+        self.steer_missed = False
+        # Misses the test reports itself, later, as a background send does.
+        self.deferred_misses: list[Callable[[], None]] | None = None
 
     def publish_goal_patch(self, patch: tuple[JsonPatchOperation, ...]) -> None:
         pass
@@ -117,6 +130,21 @@ class _FakeGoalHooks:
 
     async def tell_model(self, note: str) -> None:
         pass
+
+    def steer_model(
+        self, note: str, *, turn_id: str, on_missed: Callable[[], None] | None = None
+    ) -> bool:
+        if turn_id != self.running_turn:
+            return False
+        if self.steer_missed:
+            if on_missed is not None:
+                if self.deferred_misses is not None:
+                    self.deferred_misses.append(on_missed)
+                else:
+                    on_missed()
+            return True
+        self.steered.append(note)
+        return True
 
     def record_goal_event(self, name: str, properties: dict[str, Any]) -> None:
         self.events.append((name, properties))
@@ -1099,6 +1127,132 @@ async def test_a_goal_blocked_by_a_failed_turn_says_why_and_what_to_do(
     assert "Keep going" not in notice.message
 
 
+def _empty_turn_end(turn_id: str) -> TurnEnd:
+    return TurnEnd(
+        turn_id=turn_id,
+        origin=TurnOrigin.CONTINUATION,
+        outcome=TurnOutcome.COMPLETED,
+        error_code=None,
+        tool_calls=0,
+        succeeded_tool_calls=0,
+        failed_tool_calls=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_goal_blocked_by_empty_continuations_says_why_and_how_to_resume(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: An active goal.
+    *Do*: End three continuations in a row that neither answer nor call a tool.
+    *Assert*: One "Goal blocked" notice names the empty turns and the resume
+    command, and carries that reason as its error, which clients show.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.flush_notices()
+    hooks.notices.clear()
+
+    # Do
+    for index in range(3):
+        await goal.turn_started(f"t-{index}", TurnOrigin.CONTINUATION)
+        await goal.turn_ended(_empty_turn_end(f"t-{index}"))
+
+    # Assert
+    [notice] = [notice for notice in hooks.notices if notice.detail.event == "blocked"]
+    assert notice.message == (
+        "Goal blocked: the last 3 automatic turns ended without an answer or a "
+        "tool call. Run /goal resume to continue."
+    )
+    assert notice.detail.status_reason is GoalStatusReason.NO_PROGRESS
+    assert notice.detail.error == (
+        "the last 3 automatic turns ended without an answer or a tool call. "
+        "Run /goal resume to continue."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_goal_the_model_blocks_says_so_and_how_to_resume(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal the model marks blocked in a running turn.
+    *Do*: End the turn.
+    *Assert*: The "Goal blocked" notice says the agent blocked it, and how to
+    resume.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Keep going")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.controller.run_tool("update_goal", {"status": "blocked"}, call_id="c-1")
+
+    # Do
+    await goal.turn_ended(_turn_end("t-1"))
+
+    # Assert
+    [notice] = [notice for notice in hooks.notices if notice.detail.event == "blocked"]
+    assert notice.message == (
+        "Goal blocked: the agent marked it blocked. Run /goal resume to continue."
+    )
+    assert notice.detail.status_reason is GoalStatusReason.MODEL
+    assert notice.detail.error is not None
+
+
+def _message(
+    turn_id: str,
+    role: Literal["user", "assistant"],
+    text: str,
+    *,
+    outcome: GenerationOutcome | None = None,
+) -> PublicMessageEntry:
+    return PublicMessageEntry(
+        id=f"{turn_id}-{role}",
+        session_id=_SESSION_ID,
+        turn_id=turn_id,
+        created_at=0,
+        updated_at=0,
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        role=role,
+        content=[TextContentBlock(text=text)],
+        outcome=outcome,
+    )
+
+
+@pytest.mark.parametrize(
+    ("entries", "wrote"),
+    [
+        ([_message("t-1", "assistant", "Step one is done.")], True),
+        ([_message("t-1", "assistant", "  \n ")], False),
+        ([_message("t-1", "user", "Continue working toward the goal.")], False),
+        ([_message("t-0", "assistant", "An earlier answer.")], False),
+        (
+            [
+                _message(
+                    "t-1",
+                    "assistant",
+                    "A discarded answer.",
+                    outcome=DiscardedGenerationOutcome(cause="retry"),
+                )
+            ],
+            False,
+        ),
+    ],
+)
+def test_only_the_turns_own_assistant_text_counts_as_writing(
+    entries: list[PublicMessageEntry], wrote: bool
+) -> None:
+    # Do
+    result = turn_wrote_text(entries, "t-1")
+
+    # Assert
+    assert result is wrote
+
+
 @pytest.mark.asyncio
 async def test_pausing_a_suspended_goal_records_no_edit_and_tells_the_model_nothing(
     tmp_path: Path,
@@ -1336,6 +1490,335 @@ async def test_an_edit_that_keeps_the_status_records_an_update_event(
     assert goal.goal is not None
     assert properties["objective_chars"] == len(goal.goal.objective)
     assert "secret plan" not in json.dumps(properties)
+
+
+@pytest.mark.asyncio
+async def test_reaching_the_budget_mid_turn_steers_one_wrap_up_note(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal with a 50-token budget and a bound running turn.
+    *Do*: The turn spends 30, then 60, then 80 tokens.
+    *Assert*: Only the step past the budget sends the running turn one note,
+    which asks it to wrap up.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Ship it", tokenBudget=50)
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    hooks.running_turn = "t-1"
+
+    # Do
+    await goal.turn_progressed("t-1", tokens=30, time_ms=0)
+    steered_under_budget = list(hooks.steered)
+    await goal.turn_progressed("t-1", tokens=60, time_ms=0)
+    await goal.turn_progressed("t-1", tokens=80, time_ms=0)
+
+    # Assert
+    assert steered_under_budget == []
+    [note] = hooks.steered
+    assert "reached its token budget" in note
+    assert "Wrap up this turn" in note
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BUDGET_LIMITED
+
+
+@pytest.mark.asyncio
+async def test_a_budget_stop_steers_its_note_once_the_store_records_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A goal with a 50-token budget, a bound running turn, and a
+    store whose writes fail, then work again.
+    *Do*: The turn spends past the budget, then spends more once the store
+    writes again.
+    *Assert*: While writes fail, the goal stays active and the turn gets no
+    wrap-up note; the first recorded stop sends exactly one.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Ship it", tokenBudget=50)
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    hooks.running_turn = "t-1"
+
+    async def failing_commit(*_args: Any, **_kwargs: Any) -> None:
+        raise GoalStoreError("disk full")
+
+    monkeypatch.setattr(goal.store, "_commit", failing_commit)
+
+    # Do
+    await goal.turn_progressed("t-1", tokens=80, time_ms=0)
+    steered_while_failing = list(hooks.steered)
+    status_while_failing = goal.goal.status if goal.goal else None
+    monkeypatch.undo()
+    await goal.turn_progressed("t-1", tokens=90, time_ms=0)
+    await goal.turn_progressed("t-1", tokens=100, time_ms=0)
+
+    # Assert
+    assert steered_while_failing == []
+    assert status_while_failing is GoalStatus.ACTIVE
+    [note] = hooks.steered
+    assert "reached its token budget" in note
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BUDGET_LIMITED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("running_turn", "steer_missed", "steered", "pending"),
+    [
+        pytest.param("t-1", False, 1, 0, id="running turn"),
+        pytest.param(None, False, 0, 1, id="idle"),
+        pytest.param("t-1", True, 0, 1, id="steer missed"),
+    ],
+)
+async def test_a_new_objective_reaches_the_running_turn_or_waits_for_idle(
+    tmp_path: Path,
+    running_turn: str | None,
+    steer_missed: bool,
+    steered: int,
+    pending: int,
+) -> None:
+    """*Prepare*: An active goal and a turn bound to it, running or not.
+    *Do*: The user changes the objective.
+    *Assert*: A running turn gets the note at once; otherwise, or when that
+    send fails, the note waits for the next idle moment.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="First")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    goal._pending_notes.clear()
+    hooks.running_turn = running_turn
+    hooks.steer_missed = steer_missed
+
+    # Do
+    await _set_goal(goal, objective="Second")
+
+    # Assert
+    assert len(hooks.steered) == steered
+    assert len(goal._pending_notes) == pending
+    [note] = hooks.steered or goal._pending_notes
+    assert "replaces the previous one" in note
+    assert "Second" in note
+
+
+@pytest.mark.asyncio
+async def test_a_missed_objective_note_is_dropped_once_the_objective_moved_on(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A running turn whose steers all fail, reported later.
+    *Do*: The user changes the objective twice, then both failures land.
+    *Assert*: Only the note about the current objective waits for idle.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="First")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    goal._pending_notes.clear()
+    hooks.running_turn = "t-1"
+    hooks.steer_missed = True
+    hooks.deferred_misses = []
+
+    # Do
+    await _set_goal(goal, objective="Second")
+    await _set_goal(goal, objective="Third")
+    for missed in hooks.deferred_misses:
+        missed()
+
+    # Assert
+    [note] = goal._pending_notes
+    assert "Third" in note
+
+
+@pytest.mark.asyncio
+async def test_a_budget_edit_during_a_turn_waits_for_idle(tmp_path: Path) -> None:
+    """*Prepare*: An active goal and a running turn.
+    *Do*: The user changes only the budget.
+    *Assert*: The note waits for the next idle moment; nothing steers the turn.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="First")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    goal._pending_notes.clear()
+    hooks.running_turn = "t-1"
+
+    # Do
+    await _set_goal(goal, tokenBudget=90_000)
+
+    # Assert
+    assert hooks.steered == []
+    [note] = goal._pending_notes
+    assert "changed the goal budget" in note
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("origin", "paused"),
+    [
+        pytest.param(TurnOrigin.LOOP, False, id="loop turn"),
+        pytest.param(TurnOrigin.SUBSCRIPTION, False, id="auto-fix turn"),
+        pytest.param(TurnOrigin.USER, True, id="user turn on a paused goal"),
+    ],
+)
+async def test_a_new_objective_waits_for_idle_outside_a_goal_turn(
+    tmp_path: Path, origin: TurnOrigin, paused: bool
+) -> None:
+    """*Prepare*: A goal, and a running turn that does not work on it: a loop
+    or auto-fix turn, or a user turn started while the goal is paused.
+    *Do*: The user changes the objective.
+    *Assert*: The running turn is not told to adjust its work; the note waits
+    for the next idle moment.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Fix the parser")
+    if paused:
+        await _set_goal(goal, status="paused")
+    goal._pending_notes.clear()
+    await goal.turn_started("other-1", origin)
+    hooks.running_turn = "other-1"
+    assert "other-1" not in goal.store.accounting.turns
+
+    # Do
+    await _set_goal(goal, objective="Fix the parser and the lexer")
+
+    # Assert
+    assert hooks.steered == []
+    [note] = goal._pending_notes
+    assert "Adjust your current work" in note
+
+
+async def _complete(goal: UnifiedSessionGoal, call_id: str, turn_id: str) -> Any:
+    return await goal.controller.run_tool(
+        "update_goal", {"status": "complete"}, call_id=call_id, turn_id=turn_id
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "steer_missed",
+    [pytest.param(False, id="note taken"), pytest.param(True, id="note missed")],
+)
+async def test_a_turn_on_an_older_objective_cannot_complete_the_goal(
+    tmp_path: Path, steer_missed: bool
+) -> None:
+    """*Prepare*: A goal turn, then a user edit of the objective that the
+    runtime takes into the turn, or misses.
+    *Do*: That turn calls ``update_goal complete``, replays that call, then
+    calls it again.
+    *Assert*: Every call is a conflict telling the model to end the turn, and
+    the goal stays active. A taken note tells the turn to end; a missed one
+    waits for the next idle moment.
+    """
+    from vibe.app_server._goal_state import GoalError
+
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Fix the parser")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    goal._pending_notes.clear()
+    hooks.running_turn = "t-1"
+    hooks.steer_missed = steer_missed
+    await _set_goal(goal, objective="Fix the parser and the lexer")
+
+    # Do
+    refusals: list[GoalError] = []
+    for call_id in ("call-1", "call-1", "call-2"):
+        with pytest.raises(GoalError) as refused:
+            await _complete(goal, call_id, "t-1")
+        refusals.append(refused.value)
+
+    # Assert
+    assert [refusal.kind for refusal in refusals] == ["conflict"] * 3
+    assert all("end this turn" in str(refusal) for refusal in refusals)
+    assert all("Fix the parser and the lexer" in str(refusal) for refusal in refusals)
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.ACTIVE
+    assert goal.store.accounting.turns["t-1"].objective_revision == 1
+    if steer_missed:
+        assert hooks.steered == []
+        [note] = goal._pending_notes
+        assert "Adjust your current work" in note
+    else:
+        assert goal._pending_notes == []
+        [note] = hooks.steered
+        assert "If this turn started before this change" in note
+    assert "replaces the previous one" in note
+
+
+@pytest.mark.asyncio
+async def test_the_next_turn_completes_a_new_objective_and_counts_the_old_turn(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A goal turn that spent 500 tokens and was refused a
+    completion after a user edit of the objective.
+    *Do*: That turn ends; the next continuation calls ``update_goal complete``.
+    *Assert*: The completion is accepted, and the goal counts the refused
+    turn's tokens.
+    """
+    from vibe.app_server._goal_state import GoalError
+
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Fix the parser")
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    await goal.turn_progressed("t-1", tokens=500, time_ms=0)
+    hooks.running_turn = "t-1"
+    await _set_goal(goal, objective="Fix the parser and the lexer")
+    with pytest.raises(GoalError):
+        await _complete(goal, "call-1", "t-1")
+
+    # Do
+    await goal.turn_ended(_turn_end("t-1"))
+    await goal.turn_started("t-2", TurnOrigin.CONTINUATION)
+    hooks.running_turn = "t-2"
+    result = await _complete(goal, "call-2", "t-2")
+
+    # Assert
+    assert result.goal is not None
+    assert result.goal.status is GoalStatus.COMPLETE
+    assert result.goal.objective == "Fix the parser and the lexer"
+    assert result.goal.tokens_used == 500
+
+
+@pytest.mark.asyncio
+async def test_a_budget_stop_steers_no_turn_but_its_own(tmp_path: Path) -> None:
+    """*Prepare*: A goal with a 50-token budget and a bound turn, while another
+    turn runs.
+    *Do*: The bound turn reports spending past the budget.
+    *Assert*: The goal stops, and the running turn gets no wrap-up note.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="Ship it", tokenBudget=50)
+    await goal.turn_started("t-1", TurnOrigin.CONTINUATION)
+    hooks.running_turn = "loop-1"
+
+    # Do
+    await goal.turn_progressed("t-1", tokens=80, time_ms=0)
+
+    # Assert
+    assert goal.goal is not None
+    assert goal.goal.status is GoalStatus.BUDGET_LIMITED
+    assert hooks.steered == []
 
 
 @pytest.mark.asyncio

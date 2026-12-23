@@ -18,6 +18,9 @@ use crate::ui::theme;
 const URL_FALLBACK_PREFIX: &str =
     "If copying to the clipboard was not successful, copy the following URL:";
 
+/// Delay before showing the copy-URL help row in live mode (replay pins it visible).
+const URL_HELP_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// The URL row is visible once the copy help delay passed, or right after a copy reveals it.
 fn url_help_visible(state: &BrowserSignInState) -> bool {
     !state.is_finishing()
@@ -25,7 +28,7 @@ fn url_help_visible(state: &BrowserSignInState) -> bool {
         && (state.show_url_help
             || state
                 .sign_in_started_at
-                .is_some_and(|at| crate::clock::since(at) >= std::time::Duration::from_secs(4)))
+                .is_some_and(|at| crate::clock::since(at) >= URL_HELP_DELAY))
 }
 
 /// The revealed URL fallback lines with soft-wrap fold gaps for selection.
@@ -76,8 +79,9 @@ pub(super) fn draw(
         None if url_visible => rows.push(Row::UrlHelp),
         None => rows.push(Row::Blank(1)),
     }
+    let can_switch_to_device = wizard.can_switch_to_device_flow();
     rows.push(Row::Blank(2));
-    rows.push(Row::Hint(Hint::for_sign_in(&state)));
+    rows.push(Row::Hint(Hint::for_sign_in(&state, can_switch_to_device)));
     render(
         app,
         wizard,

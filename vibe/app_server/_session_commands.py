@@ -88,6 +88,16 @@ class SessionCommands(Protocol):
         """``content_meta`` lands on the first block (each block on a target)."""
         ...
 
+    async def steer_context(self, session_id: str, turn_id: str, text: str) -> None:
+        """Give the Turn ``turn_id`` a model-only note, never shown in the transcript.
+
+        The running Turn's model reads it at its next call; a Turn that ended
+        first leaves it for the next Turn's first call. It never starts a Turn.
+        Through the Session API the model reads it in a `<Context>` block; on
+        the direct path, as plain text.
+        """
+        ...
+
     async def interrupt_turn(
         self, params: TurnInterruptParams, *, reason: str | None = None
     ) -> CommandResult[Accepted]:
@@ -127,6 +137,36 @@ class _DirectInterruptParams:
     session_id: str
     expected_turn_id: str
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectText:
+    text: str
+    type: Literal["text"] = "text"
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectContextSteer:
+    """A ``turn/steer`` of model-only context alone, for the local runtime."""
+
+    session_id: str
+    expected_turn_id: str
+    text: str
+    idempotency_key: None = None
+    as_context: Literal[True] = True
+
+    @property
+    def message(self) -> list[_DirectText]:
+        return [_DirectText(self.text)]
+
+    def model_dump(self, **_kwargs: object) -> dict[str, Any]:
+        """The params the Runtime saves with its command receipt."""
+        return {
+            "sessionId": self.session_id,
+            "expectedTurnId": self.expected_turn_id,
+            "message": [{"type": "text", "text": self.text}],
+            "asContext": True,
+        }
 
 
 class DirectCommands(SessionCommands):
@@ -171,6 +211,13 @@ class DirectCommands(SessionCommands):
             return accepted(await self._session.steer_turn(runtime_params))
         return accepted(
             await self._session.steer_turn(runtime_params, content_meta=content_meta)
+        )
+
+    async def steer_context(self, session_id: str, turn_id: str, text: str) -> None:
+        await self._session.steer_turn(
+            _DirectContextSteer(
+                session_id=session_id, expected_turn_id=turn_id, text=text
+            )
         )
 
     async def interrupt_turn(

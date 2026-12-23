@@ -29,7 +29,7 @@ timeline: Timeline = [
     "\r",  # welcome -> theme
     "\x1b[B",  # highlight atom-one-dark; the loaded VIBE_THEME is ansi-dark
     "\r",  # theme -> auth method
-    "\x1b[B\r",  # auth: Use an API key -> api key screen
+    "\x1b[B\x1b[B\r",  # auth: Use an API key -> api key screen
     "test-key-123",  # the masked card fills and validates
     "\r",  # submit: allowed by allowMistralApiKeySetup=true -> store-credential + submit-choices
 ]
