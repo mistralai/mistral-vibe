@@ -35,8 +35,10 @@ class ExperimentName(StrEnum):
     OIDC_MIGRATION = "vibe_cli_oidc_migration"
     OIDC_MIGRATION_INCLUDE_PAYG = "vibe_cli_oidc_migration_include_payg"
     OIDC_MIGRATION_MODE = "vibe_cli_oidc_migration_mode"
+    VSCODE_OIDC_MIGRATION_MODE = "vibe_vscode_oidc_migration_mode"
     OIDC_RECOVERY = "vibe_cli_oidc_recovery"
     FINAL_MESSAGE_GUIDANCE = "vibe_cli_final_message_guidance"
+    MINIMAL_HARNESS_PROMPT = "vibe_cli_minimal_harness_prompt"
     WAKE_ON_PROCESS_END = "vibe_cli_wake_on_process_end"
     # Turns on experimental_shared_app_server below the user's config: the CLI
     # caches it and applies it from its next launch (ADR 0023).
@@ -62,8 +64,10 @@ DEFAULT_VARIANTS: Final[dict[ExperimentName, object]] = {
     ExperimentName.OIDC_MIGRATION: False,
     ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG: False,
     ExperimentName.OIDC_MIGRATION_MODE: "off",
+    ExperimentName.VSCODE_OIDC_MIGRATION_MODE: "off",
     ExperimentName.OIDC_RECOVERY: False,
     ExperimentName.FINAL_MESSAGE_GUIDANCE: False,
+    ExperimentName.MINIMAL_HARNESS_PROMPT: False,
     ExperimentName.WAKE_ON_PROCESS_END: False,
     ExperimentName.SHARED_APP_SERVER: False,
     ExperimentName.SANDBOX: False,
@@ -101,10 +105,15 @@ EXPERIMENT_SURFACES: Final[dict[ExperimentName, frozenset[ExperimentSurface]]] =
     ExperimentName.OIDC_MIGRATION: frozenset(ExperimentSurface),
     ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG: frozenset(ExperimentSurface),
     ExperimentName.OIDC_MIGRATION_MODE: frozenset(ExperimentSurface),
+    # Only the Unified app server evaluates VS Code OIDC forced migration eligibility.
+    ExperimentName.VSCODE_OIDC_MIGRATION_MODE: frozenset({ExperimentSurface.UNIFIED}),
     # Only the Unified app server evaluates 401 -> OIDC recovery eligibility.
     ExperimentName.OIDC_RECOVERY: frozenset({ExperimentSurface.UNIFIED}),
     # Only the Unified app server appends the client surface block.
     ExperimentName.FINAL_MESSAGE_GUIDANCE: frozenset({ExperimentSurface.UNIFIED}),
+    # Only the Unified app server composes harness guidance, surface instructions,
+    # and packaged built-in plugins.
+    ExperimentName.MINIMAL_HARNESS_PROMPT: frozenset({ExperimentSurface.UNIFIED}),
     ExperimentName.WAKE_ON_PROCESS_END: frozenset({ExperimentSurface.UNIFIED}),
     # Only the Rust CLI, served by the Unified app server, reads it.
     ExperimentName.SHARED_APP_SERVER: frozenset({ExperimentSurface.UNIFIED}),

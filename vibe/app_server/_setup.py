@@ -20,6 +20,7 @@ from vibe.app_server._credential_selection import (
     MISTRAL_API_KEY_ENV,
     _uses_extension_oidc,
     is_cli_connection,
+    is_vscode_extension_connection,
 )
 from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
 from vibe.app_server._model import ProtocolModel
@@ -215,7 +216,7 @@ class SetupRequestHandler:
         offered, offered_urls_derived = _offered_mistral_provider(config, provider)
         pinned_console_url = _pinned_console_url()
         is_desktop = client_info.entrypoint == "desktop" or desktop_credentials
-        is_cli = is_cli_connection(
+        is_extension = is_vscode_extension_connection(
             client_info, has_connection_credentials=desktop_credentials
         )
         oidc_flag = oidc_enabled()
@@ -226,13 +227,23 @@ class SetupRequestHandler:
             oidc_target_allowed,
         ) = await asyncio.to_thread(
             _resolve_setup_status_credentials,
-            is_cli=is_cli,
+            is_cli=is_cli_connection(
+                client_info, has_connection_credentials=desktop_credentials
+            ),
+            is_extension=is_extension,
             flag_enabled=oidc_flag,
             provider=provider,
             offered=offered,
             pinned_console_url=pinned_console_url,
         )
-        oidc_active = not is_desktop and oidc_flag and oidc_target_allowed
+        # Transitional 1.30.x VS Code extension connections send
+        # entrypoint="desktop" + VIBE_EXTENSION_KEY_FALLBACK without host
+        # credentials; gate on is_extension so host-authenticated Desktop
+        # connections never inherit oidc_enabled from an ambient env var.
+        oidc_active = oidc_flag and (
+            (not is_desktop and oidc_target_allowed)
+            or (is_extension and _uses_extension_oidc(MISTRAL_API_KEY_ENV))
+        )
         allow_api_key_setup = (
             allow_offered_api_key
             if allow_offered_api_key is not None
@@ -267,14 +278,8 @@ class SetupRequestHandler:
                 else None
             ),
             mistral_sign_in_urls_derived=offered_urls_derived,
-            # The extension's sign-in surface rides the CLI OIDC flow, so
-            # the env var bypasses both the desktop and target gates.
-            oidc_enabled=oidc_active
-            or (_uses_extension_oidc(MISTRAL_API_KEY_ENV) and oidc_flag),
-            oidc_flow=_resolved_oidc_flow(
-                flag_enabled=oidc_active
-                or (_uses_extension_oidc(MISTRAL_API_KEY_ENV) and oidc_flag)
-            ),
+            oidc_enabled=oidc_active,
+            oidc_flow=_resolved_oidc_flow(flag_enabled=oidc_active),
             allow_mistral_api_key_setup=(allow_api_key_setup if oidc_flag else None),
             active_credential_source=await active_credential_source(provider),
             mistral_active_credential_source=(
@@ -323,20 +328,24 @@ class SetupRequestHandler:
         is_cli = is_cli_connection(
             client_info, has_connection_credentials=desktop_credentials
         )
-        # CLI / ACP connections always allow storing an explicit Mistral API
-        # key as a fallback even while CLI OIDC is active (persisting
-        # ``auth_mechanism.json = "api_key"`` and rebinding the connection).
-        # Non-CLI connections (including Desktop / host-authenticated ones,
-        # which cannot read the shared CLI keyring slot back or update CLI
-        # ``auth_mechanism.json``) remain gated for default Mistral SaaS while
-        # CLI OIDC is active. Custom/on-prem consoles and third-party
-        # providers remain unaffected.
+        is_extension = is_vscode_extension_connection(
+            client_info, has_connection_credentials=desktop_credentials
+        )
+        can_select_auth_mechanism = is_cli or is_extension
+        # CLI / ACP / VS Code connections always allow storing an explicit
+        # Mistral API key as a fallback even while CLI OIDC is active
+        # (persisting ``auth_mechanism.json = "api_key"`` and rebinding the
+        # connection). Non-CLI/non-extension connections (including Desktop /
+        # host-authenticated ones, which cannot read the shared CLI keyring
+        # slot back or update CLI ``auth_mechanism.json``) remain gated for
+        # default Mistral SaaS while CLI OIDC is active. Custom/on-prem
+        # consoles and third-party providers remain unaffected.
         if (
-            not is_cli
+            not can_select_auth_mechanism
             and target_provider.api_key_env_var == "MISTRAL_API_KEY"
             and not await asyncio.to_thread(
                 _allow_mistral_api_key_store,
-                is_cli=is_cli,
+                is_cli=can_select_auth_mechanism,
                 custom_domain=params.custom_domain,
                 provider=with_console_sign_in_urls(
                     target_provider, orchestrator.config.console_base_url
@@ -357,7 +366,7 @@ class SetupRequestHandler:
             orchestrator=orchestrator,
             launch_context=_launch_context(client_info),
             custom_domain=params.custom_domain,
-            persist_cli_auth_mechanism=is_cli,
+            persist_cli_auth_mechanism=can_select_auth_mechanism,
         )
         response = _store_response(outcome)
         if response.outcome == "completed" and exports_same_key(
@@ -369,7 +378,7 @@ class SetupRequestHandler:
             or target_provider.api_key_env_var == "MISTRAL_API_KEY"
         )
         if (
-            is_cli
+            can_select_auth_mechanism
             and response.outcome == "completed"
             and is_first_party_mistral_key
             and on_auth_mechanism_selected is not None
@@ -460,6 +469,7 @@ class SetupRequestHandler:
 def _resolve_setup_status_credentials(
     *,
     is_cli: bool,
+    is_extension: bool = False,
     flag_enabled: bool,
     provider: ProviderConfig,
     offered: ProviderConfig | None,
@@ -467,6 +477,7 @@ def _resolve_setup_status_credentials(
 ) -> tuple[bool, bool | None, bool, bool]:
     allow_provider = _allow_mistral_api_key_setup(
         is_cli=is_cli,
+        is_extension=is_extension,
         flag_enabled=flag_enabled,
         provider=provider,
         pinned_console_url=pinned_console_url,
@@ -474,6 +485,7 @@ def _resolve_setup_status_credentials(
     allow_offered = (
         _allow_mistral_api_key_setup(
             is_cli=is_cli,
+            is_extension=is_extension,
             flag_enabled=flag_enabled,
             provider=offered,
             pinned_console_url=pinned_console_url,
@@ -492,6 +504,7 @@ def _resolve_setup_status_credentials(
 def _allow_mistral_api_key_setup(
     *,
     is_cli: bool = False,
+    is_extension: bool | None = None,
     flag_enabled: bool | None = None,
     custom_domain: bool = False,
     provider: ProviderConfig | None = None,
@@ -512,7 +525,12 @@ def _allow_mistral_api_key_setup(
     admin-pinned console URL, or a provider not targeting the default Mistral
     platform) keep API-key setup available.
     """
-    if is_cli or custom_domain or pinned_console_url is not None:
+    if (
+        is_cli
+        or is_extension is True
+        or custom_domain
+        or pinned_console_url is not None
+    ):
         return True
     if provider is not None:
         from vibe.setup.auth.auth_state import supports_cli_oidc_provider
@@ -521,8 +539,9 @@ def _allow_mistral_api_key_setup(
             return True
     # The VS Code extension's app-server spawns with
     # ``VIBE_EXTENSION_KEY_FALLBACK`` and offers its own sign-in surfaces, so
-    # status keeps offering API-key setup there.
-    if _uses_extension_oidc(MISTRAL_API_KEY_ENV):
+    # status keeps offering API-key setup there when caller did not already
+    # exclude extension connections (e.g. host-authenticated Desktop).
+    if is_extension is None and _uses_extension_oidc(MISTRAL_API_KEY_ENV):
         return True
     enabled = oidc_enabled() if flag_enabled is None else flag_enabled
     return not (enabled and has_configured_cli_oidc())

@@ -27,7 +27,7 @@ from mistralai_vibe_local_harness.vibe._credentials import (
     ProviderCredentialSnapshot,
     ProviderRejectionReason,
 )
-from mistralai_vibe_local_harness.vibe._request_images import without_oversized_images
+from mistralai_vibe_local_harness.vibe._request_images import without_refused_images
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
@@ -140,7 +140,7 @@ async def execute_utility_completion(
             # Only a streaming caller hands ``on_delta`` on: a ``complete`` without it still works.
             adapter = partial(adapter, on_delta=partial(_observe_delta, on_delta))
         result = await adapter(
-            without_oversized_images(messages),
+            without_refused_images(messages, config),
             [],
             config,
             credential,

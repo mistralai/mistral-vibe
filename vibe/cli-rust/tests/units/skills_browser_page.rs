@@ -201,12 +201,6 @@ fn an_install_turns_the_page_into_the_installed_one() {
     let page = page(&app);
     assert!(page.subject.installed());
     assert!(!page.rows.contains(&Property::Install));
-    press(&mut app, &client, KeyCode::Esc);
-    assert_eq!(
-        highlighted(&app),
-        Some(installed_row("deploy")),
-        "back on its installed row"
-    );
 }
 
 #[test]

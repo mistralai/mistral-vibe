@@ -5,15 +5,15 @@
 use std::sync::Arc;
 
 use crate::server::{CliAuthMechanism, Client};
-use crate::setup::auth::browser_sign_in::{self, SignInHandle};
+use crate::setup::auth::browser_sign_in::SignInHandle;
 use crate::setup::auth::rpc;
 use crate::setup::exit::{SavedCredential, SetupCompletion};
-use crate::setup::wizard::{BrowserSignInState, SignInVariant};
 
+use super::auth_screens::start_or_switch_sign_in;
 use super::boot::SetupBoot;
 use super::context;
 use super::submit;
-use super::{Action, OnboardingState};
+use super::{Action, OnboardingState, Screen};
 
 /// How the wizard closed.
 #[derive(Debug)]
@@ -66,46 +66,8 @@ pub async fn handle_onboarding_action(
             }
             None
         }
-        Action::StartBrowserSignIn | Action::RetrySignIn => {
-            // Abort the previous flow first: it keeps polling its old
-            // process and could still open a browser tab.
-            if let Some(previous) = sign_in_rx.take() {
-                previous.abort();
-            }
-            let uses_oidc = wizard
-                .context
-                .uses_oidc(wizard.sign_in_target_selected == 0);
-            *sign_in_rx = Some(if uses_oidc {
-                crate::setup::auth::oidc::spawn(client.clone())
-            } else {
-                browser_sign_in::spawn(
-                    wizard
-                        .context
-                        .provider
-                        .browser_auth_base_url
-                        .as_deref()
-                        .unwrap_or_default(),
-                    wizard
-                        .context
-                        .provider
-                        .browser_auth_api_base_url
-                        .as_deref()
-                        .unwrap_or_default(),
-                    wizard.context.provider.browser_auth_allow_origin_rewrite,
-                    wizard.context.enable_system_trust_store,
-                )
-            });
-            let device_flow = uses_oidc
-                && (wizard.context.uses_oidc_device_flow()
-                    || (matches!(action, Action::RetrySignIn)
-                        && wizard.browser_sign_in.device_flow));
-            wizard.browser_sign_in = BrowserSignInState {
-                running: true,
-                variant: SignInVariant::Pending,
-                device_flow,
-                ..Default::default()
-            };
-            tracing::info!("browser sign-in started from onboarding");
+        Action::StartBrowserSignIn | Action::RetrySignIn | Action::SwitchToDeviceFlow => {
+            start_or_switch_sign_in(wizard, sign_in_rx, client, action);
             None
         }
         Action::AbortSignIn => {
@@ -130,6 +92,15 @@ pub async fn handle_onboarding_action(
         }
         Action::SubmitApiKey(key) => submit_api_key(wizard, client, &key).await,
         Action::CompleteOidc(m, notice) => {
+            if wizard.screen == Screen::TenantSelection {
+                return None;
+            }
+            if let Some(previous) = sign_in_rx.take() {
+                previous.abort();
+            }
+            wizard.browser_sign_in.running = false;
+            wizard.browser_sign_in.completed = true;
+            wizard.browser_sign_in.finished = None;
             super::oidc_tenant::complete_oidc(wizard, client, m, notice).await
         }
         Action::SelectTenant {

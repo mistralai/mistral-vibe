@@ -275,6 +275,42 @@ async def test_a_vertex_utility_call_sends_the_app_servers_google_token(
 
 
 @pytest.mark.asyncio
+async def test_vertex_utility_call_forwards_extra_and_env_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.app_server import _vertex_credentials
+
+    monkeypatch.setattr(_vertex_credentials, "vertex_access_token", lambda: "adc-token")
+    monkeypatch.setenv("VERTEX_PROJECT_HDR", "env-proj")
+    vertex = _prov(
+        "v",
+        backend=vt.Backend.GENERIC,
+        api_key_env_var="",
+        api_style="vertex-anthropic",
+        project_id="a-project",
+        region="us-east5",
+        extra_headers={"X-Static": "v1", "authorization": "Custom override"},
+        env_http_headers={"x-project-id": "VERTEX_PROJECT_HDR"},
+    )
+    url = (
+        "https://us-east5-aiplatform.googleapis.com/v1/projects/a-project"
+        "/locations/us-east5/publishers/anthropic/models/claude@1:streamRawPredict"
+    )
+    with respx.mock(using="httpcore", assert_all_called=False) as router:
+        route = router.post(url).mock(return_value=_sse(raw=_ANTHROPIC_SSE))
+        reply = await _call(
+            provider=vertex,
+            model=_mod("claude@1", "v"),
+            credentials=None,
+            extra_headers=None,
+        )
+    req = route.calls.last.request
+    assert reply.text == "claude-ok"
+    assert req.headers.get_list("authorization") == ["Custom override"]
+    assert (req.headers["x-static"], req.headers["x-project-id"]) == ("v1", "env-proj")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("project_id", "region", "named"),
     [

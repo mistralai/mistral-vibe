@@ -1699,3 +1699,58 @@ async def test_setup_oidc_omits_storage_notice_on_account_mismatch_rollback(
     assert cancelled_payload["cliAuthMechanism"] == AuthMechanism.API_KEY.value
     assert cancelled_payload["storedApiKeyRemoval"] == "account_mismatch"
     assert "storageNotice" not in cancelled_payload
+
+
+@pytest.mark.asyncio
+async def test_setup_status_and_store_credential_support_vscode_entrypoint(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """First-class ``entrypoint="vscode"`` receives ``oidcEnabled=True`` and
+    ``allowMistralApiKeySetup=True`` on ``setup/status`` without requiring
+    ``VIBE_EXTENSION_KEY_FALLBACK``, and storing a Mistral API key persists
+    ``AuthMechanism.API_KEY`` and returns ``cliAuthMechanism="api_key"``.
+    """
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services, entrypoint="vscode"
+    )
+    try:
+        raw = await client.request("setup/status", {})
+        assert raw["oidcEnabled"] is True
+        assert raw["allowMistralApiKeySetup"] is True
+        assert raw["provider"]["allowMistralApiKeySetup"] is True
+        status = validate_wire(SetupStatusResponse, raw)
+        assert status.oidc_enabled is True
+        assert status.allow_mistral_api_key_setup is True
+
+        stored = await client.request(
+            "setup/store-credential",
+            {"provider": "mistral", "apiKey": "sk-vscode-explicit"},
+        )
+        assert stored["outcome"] == "completed"
+        assert stored["cliAuthMechanism"] == "api_key"
+        assert read_persisted_auth_mechanism() is AuthMechanism.API_KEY
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    # Electron Desktop (no VIBE_EXTENSION_KEY_FALLBACK) never receives oidcEnabled=True.
+    desktop_client, desktop_ct, desktop_st = await setup_client(
+        process_services=process_services, entrypoint="desktop"
+    )
+    try:
+        desktop_raw = await desktop_client.request("setup/status", {})
+        assert "oidcEnabled" not in desktop_raw
+        assert validate_wire(SetupStatusResponse, desktop_raw).oidc_enabled is False
+    finally:
+        await desktop_ct.close()
+        await desktop_st.close()

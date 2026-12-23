@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -132,6 +133,14 @@ def _write_error(descriptor: int, stage: str, error_number: int | None) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
+    if arguments == ["drain"]:
+        try:
+            while os.read(0, 64 * 1024):
+                pass
+        except OSError as error:
+            if error.errno != errno.EIO:  # Linux PTYs signal EOF with EIO.
+                raise
+        return 0
     if len(arguments) != 3:  # noqa: PLR2004 - argv arity
         return 2
     try:

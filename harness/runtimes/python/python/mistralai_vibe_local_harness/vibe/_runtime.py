@@ -3763,7 +3763,17 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 for process in self.runtime_state.processes
                 if manager.has_live_process(process.process_id)
             )
-            await manager.shutdown()
+            config = self._process_config
+            turn = self._projector.projection.snapshot.latest_turn
+            if (
+                config
+                and config.release_processes_on_completion is not None
+                and config.release_processes_on_completion(self.session_id)
+                and _turn_succeeded(turn)
+            ):
+                await manager.shutdown(release=True)
+            else:
+                await manager.shutdown()
         try:
             await self._wait_for_terminal_updates()
         except Exception:
@@ -4991,6 +5001,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                         failure_stage="post_spawn",
                     )
             raise
+        receipt: JsonObject = {"processId": request.process_id, "status": "running"}
+        if (
+            config.release_processes_on_completion is not None
+            and started.pid is not None
+        ):
+            receipt["pid"] = started.pid
         running = ManagedProcessV1(
             process_id=prepared.process_id,
             start_action_id=prepared.start_action_id,
@@ -5019,9 +5035,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                         )
         except Exception:
             if await self._find_process(request.process_id) == running:
-                return process_succeeded(
-                    action, {"processId": request.process_id, "status": "running"}
-                )
+                return process_succeeded(action, receipt)
             snapshot = await manager.rollback_start(request.process_id)
             await self._record_started_process(
                 prepared, snapshot, start_outcome="failed", failure_stage="persistence"
@@ -5033,9 +5047,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     {"processId": request.process_id, "stage": "persistence"},
                 )
             ) from None
-        return process_succeeded(
-            action, {"processId": request.process_id, "status": "running"}
-        )
+        return process_succeeded(action, receipt)
 
     async def _write_process(
         self,
@@ -5328,7 +5340,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             pty_backend=snapshot.pty_backend,
             start_outcome=start_outcome,
             start_failure_stage=failure_stage,
-            status=snapshot.status,
+            status=snapshot.stored_status,
+            released=snapshot.status == "released",
             exit_code=snapshot.exit_code,
             created_at=prepared.created_at,
             started_at=snapshot.started_at,
@@ -5574,7 +5587,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         elif process.status == "running":
             process = process.model_copy(
                 update={
-                    "status": snapshot.status,
+                    "status": snapshot.stored_status,
+                    "released": snapshot.status == "released",
                     "exit_code": snapshot.exit_code,
                     "finished_at": snapshot.finished_at,
                 }
@@ -5585,7 +5599,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     await asyncio.to_thread(self._store.record_process_state, process)
             stored_terminal = True
         elif (
-            process.status != snapshot.status
+            process.status != snapshot.stored_status
+            or process.released != (snapshot.status == "released")
             or process.exit_code != snapshot.exit_code
             or process.finished_at != snapshot.finished_at
         ):
@@ -5598,7 +5613,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         if process.process_id in self._logged_terminal_processes:
             return
         self._logged_terminal_processes.add(process.process_id)
-        if process.status == "orphaned":
+        if process.released:
+            process_logger.info("background_process.released")
+        elif process.status == "orphaned":
             process_logger.warning("background_process.orphaned")
         else:
             process_logger.info("background_process.terminal")
@@ -5692,9 +5709,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     pty_backend=cast(PtyBackend, process.pty_backend),
                     started_at=cast(str, process.started_at),
                     finished_at=cast(str, process.finished_at),
-                    status=process.status,
+                    status="released" if process.released else process.status,
                     exit_code=process.exit_code,
-                    output_available=True,
+                    output_available=not process.released,
                 )
             )
 
@@ -7253,6 +7270,20 @@ def _runtime_state_for_replaced_context(
     )
 
 
+def _turn_succeeded(turn: PublicTurn | None) -> bool:
+    if turn is None or turn.status != "completed":
+        return False
+    return all(
+        reason is None
+        for reason in (
+            turn.stop_reason,
+            turn.skip_reason,
+            turn.reject_reason,
+            turn.repeated_tool_failure,
+        )
+    )
+
+
 def build_terminal_notification(
     process: ManagedProcessV1, *, stopped_by_shutdown: bool = False
 ) -> RustHarnessNotification:
@@ -7277,6 +7308,12 @@ def build_terminal_notification(
             " it, check whether it is running before you start it again.",
         ),
     }[process.status]
+    if process.released:
+        level = "info"
+        message = (
+            f"Background process {process.process_id} was released at the end of the "
+            "headless run. The session no longer manages it or collects its output."
+        )
     exit_code = (
         process.exit_code
         if process.status == "completed"

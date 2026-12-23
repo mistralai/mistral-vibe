@@ -21,12 +21,16 @@ from vibe.setup.auth._oidc_migration import (
     OIDC_MIGRATION_ENV_VAR,
     OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR,
     OIDC_MIGRATION_MODE_ENV_VAR,
+    VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR,
+    VSCODE_OIDC_MIGRATION_MODE_ENV_VAR,
     evaluate_oidc_migration_eligibility,
     evaluate_oidc_migration_mode,
     is_ci_env,
+    is_vscode_migration_entrypoint,
     oidc_migration_include_payg_enabled,
     oidc_migration_rollout_enabled,
     oidc_migration_rollout_mode,
+    vscode_oidc_migration_rollout_mode,
 )
 from vibe.setup.auth.whoami import UNKNOWN_API_KEY_SCOPE, WhoAmIResult
 
@@ -50,6 +54,8 @@ def clean_migration_env(
     monkeypatch.setenv(OIDC_MIGRATION_ENV_VAR, "true")
     monkeypatch.delenv(OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR, raising=False)
     monkeypatch.delenv(OIDC_MIGRATION_MODE_ENV_VAR, raising=False)
+    monkeypatch.delenv(VSCODE_OIDC_MIGRATION_MODE_ENV_VAR, raising=False)
+    monkeypatch.delenv(VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR, raising=False)
     monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
     monkeypatch.delenv("VIBE_CUSTOM_CONSOLE_URL", raising=False)
     monkeypatch.delenv("VIBE_TOKEN_STORE", raising=False)
@@ -1666,4 +1672,378 @@ def test_should_confirm_live_forced_migration_scopes_to_unmigrated_cli_forced_va
     )
     assert not should_confirm_live_forced_migration(
         client_entrypoint="cli", variants=forced, whoami=vibe_whoami, environ={}
+    )
+
+
+@pytest.mark.parametrize(
+    ("variants", "from_cache", "environ", "expected"),
+    [
+        ({}, False, {}, "off"),
+        ({ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "off"}, False, {}, "off"),
+        ({ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "soft"}, False, {}, "off"),
+        ({ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "bogus"}, False, {}, "off"),
+        ({ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: True}, False, {}, "off"),
+        (
+            {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"},
+            False,
+            {},
+            "forced",
+        ),
+        (
+            {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: " FORCED "},
+            False,
+            {},
+            "forced",
+        ),
+        # Cached "forced" is NEVER honored for VS Code (live-eval only).
+        ({ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"}, True, {}, "off"),
+        # CLI flags never affect VS Code.
+        (
+            {
+                ExperimentName.OIDC_MIGRATION_MODE.value: "forced",
+                ExperimentName.OIDC_MIGRATION.value: True,
+            },
+            False,
+            {OIDC_MIGRATION_MODE_ENV_VAR: "forced", OIDC_MIGRATION_ENV_VAR: "1"},
+            "off",
+        ),
+        # Explicit VIBE_VSCODE_OIDC_MIGRATION_MODE env override wins.
+        (
+            {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "off"},
+            False,
+            {VSCODE_OIDC_MIGRATION_MODE_ENV_VAR: "forced"},
+            "forced",
+        ),
+        (
+            {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"},
+            True,
+            {VSCODE_OIDC_MIGRATION_MODE_ENV_VAR: "forced"},
+            "forced",
+        ),
+        (
+            {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"},
+            False,
+            {VSCODE_OIDC_MIGRATION_MODE_ENV_VAR: "off"},
+            "off",
+        ),
+        (
+            {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"},
+            False,
+            {VSCODE_OIDC_MIGRATION_MODE_ENV_VAR: "soft"},
+            "off",
+        ),
+        (
+            {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"},
+            False,
+            {VSCODE_OIDC_MIGRATION_MODE_ENV_VAR: "invalid"},
+            "off",
+        ),
+    ],
+)
+def test_vscode_oidc_migration_rollout_mode_precedence_and_live_eval_only(
+    clean_migration_env: dict[str, str],
+    variants: dict[str, object],
+    from_cache: bool,
+    environ: dict[str, str],
+    expected: str,
+) -> None:
+    del clean_migration_env
+    assert (
+        vscode_oidc_migration_rollout_mode(
+            variants=variants, variants_from_cache=from_cache, environ=environ
+        )
+        == expected
+    )
+    # VS Code flags must never leak into CLI rollout resolution.
+    assert (
+        oidc_migration_rollout_mode(
+            variants={ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"},
+            environ={VSCODE_OIDC_MIGRATION_MODE_ENV_VAR: "forced"},
+        )
+        == "off"
+    )
+
+
+def test_is_vscode_migration_entrypoint_recognizes_vscode_and_transitional_desktop(
+    clean_migration_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del clean_migration_env
+    assert is_vscode_migration_entrypoint("vscode", environ={})
+    assert is_vscode_migration_entrypoint(
+        "desktop", environ={VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR: "true"}
+    )
+    assert is_vscode_migration_entrypoint(
+        "desktop", environ={VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR: "1"}
+    )
+    assert not is_vscode_migration_entrypoint("desktop", environ={})
+    assert not is_vscode_migration_entrypoint(
+        "desktop", environ={VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR: "false"}
+    )
+    # Explicit environ={} must never leak ambient VIBE_EXTENSION_KEY_FALLBACK.
+    monkeypatch.setenv(VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR, "true")
+    assert not is_vscode_migration_entrypoint("desktop", environ={})
+    assert is_vscode_migration_entrypoint("desktop")
+    assert not is_vscode_migration_entrypoint("cli", environ={})
+    assert not is_vscode_migration_entrypoint("acp", environ={})
+    assert not is_vscode_migration_entrypoint("programmatic", environ={})
+    assert not is_vscode_migration_entrypoint(None, environ={})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entrypoint", "extra_env"),
+    [("vscode", {}), ("desktop", {VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR: "true"})],
+)
+async def test_vscode_forced_migration_eligible_only_on_live_forced_and_explicit_vibe_key(
+    clean_migration_env: dict[str, str], entrypoint: str, extra_env: dict[str, str]
+) -> None:
+    del clean_migration_env
+    config = build_test_vibe_config()
+    provider = _default_mistral()
+    vibe_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        organization_kind="I",
+        is_vibe_api_key=True,
+        api_key_scope="vibe",
+    )
+    live_variants = {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"}
+
+    assert (
+        await evaluate_oidc_migration_mode(
+            client_entrypoint=entrypoint,
+            config=config,
+            provider=provider,
+            whoami=vibe_whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            growthbook_variants=live_variants,
+            growthbook_variants_from_cache=False,
+            environ=extra_env,
+        )
+        == "forced"
+    )
+    # Cached "forced" is NEVER honored for VS Code.
+    assert (
+        await evaluate_oidc_migration_mode(
+            client_entrypoint=entrypoint,
+            config=config,
+            provider=provider,
+            whoami=vibe_whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            growthbook_variants=live_variants,
+            growthbook_variants_from_cache=True,
+            environ=extra_env,
+        )
+        is None
+    )
+    # CLI flag alone never triggers VS Code migration.
+    assert (
+        await evaluate_oidc_migration_mode(
+            client_entrypoint=entrypoint,
+            config=config,
+            provider=provider,
+            whoami=vibe_whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            growthbook_variants={ExperimentName.OIDC_MIGRATION_MODE.value: "forced"},
+            environ={**extra_env, OIDC_MIGRATION_MODE_ENV_VAR: "forced"},
+        )
+        is None
+    )
+    # Electron Desktop (no VIBE_EXTENSION_KEY_FALLBACK) never triggers migration.
+    assert (
+        await evaluate_oidc_migration_mode(
+            client_entrypoint="desktop",
+            config=config,
+            provider=provider,
+            whoami=vibe_whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            growthbook_variants=live_variants,
+            environ={},
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exclusion",
+    [
+        "payg_workspace_key",
+        "payg_even_with_cli_include_payg",
+        "legacy_backend_without_scope",
+        "codestral_key",
+        "malformed_is_vibe_api_key",
+        "private_org",
+        "custom_console",
+        "pinned_console",
+        "non_mistral_provider",
+        "ci_env",
+        "auth_mechanism_api_key_override",
+        "memory_token_store",
+        "already_on_oidc",
+        "persisted_oidc",
+    ],
+)
+async def test_vscode_forced_migration_enforces_all_safety_exclusions(
+    clean_migration_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, exclusion: str
+) -> None:
+    del clean_migration_env
+    config = build_test_vibe_config()
+    provider = _default_mistral()
+    whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        organization_kind="I",
+        is_vibe_api_key=True,
+        api_key_scope="vibe",
+    )
+    auth_mechanism = AuthMechanism.API_KEY
+    variants: dict[str, object] = {
+        ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"
+    }
+    environ: dict[str, str] = {}
+
+    if exclusion == "payg_workspace_key":
+        whoami = WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAYG",
+            organization_kind="I",
+            is_vibe_api_key=False,
+            api_key_scope="workspace",
+        )
+    elif exclusion == "payg_even_with_cli_include_payg":
+        whoami = WhoAmIResult(
+            plan_type=AccountPlanKind.API,
+            plan_name="PAYG",
+            organization_kind="I",
+            is_vibe_api_key=False,
+            api_key_scope="workspace",
+        )
+        variants[ExperimentName.OIDC_MIGRATION_INCLUDE_PAYG.value] = True
+        environ[OIDC_MIGRATION_INCLUDE_PAYG_ENV_VAR] = "true"
+    elif exclusion == "legacy_backend_without_scope":
+        whoami = WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="INDIVIDUAL",
+            organization_kind="I",
+        )
+    elif exclusion == "codestral_key":
+        whoami = WhoAmIResult(
+            plan_type=AccountPlanKind.MISTRAL_CODE,
+            plan_name="E",
+            organization_kind="I",
+            is_vibe_api_key=False,
+            api_key_scope="codestral",
+        )
+    elif exclusion == "malformed_is_vibe_api_key":
+        whoami = WhoAmIResult.from_whoami({
+            "plan_type": "CHAT",
+            "plan_name": "INDIVIDUAL",
+            "api_key_scope": "vibe",
+            "is_vibe_api_key": "true",
+        })
+    elif exclusion == "private_org":
+        whoami = WhoAmIResult(
+            plan_type=AccountPlanKind.CHAT,
+            plan_name="INDIVIDUAL",
+            organization_kind="P",
+            is_vibe_api_key=True,
+        )
+    elif exclusion == "custom_console":
+        config = build_test_vibe_config(
+            console_base_url="https://console.corp.internal"
+        )
+    elif exclusion == "pinned_console":
+        monkeypatch.setenv("VIBE_CUSTOM_CONSOLE_URL", "https://console.corp.internal")
+    elif exclusion == "non_mistral_provider":
+        provider = ProviderConfig(
+            name="openai",
+            api_base="https://api.openai.com/v1",
+            api_key_env_var="OPENAI_API_KEY",
+            backend=Backend.GENERIC,
+        )
+    elif exclusion == "ci_env":
+        environ["CI"] = "true"
+    elif exclusion == "auth_mechanism_api_key_override":
+        environ[AUTH_MECHANISM_ENV_VAR] = "api_key"
+    elif exclusion == "memory_token_store":
+        monkeypatch.setenv("VIBE_TOKEN_STORE", "memory")
+    elif exclusion == "already_on_oidc":
+        auth_mechanism = AuthMechanism.OIDC
+    elif exclusion == "persisted_oidc":
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+    assert (
+        await evaluate_oidc_migration_mode(
+            client_entrypoint="vscode",
+            config=config,
+            provider=provider,
+            whoami=whoami,
+            auth_mechanism=auth_mechanism,
+            credential_source=ProviderCredentialSourceKind.OS_KEYRING,
+            growthbook_variants=variants,
+            environ=environ,
+        )
+        is None
+    )
+
+
+def test_should_confirm_live_forced_migration_supports_vscode_and_excludes_desktop(
+    clean_migration_env: dict[str, str],
+) -> None:
+    del clean_migration_env
+    from vibe.setup.auth._oidc_migration import should_confirm_live_forced_migration
+
+    vscode_forced = {ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value: "forced"}
+    cli_forced = {ExperimentName.OIDC_MIGRATION_MODE.value: "forced"}
+    vibe_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.CHAT,
+        plan_name="INDIVIDUAL",
+        is_vibe_api_key=True,
+        api_key_scope="vibe",
+    )
+    payg_whoami = WhoAmIResult(
+        plan_type=AccountPlanKind.API,
+        plan_name="PAYG",
+        is_vibe_api_key=False,
+        api_key_scope="workspace",
+    )
+
+    assert should_confirm_live_forced_migration(
+        client_entrypoint="vscode",
+        variants=vscode_forced,
+        whoami=vibe_whoami,
+        environ={},
+    )
+    assert should_confirm_live_forced_migration(
+        client_entrypoint="desktop",
+        variants=vscode_forced,
+        whoami=vibe_whoami,
+        environ={VSCODE_EXTENSION_KEY_FALLBACK_ENV_VAR: "true"},
+    )
+    # Electron Desktop, PAYG keys, CLI-only flag, and env override do not confirm.
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="desktop",
+        variants=vscode_forced,
+        whoami=vibe_whoami,
+        environ={},
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="vscode",
+        variants=vscode_forced,
+        whoami=payg_whoami,
+        environ={},
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="vscode", variants=cli_forced, whoami=vibe_whoami, environ={}
+    )
+    assert not should_confirm_live_forced_migration(
+        client_entrypoint="vscode",
+        variants=vscode_forced,
+        whoami=vibe_whoami,
+        environ={VSCODE_OIDC_MIGRATION_MODE_ENV_VAR: "forced"},
     )

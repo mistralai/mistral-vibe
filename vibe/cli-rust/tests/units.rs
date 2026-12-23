@@ -410,6 +410,8 @@ mod observability_scrub;
 mod observability_sentry_filter;
 #[path = "units/oidc_device_fallback.rs"]
 mod oidc_device_fallback;
+#[path = "units/oidc_device_switch.rs"]
+mod oidc_device_switch;
 #[path = "units/oidc_migration.rs"]
 mod oidc_migration;
 #[path = "units/oidc_migration_forced.rs"]
@@ -460,6 +462,8 @@ mod option_hover;
 mod option_list;
 #[path = "units/org_picker.rs"]
 mod org_picker;
+#[path = "units/paragraph_lines.rs"]
+mod paragraph_lines;
 #[path = "units/paste_folds.rs"]
 mod paste_folds;
 #[path = "units/paste_image.rs"]

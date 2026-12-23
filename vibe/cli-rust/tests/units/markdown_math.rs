@@ -224,3 +224,34 @@ fn a_multi_byte_character_at_the_lookahead_window_end_does_not_panic() {
         ));
     }
 }
+
+#[test]
+fn display_dollars_inside_a_sentence_render_inline_when_they_hold_tex() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r"The ratio $$\frac{a}{b}$$ is clipped.",
+            "The ratio ((a)/(b)) is clipped.",
+        ),
+        (
+            r"- clip $$\frac{\pi}{\pi_{old}}$$ to $$1 \pm \epsilon$$",
+            "• clip ((π)/(π_(old))) to 1 ± ϵ",
+        ),
+        (r"$$\alpha^2$$ is the area", "α² is the area"),
+        ("Keep $$r_t$$ near one.", "Keep rₜ near one."),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(shown(source), *expected, "{source}");
+    }
+    for source in [
+        "Bash keeps $$ as the PID, so kill $$ ends it.",
+        "Run `echo $$` and $$ again.",
+        "Compare $$x$$ with $$y$$.",
+        "The shell's $$ expands in my_script before the next $$ runs.",
+        "Both $$ go to x^2 and $$ is the PID.",
+        r"Both $$ log to C:\Users and $$ is the PID.",
+        r"The ratio $$\unknown{a}$$ stays.",
+        "Then $$\n\\alpha\n$$ spans lines.",
+    ] {
+        assert!(shown(source).contains("$$"), "{source}");
+    }
+}

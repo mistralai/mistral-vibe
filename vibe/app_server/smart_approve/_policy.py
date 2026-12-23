@@ -37,6 +37,7 @@ from vibe.app_server.approvals.policy import (
     Settlement,
 )
 from vibe.app_server.smart_approve._classifier import Classifier
+from vibe.app_server.smart_approve._guards import guard_of, printable
 from vibe.app_server.smart_approve._prompt import CLASSIFIER_PROMPT_VERSION
 from vibe.app_server.smart_approve._protected_paths import (
     protected_target,
@@ -236,20 +237,18 @@ class SmartApprovePolicy:
             protected = _allowed_protected_target(call, rules)
             if protected is not None:
                 return _Pending(
-                    AskUser(
-                        protected_write_reason(call.tool_id, _printable(protected))
-                    ),
+                    AskUser(protected_write_reason(call.tool_id, printable(protected))),
                     classification=None,
                 )
             if rules.git_hold is not None:
                 return _Pending(
-                    AskUser(_printable(rules.git_hold.reason)), classification=None
+                    AskUser(printable(rules.git_hold.reason)), classification=None
                 )
             state.streak = 0
             return _Pending(Allow(RULES_NOTE), classification=None)
         if rules.git_hold is not None and not rules.git_hold.can_remember:
             return _Pending(
-                AskUser(_printable(rules.git_hold.reason)), classification=None
+                AskUser(printable(rules.git_hold.reason)), classification=None
             )
         state.streak = 0
         granted = Classification(
@@ -444,38 +443,8 @@ def _guarded_reason(call: GatedCall, rules: RuleOutcome) -> str | None:
     as a file-tool write there would: the classifier reads a command as text. So
     does a write the Host cannot place before the command runs.
     """
-    write_guard = _write_guard(call, rules)
-    # Held for a write, the user still learns the call prints secrets.
-    dump_guard = (
-        _secret_dump_reason(call.tool_id, rules.secret_dump)
-        if rules.secret_dump is not None
-        else None
-    )
-    return " ".join(reason for reason in (write_guard, dump_guard) if reason) or None
-
-
-def _write_guard(call: GatedCall, rules: RuleOutcome) -> str | None:
-    protected = protected_target(
-        call.tool_id,
-        call.arguments,
-        shell_read_allowlisted=rules.shell_read_allowlisted,
-    )
-    if protected is not None:
-        return protected_write_reason(call.tool_id, _printable(protected))
-    if rules.shell_write_paths:
-        outside = rules.shell_write_paths[0]
-        return (
-            f"This writes {_printable(outside)}, outside the session's writable roots."
-        )
-    if rules.unplaced_shell_writes:
-        unplaced = rules.unplaced_shell_writes[0]
-        return (
-            f"This writes {_printable(unplaced)}, which cannot be checked against "
-            "the session's writable roots before it runs."
-        )
-    if rules.git_hold is not None:
-        return _printable(rules.git_hold.reason)
-    return None
+    guard = guard_of(call, rules)
+    return None if guard is None else guard.reason
 
 
 def _allowed_protected_target(call: GatedCall, rules: RuleOutcome) -> str | None:
@@ -500,22 +469,6 @@ def _also(reason: str, guarded: str) -> str:
     if guarded.startswith("This "):
         guarded = "t" + guarded[1:]
     return f"{lead} Also: {guarded}"
-
-
-def _secret_dump_reason(tool_name: str, dump: str) -> str:
-    """Why a call touching ``dump`` goes to the user."""
-    text = _printable(dump)
-    if tool_name == "file_system.read_file":
-        return f"This {text}."
-    return f"This command {text}."
-
-
-def _printable(value: object) -> str:
-    """``value`` with control characters escaped, so it cannot drive a terminal."""
-    return "".join(
-        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
-        for char in str(value)
-    )
 
 
 def _call_key(call: GatedCall) -> tuple[str, str]:

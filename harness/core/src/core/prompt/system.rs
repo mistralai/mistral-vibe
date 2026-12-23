@@ -112,13 +112,17 @@ fn build_generic_system_prompt(config: &HarnessConfig) -> String {
     }
     // An agent that cannot create children reads only the guidance for the tools it has.
     let agent_tools = &config.settings.tools.subagents;
-    if agent_tools.can_spawn() {
+    if agent_tools.can_spawn() && !agent_tools.at_depth_limit() {
         let prompts = &config.settings.prompts.agent_tools;
         let mut guidance = vec![prompts.guidance_intro.as_str()];
         if agent_tools.can_list_configs() {
             guidance.push(&prompts.list_configs_guidance);
         }
         guidance.push(&prompts.guidance);
+        let limits = prompts.spawn_limits_guidance(agent_tools);
+        if let Some(limits) = limits.as_deref() {
+            guidance.push(limits);
+        }
         guidance.push(if agent_tools.children_wake_idle_parent() {
             &prompts.results_wake_guidance
         } else {
@@ -138,14 +142,13 @@ fn build_generic_system_prompt(config: &HarnessConfig) -> String {
         }
         sections.push(section);
     } else if agent_tools.is_enabled() {
-        sections.push(
-            config
-                .settings
-                .prompts
-                .agent_tools
-                .messaging_guidance
-                .clone(),
-        );
+        let prompts = &config.settings.prompts.agent_tools;
+        let mut section = prompts.messaging_guidance.clone();
+        if let Some(depth_limit) = prompts.messaging_depth_limit_guidance(agent_tools) {
+            section.push(' ');
+            section.push_str(&depth_limit);
+        }
+        sections.push(section);
     }
     if skills_on {
         sections.push(skills::rules_prompt_section(config));
@@ -222,6 +225,120 @@ mod tests {
         assert!(leaf_prompt.contains(&prompts.messaging_guidance));
         assert!(!leaf_prompt.contains("list_configs"));
         assert!(!leaf_prompt.contains("spawn"));
+    }
+    #[test]
+    fn spawning_agents_guidance_renders_configured_concurrency_and_depth_limits() {
+        let prompt_for = |subagents: serde_json::Value| {
+            let mut config = config();
+            config.settings.tools.subagents = serde_json::from_value(subagents).unwrap();
+            build_generic_system_prompt(&config)
+        };
+
+        let root_shallow = prompt_for(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 10,
+            "max_depth": 1,
+            "current_depth": 0,
+        }));
+        let root_deep = prompt_for(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 4,
+            "max_depth": 3,
+            "current_depth": 0,
+        }));
+        let root_two = prompt_for(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 4,
+            "max_depth": 2,
+            "current_depth": 0,
+        }));
+        let mid_level = prompt_for(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 4,
+            "max_depth": 2,
+            "current_depth": 1,
+        }));
+        let lowered_depth = prompt_for(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 4,
+            "max_depth": 1,
+            "current_depth": 1,
+        }));
+        let omitted = prompt_for(json!({"mode": "enabled"}));
+
+        assert!(root_shallow.contains("Limit on concurrent subagents in this Session Tree: 10."));
+        assert!(root_shallow.contains(
+            "This tree-wide budget counts active non-root turns across the tree (including your own turn and active non-root ancestors if you are a subagent)."
+        ));
+        assert!(root_shallow.contains("A spawn past this limit is refused, not queued;"));
+        assert!(!root_shallow.contains("reserves the name"));
+        assert!(root_shallow.contains(
+            "Subagent depth limit below '/root': 1. Subagents you start cannot start subagents of their own."
+        ));
+
+        assert!(root_deep.contains("Limit on concurrent subagents in this Session Tree: 4."));
+        assert!(root_deep.contains(
+            "Subagent depth limit below '/root': 3. Subagents at depth 3 below '/root' cannot start subagents of their own."
+        ));
+
+        assert_eq!(mid_level, root_two);
+        assert!(mid_level.contains("Limit on concurrent subagents in this Session Tree: 4."));
+        assert!(mid_level.contains(
+            "Subagent depth limit below '/root': 2. Subagents at depth 2 below '/root' cannot start subagents of their own."
+        ));
+
+        assert!(lowered_depth.contains("You cannot start child agents (subagents)."));
+        assert!(lowered_depth.contains(
+            "Subagent depth limit below '/root': 1. You are at the depth limit and cannot start subagents"
+        ));
+        assert!(!lowered_depth.contains("You can start child agents"));
+        assert!(!lowered_depth.contains("A child is cheap"));
+        assert!(!lowered_depth.contains("Limit on concurrent subagents"));
+
+        assert!(!omitted.contains("Limit on concurrent subagents"));
+        assert!(!omitted.contains("Subagent depth limit"));
+    }
+    #[test]
+    fn depth_limited_messaging_agent_is_told_it_cannot_start_subagents() {
+        let prompt_for = |subagents: serde_json::Value| {
+            let mut config = config();
+            config.settings.tools.subagents = serde_json::from_value(subagents).unwrap();
+            build_generic_system_prompt(&config)
+        };
+
+        let at_depth_one = prompt_for(json!({
+            "mode": "enabled",
+            "operations": ["send_message"],
+            "concurrent_child_turn_limit": 10,
+            "max_depth": 1,
+            "current_depth": 1,
+        }));
+        let at_depth_two = prompt_for(json!({
+            "mode": "enabled",
+            "operations": ["send_message"],
+            "max_depth": 2,
+            "current_depth": 2,
+        }));
+        let disabled_below_limit = prompt_for(json!({
+            "mode": "enabled",
+            "operations": ["send_message"],
+            "max_depth": 2,
+            "current_depth": 1,
+        }));
+
+        assert!(at_depth_one.contains("You cannot start child agents (subagents)."));
+        assert!(at_depth_one.contains("messaging an unknown agent path does not create an agent"));
+        assert!(at_depth_one.contains(
+            "Subagent depth limit below '/root': 1. You are at the depth limit and cannot start subagents; do the work yourself or report back to your parent."
+        ));
+        assert!(!at_depth_one.contains("spawn"));
+
+        assert!(at_depth_two.contains(
+            "Subagent depth limit below '/root': 2. You are at the depth limit and cannot start subagents"
+        ));
+
+        assert!(disabled_below_limit.contains("You cannot start child agents (subagents)."));
+        assert!(!disabled_below_limit.contains("at the depth limit"));
     }
     /// *Prepare*: Two agents that can create children, one with `list_configs` and one without.
     /// *Do*: Build both system prompts.

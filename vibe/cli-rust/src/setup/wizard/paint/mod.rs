@@ -51,6 +51,8 @@ pub fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Re
     let shell_key_override = wizard.context.shell_key_override.clone();
     let oidc_active = wizard.context.uses_oidc(true);
     let device_flow = wizard.context.uses_oidc_device_flow();
+    let offers_device_option = wizard.offers_device_code_option();
+    let target_device_flow = !offers_device_option && device_flow;
     let mut preview_box = None;
     match wizard.screen {
         Screen::Welcome => welcome::draw(wizard, f, area),
@@ -84,7 +86,7 @@ pub fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Re
                 auth_selected,
                 "Welcome to Mistral Vibe",
                 "Choose your sign in method",
-                Cow::Borrowed(options::auth_opts(device_flow)),
+                Cow::Borrowed(options::auth_opts(offers_device_option, device_flow)),
                 &chat_frame,
                 None,
                 notice.as_deref(),
@@ -104,9 +106,9 @@ pub fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Re
                 f,
                 area,
                 target_selected,
-                options::sign_in_target_title(device_flow),
+                options::sign_in_target_title(target_device_flow),
                 "Where do you sign in?",
-                Cow::Borrowed(options::target_opts(device_flow)),
+                Cow::Borrowed(options::target_opts(target_device_flow)),
                 &chat_frame,
                 override_warning.as_deref(),
                 notice.as_deref(),

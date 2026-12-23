@@ -49,6 +49,15 @@ def test_model_system_prompts_is_only_eligible_on_the_unified_surface() -> None:
     )
 
 
+def test_minimal_harness_prompt_is_only_eligible_on_the_unified_surface() -> None:
+    assert is_exposure_eligible(
+        ExperimentName.MINIMAL_HARNESS_PROMPT, ExperimentSurface.UNIFIED
+    )
+    assert not is_exposure_eligible(
+        ExperimentName.MINIMAL_HARNESS_PROMPT, ExperimentSurface.LEGACY
+    )
+
+
 def test_a_suppressed_exposure_says_which_experiment_and_surface(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

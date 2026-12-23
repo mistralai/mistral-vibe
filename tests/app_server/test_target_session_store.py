@@ -1911,16 +1911,25 @@ async def test_session_credentials_switch_to_resuming_client_for_subagents() -> 
 
 
 @pytest.mark.asyncio
-async def test_by_completion_preserves_vertex_google_token_and_per_provider_routes(
+async def test_by_completion_routes_vertex_with_headers_and_preserves_fallbacks(
     tmp_path: Path,
 ) -> None:
     from vibe.app_server._vertex_credentials import GOOGLE_TOKEN_CREDENTIAL
 
+    vertex_provider = ProviderConfig(
+        name="vertex",
+        api_base="https://us-east5-aiplatform.googleapis.com/v1",
+        api_style="vertex-anthropic",
+        project_id="a-project",
+        region="us-east5",
+        extra_headers={"X-Vertex": "1"},
+    )
     store = _store.TargetSessionStore(cast(Any, None), tmp_path / "s")
     ctx = cast(
         Any,
         _FakeContext(
-            [*_PROVIDERS, _ANTHROPIC_PROVIDER], lambda name: _FakeOwner(token=name)
+            [*_PROVIDERS, _ANTHROPIC_PROVIDER, vertex_provider],
+            lambda name: _FakeOwner(token=name),
         ),
     )
     store._set_credentials("root", ctx, "mistral")
@@ -1941,8 +1950,22 @@ async def test_by_completion_preserves_vertex_google_token_and_per_provider_rout
         "project_id": "a-project",
         "region": "us-east5",
     })
+    assert await _snapshot(binding.provider_credentials.for_completion(vertex_cfg)) == (
+        "vertex",
+        {"X-Vertex": "1"},
+    )
+    unconfigured = binding.provider_credentials.for_completion(
+        _route_cfg({
+            "type": "vertex_anthropic",
+            "project_id": "other",
+            "region": "us-east5",
+        })
+    )
+    assert unconfigured is not None and isinstance(
+        await unconfigured.resolve(), _store.target_credentials.ProviderAuthRequired
+    )
     assert (
-        binding.provider_credentials.for_completion(vertex_cfg)
+        _store._by_completion(None).for_completion(vertex_cfg)
         is GOOGLE_TOKEN_CREDENTIAL
     )
     mistral_delegate = binding.provider_credentials.for_completion(_route_cfg(_MISTRAL))

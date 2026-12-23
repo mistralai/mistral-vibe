@@ -228,9 +228,7 @@ class ResolvedCredentialProvider:
         return await self.source.reject(target, observed=observed, reason=reason)
 
     def auth_telemetry(self) -> AuthTelemetry | None:
-        if isinstance(self.source, AuthTelemetryProvider):
-            return self.source.auth_telemetry()
-        return None
+        return auth_telemetry_for(self.source, self.target.base_url)
 
 
 @runtime_checkable
@@ -246,6 +244,42 @@ class CachedPrincipal(Protocol):
         yet, and the caller then reads and writes no cache.
         """
         ...
+
+
+@runtime_checkable
+class TargetCachedPrincipal(Protocol):
+    """A ``CachedPrincipal`` whose principal depends on the target URL."""
+
+    def cached_principal_for(self, base_url: str) -> str | None: ...
+
+
+@runtime_checkable
+class TargetAuthTelemetryProvider(Protocol):
+    """An ``AuthTelemetryProvider`` whose metadata depends on the target URL."""
+
+    def auth_telemetry_for(self, base_url: str) -> AuthTelemetry | None: ...
+
+
+def cached_principal_for(
+    credentials: PlatformCredentialProvider, base_url: str
+) -> str | None:
+    """Cached principal for ``base_url``, preferring target-aware providers."""
+    if isinstance(credentials, TargetCachedPrincipal):
+        return credentials.cached_principal_for(base_url)
+    if isinstance(credentials, CachedPrincipal):
+        return credentials.cached_principal()
+    return None
+
+
+def auth_telemetry_for(
+    credentials: PlatformCredentialProvider, base_url: str
+) -> AuthTelemetry | None:
+    """Auth telemetry for ``base_url``, preferring target-aware providers."""
+    if isinstance(credentials, TargetAuthTelemetryProvider):
+        return credentials.auth_telemetry_for(base_url)
+    if isinstance(credentials, AuthTelemetryProvider):
+        return credentials.auth_telemetry()
+    return None
 
 
 @runtime_checkable
@@ -318,9 +352,13 @@ __all__ = [
     "PlatformCredentialResult",
     "PlatformCredentialSnapshot",
     "PlatformCredentialTarget",
+    "TargetAuthTelemetryProvider",
+    "TargetCachedPrincipal",
     "TelemetryAuthMechanism",
     "TelemetryAuthMechanismSource",
     "TelemetryCredentialSource",
+    "auth_telemetry_for",
+    "cached_principal_for",
     "conflicting_oidc_api_key",
     "is_mistral_platform_host",
 ]

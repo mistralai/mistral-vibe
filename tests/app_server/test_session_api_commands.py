@@ -876,6 +876,8 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "permission_resolver",
     "tool_policy",
     "process_authority",
+    # Process ownership is session policy, independent of the model route.
+    "release_processes_on_completion",
     "project_id",
     "provided_tool_mode",
     "declared_tool_mode",

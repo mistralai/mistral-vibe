@@ -120,10 +120,12 @@ class UpdateGoalArgs(BaseModel):
 
     status: ModelGoalStatus = Field(
         description=(
-            "complete: every requirement is met and checked. blocked: the same "
-            "blocker stopped progress for 3 goal turns in a row and only the user "
-            "or an external change can lift it. paused: only when the user "
-            "explicitly asked to pause the goal."
+            "complete: every requirement is met and checked, and no required work "
+            "remains. blocked: the same blocker stopped progress for 3 goal turns "
+            "in a row, counting the turn that started the goal, and only the user "
+            "or an external change can lift it; after "
+            "the user resumes a blocked goal, the count starts again. paused: only "
+            "when the user explicitly asked to pause the goal."
         )
     )
 
@@ -162,15 +164,22 @@ CREATE_GOAL_TOOL_DESCRIPTION = (
 )
 UPDATE_GOAL_TOOL_DESCRIPTION = (
     "End the active goal. Mark it complete only after checking every requirement "
-    "of the objective against real evidence. Mark it blocked only when the same "
-    "blocker stopped progress for 3 goal turns in a row. Pause it only when the "
-    "user explicitly asked. Never end a goal to make room for another one. Any "
-    "other change belongs to the user."
+    "of the objective against real evidence, when no required work remains; "
+    "never because the budget is nearly spent or because you are stopping work. "
+    "Mark it blocked only when the same blocker stopped progress for 3 goal turns "
+    "in a row, counting the turn that started the goal, and only the user or an "
+    "external change can lift it; once that holds, mark it blocked instead of "
+    "reporting the blocker again. After the user resumes a blocked goal, the "
+    "count starts again. Never mark it blocked only because the work is hard, "
+    "slow, uncertain or would benefit from clarification. Pause it only when the "
+    "user explicitly asked, then stop working on the goal. Resuming the goal and "
+    "its budget and usage limits belong to the user and to Vibe."
 )
 
 _COMPLETION_REPORT = (
     "The goal is complete. In your final answer, report each requirement of the "
-    "objective with the evidence that it is met, then the tokens and time used."
+    "objective with the evidence that it is met, then the tokens and time used, "
+    "and the cost when the goal has a cost budget."
 )
 
 
@@ -498,8 +507,10 @@ def _require_current_objective(
 ) -> None:
     """Refuse a completion from a turn that worked on an older objective.
 
-    The user may edit the objective while a turn runs; the model only reads
-    the edit before its next turn, so it would check the wrong requirements.
+    The user may edit the objective while a turn runs, and the model may
+    answer before it reads the edit, so it would check the wrong requirements.
+    The refusal holds for the rest of the turn; the next turn is bound to the
+    new objective.
     """
     bound = accounting.turns.get(turn_id) if turn_id is not None else None
     if (
@@ -511,8 +522,10 @@ def _require_current_objective(
     raise GoalError(
         "conflict",
         "The user changed the goal objective while you worked (now revision "
-        f"{goal.objective_revision}), so the goal is not complete yet. Check "
-        "every requirement of the new objective, then call update_goal again:\n"
+        f"{goal.objective_revision}), so this turn cannot complete the goal. Stop "
+        "working on the previous objective and end this turn. The next "
+        "continuation can complete the goal once every requirement of the new "
+        "objective is checked:\n"
         f"<goal_objective>\n{escape(goal.objective, quote=False)}\n"
         "</goal_objective>",
     )

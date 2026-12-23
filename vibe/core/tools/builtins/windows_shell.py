@@ -19,11 +19,16 @@ from vibe.core.tools.builtins._powershell_lexer import (
     split_powershell_arguments,
     split_powershell_commands,
 )
+from vibe.core.tools.builtins._shell_command_policy import (
+    analyze_shell_command_policy,
+    git_operands,
+)
 from vibe.core.tools.builtins._shell_permission_analysis import RedirectWrite
 from vibe.core.tools.builtins.bash import (
     BashToolConfig,
     CapturedShellResult,
     SensitiveReadPaths,
+    _compares_two_directories,
     _is_working_directory_command,
 )
 from vibe.core.tools.builtins.experimental_bash import (
@@ -558,6 +563,9 @@ def _analyze_windows_paths(
                             _windows_reader_command(executable), pipe_sources[index]
                         )
                     )
+                    or _windows_compares_two_directories(
+                        executable, arguments, read_paths, command_cwd
+                    )
                 )
             )
             for token, literal in read_paths:
@@ -764,6 +772,12 @@ def _windows_read_path_inventory(
 def _windows_native_read_path_inventory(
     command: str, arguments: list[str]
 ) -> tuple[list[tuple[str, bool]], bool] | None:
+    if command == "git":
+        policy = analyze_shell_command_policy([command, *arguments])
+        if not policy.inspect_positional_paths:
+            return None
+        read_paths = [*policy.option_path_values, *git_operands(arguments)]
+        return [(token, True) for token in read_paths], policy.reads_recursively
     if command not in {"type", "more", "findstr"}:
         return None
     # Native readers' option and wildcard binding differs from cmdlets.
@@ -775,6 +789,36 @@ def _windows_native_read_path_inventory(
     ):
         return [], True
     return [(token, True) for token in arguments[int(command == "findstr") :]], False
+
+
+def _windows_compares_two_directories(
+    executable: str,
+    arguments: list[str],
+    read_paths: list[tuple[str, bool]],
+    command_cwd: Path,
+) -> bool:
+    if _windows_reader_command(executable) != "git":
+        return False
+    policy = analyze_shell_command_policy(["git", *arguments])
+    if not policy.compares_directories:
+        return False
+    first = policy.first_compared_path
+    return _compares_two_directories(
+        None if first is None else _windows_known_targets(first, True, command_cwd),
+        [
+            _windows_known_targets(token, literal, command_cwd) or set()
+            for token, literal in read_paths
+        ],
+    )
+
+
+def _windows_known_targets(
+    token: str, literal: bool, command_cwd: Path
+) -> set[Path] | None:
+    targets, unknowable = _windows_sensitive_targets(
+        token, literal=literal, command_cwd=command_cwd
+    )
+    return None if unknowable else {Path(target) for target in targets}
 
 
 def _windows_sensitive_targets(
@@ -840,6 +884,8 @@ class WindowsShellArgs(BaseModel):
 class WindowsShellPermissionMixin[ConfigT: BashToolConfig](
     _BashPermissionMixin[ConfigT]
 ):
+    _EXPANDS_POSIX_GLOBS: ClassVar[bool] = False
+
     def _find_denylist_match(self, command: str) -> str | None:
         return next(
             (

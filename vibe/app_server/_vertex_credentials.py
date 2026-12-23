@@ -14,6 +14,9 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from typing import Literal
+
     from mistralai.vibe.harness.runtime.completion.credentials import (
         ProviderCredentialResult,
         ProviderRejectionReason,
@@ -117,6 +120,16 @@ def clear_vertex_credentials() -> None:
     _shared().invalidate()
 
 
+def classify_google_auth_error(
+    exc: BaseException,
+) -> tuple[Literal["unavailable", "missing"], str]:
+    from google.auth.exceptions import TransportError
+
+    if isinstance(exc, TransportError) or getattr(exc, "retryable", False):
+        return ("unavailable", f"Could not reach Google for a Vertex AI token: {exc}")
+    return ("missing", f"No Google credentials for Vertex AI: {exc}")
+
+
 class GoogleTokenCredential:
     """The target runtime's credential for Vertex AI calls: the process's
     Google token, whatever provider the Session runs on, so no other
@@ -124,6 +137,9 @@ class GoogleTokenCredential:
     mints a new one; a 403 keeps it, as a new token cannot lift a refusal of
     the project or the request.
     """
+
+    def __init__(self, *, extra_headers: Mapping[str, str] | None = None) -> None:
+        self._extra_headers = dict(extra_headers) if extra_headers else {}
 
     async def resolve(self) -> ProviderCredentialResult:
         from mistralai.vibe.harness.runtime.completion.credentials import (
@@ -136,22 +152,13 @@ class GoogleTokenCredential:
         except Exception as exc:
             # As the target runtime's own Google credential: a token Google
             # could not be reached for is waited for and retried, not refused.
-            from google.auth.exceptions import TransportError
-
-            if isinstance(exc, TransportError) or getattr(exc, "retryable", False):
-                return ProviderAuthRequired(
-                    reason="unavailable",
-                    provider="vertex",
-                    message=f"Could not reach Google for a Vertex AI token: {exc}",
-                )
+            reason, message = classify_google_auth_error(exc)
             return ProviderAuthRequired(
-                reason="missing",
-                provider="vertex",
-                message=f"No Google credentials for Vertex AI: {exc}",
+                reason=reason, provider="vertex", message=message
             )
         return ProviderCredentialSnapshot(
             token=token,
-            headers={},
+            headers=self._extra_headers,
             revision=f"vertex:{sha256(token.encode()).hexdigest()[:16]}",
         )
 
@@ -171,6 +178,7 @@ __all__ = [
     "VERTEX_CREDENTIALS",
     "GoogleTokenCredential",
     "VertexCredentials",
+    "classify_google_auth_error",
     "clear_vertex_credentials",
     "vertex_access_token",
 ]

@@ -4939,9 +4939,16 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
     async def _check_oidc_migration_eligibility(
         self, client_info: ClientInfo
     ) -> OidcMigrationEligibility:
-        from vibe.setup.auth._oidc_migration import OidcMigrationEligibility
+        from vibe.setup.auth._oidc_migration import (
+            OidcMigrationEligibility,
+            is_vscode_migration_entrypoint,
+        )
 
-        if client_info.entrypoint != "cli" or self._root is None:
+        env = None if self._environment is None else self._environment.vars
+        if (
+            client_info.entrypoint != "cli"
+            and not is_vscode_migration_entrypoint(client_info.entrypoint, environ=env)
+        ) or self._root is None:
             return OidcMigrationEligibility(eligible=False)
         if not isinstance(self._root, SessionBackendOidcMigration):
             return OidcMigrationEligibility(eligible=False)

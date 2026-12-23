@@ -1161,3 +1161,166 @@ async def test_screenshot_guidance_follows_whether_the_model_sees_images(
     )
 
     assert (IMAGE_GUIDANCE in instructions) is supports_images
+
+
+@pytest.mark.asyncio
+async def test_minimal_harness_prompt_omits_surface_block_through_the_cache(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A shared `WorkspaceAssetsCache` and two configs differing
+    only in `vibe_cli_minimal_harness_prompt`.
+    *Do*: Build Unified system instructions for both through the same cache.
+    *Assert*: Control keeps `Surface: Vibe CLI`; treatment omits it without
+    reading the cached control prompt.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._workspace_assets import WorkspaceAssetsCache
+
+    cache = WorkspaceAssetsCache()
+    harness_files = HarnessFilesManager(sources=()).for_session(tmp_path)
+    off_cfg = await _config_with_growthbook({})
+    on_cfg = await _config_with_growthbook({
+        ExperimentName.MINIMAL_HARNESS_PROMPT.value: True
+    })
+
+    off_prompt = runtime_module._build_unified_system_instructions(
+        off_cfg, harness_files, cwd=tmp_path, surface="cli", workspace_assets=cache
+    )
+    on_prompt = runtime_module._build_unified_system_instructions(
+        on_cfg, harness_files, cwd=tmp_path, surface="cli", workspace_assets=cache
+    )
+
+    assert "### Surface: Vibe CLI" in off_prompt
+    assert "### Surface: Vibe CLI" not in on_prompt
+
+
+def test_session_builtin_plugin_roots_drops_only_packaged_self_help_when_minimal(
+    tmp_path: Path,
+) -> None:
+    from vibe.app_server._plugins import (
+        packaged_builtin_plugin_roots,
+        packaged_cli_plugin_root,
+        session_builtin_plugin_roots,
+    )
+
+    desktop_plugin_root = tmp_path / "desktop-feature-plugins"
+    desktop_plugin_root.mkdir()
+    all_roots = [
+        *packaged_builtin_plugin_roots(),
+        packaged_cli_plugin_root(),
+        desktop_plugin_root,
+    ]
+
+    assert (
+        session_builtin_plugin_roots(all_roots, minimal_harness_prompt=False)
+        == all_roots
+    )
+    assert session_builtin_plugin_roots(all_roots, minimal_harness_prompt=True) == [
+        desktop_plugin_root
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened_minimal", [False, True])
+async def test_minimal_harness_prompt_stays_pinned_after_mid_session_growthbook_flip(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    opened_minimal: bool,
+) -> None:
+    """*Prepare*: A session context opened with `vibe_cli_minimal_harness_prompt`
+    set to `opened_minimal`.
+    *Do*: Flip the flag in the live GrowthBook layer and derive config again.
+    *Assert*: Guidance and surface instructions keep the session-open value so
+    they never split from the session's resolved plugins.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
+    from vibe.app_server.protocol import SessionOptions
+    from vibe.core.config.layers.growthbook import set_variants_and_reload
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    config_file = config_dir / "config.toml"
+    cfg = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    cfg["enable_telemetry"] = True
+    cfg["experiments"] = {"enable": True, "api_host": ""}
+    config_file.write_text(tomli_w.dumps(cfg), encoding="utf-8")
+    orchestrator = await build_default_orchestrator()
+    response = EvalResponse.model_validate({
+        "features": {
+            ExperimentName.MINIMAL_HARNESS_PROMPT.value: {
+                "defaultValue": False,
+                "rules": [{"force": opened_minimal}],
+            }
+        }
+    })
+    experiments_cache.store_cached_eval_response(orchestrator.config, response)
+
+    process = HarnessProcess(services=process_services)
+    try:
+        context = await process.build_unified_session_context(
+            SessionOptions(cwd=str(tmp_path))
+        )
+        layer = context.config_orchestrator.get_layer(GrowthbookLayer.NAME)
+        assert isinstance(layer, GrowthbookLayer)
+        await set_variants_and_reload(
+            context.config_orchestrator,
+            layer,
+            {ExperimentName.MINIMAL_HARNESS_PROMPT.value: not opened_minimal},
+        )
+        derivation = context.derive(UnifiedSessionSettings())
+    finally:
+        await process.close()
+
+    expected_guidance = "none" if opened_minimal else "stock"
+    assert derivation.core_config.settings.prompts.guidance == expected_guidance
+    assert ("### Surface:" in derivation.core_config.system_instructions) is (
+        not opened_minimal
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minimal", [False, True])
+async def test_minimal_harness_prompt_omits_stock_guidance_surface_and_self_help_plugins(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    minimal: bool,
+) -> None:
+    """*Prepare*: Cached GrowthBook sets `vibe_cli_minimal_harness_prompt` to
+    `minimal`.
+    *Do*: Start a session and run one turn through the Unified app server.
+    *Assert*: Control keeps the harness stock guidance, surface wrapper, and
+    packaged self-help plugin skills; treatment omits all three.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["enable_telemetry"] = True
+    config["experiments"] = {"enable": True, "api_host": ""}
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    orchestrator = await build_default_orchestrator()
+    response = EvalResponse.model_validate({
+        "features": {
+            ExperimentName.MINIMAL_HARNESS_PROMPT.value: {
+                "defaultValue": False,
+                "rules": [{"force": minimal}],
+            }
+        }
+    })
+    experiments_cache.store_cached_eval_response(orchestrator.config, response)
+
+    recording = _RecordingModel()
+    monkeypatch.setattr(EXECUTE_COMPLETION, recording)
+
+    async with _client(process_services) as client:
+        session_id = await _start_session(client, tmp_path)
+        await _run_turn(client, session_id, "hi")
+
+    (request,) = recording.agent_requests
+    assert ("### Surface:" in request.system) is (not minimal)
+    assert ("## Autonomy and initiative" in request.system) is (not minimal)
+    assert ("vibe:vibe" in request.system) is (not minimal)

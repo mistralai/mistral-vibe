@@ -54321,6 +54321,93 @@ async def test_a_session_whose_first_action_is_a_goal_is_saved_and_seated(
         await host.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_goal_notes_sent_into_a_running_turn_land_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A running turn, and a runtime slow to take the first note.
+    *Do*: Send two goal notes into the turn, one right after the other.
+    *Assert*: They reach the runtime in the order they were sent, so an older
+    objective never lands after a newer one.
+    """
+    # Prepare
+    host, backend = await _goal_backend(tmp_path)
+    sent: list[str] = []
+
+    async def steer_context(_session_id: str, _turn_id: str, text: str) -> None:
+        if text == "first":
+            await asyncio.sleep(0.05)
+        sent.append(text)
+
+    monkeypatch.setattr(backend._commands, "steer_context", steer_context)
+    try:
+        monkeypatch.setattr(backend._session, "active_turn_id", "turn-1", raising=False)
+        # Do
+        assert backend.steer_model("first", turn_id="turn-1")
+        assert backend.steer_model("second", turn_id="turn-1")
+        async with asyncio.timeout(5):
+            while len(sent) < 2:
+                await asyncio.sleep(0.01)
+
+        # Assert
+        assert sent == ["first", "second"]
+    finally:
+        monkeypatch.undo()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turn_id", "rejected", "sent", "missed"),
+    [
+        pytest.param("turn-1", False, ["note"], False, id="taken"),
+        pytest.param("turn-1", True, ["note"], True, id="rejected"),
+        pytest.param("turn-0", False, [], False, id="not the running turn"),
+    ],
+)
+async def test_a_goal_note_goes_only_into_the_turn_it_names(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    turn_id: str,
+    rejected: bool,
+    sent: list[str],
+    missed: bool,
+) -> None:
+    """*Prepare*: A running turn, and a runtime that takes or rejects notes.
+    *Do*: Send a goal note into a turn.
+    *Assert*: A note for another turn is not sent; a rejected one is reported
+    missed.
+    """
+    # Prepare
+    host, backend = await _goal_backend(tmp_path)
+    steered: list[str] = []
+    misses: list[bool] = []
+
+    async def steer_context(_session_id: str, _turn_id: str, text: str) -> None:
+        steered.append(text)
+        if rejected:
+            raise SessionBackendError(ProtocolErrorCode.STALE_TURN, "turn ended")
+
+    monkeypatch.setattr(backend._commands, "steer_context", steer_context)
+    try:
+        monkeypatch.setattr(backend._session, "active_turn_id", "turn-1", raising=False)
+
+        # Do
+        steering = backend.steer_model(
+            "note", turn_id=turn_id, on_missed=lambda: misses.append(True)
+        )
+        async with asyncio.timeout(5):
+            await asyncio.gather(*list(backend._background_announcements))
+
+        # Assert
+        assert steering is bool(sent)
+        assert steered == sent
+        assert bool(misses) is missed
+    finally:
+        monkeypatch.undo()
+        await host.shutdown()
+
+
 async def _goal_backend(tmp_path: Path) -> tuple[Any, Any]:
     host = _harness_backend_host(
         build_test_vibe_config(

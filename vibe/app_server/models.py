@@ -1187,8 +1187,9 @@ class GoalNoticeDetail(ProtocolModel):
     tokens_used: int = 0
     token_budget: int | None = None
     time_used_seconds: int = 0
-    # The turn error that stopped the goal, bounded, on ``blocked`` by a
-    # failed turn.
+    # On ``blocked``: why the goal was blocked and what to do next, bounded;
+    # the failed turn's error for ``turn_failed``. Clients show a blocked
+    # notice's reason only when this is set.
     error: str | None = None
     # The turn whose tool call set the goal, on a ``set`` the model made. The
     # notice entry itself stays without a turn, placed by its time; the user's

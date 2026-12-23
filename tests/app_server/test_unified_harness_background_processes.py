@@ -5,7 +5,9 @@ import base64
 from collections.abc import AsyncIterator
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import signal
 import sys
 from typing import Any, Literal, cast
 
@@ -470,12 +472,89 @@ async def test_vibe_host_shutdown_stops_a_running_background_process(
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="local POSIX process handoff")
+@pytest.mark.parametrize(
+    ("keep_service", "confirmed"), [(True, True), (False, True), (True, False)]
+)
+async def test_programmatic_session_process_lifetime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    keep_service: bool,
+    confirmed: bool,
+) -> None:
+    if not keep_service:
+        monkeypatch.setenv("VIBE_HEADLESS_KEEP_PROCESSES", "false")
+    scripted = _ScriptedCompletion()
+    monkeypatch.setattr(
+        "mistralai_vibe_local_harness.vibe._local_actions.execute_completion", scripted
+    )
+    host, storage_root = await _process_host(
+        tmp_path, auto_approve=True, process_services=process_services, headless=True
+    )
+    backend = (await host.start(_start_params(tmp_path, auto_approve=True))).backend
+    try:
+        await _run_turn(
+            backend,
+            scripted,
+            "start the service",
+            'async function main() { return tools.process.start({command: "echo $$ > service.pid; exec sleep 30"}); }',
+        )
+        if confirmed:
+            await cast(Any, backend).dispatch_extension(
+                "session/stop",
+                {"sessionId": backend.session_id, "reason": "headless_run_finished"},
+            )
+    finally:
+        await host.shutdown()
+    released = keep_service and confirmed
+    pid = int((tmp_path / "service.pid").read_text())
+    try:
+        model_input = _model_input_text(scripted.final_inputs[-1])
+        assert "run_typescript failed" not in model_input
+        if keep_service:
+            assert str(pid) in model_input
+        if released:
+            os.kill(pid, 0)
+        else:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+        stored = (
+            UnifiedSessionStore(storage_root, backend.session_id).load().runtime_state
+        )
+        [record] = stored.processes
+        assert record.released is released
+        assert record.status == ("orphaned" if released else "stopped")
+        if released:
+            from mistralai_vibe_local_harness.vibe._runtime import (
+                build_terminal_notification,
+            )
+
+            notice = build_terminal_notification(record)
+            assert notice.level == "info"
+            assert "was released" in notice.message
+    finally:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
 async def _process_host(
-    tmp_path: Path, *, auto_approve: bool, process_services: ProcessServices
+    tmp_path: Path,
+    *,
+    auto_approve: bool,
+    process_services: ProcessServices,
+    headless: bool = False,
 ) -> tuple[SessionBackendHost, Path]:
     process = HarnessProcess(HarnessFilesManager(sources=()), services=process_services)
-    options = SessionOptions(cwd=str(tmp_path), auto_approve=auto_approve)
-    context = await process.build_unified_session_context(options)
+    options = SessionOptions(
+        cwd=str(tmp_path), auto_approve=auto_approve, headless=headless
+    )
+    context = await process.build_unified_session_context(
+        options, entrypoint="programmatic" if headless else "cli"
+    )
     storage_root = tmp_path / "sessions"
     context = replace(context, storage_root=str(storage_root))
 

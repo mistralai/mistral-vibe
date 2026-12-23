@@ -8,6 +8,17 @@ pub(super) fn is_money_or_variable(formula: &str) -> bool {
         || formula.len() > 1 && formula.chars().all(|ch| ch.is_ascii_uppercase())
 }
 
+/// A `$$` pair inside a sentence reads as inline math when it holds a TeX command or a
+/// spaceless `r_t`/`x^2`; prose between two shell `$$` (`my_script`) has neither.
+pub(super) fn is_inline_tex(open: &str, formula: &str) -> bool {
+    let command = formula
+        .split('\\')
+        .skip(1)
+        .any(|rest| rest.starts_with(char::is_alphabetic));
+    let script = formula.contains(['^', '_']) && !formula.contains(char::is_whitespace);
+    open == "$$" && !formula.contains('\n') && (command || script)
+}
+
 /// Only list markers and quote bars precede the opener: the display starts its block's content.
 pub(super) fn is_block_prefix(prefix: &str) -> bool {
     let mut rest = prefix.trim_start();

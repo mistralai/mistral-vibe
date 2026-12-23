@@ -807,6 +807,7 @@ from vibe.app_server._unified_goal import (
     goal_path,
     goal_turn_outcome,
     turn_tool_effects,
+    turn_wrote_text,
 )
 from vibe.app_server._unified_harness_snapshots import (
     RewindFileSnapshots,
@@ -1981,6 +1982,14 @@ class WorkspaceSlot:
         return bool(self.entered)
 
 
+@dataclass(slots=True)
+class HeadlessRunConfirmation:
+    session_id: str | None = None
+
+    def finished(self, session_id: str) -> bool:
+        return self.session_id == session_id
+
+
 @dataclass(frozen=True, slots=True)
 class UnifiedSessionContext:
     """The live configuration state backing one Unified Harness session.
@@ -2039,6 +2048,9 @@ class UnifiedSessionContext:
     )
     # False means ``storage_root`` is a throwaway directory the host deletes on
     # shutdown, so nothing may treat it as durable.
+    headless_run_confirmation: HeadlessRunConfirmation = field(
+        default_factory=HeadlessRunConfirmation
+    )
     session_logging_enabled: bool = True
     # Presented to MCP servers and the connector gateway that ask for one.
     mcp_client_certificate: HarnessClientCertificate | None = None
@@ -3867,11 +3879,16 @@ def _provider_uses_cli_oidc(
     if not provider.api_key_env_var and not is_mistral_platform_host(provider.api_base):
         return False
     selected = platform_credentials(provider.api_key_env_var)
+    from vibe.app_server._credential_selection import ExtensionCredentialProvider
     from vibe.setup.auth._cli_oidc_platform_credentials import (
         CliOidcPlatformCredentialProvider,
     )
 
-    return isinstance(selected, CliOidcPlatformCredentialProvider)
+    if isinstance(selected, CliOidcPlatformCredentialProvider):
+        return True
+    if isinstance(selected, ExtensionCredentialProvider):
+        return selected.prefers_oidc_for(provider.api_base)
+    return False
 
 
 def _connection_uses_cli_oidc(
@@ -15131,6 +15148,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             self._session_dir() / GOAL_NOTICES_FILENAME,
             persistent=self._persists_to_disk,
         )
+        # Goal notes sent into a running turn go one at a time, in the order
+        # they were made, so an older note never lands after a newer one.
+        self._goal_steers = asyncio.Lock()
         self._host_effects = HostEffectRows(
             self._data_store,
             persistent=self._persists_to_disk,
@@ -15186,6 +15206,42 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             )
         )
         await self._after_server_activity(was_ephemeral=was_ephemeral)
+
+    def steer_model(
+        self, note: str, *, turn_id: str, on_missed: Callable[[], None] | None = None
+    ) -> bool:
+        """Send a hidden note into the running turn ``turn_id``, in the background.
+
+        False when ``turn_id`` is not the running turn. ``on_missed`` runs when
+        the note could not be sent, so the caller can deliver it another way.
+        """
+        if self._closed or self._session.active_turn_id != turn_id:
+            return False
+
+        async def steer() -> None:
+            try:
+                async with self._goal_steers:
+                    await harness_call(
+                        self._commands.steer_context(self.session_id, turn_id, note)
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not (
+                    isinstance(exc, SessionBackendError)
+                    and exc.code
+                    in {ProtocolErrorCode.STALE_TURN, ProtocolErrorCode.CONFLICT}
+                ):
+                    logger.warning(
+                        "Failed to steer the turn with a goal note", exc_info=exc
+                    )
+                if on_missed is not None:
+                    on_missed()
+
+        task = asyncio.create_task(steer(), name="vibe-goal-steer")
+        self._background_announcements.add(task)
+        task.add_done_callback(self._background_announcements.discard)
+        return True
 
     def goal_notice_recorded(self, goal_id: str, event: str) -> bool:
         return any(
@@ -17137,6 +17193,11 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             case "session/stop":
                 params = validate_params(SessionStopParams, raw_params)
                 self._require_session(params.session_id)
+                self._context.headless_run_confirmation.session_id = (
+                    params.session_id
+                    if params.reason == "headless_run_finished"
+                    else None
+                )
                 if params.reason is not None:
                     self._stop_reason = (
                         SessionEndReason.OTHER
@@ -20376,22 +20437,33 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         *,
         launch_context: LaunchContext,
     ) -> HeldEval:
-        if not held.from_cache or launch_context.agent_entrypoint != "cli":
+        if not held.from_cache:
             return held
-        from vibe.setup.auth._oidc_migration import should_confirm_live_forced_migration
+        from vibe.setup.auth._oidc_migration import (
+            is_vscode_migration_entrypoint,
+            should_confirm_live_forced_migration,
+        )
         from vibe.setup.auth.whoami import load_cached_whoami
 
+        entrypoint = launch_context.agent_entrypoint
+        is_cli = entrypoint == "cli"
+        is_vscode = not is_cli and is_vscode_migration_entrypoint(entrypoint)
+        if not is_cli and not is_vscode:
+            return held
         held_variants = config_variants_from_response(held.response)
-        raw_mode = held_variants.get(ExperimentName.OIDC_MIGRATION_MODE.value)
+        flag_name = (
+            ExperimentName.OIDC_MIGRATION_MODE.value
+            if is_cli
+            else ExperimentName.VSCODE_OIDC_MIGRATION_MODE.value
+        )
+        raw_mode = held_variants.get(flag_name)
         if not (isinstance(raw_mode, str) and raw_mode.strip().lower() == "forced"):
             return held
         cached_whoami = self._context.whoami_cache.peek(
             base_url=key.console_base_url, principal=key.credential
         ) or load_cached_whoami(key.credential)
         if not should_confirm_live_forced_migration(
-            client_entrypoint=launch_context.agent_entrypoint,
-            variants=held_variants,
-            whoami=cached_whoami,
+            client_entrypoint=entrypoint, variants=held_variants, whoami=cached_whoami
         ):
             return held
         live = await service.confirm_live(key)
@@ -25303,6 +25375,11 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             return False
         window = await api.read_window(HISTORY_PAGE_WINDOW)
         return any(entry.id == entry_id for entry in window.history)
+
+    async def history_has_steer(self, *, turn_id: str, entry_id: str) -> bool:
+        return await self._history_confirms_steer(
+            turn_id=turn_id, message_entry_id=entry_id
+        )
 
     async def running_turn_entries(self) -> list[PublicHistoryEntry]:
         api = self._api_path
@@ -31448,6 +31525,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                     tool_calls=calls,
                     succeeded_tool_calls=succeeded,
                     failed_tool_calls=failed,
+                    wrote_text=turn_wrote_text(current.history or [], turn.id),
                 )
             )
         finally:

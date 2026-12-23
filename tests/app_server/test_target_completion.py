@@ -118,6 +118,8 @@ _RESPONSES = ProviderConfig(
                 api_style="vertex-anthropic",
                 project_id="a-project",
                 region="us-east5",
+                extra_headers={"X-Team": "a"},
+                env_http_headers={"X-Project": "PROJECT_ID"},
             ),
             {
                 "type": "vertex_anthropic",

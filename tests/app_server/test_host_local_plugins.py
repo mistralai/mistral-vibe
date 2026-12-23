@@ -869,3 +869,43 @@ async def test_the_plugins_list_reads_the_catalog_the_process_holds(
     [plugin] = [p for p in listed.plugins if p.name == "productivity"]
     assert [(c.id, c.status) for c in plugin.connectors] == [("slack", "connected")]
     assert len(reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_minimal_harness_prompt_hides_packaged_self_help_plugins_in_local_list(
+    tmp_path: Path, config_dir: Path, process_services: ProcessServices
+) -> None:
+    """When `experimental_minimal_harness_prompt` is active, `plugins/local/list`
+    withholds the packaged Vibe/CLI self-help plugins while keeping client
+    built-in plugins visible.
+    """
+    client_root = tmp_path / "client-plugins"
+    _mount(client_root / "desktop-feature", name="desktop-feature")
+
+    import tomli_w
+
+    config_file = config_dir / "config.toml"
+    cfg = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    cfg["experimental_minimal_harness_prompt"] = True
+    config_file.write_text(tomli_w.dumps(cfg), encoding="utf-8")
+
+    handler = HostRequestHandler(
+        HarnessFilesManager(sources=("user",)),
+        builtin_plugin_roots=[
+            *packaged_builtin_plugin_roots(),
+            packaged_cli_plugin_root(),
+            client_root,
+        ],
+        org_config=process_services.org_config,
+        worktrees=process_services.worktrees,
+        experiments=process_services.experiments,
+        model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
+    )
+
+    listed = await _list(handler)
+    names = {plugin.name for plugin in listed.plugins}
+
+    assert "vibe" not in names
+    assert "vibe-cli" not in names
+    assert "desktop-feature" in names

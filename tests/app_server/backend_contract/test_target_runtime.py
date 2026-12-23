@@ -133,6 +133,7 @@ from vibe.app_server.models import (
     FileEditEffectOutput,
     GenericEffectDetail,
     GoalNoticeDetail,
+    GoalStatus,
     HookNoticeDetail,
     ImageAttachment,
     ImageContentBlock,
@@ -1293,6 +1294,8 @@ def vertex_provider_model(config_dir: Path) -> None:
         "backend": "generic",
         "project_id": "a-project",
         "region": "us-east5",
+        "extra_headers": {"X-Static": "v1", "X-Tenant": "fallback"},
+        "env_http_headers": {"x-tenant": "VERTEX_TENANT"},
     })
     config["models"].append({
         "name": "claude-sonnet-4-5@20250929",
@@ -1318,11 +1321,17 @@ async def test_a_model_on_a_vertex_provider_runs_from_the_next_turn_on_a_running
     vibe_client: AppServerClient, session_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """As on a local Session: the pick moves the Session to Vertex AI, and its
-    next Turn calls the provider's project and region with the Google token.
+    next Turn calls the provider's project and region with the Google token
+    and configured headers (preserved across 401 refresh).
     """
     # Prepare
+    monkeypatch.setenv("VERTEX_TENANT", "env-tenant")
+    tokens = ["google-1", "google-2"]
+    monkeypatch.setattr(_vertex_credentials, "vertex_access_token", lambda: tokens[0])
     monkeypatch.setattr(
-        _vertex_credentials, "vertex_access_token", lambda: "google-token"
+        _vertex_credentials,
+        "clear_vertex_credentials",
+        lambda: tokens.pop(0) if len(tokens) > 1 else None,
     )
     url = (
         "https://us-east5-aiplatform.googleapis.com/v1/projects/a-project"
@@ -1334,19 +1343,30 @@ async def test_a_model_on_a_vertex_provider_runs_from_the_next_turn_on_a_running
     picked = await _pick_model(vibe_client, session_id, "vertex", session_only=True)
     with respx.mock(using="httpcore", assert_all_called=False) as router:
         vertex = router.post(url).mock(
-            return_value=httpx.Response(
-                200,
-                stream=httpx.ByteStream(_VERTEX_TURN),
-                headers={"Content-Type": "text/event-stream"},
-            )
+            side_effect=[
+                httpx.Response(401, json={"error": {"message": "expired"}}),
+                httpx.Response(
+                    200,
+                    stream=httpx.ByteStream(_VERTEX_TURN),
+                    headers={"Content-Type": "text/event-stream"},
+                ),
+            ]
         )
         await _run_turn(vibe_client, session_id, "again")
 
     # Assert
     assert picked.status == RuntimeMutationStatus.APPLIED
-    assert vertex.call_count == 1
-    request = vertex.calls.last.request
-    assert request.headers["authorization"] == "Bearer google-token"
+    assert [
+        (
+            c.request.headers["authorization"],
+            c.request.headers["x-static"],
+            c.request.headers.get_list("x-tenant"),
+        )
+        for c in vertex.calls
+    ] == [
+        ("Bearer google-1", "v1", ["env-tenant"]),
+        ("Bearer google-2", "v1", ["env-tenant"]),
+    ]
 
 
 @pytest.mark.asyncio
@@ -19001,6 +19021,56 @@ async def test_rewind_on_a_target_session_translates_goal_set_notice_anchor(
         if isinstance(entry, PublicMessageEntry)
     ]
     assert rewound_texts == ["first prompt", "first reply"]
+
+
+@pytest.mark.asyncio
+async def test_a_target_turn_that_reaches_the_goal_budget_is_asked_to_wrap_up(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: A goal whose budget is smaller than one model call, and a
+    model that keeps calling a tool until it reads the wrap-up note.
+    *Do*: Let the goal run until the budget stops it mid-turn.
+    *Assert*: A later model call of that same turn carries the hidden wrap-up
+    note.
+    """
+    # Prepare
+    note = "Wrap up this turn soon"
+    count = 0
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        nonlocal count
+        count += 1
+        if count == 1:
+            return backend_contract_mistral_response("first reply")
+        if note in request.content.decode() or count > 200:
+            return backend_contract_mistral_response("Wrapped up.")
+        return _tool_call(backend_contract_mistral_response, "get_goal", {})
+
+    target_model.mock(side_effect=reply)
+    await _run_turn(vibe_client, session_id, "first prompt")
+
+    # Do
+    await vibe_client.request(
+        "goal/set",
+        GoalSetParams(session_id=session_id, objective="Big work", token_budget=10),
+    )
+    async with asyncio.timeout(20):
+        while not any(
+            note in call.request.content.decode() for call in target_model.calls
+        ):
+            await asyncio.sleep(0.02)
+
+    # Assert
+    goal = (await read_session(vibe_client, session_id)).state.session.goal
+    assert goal is not None
+    assert goal.status is GoalStatus.BUDGET_LIMITED
+    requests = [call.request.content.decode() for call in target_model.calls[1:]]
+    assert note not in requests[0]
+    assert "reached its token budget" in requests[-1]
+    assert count < 200
 
 
 @pytest.mark.asyncio

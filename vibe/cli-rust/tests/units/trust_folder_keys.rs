@@ -59,6 +59,7 @@ fn deciding_clears_the_trust_selection() {
         edge_scroll: 0,
         scroll_target: ScrollTarget::Trust,
         table_cell: None,
+        lines: None,
         text: "selected".to_owned(),
     });
     app.view.selection_region.area = Rect::new(0, 0, 40, 10);

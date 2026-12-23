@@ -82,6 +82,23 @@ def _resolve_sensitive_windows(
         "findstr x .env",
         "Select-String -Pattern x -Path .env",
         "sls x .env",
+        "git diff --no-index NUL .env",
+        "git diff NUL .env",
+        "git diff HEAD:.env HEAD~1:.env",
+        "git diff :.env :README.md",
+        "git diff :0:.env HEAD:README.md",
+        "git log -p -- .env",
+        "git show :.env",
+        "git show HEAD:.env",
+        "git show HEAD -- .env",
+        "git diff '-O.env' HEAD",
+        "git diff -- ':/:.env'",
+        "git log -p -- ':(top).env'",
+        "git log -p '-Oconfig/.env'",
+        "git --no-pager diff NUL .env",
+        "git --% diff NUL .env",
+        "git --% show HEAD:.env",
+        "git diff 'HEAD@{2099-01-01T00:00:00Z}:.env' HEAD:README.md",
     ],
 )
 def test_windows_sensitive_reader_overrides_command_approval(
@@ -94,6 +111,62 @@ def test_windows_sensitive_reader_overrides_command_approval(
     assert any(
         rp.scope is PermissionScope.FILE_PATTERN for rp in result.required_permissions
     )
+
+
+@pytest.mark.parametrize("kind", ["fallback", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git diff --no-index docs .",
+        "git diff docs .",
+        "git diff -S token docs .",
+        "git diff HEAD -- .[e]nv",
+        "git log -p -- .en*",
+        "git diff HEAD -- ':(attr:!binary)'",
+        "git diff --no-index --src-prefix --cached . docs",
+    ],
+)
+def test_windows_git_diff_of_two_directories_requires_the_exact_command(
+    kind, command, tmp_path
+):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / ".env").touch()
+    tool = _sensitive_windows_tool(kind, tmp_path)
+    result = _resolve_sensitive_windows(tool, command)
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+    assert [rp.session_pattern for rp in result.required_permissions] == [command]
+
+
+@pytest.mark.parametrize("kind", ["fallback", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git diff",
+        "git diff docs",
+        "git diff HEAD -- docs src",
+        "git diff HEAD -- README.md",
+        "git diff --no-index NUL README.md",
+        "git log -p -- README.md",
+        "git show HEAD",
+        "git show HEAD:README.md",
+        "git diff '-Oorder.txt' HEAD",
+        "git diff --pathspec-from-file=paths.txt",
+        "git diff HEAD -- . ':!.env'",
+        "git log -p -- ':(exclude).env'",
+        "git diff --stat HEAD -- docs src",
+        "git diff --cached -- docs src",
+        "git diff HEAD -- . ':!*.lock'",
+    ],
+)
+def test_windows_git_reads_of_ordinary_files_stay_automatic(kind, command, tmp_path):
+    for directory in ("docs", "src", "diff"):
+        (tmp_path / directory).mkdir()
+    (tmp_path / ".env").touch()
+    tool = _sensitive_windows_tool(kind, tmp_path)
+    result = _resolve_sensitive_windows(tool, command)
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ALWAYS
 
 
 @pytest.mark.parametrize("kind", ["fallback", "managed"])
@@ -199,6 +272,7 @@ def test_windows_interpreter_grant_keeps_only_the_original_invocation(
         "Get-Content .env",
         "Get-Content -Unknown .env",
         'Invoke-Expression "Get-Content .env"',
+        "git diff --no-index NUL .env",
     ],
 )
 def test_windows_disabled_sensitive_patterns_preserve_auto_approval(
@@ -1073,6 +1147,8 @@ def test_windows_shell_quoted_redirection_text_is_not_treated_as_a_target():
     ("pattern", "command"),
     [
         ("git diff", r"git diff --no-index C:\outside\a.txt C:\outside\b.txt"),
+        ("git diff", r"git diff NUL C:\outside\secret.txt"),
+        ("git log", r"git log -p -- C:\outside\secret.txt"),
         ("get-content", r"Get-Content FileSystem::C:\outside\secret.txt"),
         ("out-file", r"Out-File -FilePath C:\outside\secret.txt"),
     ],
@@ -1186,11 +1262,12 @@ def test_windows_shell_git_readers_remain_allowed_for_an_ordinary_repository(
         "git log --remerge-diff -1",
         "git log -p --diff-merges=remerge",
         "git log -p --diff-merges=r",
+        "git log -L1,10:README.md",
+        "git log -L :main:README.md",
+        "git log -p --stdin",
     ],
 )
-def test_windows_shell_git_remerge_diff_requires_approval(
-    command, tmp_path, monkeypatch
-):
+def test_windows_shell_git_log_options_require_approval(command, tmp_path, monkeypatch):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
     monkeypatch.chdir(tmp_path)

@@ -228,6 +228,9 @@ fn signing_in_hints(view: &SignInView) -> Vec<Hint> {
     {
         result.push(("c", action::COPY));
     }
+    if view.can_switch_to_device_flow() {
+        result.push(("d", action::USE_DEVICE_CODE));
+    }
     result.push(hints::CANCEL);
     result
 }

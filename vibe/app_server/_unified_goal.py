@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 import time
 from typing import Any, Protocol
@@ -24,6 +25,7 @@ from vibe.app_server._goal_engine import (
     TurnOrigin,
     TurnOutcome,
     bind_turn,
+    budget_reached_note,
     end_turn,
     observe_usage,
     settle_abandoned_turns,
@@ -52,12 +54,14 @@ from vibe.app_server._session_projection import (
 )
 from vibe.app_server._time import now_ms
 from vibe.app_server.models import (
+    DiscardedGenerationOutcome,
     GoalStatus,
     GoalStatusReason,
     JsonPatchOperation,
     PublicEffectEntry,
     PublicGoal,
     PublicHistoryEntry,
+    PublicMessageEntry,
     PublicSession,
     PublicSessionState,
     PublicTurn,
@@ -80,6 +84,7 @@ __all__ = [
     "goal_turn_outcome",
     "suspended",
     "turn_tool_effects",
+    "turn_wrote_text",
 ]
 
 
@@ -110,6 +115,16 @@ class GoalSessionHooks(Protocol):
 
     async def tell_model(self, note: str) -> None:
         """Give the model a hidden note in its context; only called while idle."""
+        ...
+
+    def steer_model(
+        self, note: str, *, turn_id: str, on_missed: Callable[[], None] | None = None
+    ) -> bool:
+        """Send a hidden note into the running turn ``turn_id``, in the background.
+
+        False when ``turn_id`` is not the running turn. ``on_missed`` runs when
+        it could not be sent.
+        """
         ...
 
     def record_goal_event(self, name: str, properties: dict[str, Any]) -> None:
@@ -372,8 +387,54 @@ class UnifiedSessionGoal:
             self._note_stop(change.previous, change.goal)
         if change.source == "user":
             note = user_action_note(change.action, change.previous, change.goal)
-            if note is not None:
-                self._pending_notes.append(note)
+            if note is None:
+                return
+            # A new objective reaches the turn working on the goal at once;
+            # every other note waits for the next idle moment.
+            if _objective_changed(change) and self._steer_objective(note, change):
+                return
+            self._pending_notes.append(note)
+
+    def _steer_objective(self, note: str, change: GoalChange) -> bool:
+        """Send a new objective into the running turn bound to the goal; whether
+        it is on its way.
+
+        Only a turn working on the active goal gets it, told to end so the
+        next continuation takes the new objective: a loop or auto-fix turn, or
+        a turn the goal does not own, reads ``note`` at the next idle moment,
+        as does a turn the note misses.
+        """
+        goal = change.goal
+        if goal is None or goal.status is not GoalStatus.ACTIVE:
+            return False
+        in_turn = user_action_note(change.action, change.previous, goal, in_turn=True)
+        if in_turn is None:
+            return False
+        bound = [
+            turn_id
+            for turn_id, turn in self.store.accounting.turns.items()
+            if turn.goal_id == goal.goal_id
+        ]
+        return any(
+            self._hooks.steer_model(
+                in_turn,
+                turn_id=turn_id,
+                on_missed=partial(self._note_if_current, note, goal),
+            )
+            for turn_id in bound
+        )
+
+    def _note_if_current(self, note: str, goal: PublicGoal | None) -> None:
+        """Queue ``note`` for the next idle moment, unless its goal moved on."""
+        current = self.store.goal
+        if (
+            goal is None
+            or current is None
+            or current.goal_id != goal.goal_id
+            or current.objective_revision != goal.objective_revision
+        ):
+            return
+        self._pending_notes.append(note)
 
     async def flush_notices(self) -> None:
         """Record the pending transcript notices, in order, once each.
@@ -499,19 +560,38 @@ class UnifiedSessionGoal:
         if turn_id not in self.store.accounting.turns:
             return
         offset = self._turn_offsets.get(turn_id, _TurnUsage())
-        # Running counts stay in memory; the file is written when the turn
-        # ends or the goal changes.
-        await self._apply(
-            lambda goal, accounting: observe_usage(
+        budget_stops: list[PublicGoal] = []
+
+        def step(goal: PublicGoal | None, accounting: GoalAccounting) -> GoalEffects:
+            effects = observe_usage(
                 goal,
                 accounting,
                 turn_id=turn_id,
                 turn_tokens=max(0, tokens - offset.tokens),
                 turn_time_ms=max(0, time_ms - offset.time_ms),
                 turn_spend=None if spend is None else spend.minus(offset.spend),
-            ),
-            accounting_only=True,
-        )
+            )
+            if (
+                goal is not None
+                and goal.status is GoalStatus.ACTIVE
+                and effects.goal is not None
+                and effects.goal.status is GoalStatus.BUDGET_LIMITED
+            ):
+                budget_stops.append(effects.goal)
+            return effects
+
+        # Running counts stay in memory; the file is written when the turn
+        # ends or the goal changes.
+        effects = await self._apply(step, accounting_only=True)
+        # A stop the store failed to record leaves the goal active: no note.
+        if (
+            budget_stops
+            and effects.goal is not None
+            and effects.goal.status is GoalStatus.BUDGET_LIMITED
+        ):
+            # The turn goes on to its end: ask it to wrap up instead of
+            # starting new work.
+            self._hooks.steer_model(budget_reached_note(effects.goal), turn_id=turn_id)
 
     async def turn_ended(self, end: TurnEnd) -> None:
         # A goal the model created belongs to the turn that created it.
@@ -739,6 +819,15 @@ class UnifiedSessionGoal:
         until then this adds what the goal's running turns spent so far.
         """
         return with_running_turns(self.store.goal, self.store.accounting)
+
+
+def _objective_changed(change: GoalChange) -> bool:
+    return (
+        change.action == "edit"
+        and change.previous is not None
+        and change.goal is not None
+        and change.previous.objective != change.goal.objective
+    )
 
 
 def _record_change(
@@ -984,6 +1073,21 @@ def turn_tool_effects(
         and entry.turn_id == turn_id
         and entry.state.status in {"completed", "failed", "cancelled", "skipped"}
     ]
+
+
+def turn_wrote_text(history: Iterable[PublicHistoryEntry], turn_id: str) -> bool:
+    """Whether the model wrote answer text in the turn, whitespace aside.
+
+    A discarded generation never entered the model's context: it does not count.
+    """
+    return any(
+        isinstance(entry, PublicMessageEntry)
+        and entry.role == "assistant"
+        and entry.turn_id == turn_id
+        and not isinstance(entry.outcome, DiscardedGenerationOutcome)
+        and entry.text.strip()
+        for entry in history
+    )
 
 
 def goal_turn_outcome(turn: PublicTurn, interrupt_reason: str | None) -> TurnOutcome:

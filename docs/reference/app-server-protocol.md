@@ -1457,8 +1457,9 @@ Status transitions:
   (`interrupted`), or reopened the session while it was active (`suspended`);
   or the model paused it at the user's request (`model`).
 - `blocked`: the model reported a blocker (`model`), three continuations in a
-  row called no tool (`no_progress`), three continuations in a row had only
-  failed tool calls (`tool_failures`), or a goal turn failed (`turn_failed`).
+  row ended with no answer text and no tool call (`no_progress`), three
+  continuations in a row had only failed tool calls (`tool_failures`), or a
+  goal turn failed (`turn_failed`).
   `turn_failed` also covers a goal whose next turn cannot run: its model
   requires a plan upgrade, the continuation failed to start, or the session
   was archived. The goal stops instead of waiting active with nothing to say
@@ -1466,7 +1467,11 @@ Status transitions:
 - `budget_limited`: `tokensUsed` reached `tokenBudget`, or `cost.amountUsd`
   reached `costBudgetUsd`; `reachedBudget` records which, so clients name
   the same budget as the notice. The limit is soft: the running turn is not
-  interrupted, and no new continuation starts. Usage of an unpriced model
+  interrupted, and no new continuation starts. A budget reached mid-turn
+  sends that turn a hidden note asking it to wrap up: summarize the progress,
+  name what remains, and give the user a next step. If the turn ends before
+  the note lands, the model reads it at the next turn's first call, where the
+  note tells it to ignore the request if the user has since moved on. Usage of an unpriced model
   adds nothing to `cost`, so a goal that switches to one keeps running past
   its cost budget until its token budget, if any, stops it. Clients warn
   about it when `cost.isPartial` is set on a goal with a cost budget.
@@ -1509,6 +1514,15 @@ persisted before it returns, and a retried request with the same
 `idempotencyKey` returns the recorded answer without changing the goal twice.
 The requests work while a turn runs; the model learns of the change through a
 hidden note before its next turn, so a running turn finishes on what it had.
+A new objective is the exception: when the running turn works on the active
+goal, its note reaches that turn at the model's next call and asks it to end.
+If the turn ends first, the next turn reads the note at its first call and
+works on the new objective instead. A loop or auto-fix turn, or a turn the
+goal does not own (one started while the goal was paused), reads it before its
+next turn. A turn that started on an older objective cannot complete the goal:
+`update_goal` with `complete` fails with `conflict` for the rest of that turn,
+quoting the new objective. The next continuation is bound to the new objective
+and can complete it; the goal is still charged for the refused turn.
 
 | Error | When | Client action |
 | --- | --- | --- |
@@ -1537,7 +1551,8 @@ an unfinished goal exists) and `update_goal` (`complete`, `blocked`, or
 for approval. Their results count the goal's running turns, as
 `PublicSession.goal` does. `update_goal` with `complete` fails with a
 conflict when the calling turn started before the user's last objective edit:
-the error quotes the new objective, so the model checks it before completing.
+the error quotes the new objective and asks the model to end the turn, so the
+next continuation checks it before completing.
 
 Interrupting a goal turn (`turn/interrupt`, or an approval answered with
 "cancel turn") pauses the goal on the server; the client sends nothing else.
@@ -1638,7 +1653,7 @@ without a turn recorded after the rewound message. Its `detail` has `kind: "goal
 | `tokensUsed`, `tokenBudget`, `costBudgetUsd`, `timeUsedSeconds` | as in `PublicGoal` | Counters right after the event. |
 | `reachedBudget` | as in `PublicGoal` | On `budget_limited`: the budget that stopped the goal. |
 | `cost` | `GoalCost` or absent | As in `PublicGoal`, right after the event. |
-| `error` | string or `null` | On `blocked` with `statusReason: "turn_failed"`: the failed turn's error message, or why the next turn cannot run, at most 300 characters. |
+| `error` | string or `null` | On `blocked`: why the goal was blocked and what to do next, at most 300 characters. With `statusReason: "turn_failed"`, the failed turn's error message or why the next turn cannot run; with `no_progress`, `tool_failures` or `model`, the server's explanation, as the message shows after its title. |
 | `turnId` | string or `null` | Only on a `set` the model made: the turn whose tool call set the goal. The notice entry itself has no `turnId` and sits where its time puts it, inside that turn. Not kept in `goal-notices.json`, so a notice read back after a resume lacks it. |
 
 The user's own actions (`goal/set`, `goal/clear`) record `set`, `edited`,

@@ -36,6 +36,7 @@ fn selected_document(width: u16, target: ScrollTarget, reverse: bool) -> App {
         edge_scroll: 0,
         scroll_target: target,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     app

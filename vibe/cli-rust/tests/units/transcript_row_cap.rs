@@ -63,6 +63,7 @@ fn select_rows(app: &mut App) {
         edge_scroll: 0,
         scroll_target: ScrollTarget::Transcript,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
 }

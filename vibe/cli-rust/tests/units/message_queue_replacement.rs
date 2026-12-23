@@ -99,8 +99,12 @@ fn successful_replacement_settles_an_edit_promoted_while_saving() {
     item.sent = false;
     item.replacing = true;
     app.queue.items.push(item);
+    let mut original = message("message-1", "user", "original");
+    original["local"] = json!(true);
+    app.view.transcript.add(&json!({ "entry": original }));
+    // The server replaces the item before its turn starts, so its echo carries the edit.
     app.view.transcript.add(&json!({
-        "entry": message("message-1", "user", "original")
+        "entry": message("message-1", "user", "edited")
     }));
 
     assert!(message_queue::turn_started(&mut app, &client, "queue-1"));

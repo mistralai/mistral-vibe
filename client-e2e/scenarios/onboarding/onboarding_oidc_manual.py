@@ -27,7 +27,7 @@ screen_contains = ("OIDC mode requires browser sign-in",)
 timeline: Timeline = [
     "\r",
     "\r",
-    "\x1b[B\r",
+    "\x1b[B\x1b[B\r",
     "test-key-123",
     "\r",
     take_snapshot(),

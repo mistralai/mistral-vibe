@@ -32,6 +32,7 @@ from vibe.app_server._prompt_queue._state import (
     QueueCheckpoint,
     QueuedItem,
     QueueState,
+    UnsettledSteer,
     settle_in_flight,
 )
 from vibe.app_server._session_backend_port import SessionBackendError
@@ -61,11 +62,18 @@ _MAX_REFUSALS: Final = 8
 # to the front paused so the user can act instead of leaving the queue stuck.
 _MAX_SETTLE_CHECKS: Final = 8
 _REMEMBERED_TURNS: Final = 256
+# How long a lost steer's check may hold the queue lock.
+_STEER_CHECK_SECONDS: Final = 10.0
 # Errors a Turn start raises before anything runs: another Turn, a locked model.
 _REFUSED_BEFORE_RUNNING: Final = frozenset({
     ProtocolErrorCode.CONFLICT,
     ProtocolErrorCode.FORBIDDEN,
 })
+# Errors a steer raises when the runtime refused it: nothing was applied.
+_STEER_REFUSED: Final = _REFUSED_BEFORE_RUNNING | {
+    ProtocolErrorCode.STALE_TURN,
+    ProtocolErrorCode.INVALID_PARAMS,
+}
 
 type _Promotion = Literal["started", "context", "stopped", "retry", "refused"]
 
@@ -458,10 +466,31 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
                         item, expected_turn_id=expected_turn_id, key=in_flight.key
                     )
                 )
-            except Exception:
-                self._state.abort_steer(queue_item_id)
-                await self._save_quietly()
-                raise
+            except Exception as exc:
+                if isinstance(exc, SessionBackendError) and exc.code in _STEER_REFUSED:
+                    landed, cancelled = await self._settle_refused_steer(
+                        item, expected_turn_id=expected_turn_id
+                    )
+                    error = (
+                        exc
+                        if landed is None
+                        else _errors.already_steered(queue_item_id, landed)
+                    )
+                    if landed is not None:
+                        self._spawn(self._publish())
+                    if cancelled is not None:
+                        raise cancelled from error
+                    if error is exc:
+                        raise
+                    raise error from exc
+                # The reply may be lost after the runtime applied the steer.
+                taken, cancelled = await self._settle_failed_steer(
+                    item, expected_turn_id=expected_turn_id
+                )
+                if not taken:
+                    if cancelled is not None:
+                        raise cancelled from exc
+                    raise
             self._state.finish_steer(item, turn_id=expected_turn_id)
             await self._save_quietly()
         self._host.queued_steer_landed()
@@ -610,7 +639,7 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
             refusals = 0
             settle_checks = 0
 
-    async def _drain_head(self) -> _Promotion:
+    async def _drain_head(self) -> _Promotion:  # noqa: PLR0911 - one return per reason to wait
         if self._awaiting_turn_end is not None:
             # Waiting for the follower's ``turn_ended`` for the Turn we just
             # started (which pauses on failure or drains on completion).
@@ -629,6 +658,8 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
         head = self._state.peek_next()
         if head is None:
             return "stopped"
+        if (mark := self._state.unsettled_steer(head.id)) is not None:
+            return await self._settle_unsettled_steer(mark)
         # The protocol's order: the Turn end, then the queue, then the start.
         await self._host.wait_until_clients_saw_turn_end()
         try:
@@ -697,6 +728,11 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
                 self._runtime.active_turn_id() is not None
                 or self._runtime.running_shell()
             ):
+                return None
+            head = self._state.peek_next()
+            if head is not None and self._state.unsettled_steer(head.id):
+                # A steer of the head failed meanwhile: check it again first.
+                self._drain_requested = True
                 return None
             in_flight = self._state.begin_promotion()
             if in_flight is None:
@@ -771,6 +807,126 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
             await self._save_quietly()
         await self._publish()
         return "started" if taken else "stopped"
+
+    async def _settle_failed_steer(
+        self, item: QueuedItem, *, expected_turn_id: str
+    ) -> tuple[bool, asyncio.CancelledError | None]:
+        """Ask the runtime whether it took a steer into ``expected_turn_id``
+        whose reply was lost. Call under the lock. Returns whether it did, and
+        the caller's pending cancellation.
+
+        Unless taken, the item keeps its attempt: a retried steer reuses the
+        key, so the runtime drops it if it took the first one after all. The
+        item stays marked until a promotion checks its steers again, in every
+        Turn.
+        """
+        mark = self._state.mark_unsettled_steer(item, turn_id=expected_turn_id)
+        steers = (
+            tuple(steer for steer in mark.steers if steer[0] == expected_turn_id)
+            if mark is not None
+            else ()
+        )
+        (_, turn_id), cancelled = await _uncancellable(self._try_steered_turn(steers))
+        if turn_id is None:
+            self._state.release_steer(item.id)
+            await self._save_quietly()
+        return turn_id is not None, cancelled
+
+    async def _settle_refused_steer(
+        self, item: QueuedItem, *, expected_turn_id: str
+    ) -> tuple[str | None, asyncio.CancelledError | None]:
+        """The runtime refused a steer of ``item``. Call under the lock.
+        Returns the earlier Turn the runtime took it into, if any, and the
+        caller's pending cancellation.
+
+        Unmarked, the item gets a new attempt. Marked, its earlier Turns have
+        ended, so their history is complete: taken, the item is retired; taken
+        by none (and not lost in this Turn), the mark is dropped and the item
+        gets a new attempt. Otherwise it keeps its key, so the runtime refuses
+        it rather than applying it twice.
+        """
+        mark = self._state.unsettled_steer(item.id)
+        if mark is None:
+            self._state.abort_steer(item.id)
+            await self._save_quietly()
+            return None, None
+        earlier = tuple(steer for steer in mark.steers if steer[0] != expected_turn_id)
+        (checked, landed), cancelled = await _uncancellable(
+            self._try_steered_turn(earlier)
+        )
+        if landed is not None:
+            self._state.finish_steer(item, turn_id=landed)
+        elif checked and earlier == mark.steers:
+            self._state.drop_unsettled_steer(item.id)
+            self._state.abort_steer(item.id)
+        else:
+            self._state.release_steer(item.id)
+        await self._save_quietly()
+        return landed, cancelled
+
+    async def _try_steered_turn(
+        self, steers: tuple[tuple[str, str], ...]
+    ) -> tuple[bool, str | None]:
+        """``_steered_turn``, bounded. Returns whether the check succeeded,
+        and its answer.
+        """
+        try:
+            turn_id = await asyncio.wait_for(
+                self._steered_turn(steers), _STEER_CHECK_SECONDS
+            )
+        except Exception:
+            logger.warning(
+                "Could not verify whether the runtime took a steered prompt",
+                extra={"session_id": self.session_id},
+                exc_info=True,
+            )
+            return False, None
+        return True, turn_id
+
+    async def _settle_unsettled_steer(self, mark: UnsettledSteer) -> _Promotion:
+        """Before promoting an item whose lost steer was not confirmed, ask
+        again: the steered Turn has ended, so its history is complete. A
+        promotion uses another key, so the runtime would not drop it.
+        """
+        queue_item_id = mark.queue_item_id
+        try:
+            turn_id = await self._steered_turn(mark.steers)
+        except Exception:
+            logger.warning(
+                "Could not verify whether the runtime took a steered prompt; "
+                "pausing the queue",
+                extra={"session_id": self.session_id},
+                exc_info=True,
+            )
+            async with self._lock:
+                # Removed, steered or steered again meanwhile: drain again.
+                if self._state.unsettled_steer(queue_item_id) != mark:
+                    return "context"
+                paused = self._state.pause()
+            if paused:
+                await self._publish()
+            return "stopped"
+        async with self._lock:
+            if self._state.unsettled_steer(queue_item_id) != mark:
+                return "context"
+            if turn_id is None:
+                self._state.drop_unsettled_steer(queue_item_id)
+            else:
+                # Even if edited meanwhile: the prompt as steered already ran.
+                self._state.finish_steer(
+                    self._state.require(queue_item_id), turn_id=turn_id
+                )
+            await self._save_quietly()
+        if turn_id is not None:
+            await self._publish()
+        return "context"
+
+    async def _steered_turn(self, steers: tuple[tuple[str, str], ...]) -> str | None:
+        """The Turn the runtime took one of ``steers`` into, if any."""
+        for turn_id, entry_id in steers:
+            if await self._runtime.steer_taken(entry_id, turn_id):
+                return turn_id
+        return None
 
     async def _was_taken(self, item: QueuedItem) -> bool:
         entry = item.user_entry

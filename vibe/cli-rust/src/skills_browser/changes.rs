@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::labels::{self, lock_reason};
-use super::list::{self, Row};
+use super::list;
 use super::model::{Choice, Install, Subject};
 use super::pins::{listed, registry_pin, registry_pins};
 use super::request::{self, Outcome};
@@ -178,7 +178,6 @@ fn follow(state: &mut State) {
         }
         Subject::Plain { .. } => listed(state, &name).is_some(),
     };
-    let pinned_row = listed(state, &name).is_some_and(|pin| pin.registry_ref().is_some());
     let Some(page) = state.page.as_mut() else {
         return;
     };
@@ -190,9 +189,6 @@ fn follow(state: &mut State) {
     if let Subject::Registry { install, .. } = &mut page.subject {
         if installed && matches!(install, Install::Pending(_)) {
             *install = Install::Done;
-            if pinned_row {
-                page.from = Row::Installed(name);
-            }
         }
     }
     page::refresh(state);

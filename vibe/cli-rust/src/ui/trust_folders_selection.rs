@@ -101,3 +101,28 @@ pub(crate) fn selection_slice(app: &App) -> Option<SelectionSlice> {
     }
     Some(slice)
 }
+
+/// The point rows of the source line through point row `row` of the scrolling details.
+pub(crate) fn line_rows(app: &App, row: i32) -> Option<(i32, i32)> {
+    let slice = selection_slice(app)?;
+    let at = |row: i32| {
+        let index = usize::try_from(row - i32::from(slice.area.y)).ok()?;
+        slice.rows.get(index)
+    };
+    at(row)?;
+    Some(crate::selection::line_through(row, |row| {
+        at(row - 1).zip(at(row)).is_some_and(joins)
+    }))
+}
+
+/// Whether `below` goes on with the source line `above` ends on: the same text, no newline between them.
+fn joins((above, below): (&Row, &Row)) -> bool {
+    let Some((end, start)) = above.sources.last().zip(below.sources.first()) else {
+        return false;
+    };
+    Arc::ptr_eq(&end.text, &start.text)
+        && end
+            .text
+            .get(end.range.end..start.range.start)
+            .is_some_and(|gap| !gap.contains('\n'))
+}

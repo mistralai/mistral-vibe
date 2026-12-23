@@ -49,7 +49,7 @@ pub(super) fn draw(
         rows.push(Row::DeviceStatus(state.clone()));
         rows.push(Row::Blank(2));
     }
-    rows.push(Row::Hint(Hint::for_sign_in(&state)));
+    rows.push(Row::Hint(Hint::for_sign_in(&state, false)));
     let subtitle = if let Some(device) = device {
         device
             .fallback_reason

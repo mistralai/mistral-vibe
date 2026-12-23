@@ -16,10 +16,10 @@ from vibe.core.identity import (
 )
 from vibe.core.identity_cache import IdentityCache
 from vibe.core.platform_auth import (
-    CachedPrincipal,
     PlatformCredentialProvider,
     PlatformCredentialSnapshot,
     ResolvedCredentialProvider,
+    cached_principal_for,
 )
 from vibe.core.platform_auth._mistral import (
     default_platform_credentials,
@@ -168,10 +168,9 @@ async def _is_oidc_credential(
 ) -> bool:
     if isinstance(credentials, ResolvedCredentialProvider):
         return credentials.snapshot.kind == "oidc_id_token"
-    if isinstance(credentials, CachedPrincipal):
-        principal = credentials.cached_principal()
-        if isinstance(principal, str) and is_user_principal(principal):
-            return True
+    principal = cached_principal_for(credentials, base_url)
+    if isinstance(principal, str) and is_user_principal(principal):
+        return True
     try:
         async with asyncio.timeout(_ACCOUNT_CONTEXT_TIMEOUT_SECONDS):
             snapshot = await resolve_snapshot(credentials, base_url)

@@ -28,6 +28,9 @@ struct ProcessStartInput {
 struct ProcessStartOutput {
     process_id: String,
     status: ProcessStatus,
+    /// OS process ID when the runtime supports handing this process to the caller.
+    #[schemars(range(min = 1))]
+    pid: Option<i64>,
 }
 
 pub(super) const MAX_OUTPUT_WAIT_MS: i64 = 30_000;

@@ -26,20 +26,6 @@ from vibe.core.tools.builtins.web_fetch import (
 from vibe.core.utils.merge import MergeKeyError, MergeStrategy
 
 
-class ConfigMergeError(ValueError):
-    def __init__(
-        self, field_name: str, layer_name: str, expected_type: str, value: Any
-    ) -> None:
-        actual_type = "dictionary" if isinstance(value, dict) else type(value).__name__
-        message = (
-            f"Invalid configuration: {field_name} from {layer_name} must be a "
-            f"{expected_type}, not a {actual_type}."
-        )
-        if field_name == "mcp_servers" and isinstance(value, dict):
-            message += " Use [[mcp_servers]] instead of [mcp_servers.<name>]."
-        super().__init__(message)
-
-
 class InvalidConfigError(ValueError):
     """The merged config breaks a rule of its schema, which the user can fix.
 
@@ -55,6 +41,22 @@ class InvalidConfigError(ValueError):
 
 class MissingMergeKeyError(InvalidConfigError):
     """A list entry lacks the key its layers merge on, such as an MCP server's name."""
+
+
+class ConfigMergeError(InvalidConfigError):
+    """A layer gives a setting the wrong shape, such as a table for a list."""
+
+    def __init__(
+        self, field_name: str, layer_name: str, expected_type: str, value: Any
+    ) -> None:
+        actual_type = "dictionary" if isinstance(value, dict) else type(value).__name__
+        message = (
+            f"Invalid configuration: {field_name} from {layer_name} must be a "
+            f"{expected_type}, not a {actual_type}."
+        )
+        if field_name == "mcp_servers" and isinstance(value, dict):
+            message += " Use [[mcp_servers]] instead of [mcp_servers.<name>]."
+        super().__init__(message)
 
 
 def _config_issue(issue: ErrorDetails) -> str:
@@ -300,9 +302,10 @@ class ConfigBuilder[S: ConfigSchema]:
 
         A strategy raises ``TypeError`` when the layers disagree on shape, which
         in practice means a setting was typed as a scalar where a table or list
-        belongs. That is the user's config, not a bug, so it is re-raised as a
-        ``ValueError`` naming the field and the layer -- the startup path prints
-        that and exits, instead of showing a traceback.
+        belongs. That is the user's config, not a bug, so it is re-raised as an
+        ``InvalidConfigError`` naming the field and the layer -- the startup
+        path prints that and exits, instead of showing a traceback, and the app
+        server reports it as a configuration error.
 
         Neither swallowing it nor keeping one side is safe: the schema coerces
         several of these fields rather than rejecting them, so a mistyped
@@ -321,7 +324,7 @@ class ConfigBuilder[S: ConfigSchema]:
         except TypeError as error:
             if key == "mcp_servers" and isinstance(value, dict):
                 raise ConfigMergeError(key, layer_name, "list", value) from error
-            raise ValueError(
+            raise InvalidConfigError(
                 f"Invalid configuration for '{key}' in the {layer_name} layer: "
                 f"it is a {type(value).__name__}, which cannot be combined with "
                 f"the value another layer provides. Fix or remove that setting."

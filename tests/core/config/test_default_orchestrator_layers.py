@@ -837,3 +837,37 @@ class TestTargetRuntimeIgnoresProjectAndAgentConfigs:
             "agent profile sets experimental_target_runtime" in warning
             for warning in orch.config.validation_warnings
         )
+
+
+class TestHeadlessKeepProcessesIgnoresProjectAndAgentConfigs:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["project", "profile"])
+    async def test_only_the_operator_can_enable_handoff(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source: str,
+    ) -> None:
+        from vibe.core.config.layers.agent_profile import AgentProfileLayer
+
+        key = "headless_keep_processes"
+        monkeypatch.delenv("VIBE_HEADLESS_KEEP_PROCESSES", raising=False)
+        _write_user_config(config_dir, {key: False})
+        if source == "project":
+            _write_project_config(tmp_working_directory, {key: True})
+            trusted_folders_manager.add_trusted(
+                _project_vibe_dir(tmp_working_directory)
+            )
+        orch = await build_default_orchestrator()
+        if source == "profile":
+            orch.replace_or_append_layer(
+                AgentProfileLayer.NAME,
+                AgentProfileLayer(data={key: True}, profile_name="x"),
+            )
+            await orch.reload()
+        assert orch.config.headless_keep_processes is False
+        assert orch.config.origin_of(key) == "user-toml"
+        assert any(
+            f"sets {key}" in warning for warning in orch.config.validation_warnings
+        )

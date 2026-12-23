@@ -128,6 +128,9 @@ GROWTHBOOK_CONFIG_MAPPINGS: Final[
     ExperimentName.FINAL_MESSAGE_GUIDANCE: (
         ("experimental_enable_final_message_guidance", _map_on),
     ),
+    ExperimentName.MINIMAL_HARNESS_PROMPT: (
+        ("experimental_minimal_harness_prompt", _map_on),
+    ),
     ExperimentName.WAKE_ON_PROCESS_END: (("wake_on_process_end", _map_on),),
     ExperimentName.SHARED_APP_SERVER: (("experimental_shared_app_server", _map_on),),
     ExperimentName.SANDBOX: (("experimental_enable_sandbox", _map_on),),

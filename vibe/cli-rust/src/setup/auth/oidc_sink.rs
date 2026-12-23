@@ -1,19 +1,17 @@
-//! Event sinks, attempt guard, and cancellation handle for OIDC sign-in tasks.
+//! OIDC wire response structs, failure classification, and event sinks.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use serde::Deserialize;
-use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::timeout;
+use tokio::sync::mpsc;
 
-use super::oidc::SETUP_OIDC_CANCEL;
-use super::rpc::SetupError;
+use super::oidc_cancel::CancelCompletion;
+use super::rpc::{into_setup_error, SetupError};
 use super::sign_in_flow::{SignInEvent, StoredApiKeyRemoval};
-use crate::server::{CliAuthMechanism, Client};
+use crate::server::{CliAuthMechanism, RpcError};
 use crate::ui_event::{Sender as UiSender, UiEvent};
-use crate::work::Work;
+
+pub const CANCEL_TIMEOUT_REASON: &str = "cancel_timeout";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,8 +51,6 @@ pub struct OidcPoll {
     pub shell_api_key_preserved: bool,
     pub storage_notice: Option<String>,
 }
-
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct OidcFailure {
     pub message: String,
@@ -98,6 +94,16 @@ impl OidcFailure {
         }
     }
 
+    pub(super) fn from_start_rpc_error(error: RpcError) -> Self {
+        let invalid =
+            error.code.as_str() == Some("invalid_params") || error.code.as_i64() == Some(-32602);
+        if invalid && !error.message.is_empty() {
+            Self::from_setup_error(SetupError::Failed(error.message))
+        } else {
+            Self::from_setup_error(into_setup_error(error))
+        }
+    }
+
     pub(super) fn expired(is_device_flow: bool) -> Self {
         let (msg, reason) = if is_device_flow {
             ("Device sign-in expired.", "timeout")
@@ -110,13 +116,33 @@ impl OidcFailure {
     pub(super) fn cancelled() -> Self {
         Self::new("Sign-in cancelled.", "cancelled", "cancelled")
     }
+
+    pub(super) fn previous_cancel_timed_out() -> Self {
+        Self::new(
+            "Previous sign-in took too long to cancel. Please try again.",
+            "client_error",
+            CANCEL_TIMEOUT_REASON,
+        )
+    }
 }
 
+#[derive(Clone)]
 pub(super) struct PollCompletion {
     pub cli_auth_mechanism: Option<CliAuthMechanism>,
     pub stored_api_key_removal: Option<StoredApiKeyRemoval>,
     pub shell_api_key_preserved: bool,
     pub storage_notice: Option<String>,
+}
+
+impl PollCompletion {
+    pub(super) fn into_event(self) -> SignInEvent {
+        SignInEvent::OidcCompleted {
+            cli_auth_mechanism: self.cli_auth_mechanism,
+            stored_api_key_removal: self.stored_api_key_removal,
+            shell_api_key_preserved: self.shell_api_key_preserved,
+            storage_notice: self.storage_notice,
+        }
+    }
 }
 
 impl From<CancelCompletion> for PollCompletion {
@@ -126,130 +152,6 @@ impl From<CancelCompletion> for PollCompletion {
             stored_api_key_removal: value.stored_api_key_removal,
             shell_api_key_preserved: value.shell_api_key_preserved,
             storage_notice: value.storage_notice,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CancelCompletion {
-    pub cli_auth_mechanism: CliAuthMechanism,
-    pub stored_api_key_removal: Option<StoredApiKeyRemoval>,
-    pub shell_api_key_preserved: bool,
-    pub storage_notice: Option<String>,
-}
-
-/// Dropping this handle cancels the in-flight OIDC migration attempt on the server.
-pub struct OidcCancel {
-    pub(super) cancel: Option<oneshot::Sender<Work>>,
-    pub(super) done: Option<oneshot::Receiver<()>>,
-}
-
-impl OidcCancel {
-    pub(super) fn from_channels(
-        (cancel, done): (oneshot::Sender<Work>, oneshot::Receiver<()>),
-    ) -> Self {
-        Self {
-            cancel: Some(cancel),
-            done: Some(done),
-        }
-    }
-
-    /// Signal cancellation and return the completion receiver for bounded exit teardown.
-    pub fn cancel_and_take_done(mut self) -> Option<oneshot::Receiver<()>> {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(Work::start());
-        }
-        self.done.take()
-    }
-}
-
-impl Drop for OidcCancel {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(Work::start());
-        }
-    }
-}
-
-pub(super) struct Attempt {
-    pub client: Arc<Client>,
-    pub id: Option<String>,
-}
-
-impl Attempt {
-    /// Cancel on the server and report if the attempt had already completed and rebound.
-    pub async fn cancel_and_check(&mut self, busy: &mut Option<Work>) -> Option<PollCompletion> {
-        let id = self.id.take()?;
-        let mut reply = self
-            .client
-            .send_now(SETUP_OIDC_CANCEL, json!({"attemptId": id}))
-            .ok()?;
-        let value = match timeout(CLEANUP_TIMEOUT, &mut reply).await {
-            Ok(res) => res.ok()?.ok()?,
-            // Release busy after the grace window, but keep waiting for a slow save/cleanup so a late rebind is never dropped.
-            Err(_) => {
-                busy.take();
-                reply.await.ok()?.ok()?
-            }
-        };
-        parse_cancel_completion(&value).map(Into::into)
-    }
-
-    /// Bounded variant for error paths: returns after `CLEANUP_TIMEOUT` so UI errors surface, while finishing any late rebind in the background.
-    pub async fn cancel_and_check_bounded(
-        &mut self,
-        busy: &mut Option<Work>,
-        tx: EventSink,
-    ) -> Option<PollCompletion> {
-        let id = self.id.take()?;
-        let mut reply = self
-            .client
-            .send_now(SETUP_OIDC_CANCEL, json!({"attemptId": id}))
-            .ok()?;
-        match timeout(CLEANUP_TIMEOUT, &mut reply).await {
-            Ok(res) => parse_cancel_completion(&res.ok()?.ok()?).map(Into::into),
-            Err(_) => {
-                busy.take();
-                crate::work::spawn_daemon(async move {
-                    if let Ok(Ok(val)) = reply.await {
-                        if let Some(done) = parse_cancel_completion(&val) {
-                            let _ = tx.send_completed(done.into()).await;
-                        }
-                    }
-                });
-                None
-            }
-        }
-    }
-}
-
-pub fn parse_cancel_completion(value: &Value) -> Option<CancelCompletion> {
-    let str_field = |k| value.get(k).and_then(Value::as_str);
-    Some(CancelCompletion {
-        cli_auth_mechanism: str_field("cliAuthMechanism").and_then(CliAuthMechanism::from_wire)?,
-        stored_api_key_removal: str_field("storedApiKeyRemoval")
-            .and_then(StoredApiKeyRemoval::from_wire),
-        shell_api_key_preserved: value
-            .get("shellApiKeyPreserved")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        storage_notice: str_field("storageNotice").map(str::to_owned),
-    })
-}
-
-impl Drop for Attempt {
-    fn drop(&mut self) {
-        let Some(id) = self.id.take() else {
-            return;
-        };
-        // Queue cancellation now; only its acknowledgement needs a bounded task.
-        if let Ok(reply) = self
-            .client
-            .send_now(SETUP_OIDC_CANCEL, json!({"attemptId": id}))
-        {
-            crate::work::spawn(async move {
-                let _ = timeout(CLEANUP_TIMEOUT, reply).await;
-            });
         }
     }
 }
@@ -295,5 +197,62 @@ impl EventSink {
         } else {
             Err(OidcFailure::cancelled())
         }
+    }
+}
+
+struct LateSinkState {
+    sink: EventSink,
+    id: u64,
+}
+
+/// Shared late-completion target redirected across flow switches so slow cancels still reconcile.
+#[derive(Clone)]
+pub(super) struct LateSink(Arc<Mutex<LateSinkState>>);
+
+/// Weak handle kept in `OidcDone` so idle handles never keep wizard channels open.
+pub(super) struct LateSinkHandle(Weak<Mutex<LateSinkState>>);
+
+impl LateSink {
+    pub(super) fn new(sink: EventSink) -> (Self, u64) {
+        (Self(Arc::new(Mutex::new(LateSinkState { sink, id: 0 }))), 0)
+    }
+
+    pub(super) fn handle(&self) -> LateSinkHandle {
+        LateSinkHandle(Arc::downgrade(&self.0))
+    }
+
+    pub(super) fn was_redirected_since(&self, id: u64) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).id != id
+    }
+
+    fn current(&self) -> EventSink {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sink
+            .clone()
+    }
+
+    pub(super) async fn send(&self, event: SignInEvent) -> Result<(), OidcFailure> {
+        self.current().send(event).await
+    }
+
+    pub(super) async fn send_completed(&self, done: PollCompletion) -> Result<(), OidcFailure> {
+        self.current().send_completed(done).await
+    }
+}
+
+impl LateSinkHandle {
+    /// Redirect the live late-completion sink if still active, or create a fresh one.
+    pub(super) fn redirect_or_new(&self, sink: EventSink) -> (LateSink, u64) {
+        if let Some(shared) = self.0.upgrade() {
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            state.sink = sink;
+            state.id = state.id.wrapping_add(1);
+            let id = state.id;
+            drop(state);
+            return (LateSink(shared), id);
+        }
+        LateSink::new(sink)
     }
 }

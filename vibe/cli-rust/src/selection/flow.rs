@@ -35,6 +35,8 @@ pub(super) struct Row {
     pub hi: u16,
     pub x0: u16,
     pub x1: u16,
+    /// A code row inside a fence box: its leading spaces are code indentation.
+    pub fenced: bool,
 }
 
 /// The selection endpoints and how the region maps them onto rows.
@@ -232,6 +234,7 @@ fn body(
         hi: content_end(buf, first_x, last_x, y, boxed),
         x0,
         x1,
+        fenced: chrome && !boxed && first_symbol == RAIL && fence_glyph(buf, first_x, y),
     })
 }
 
@@ -247,6 +250,7 @@ fn blank_row(y: u16, content_start: u16, x0: u16, x1: u16, copy_blank_rows: bool
         hi: content_start,
         x0,
         x1: x0,
+        fenced: false,
     })
 }
 

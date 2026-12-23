@@ -9,6 +9,7 @@ const FOLD: Fold = Fold {
     gap: 1,
     hang: 0,
     breaks: false,
+    block: false,
 };
 
 fn rows(

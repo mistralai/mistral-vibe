@@ -91,6 +91,16 @@ class SteerReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class UnsettledSteer:
+    """The steers of a queued item whose replies were lost and the runtime
+    did not confirm: each ``(turn_id, entry_id)`` it may have taken.
+    """
+
+    queue_item_id: str
+    steers: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Edit:
     queue_item_id: str
     edit_id: str
@@ -106,6 +116,7 @@ class QueueSnapshot:
     enqueue_receipts: tuple[tuple[str, EnqueueReceipt], ...] = ()
     edit_save_receipts: tuple[tuple[str, EditSaveReceipt], ...] = ()
     steer_receipts: tuple[SteerReceipt, ...] = ()
+    unsettled_steers: tuple[UnsettledSteer, ...] = ()
 
     @property
     def empty(self) -> bool:
@@ -128,6 +139,7 @@ class QueueCheckpoint:
     enqueue: OrderedDict[str, EnqueueReceipt]
     edit_save: OrderedDict[str, EditSaveReceipt]
     steer_receipts: OrderedDict[str, SteerReceipt]
+    unsettled_steers: dict[str, UnsettledSteer]
     promotion: InFlight | None
     steer: InFlight | None
 
@@ -158,6 +170,8 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
         self._enqueue: OrderedDict[str, EnqueueReceipt] = OrderedDict()
         self._edit_save: OrderedDict[str, EditSaveReceipt] = OrderedDict()
         self._steer_receipts: OrderedDict[str, SteerReceipt] = OrderedDict()
+        # At most one per queued item: dropped when the item leaves the queue.
+        self._unsettled_steers: dict[str, UnsettledSteer] = {}
         self._promotion: InFlight | None = None
         self._steer: InFlight | None = None
 
@@ -183,6 +197,11 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
         state._steer_receipts = OrderedDict(
             (receipt.queue_item_id, receipt) for receipt in snapshot.steer_receipts
         )
+        state._unsettled_steers = {
+            mark.queue_item_id: mark
+            for mark in snapshot.unsettled_steers
+            if state._index_of(mark.queue_item_id) is not None
+        }
         return state
 
     def snapshot(self) -> QueueSnapshot:
@@ -195,6 +214,7 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
             steer_receipts=tuple(
                 receipt for _key, receipt in _most_recent(self._steer_receipts)
             ),
+            unsettled_steers=tuple(self._unsettled_steers.values()),
         )
 
     def checkpoint(self) -> QueueCheckpoint:
@@ -206,6 +226,7 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
             enqueue=OrderedDict(self._enqueue),
             edit_save=OrderedDict(self._edit_save),
             steer_receipts=OrderedDict(self._steer_receipts),
+            unsettled_steers=dict(self._unsettled_steers),
             promotion=self._promotion,
             steer=self._steer,
         )
@@ -218,6 +239,7 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
         self._enqueue = OrderedDict(checkpoint.enqueue)
         self._edit_save = OrderedDict(checkpoint.edit_save)
         self._steer_receipts = OrderedDict(checkpoint.steer_receipts)
+        self._unsettled_steers = dict(checkpoint.unsettled_steers)
         self._promotion = checkpoint.promotion
         self._steer = checkpoint.steer
 
@@ -417,6 +439,7 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
         if index is None:
             return False
         self._items.pop(index)
+        self._unsettled_steers.pop(queue_item_id, None)
         self._reset_pause_if_empty()
         return True
 
@@ -440,6 +463,7 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
         if head is None:
             return None
         self._items.pop(0)
+        self._unsettled_steers.pop(head.id, None)
         self._reset_pause_if_empty()
         self._promotion = InFlight(
             kind="promotion", item=head, key=promotion_key(head.id, head.attempt)
@@ -526,19 +550,54 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
             self._items.pop(index)
         if self._steer is not None and self._steer.item.id == item.id:
             self._steer = None
+        self._unsettled_steers.pop(item.id, None)
         self._reset_pause_if_empty()
         receipt = SteerReceipt(queue_item_id=item.id, turn_id=turn_id)
         _remember(self._steer_receipts, item.id, receipt)
         return receipt
 
     def abort_steer(self, queue_item_id: str) -> None:
-        """The runtime refused the steer: the item keeps its place, new attempt."""
-        if self._steer is not None and self._steer.item.id == queue_item_id:
-            self._steer = None
+        """The runtime refused the steer: the item keeps its place, with a new
+        attempt.
+        """
+        self.release_steer(queue_item_id)
         index = self._index_of(queue_item_id)
         if index is not None:
             item = self._items[index]
             self._items[index] = replace(item, attempt=item.attempt + 1)
+
+    def release_steer(self, queue_item_id: str) -> None:
+        """The steer may have reached the runtime: the item keeps its place
+        and its attempt, so a retry reuses the key the runtime dedupes on.
+        """
+        if self._steer is not None and self._steer.item.id == queue_item_id:
+            self._steer = None
+
+    def unsettled_steer(self, queue_item_id: str) -> UnsettledSteer | None:
+        return self._unsettled_steers.get(queue_item_id)
+
+    def mark_unsettled_steer(
+        self, item: QueuedItem, *, turn_id: str
+    ) -> UnsettledSteer | None:
+        """The runtime may have taken ``item``'s steer into ``turn_id``: keep
+        what it carried until the item is steered, removed or checked.
+        """
+        mark = self._unsettled_steers.get(item.id)
+        steers = mark.steers if mark is not None else ()
+        entry = item.user_entry
+        if entry is not None and entry.entry_id is not None:
+            steer = (turn_id, entry.entry_id)
+            if steer not in steers:
+                steers = (*steers, steer)
+        if not steers:
+            return None
+        mark = UnsettledSteer(queue_item_id=item.id, steers=steers)
+        self._unsettled_steers[item.id] = mark
+        return mark
+
+    def drop_unsettled_steer(self, queue_item_id: str) -> None:
+        """The runtime took none of the item's lost steers."""
+        self._unsettled_steers.pop(queue_item_id, None)
 
     def holds(self, item: QueuedItem) -> bool:
         """Whether ``item`` is still queued, unchanged."""
@@ -641,6 +700,7 @@ def settle_in_flight(
     """
     items = list(snapshot.items)
     steer_receipts = list(snapshot.steer_receipts)
+    unsettled_steers = list(snapshot.unsettled_steers)
     promotion = snapshot.promotion
     if promotion is not None and not taken(promotion):
         items.insert(0, replace(promotion.item, attempt=promotion.item.attempt + 1))
@@ -652,6 +712,9 @@ def settle_in_flight(
         if taken(steer):
             if index is not None:
                 items.pop(index)
+            unsettled_steers = [
+                mark for mark in unsettled_steers if mark.queue_item_id != steer.item.id
+            ]
             steer_receipts = [
                 receipt
                 for receipt in steer_receipts
@@ -669,6 +732,7 @@ def settle_in_flight(
         enqueue_receipts=snapshot.enqueue_receipts,
         edit_save_receipts=snapshot.edit_save_receipts,
         steer_receipts=tuple(steer_receipts[-RECEIPTS_KEPT_PER_KIND:]),
+        unsettled_steers=tuple(unsettled_steers),
     )
 
 
@@ -711,6 +775,7 @@ __all__ = [
     "QueueState",
     "QueuedItem",
     "SteerReceipt",
+    "UnsettledSteer",
     "promotion_key",
     "settle_in_flight",
     "steer_key",

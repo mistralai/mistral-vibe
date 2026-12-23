@@ -2,6 +2,7 @@
 //! flow, never by the chat app: the TUI runs only after the wizard closed.
 
 pub mod actions;
+mod auth_screens;
 pub mod boot;
 pub mod context;
 mod domain;
@@ -90,6 +91,10 @@ pub struct OnboardingState {
     pub provider_selected: usize,
     pub auth_method_selected: usize,
     pub sign_in_target_selected: usize,
+    /// Explicit OIDC flow requested by the user in this wizard round (e.g. `--setup` pick or `d`).
+    pub oidc_flow_override: Option<crate::setup::auth::rpc::OidcFlow>,
+    /// True when `Screen::BrowserSignIn` was entered directly from `AuthMethod` device-code option.
+    pub direct_device_sign_in: bool,
     pub custom_domain: OnboardingInput,
     /// The optional split-horizon browser-auth API base input.
     pub custom_domain_api: OnboardingInput,
@@ -155,6 +160,8 @@ impl Default for OnboardingState {
             provider_selected: 0,
             auth_method_selected: 0,
             sign_in_target_selected: 0,
+            oidc_flow_override: None,
+            direct_device_sign_in: false,
             custom_domain: OnboardingInput::default(),
             custom_domain_api: OnboardingInput::default(),
             custom_domain_focus: 0,
@@ -194,6 +201,8 @@ pub enum Action {
     SkipTenantSelection,
     StartBrowserSignIn,
     RetrySignIn,
+    /// Cancel an in-flight browser OIDC attempt and switch in place to device-code flow.
+    SwitchToDeviceFlow,
     /// Switch to the API key screen, cancelling any in-flight sign-in flow
     /// first.
     AbortSignIn,
@@ -238,6 +247,9 @@ pub fn seed(state: &mut OnboardingState, status: &SetupStatus) {
     state.config = state.context.clone();
     state.provider_choice = provider_choice::from_status(state, status);
     state.theme_index = resolve_initial_theme_index(&state.context.theme);
+    state.auth_method_selected = state.default_auth_method_selected();
+    state.oidc_flow_override = None;
+    state.direct_device_sign_in = false;
 }
 
 /// Open the onboarding wizard (the fresh-install, `--setup`, and

@@ -47,7 +47,10 @@ from mistralai_vibe_local_harness.vibe._subagents._models import (
     ResolvedToolGrant,
     SubagentLimits,
 )
-from mistralai_vibe_local_harness.vibe._system_instructions import with_shell_guidance
+from mistralai_vibe_local_harness.vibe._system_instructions import (
+    HEADLESS_PROCESS_HANDOFF_GUIDANCE,
+    with_shell_guidance,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +143,10 @@ def resolve_subagent_configuration(
         root_only_tools=root_only_tools,
     )
     generic_adapter = replace(
-        adapter, env=dict(adapter.env), tool_modes=dict(adapter.tool_modes)
+        adapter,
+        release_processes_on_completion=None,
+        env=dict(adapter.env),
+        tool_modes=dict(adapter.tool_modes),
     )
     generic = LocalChildSessionBinding(
         template_digest=_binding_digest(
@@ -273,6 +279,7 @@ def _declared_binding(
         )
     child_adapter = replace(
         adapter,
+        release_processes_on_completion=None,
         env=dict(adapter.env),
         skills={
             name: content
@@ -524,7 +531,9 @@ def _child_core_config(
     )
     return config.model_copy(
         update={
-            "system_instructions": system_instructions,
+            "system_instructions": system_instructions.replace(
+                HEADLESS_PROCESS_HANDOFF_GUIDANCE, ""
+            ),
             "settings": settings,
             "capabilities": capabilities,
         },

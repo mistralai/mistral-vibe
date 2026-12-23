@@ -62,6 +62,7 @@ fn selected_owner(
         edge_scroll: 0,
         scroll_target: Default::default(),
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     app.selection.granularity = granularity;
@@ -84,6 +85,7 @@ fn extracted(rows: &[&str]) -> String {
         edge_scroll: 0,
         scroll_target: Default::default(),
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     region::extract(&buf, &region::spans(&app, &buf, chat))
@@ -156,6 +158,7 @@ fn selected_in_entry(row: &str, (border, gutter): (u16, u16)) -> Vec<(u16, u16, 
         edge_scroll: 0,
         scroll_target: Default::default(),
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
 

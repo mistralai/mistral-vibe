@@ -499,6 +499,19 @@ fn agent_search_description(mode: &subagents::Mode, prompts: &subagents::Prompts
     if !mode.can_spawn() {
         return prompts.messaging_search_description.clone();
     }
+    if mode.at_depth_limit() {
+        let mut description = prompts.messaging_search_description.clone();
+        for (operation, text) in [
+            (ToolName::Interrupt, &prompts.search_interrupt),
+            (ToolName::List, &prompts.search_list),
+        ] {
+            if mode.supports(operation) {
+                description.push_str("\n- ");
+                description.push_str(text);
+            }
+        }
+        return description;
+    }
     let spawn = if mode.can_list_configs() {
         &prompts.search_spawn_with_list_configs
     } else {

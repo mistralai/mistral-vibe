@@ -9,6 +9,7 @@ from vibe.app_server._goal_engine import (
     TurnOrigin,
     TurnOutcome,
     bind_turn,
+    budget_reached_note,
     continuation_message,
     count_tools,
     end_turn,
@@ -20,6 +21,7 @@ from vibe.app_server._goal_engine import (
 from vibe.app_server._goal_state import create_goal
 from vibe.app_server._goal_store import GoalAccounting, GoalTurn
 from vibe.app_server.models import (
+    GoalBudget,
     GoalStatus,
     GoalStatusReason,
     PublicGoal,
@@ -45,6 +47,7 @@ def _end(
     tool_calls: int = 1,
     succeeded: int = 1,
     failed: int = 0,
+    wrote_text: bool = False,
 ) -> TurnEnd:
     return TurnEnd(
         turn_id=turn_id,
@@ -54,6 +57,7 @@ def _end(
         tool_calls=tool_calls,
         succeeded_tool_calls=succeeded,
         failed_tool_calls=failed,
+        wrote_text=wrote_text,
     )
 
 
@@ -188,7 +192,7 @@ def test_the_continuation_message_reports_the_cost_budget() -> None:
     assert "about $0.00 of the $2.00 cost budget spent" in message
 
 
-def test_no_progress_for_three_continuations_blocks_the_goal() -> None:
+def test_three_empty_continuations_block_the_goal() -> None:
     # Prepare
     goal: PublicGoal | None = _goal()
     accounting = GoalAccounting()
@@ -204,6 +208,26 @@ def test_no_progress_for_three_continuations_blocks_the_goal() -> None:
     assert goal is not None
     assert goal.status is GoalStatus.BLOCKED
     assert goal.status_reason is GoalStatusReason.NO_PROGRESS
+
+
+def test_continuations_that_only_write_text_keep_the_goal_active() -> None:
+    # Prepare
+    goal: PublicGoal | None = _goal()
+    accounting = GoalAccounting(no_progress_streak=STREAK_LIMIT - 1)
+
+    # Do
+    for index in range(STREAK_LIMIT + 1):
+        assert goal is not None
+        goal, accounting = _run_turn(
+            goal,
+            accounting,
+            _end(f"t-{index}", tool_calls=0, succeeded=0, wrote_text=True),
+        )
+
+    # Assert
+    assert goal is not None
+    assert goal.status is GoalStatus.ACTIVE
+    assert accounting.no_progress_streak == 0
 
 
 def test_interrupted_continuations_do_not_trip_the_breakers() -> None:
@@ -332,6 +356,74 @@ def test_the_continuation_message_escapes_the_objective() -> None:
     assert "Ship &lt;it&gt; &amp; test" in message
     assert "<it>" not in message
     assert "1000 remaining" in message
+
+
+def test_the_continuation_message_keeps_the_full_objective_and_the_block_rule() -> None:
+    # Do
+    message = continuation_message(_goal(budget=1000))
+
+    # Assert
+    assert "Keep the full objective" in message
+    assert "for 3 goal turns in a row" in message
+    assert "would benefit from clarification" in message
+
+
+def test_the_budget_note_asks_the_turn_to_wrap_up() -> None:
+    # Prepare
+    goal = _goal(budget=1000).model_copy(
+        update={
+            "tokens_used": 1200,
+            "status": GoalStatus.BUDGET_LIMITED,
+            "reached_budget": GoalBudget.TOKEN,
+        }
+    )
+
+    # Do
+    note = budget_reached_note(goal)
+
+    # Assert
+    assert "reached its token budget (1200 of 1000 tokens used" in note
+    assert "do not start new work for it" in note
+    assert "ignore this note" in note
+    assert "Ship &lt;it&gt; &amp; test" in note
+
+
+def test_a_new_objective_note_replaces_the_previous_one() -> None:
+    # Prepare
+    goal = _goal(budget=1000)
+    edited = goal.model_copy(
+        update={
+            "objective": "Port <it>",
+            "objective_revision": goal.objective_revision + 1,
+        }
+    )
+
+    # Do
+    note = user_action_note("edit", goal, edited) or ""
+
+    # Assert
+    assert "(now revision 2). The objective below replaces the previous one." in note
+    assert "<goal_objective>\nPort &lt;it&gt;\n</goal_objective>" in note
+    assert "1000 remaining" in note
+    assert "only served the previous objective" in note
+
+
+def test_a_new_objective_note_for_a_running_turn_asks_it_to_end() -> None:
+    # Prepare
+    goal = _goal()
+    edited = goal.model_copy(
+        update={"objective": "Other", "objective_revision": goal.objective_revision + 1}
+    )
+
+    # Do
+    note = user_action_note("edit", goal, edited, in_turn=True) or ""
+
+    # Assert
+    assert "The objective below replaces the previous one." in note
+    assert "If this turn started before this change" in note
+    assert "end it: it cannot complete the goal" in note
+    assert "If you read this at the start of a turn" in note
+    assert "Adjust your current work" not in note
 
 
 def test_goal_tools_and_refused_calls_are_not_progress() -> None:

@@ -70,6 +70,7 @@ fn upward_scrolling_selection_does_not_highlight_the_fixed_footer() {
         edge_scroll: 0,
         scroll_target: ScrollTarget::Trust,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
 
@@ -193,6 +194,7 @@ fn offscreen_copy_drops_centering_padding() {
         edge_scroll: 0,
         scroll_target: ScrollTarget::Trust,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
 

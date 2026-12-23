@@ -27,6 +27,7 @@ from vibe.core.platform_auth._credentials_port import (
     PlatformCredentialSnapshot,
     PlatformCredentialTarget,
     TelemetryAuthMechanismSource,
+    cached_principal_for,
 )
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 
@@ -90,9 +91,7 @@ class MistralCredentials:
     credentials: PlatformCredentialProvider
 
     def cached_principal(self) -> str | None:
-        if isinstance(self.credentials, CachedPrincipal):
-            return self.credentials.cached_principal()
-        return None
+        return cached_principal_for(self.credentials, self.provider.api_base)
 
 
 def mistral_credentials(
@@ -158,10 +157,11 @@ async def resolve_principal(
     credential when nothing is cached. ``None`` when it cannot be resolved in
     time: fetch, but cache nothing.
     """
-    if (principal := mistral.cached_principal()) is not None:
+    target_url = base_url or mistral.provider.api_base
+    if (principal := cached_principal_for(mistral.credentials, target_url)) is not None:
         return principal
     try:
-        target = PlatformCredentialTarget(base_url or mistral.provider.api_base)
+        target = PlatformCredentialTarget(target_url)
         async with asyncio.timeout(_PRINCIPAL_TIMEOUT_SECONDS):
             snapshot = await mistral.credentials.resolve(target)
     except Exception:

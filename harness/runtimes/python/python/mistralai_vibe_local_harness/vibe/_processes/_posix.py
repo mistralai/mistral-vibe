@@ -122,6 +122,36 @@ class PosixTerminal:
                 break
         return total
 
+    def release(self) -> None:
+        """Hand the master to a drainer until the process closes its terminal.
+
+        Closing the last master would hang up the service. The detached drainer
+        keeps its existing terminal usable without retaining a session or logs.
+        The manager has already joined the reader before changing blocking mode.
+        """
+        # Use the bundled helper, never a program from the session's PATH.
+        argv = (
+            [sys.executable, "--internal-posix-pty-helper", "drain"]
+            if getattr(sys, "frozen", False)
+            else [
+                sys.executable,
+                "-I",
+                "-S",
+                str(Path(__file__).with_name("_posix_helper.py")),
+                "drain",
+            ]
+        )
+        os.set_blocking(self._master_fd, True)
+        subprocess.Popen(
+            argv,
+            stdin=self._master_fd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd="/",
+            env={},
+            start_new_session=True,
+        )
+
     def close(self) -> None:
         if self._closed:
             return

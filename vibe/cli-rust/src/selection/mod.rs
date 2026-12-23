@@ -6,6 +6,7 @@ mod composer;
 mod flow;
 pub mod fold;
 mod gesture;
+mod paragraph;
 mod preview;
 pub mod region;
 mod row_ranges;
@@ -19,6 +20,7 @@ pub use bottom_bar::BottomBarSelection;
 pub use composer::{blur_composer, in_input, offset_at};
 pub use fold::{Fold, Folds};
 pub use gesture::{chained, ClickChain, Granularity};
+pub use paragraph::{line_through, Lines};
 pub use preview::copy as copy_preview;
 pub use region::{Region, RegionId, RowSpan, ScrollTarget};
 pub use row_ranges::RowChrome;
@@ -98,8 +100,10 @@ fn press_with_padding(
             edge_scroll: 0,
             scroll_target,
             table_cell,
+            lines: None,
             text: String::new(),
         });
+        paragraph::update(app);
         return;
     }
     app.selection.drag = None;
@@ -147,6 +151,7 @@ pub fn drag(app: &mut App, at: (u16, u16)) {
                 selection.head = head;
                 selection.edge_scroll = edge_scroll;
             }
+            paragraph::update(app);
         }
         // The bottom bar routes its own drags through `bottom_bar::drag`.
         Some(Surface::BottomBar) | None => {}
@@ -270,6 +275,7 @@ pub fn auto_scroll(app: &mut App) -> bool {
     if let Some(selection) = app.selection.region.as_mut() {
         selection.head.1 += delta;
     }
+    paragraph::update(app);
     if in_table {
         table::follow_scroll(app);
     }
@@ -328,7 +334,11 @@ pub fn shift(app: &mut App, owner: RegionId, rows: i32) {
     }
     selection.anchor.1 += rows;
     selection.head.1 += rows;
-    if selection.anchor.1.max(selection.head.1) < 0 {
+    if let Some(lines) = selection.lines.as_mut() {
+        lines.shift(rows);
+    }
+    let (start, end) = selection.endpoints();
+    if start.1.max(end.1) < 0 {
         return clear_region(app, owner);
     }
     for point in [&mut selection.anchor, &mut selection.head] {

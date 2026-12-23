@@ -72,7 +72,7 @@ fn extract_rejoins_a_fold_only_across_its_selected_rows() {
         let folded = Fold {
             gap: 1,
             hang,
-            breaks: false,
+            ..Fold::default()
         };
         let folds = Folds {
             x: 0,

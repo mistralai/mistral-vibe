@@ -815,8 +815,8 @@ class SessionForkResponse(EventWatermarkResponse):
 
 class SessionStopParams(ProtocolModel):
     session_id: str
-    # The session_end hooks' reason: ``other`` when the session is deleted. Any
-    # other value, as older clients sent, ends it with ``exit``.
+    # headless_run_finished confirms a successful CLI outcome for process handoff.
+    # Only other (deletion) changes the session_end hook's reason from exit.
     reason: str | None = None
 
 

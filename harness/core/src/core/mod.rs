@@ -537,6 +537,11 @@ fn tool_catalog_source_changed(current: &HarnessConfig, next: &HarnessConfig) ->
         || current.settings.tools.bash != next.settings.tools.bash
         || current
             .settings
+            .tools
+            .subagents
+            .changes_tool_catalog(&next.settings.tools.subagents)
+        || current
+            .settings
             .prompts
             .tool_text_changed(&next.settings.prompts)
         || current.capabilities.tool_groups != next.capabilities.tool_groups
@@ -917,6 +922,61 @@ mod tests {
                     .results_wake_guidance
             )
         );
+    }
+
+    #[test]
+    fn reconfigure_adopts_updated_subagent_limits_in_prompt_and_tool_catalog() {
+        let mut initial = config();
+        initial.settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 2,
+            "max_depth": 1,
+            "current_depth": 0,
+        }))
+        .unwrap();
+        let state = advance(
+            initial_state(initial).unwrap(),
+            user_message("hello", UserMessageMode::Queue),
+        )
+        .unwrap()
+        .state;
+        let mut settings = state.config().settings.clone();
+        settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 6,
+            "max_depth": 2,
+            "current_depth": 0,
+        }))
+        .unwrap();
+
+        let state = reconfigure(
+            state,
+            HarnessConfigUpdate {
+                settings: Some(settings),
+                ..HarnessConfigUpdate::default()
+            },
+        )
+        .unwrap();
+
+        let system = message_text(&state.context.messages()[0]);
+        assert!(system.contains("Limit on concurrent subagents in this Session Tree: 6."));
+        assert!(system.contains(
+            "Subagent depth limit below '/root': 2. Subagents at depth 2 below '/root' cannot start subagents of their own."
+        ));
+        assert!(!system.contains("Limit on concurrent subagents in this Session Tree: 2."));
+        let spawn_details =
+            state
+                .resolved_tools()
+                .search(crate::core::features::tool_discovery::SearchRequest {
+                    mode: crate::core::features::tool_discovery::SearchMode::Details,
+                    functions: vec!["agents.spawn".to_string()],
+                    ..Default::default()
+                });
+        assert!(spawn_details.contains("Limit on concurrent subagents in this Session Tree: 6."));
+        assert!(spawn_details.contains(
+            "Subagent depth limit below '/root': 2. Subagents at depth 2 below '/root' cannot start subagents of their own."
+        ));
+        assert!(!spawn_details.contains("Limit on concurrent subagents in this Session Tree: 2."));
     }
 
     #[test]

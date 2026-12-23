@@ -7,8 +7,10 @@ mod difflib;
 mod document;
 mod entry;
 mod layout;
+mod line_rows;
 mod outline;
 mod paint;
+mod placement;
 mod preview;
 mod search_highlight;
 mod session_cursor;
@@ -21,6 +23,7 @@ pub use diff::{gutter_width, language, occurrences, render_edit_diff, DiffOccurr
 pub use difflib::{unified_diff, Hunk};
 
 pub(crate) use document::selection_slice;
+pub(crate) use line_rows::line_rows;
 pub use outline::{fold_target_at, FoldTarget, Outline};
 pub use preview::{draw_tail, Shown, Tail};
 

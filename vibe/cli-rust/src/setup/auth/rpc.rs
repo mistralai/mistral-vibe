@@ -1,8 +1,5 @@
-//! The wizard's `setup/*` RPC calls (app-server `_setup.py`): the
-//! client's ONLY persistence channel — `status` seeds the wizard,
-//! `store-credential` saves the key, `submit-choices` lands the provider,
-//! base URLs, and theme. No local fallback exists when these are absent
-//! (ADR 0016): an old server fails the wizard with a clear error.
+//! The wizard's `setup/*` RPC calls (app-server `_setup.py`): `status` seeds the wizard,
+//! `store-credential` saves the key, and `submit-choices` persists choices (ADR 0016).
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -50,6 +47,16 @@ pub enum OidcFlow {
     Device,
     #[serde(other)]
     Unknown,
+}
+
+impl OidcFlow {
+    pub const fn as_wire(self) -> Option<&'static str> {
+        match self {
+            Self::Browser => Some("browser"),
+            Self::Device => Some("device"),
+            Self::Unknown => None,
+        }
+    }
 }
 
 /// The wizard seed (`SetupStatusResponse`): the server's fully-resolved view.
@@ -165,11 +172,8 @@ pub struct SubmitChoices {
     pub theme: Option<String>,
 }
 
-/// `setup/store-credential`'s params (`SetupStoreCredentialParams`):
-/// `provider` is a single word, the others ride the camelCase wire. `cwd`
-/// names a session's folder, so the server resolves the provider against
-/// that session's config; `None` (the wizard) uses its own and is left off
-/// the wire, since an older server's strict params reject an unknown field.
+/// `setup/store-credential` params (`SetupStoreCredentialParams`). `cwd` is omitted
+/// when `None` so older servers never reject an unknown field.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreCredential<'a> {

@@ -35,6 +35,7 @@ from pydantic import JsonValue, ValidationError
 
 from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
 from vibe.app_server._model import ProtocolModel
+from vibe.app_server._plugins import session_builtin_plugin_roots
 from vibe.app_server._session_backend_port import (
     ResolvedConnector,
     ResolvedConnectorCatalog,
@@ -369,10 +370,17 @@ class LocalPluginsController:
             )
             return _UnreadableProject(as_sent=as_sent)
 
+        effective_builtin_roots = session_builtin_plugin_roots(
+            builtin_roots,
+            minimal_harness_prompt=(
+                orchestrator.config.experimental_minimal_harness_prompt
+            ),
+        )
+
         def resolve() -> ResolvedPluginSet:
             return PluginResolver.from_harness_files(
                 files,
-                builtin_roots=builtin_roots,
+                builtin_roots=effective_builtin_roots,
                 data_root_base=PLUGIN_DATA_DIR.path,
                 config_orchestrator=orchestrator,
                 credentials=self._credentials,
@@ -588,7 +596,12 @@ class LocalPluginsController:
         if project_root is not None and trust_workspace:
             files = files.trusting(project_root)
         orchestrator = await self._load_orchestrator(files)
-        builtin_roots = self._builtin_plugin_roots()
+        builtin_roots = session_builtin_plugin_roots(
+            self._builtin_plugin_roots(),
+            minimal_harness_prompt=(
+                orchestrator.config.experimental_minimal_harness_prompt
+            ),
+        )
 
         def resolve() -> ResolvedPluginSet:
             # Off the event loop: building the resolver checks every library

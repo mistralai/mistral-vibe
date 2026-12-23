@@ -54,6 +54,8 @@ class QueueAdapter(Protocol):
 
     async def history_has_entry(self, entry_id: str) -> bool: ...
 
+    async def history_has_steer(self, *, turn_id: str, entry_id: str) -> bool: ...
+
     async def settle_before_queued_turn(self, queue_item_id: str) -> None: ...
 
     async def flush_client_events(self) -> None: ...
@@ -143,6 +145,9 @@ class QueueBridge:
 
     async def was_taken(self, entry_id: str, queue_item_id: str) -> bool:
         return await self.adapter.history_has_entry(entry_id)
+
+    async def steer_taken(self, entry_id: str, turn_id: str) -> bool:
+        return await self.adapter.history_has_steer(turn_id=turn_id, entry_id=entry_id)
 
     # -- QueueHost -------------------------------------------------------------
 

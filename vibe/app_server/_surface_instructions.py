@@ -31,7 +31,7 @@ def client_surface(entrypoint: AgentEntrypoint) -> ClientSurface:
             return "cli"
         case "desktop":
             return "desktop"
-        case "acp" | "programmatic" | "unknown":
+        case "acp" | "vscode" | "programmatic" | "unknown":
             return "neutral"
 
 

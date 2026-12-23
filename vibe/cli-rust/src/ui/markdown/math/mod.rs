@@ -202,8 +202,11 @@ impl<'a> MathMarkdown<'a> {
                 // A shorter window than the last search must not shrink what is already known.
                 closerless.push((close, from..until.max(known_end).max(from)));
             }
+            let inline = (rejected_display || rejected_close)
+                && end.is_some_and(|end| delimiters::is_inline_tex(open, &input[offset..end]));
+            let display = display && !inline;
             // Rejected pairs only skip within the lookahead window, so shell `$$` cannot hide a whole answer.
-            if rejected_display || rejected_close {
+            if (rejected_display || rejected_close) && !inline {
                 if let Some(end) = end.filter(|end| !input[offset..*end].trim().is_empty()) {
                     // A later line's opening `$$` stays available to its own equation.
                     if rejected_display

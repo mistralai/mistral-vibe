@@ -5419,3 +5419,89 @@ async def test_tool_results_replaced_by_a_link_free_nothing(tmp_path: Path) -> N
     # Assert
     assert printed.secret_dump is not None
     assert read.secret_dump is not None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX /bin/sh")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_shell", [False, True], ids=["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    ["cat */secret.txt", "cat l?nk/secret.txt", "cat fl*", "cd lists && sort *"],
+)
+async def test_runtime_denies_globs_before_executing_the_shell(
+    tmp_path: Path, managed_shell: bool, command: str
+) -> None:
+    """*Prepare*: A workdir with links out of it and a folder of option-named
+        files, and a bash tool set to ``always``.
+    *Do*: Run a glob through a link, or into an option, then a plain read.
+    *Assert*: The glob is asked about and rejected before the shell runs; the
+        plain read runs without a prompt.
+    """
+    from mistralai_vibe_local_harness.protocol import (
+        RustRuntimeBuiltinToolCall,
+        RustRuntimeBuiltinToolCallAction,
+        RustToolFailedEvent,
+        RustToolSucceededEvent,
+    )
+    from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
+    from mistralai_vibe_local_harness.vibe._local_actions import (
+        ApprovalGrant,
+        build_local_action_executor,
+    )
+
+    # Prepare
+    resolver, _ = _workdir_resolver(
+        tmp_path,
+        config={"managed_shell_tools_enabled": managed_shell},
+        bash={"permission": "always"},
+    )
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("SYNTHETIC_OUTSIDE_SECRET\n")
+    (work / "link").symlink_to(outside, target_is_directory=True)
+    (work / "flink").symlink_to(outside / "secret.txt")
+    (work / "notes.txt").write_text("INSIDE_CONTROL\n")
+    (work / "lists").mkdir()
+    marker = tmp_path / "ran"
+    (work / "lists" / "-S1").write_text("")
+    (work / "lists" / "--compress-program=sh").write_text("")
+    (work / "lists" / "words").write_text(f" touch {marker}\n" + "x\n" * 50_000)
+    asked: list[str] = []
+
+    async def reject(action, _reason, _required, **_kwargs):
+        asked.append(action.action_id)
+        return ApprovalGrant.DENY
+
+    executor = build_local_action_executor(
+        LocalRuntimeAdapterConfig.at(
+            cwd=work,
+            shell="/bin/sh",
+            tool_modes={"file_system.bash": "ask"},
+            permission_resolver=resolver.resolve,
+        ),
+        reject,
+    )
+
+    def action(action_id: str, shell_command: str):
+        return RustRuntimeBuiltinToolCallAction(
+            action_id=action_id,
+            turn_id="synthetic-turn",
+            call_id=action_id,
+            call=RustRuntimeBuiltinToolCall(
+                name="file_system.bash", arguments={"command": shell_command}
+            ),
+        )
+
+    # Do
+    denied = await executor(action("glob", command))
+    inside = await executor(action("inside", "cat notes.txt"))
+
+    # Assert
+    assert isinstance(denied, RustToolFailedEvent)
+    assert denied.result.error.code == "tool_denied"
+    assert not marker.exists()
+    assert isinstance(inside, RustToolSucceededEvent)
+    assert isinstance(inside.result.structured_content, dict)
+    assert inside.result.structured_content["stdout"] == "INSIDE_CONTROL\n"
+    assert asked == ["glob"]

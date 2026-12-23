@@ -1,4 +1,4 @@
-"""Triple-clicking code selects its text without leading indentation."""
+"""Triple-clicking a code row copies the whole block as written, indentation and blank lines included."""
 
 from __future__ import annotations
 
@@ -6,11 +6,12 @@ from e2e.app_server.events import assistant_msg, turn_completed, turn_started, u
 from e2e.app_server.scenario import Timeline
 
 env = {"SSH_TTY": "/dev/pts/0"}
-expected_clipboard = "return value;"
+expected_clipboard = "    if ready:\n        start()\n\n    stop()"
 
-_PROMPT = "show one indented line"
-_ANSWER = "```\n    return value;\n```"
-_CLICK = "\x1b[<0;10;12M\x1b[<0;10;12m"
+_PROMPT = "show an indented block"
+_ANSWER = f"```\n{expected_clipboard}\n```"
+# On `start()`, the block's second row.
+_CLICK = "\x1b[<0;14;13M\x1b[<0;14;13m"
 
 timeline: Timeline = [
     f"{_PROMPT}\r",

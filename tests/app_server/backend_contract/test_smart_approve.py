@@ -319,6 +319,71 @@ async def test_only_a_redirect_outside_the_roots_asks_on_both_runtimes(
 @pytest.mark.one_path
 @pytest.mark.usefixtures("smart_approve_in_app_server")
 @pytest.mark.parametrize("runtime", ["local", "target"])
+async def test_a_guard_prompt_offers_no_remembering_answer_on_both_runtimes(
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    runtime: str,
+) -> None:
+    """*Prepare*: A Session in Smart Approve mode on each runtime; the
+        classifier judges the call safe.
+    *Do*: Run a Turn whose model redirects ``echo`` outside the writable roots,
+        approve its prompt, then run the same call again.
+    *Assert*: Both calls ask the user, and neither prompt offers to remember
+        the answer, the same on both runtimes.
+    """
+    # Prepare
+    if runtime == "target":
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true")
+    else:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+    command = f"echo hi > /opt/vibe-outside/vibe-{uuid4().hex}.txt"
+    target_model.mock(
+        side_effect=[
+            _bash_call(backend_contract_mistral_response, command, call_id="b1"),
+            backend_contract_mistral_response(_SAFE),
+            backend_contract_mistral_response("done"),
+            _bash_call(backend_contract_mistral_response, command, call_id="b2"),
+            backend_contract_mistral_response(_SAFE),
+            backend_contract_mistral_response("done again"),
+        ]
+    )
+    connection = await _connect(tmp_path, process_services)
+    try:
+        session = await connection.host.open_session()
+
+        # Do
+        prompts: list[ApprovalCallbackDetail] = []
+        for message in ("write hi", "write it again"):
+            async for event in session.act(message):
+                if not isinstance(event, CallbackRequested):
+                    continue
+                detail = event.callback.detail
+                assert isinstance(detail, ApprovalCallbackDetail)
+                prompts.append(detail)
+                await session.respond_to_callback(
+                    event.callback.callback_id,
+                    ApprovalCallbackOutput(
+                        decision=ApprovalDecision(type=ApprovalDecisionType.APPROVE)
+                    ),
+                )
+
+        # Assert
+        assert len(prompts) == 2
+        for detail in prompts:
+            assert "outside the session's writable roots" in (detail.reason or "")
+            assert ApprovalDecisionType.APPROVE_FOR_SESSION not in detail.choices
+            assert ApprovalDecisionType.APPROVE_PERMANENTLY not in detail.choices
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.one_path
+@pytest.mark.usefixtures("smart_approve_in_app_server")
+@pytest.mark.parametrize("runtime", ["local", "target"])
 @pytest.mark.parametrize(
     ("tool", "arguments", "permissions"),
     [

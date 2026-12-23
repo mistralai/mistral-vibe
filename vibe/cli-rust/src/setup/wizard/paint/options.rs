@@ -47,30 +47,39 @@ const API_KEY_OPT: Opt = Opt {
     desc: "Already have a key? Paste it manually instead.",
 };
 
-const AUTH_OPTS: [Opt; 2] = [
+const BROWSER_TITLE: &str = "Launch browser";
+const BROWSER_DESC: &str = "Sign in to Mistral AI Studio and finish setup automatically.";
+const DEVICE_TITLE: &str = "Sign in with a device code";
+const DEVICE_DESC: &str = "Open a link in any browser to sign in and finish setup.";
+
+const fn auth_opt(title: &'static str, desc: &'static str, recommended: bool) -> Opt {
     Opt {
-        title: Cow::Borrowed("Launch browser"),
-        badge: "Recommended",
-        desc: "Sign in to Mistral AI Studio and finish setup automatically.",
-    },
+        title: Cow::Borrowed(title),
+        badge: if recommended { "Recommended" } else { "" },
+        desc,
+    }
+}
+
+static AUTH_OPTS: [Opt; 2] = [auth_opt(BROWSER_TITLE, BROWSER_DESC, true), API_KEY_OPT];
+static DEVICE_AUTH_OPTS: [Opt; 2] = [auth_opt(DEVICE_TITLE, DEVICE_DESC, true), API_KEY_OPT];
+static SETUP_BROWSER_AUTH_OPTS: [Opt; 3] = [
+    auth_opt(BROWSER_TITLE, BROWSER_DESC, true),
+    auth_opt(DEVICE_TITLE, DEVICE_DESC, false),
+    API_KEY_OPT,
+];
+static SETUP_DEVICE_AUTH_OPTS: [Opt; 3] = [
+    auth_opt(BROWSER_TITLE, BROWSER_DESC, false),
+    auth_opt(DEVICE_TITLE, DEVICE_DESC, true),
     API_KEY_OPT,
 ];
 
-const DEVICE_AUTH_OPTS: [Opt; 2] = [
-    Opt {
-        title: Cow::Borrowed("Sign in with a device code"),
-        badge: "Recommended",
-        desc: "Open a link in any browser to sign in and finish setup.",
-    },
-    API_KEY_OPT,
-];
-
-/// Auth-method options matching the server-resolved sign-in flow.
-pub(super) fn auth_opts(device_flow: bool) -> &'static [Opt] {
-    if device_flow {
-        &DEVICE_AUTH_OPTS
-    } else {
-        &AUTH_OPTS
+/// Auth-method options: `--setup` with OIDC offers both browser and device code.
+pub(super) fn auth_opts(offers_device_option: bool, device_flow: bool) -> &'static [Opt] {
+    match (offers_device_option, device_flow) {
+        (true, true) => &SETUP_DEVICE_AUTH_OPTS,
+        (true, false) => &SETUP_BROWSER_AUTH_OPTS,
+        (false, true) => &DEVICE_AUTH_OPTS,
+        (false, false) => &AUTH_OPTS,
     }
 }
 
@@ -79,7 +88,7 @@ pub(super) fn sign_in_target_title(device_flow: bool) -> &'static str {
     if device_flow {
         "Sign in"
     } else {
-        &AUTH_OPTS[0].title
+        BROWSER_TITLE
     }
 }
 
@@ -116,10 +125,7 @@ pub(super) fn target_opts(device_flow: bool) -> &'static [Opt] {
     }
 }
 
-/// Draw a centered option list with title, subtitle, bordered cards, markers,
-/// and an optional warning under the cards: the armed override confirm wins
-/// over the shell-key notice. The panel only grows when one shows; without
-/// it, both option screens share one rhythm.
+/// Draw a centered option list with title, subtitle, bordered cards, and optional warning/notice.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     app: &mut App,
@@ -159,9 +165,7 @@ pub(super) fn draw(
     );
 }
 
-/// "This replaces your configured custom domain (...). Press Enter again to
-/// continue." wrapped to the panel's content width, one row per line, with
-/// Enter highlighted in the error color wherever it lands.
+/// Wrapped custom-domain replacement warning, highlighting `Enter` in error color.
 pub(super) fn draw_warning(f: &mut Frame, x: u16, y: u16, lines: &[String]) {
     let style = Style::default().fg(theme::error());
     let key = Style::default()

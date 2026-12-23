@@ -83,6 +83,14 @@ def steer_receipt_conflict(command_id: str) -> SessionBackendError:
     )
 
 
+def already_steered(queue_item_id: str, turn_id: str) -> SessionBackendError:
+    return SessionBackendError(
+        ProtocolErrorCode.CONFLICT,
+        f"Queued prompt {queue_item_id} was already steered into turn {turn_id}",
+        {"queueItemId": queue_item_id, "turnId": turn_id},
+    )
+
+
 def not_steerable(reason: str) -> SessionBackendError:
     return SessionBackendError(ProtocolErrorCode.INVALID_PARAMS, reason)
 

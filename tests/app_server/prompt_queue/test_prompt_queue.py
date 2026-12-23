@@ -17,6 +17,7 @@ from vibe.app_server._prompt_queue import (
     TurnStartSource,
     _driver,
 )
+from vibe.app_server._prompt_queue._state import SteerReceipt
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_follower import EndedTurn
 from vibe.app_server.models import (
@@ -51,6 +52,7 @@ class _Runtime:
     steered: list[tuple[str, str, str]] = field(default_factory=list)
     contexts: list[str] = field(default_factory=list)
     taken_entries: set[str] = field(default_factory=set)
+    taken_steers: set[tuple[str, str]] = field(default_factory=set)
     refuse_next_start: bool = False
     fail_next_start: Exception | None = None
     started_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -94,10 +96,16 @@ class _Runtime:
     async def steer_queued_turn(
         self, item: QueuedItem, *, expected_turn_id: str, key: str
     ) -> None:
+        # Like the harness: a key it holds, reused with another Turn.
+        if any(k == key and t != expected_turn_id for _, t, k in self.steered):
+            raise SessionBackendError(ProtocolErrorCode.CONFLICT, "key reused")
         self.steered.append((_text(item), expected_turn_id, key))
 
     async def was_taken(self, entry_id: str, queue_item_id: str) -> bool:
         return entry_id in self.taken_entries
+
+    async def steer_taken(self, entry_id: str, turn_id: str) -> bool:
+        return (entry_id, turn_id) in self.taken_steers
 
 
 @dataclass
@@ -1425,6 +1433,620 @@ async def test_a_queued_steer_joins_the_running_turn_once() -> None:
     assert runtime.steered == [("B", "turn-a", f"queue-steer:{b}")]
     assert queue.state.public.items == []
     assert host.steers_landed == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", ["taken", "not taken", "unknown", "refused"])
+async def test_a_failed_steer_is_settled_from_the_runtime(check: str) -> None:
+    """*Prepare*: B queued behind a running Turn; the steer fails once: its
+    reply is lost after the runtime took it or before, or the runtime refused.
+    *Do*: Steer B, then retry the steer.
+    *Assert*: B is never steered twice under different keys unless refused: a
+    taken steer retires B; one not taken, or that cannot be checked, is
+    retried with the same key, so the runtime drops a duplicate; a refused one
+    is retried with B's next attempt, without asking the runtime.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    steer, steer_taken = runtime.steer_queued_turn, runtime.steer_taken
+    lost, checks = True, 0
+
+    async def lossy_steer(item: QueuedItem, *, expected_turn_id: str, key: str) -> None:
+        nonlocal lost
+        if lost and check == "refused":
+            lost = False
+            raise SessionBackendError(ProtocolErrorCode.STALE_TURN, "stale")
+        await steer(item, expected_turn_id=expected_turn_id, key=key)
+        if lost:
+            lost = False
+            if check == "taken":
+                runtime.taken_steers.add(("client-b", "turn-a"))
+            raise RuntimeError("connection lost")
+
+    async def counted_steer_taken(entry_id: str, turn_id: str) -> bool:
+        nonlocal checks
+        checks += 1
+        if check == "unknown":
+            raise RuntimeError("runtime unreachable")
+        return await steer_taken(entry_id, turn_id)
+
+    runtime.steer_queued_turn = lossy_steer  # type: ignore[method-assign]
+    runtime.steer_taken = counted_steer_taken  # type: ignore[method-assign]
+
+    # Do
+    if check == "taken":
+        assert await queue.steer(b, "turn-a") == "turn-a"
+    else:
+        with pytest.raises((RuntimeError, SessionBackendError)):
+            await queue.steer(b, "turn-a")
+    retried = await queue.steer(b, "turn-a")
+
+    # Assert
+    keys = [key for _text, _turn, key in runtime.steered]
+    expected = {
+        "taken": [f"queue-steer:{b}"],
+        "not taken": [f"queue-steer:{b}", f"queue-steer:{b}"],
+        "unknown": [f"queue-steer:{b}", f"queue-steer:{b}"],
+        "refused": [f"queue-steer:{b}:2"],
+    }[check]
+    assert keys == expected
+    assert checks == (0 if check == "refused" else 1)
+    assert retried == "turn-a"
+    assert not queue.state.paused
+    assert queue.state.items == ()
+    assert queue.state.steer is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", ["taken", "not taken", "unknown"])
+async def test_an_unsettled_steer_is_checked_again_before_its_promotion(
+    check: str,
+) -> None:
+    """*Prepare*: B queued behind a running Turn; its steer reply is lost and
+    the check of its outcome fails.
+    *Do*: End the Turn, so the queue drains, the check now answering.
+    *Assert*: B is not promoted if the runtime took it, is promoted if not,
+    and the queue pauses if the check fails again.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    steer, steer_taken = runtime.steer_queued_turn, runtime.steer_taken
+    reachable = False
+
+    async def lossy_steer(item: QueuedItem, *, expected_turn_id: str, key: str) -> None:
+        await steer(item, expected_turn_id=expected_turn_id, key=key)
+        if check == "taken":
+            runtime.taken_steers.add(("client-b", "turn-a"))
+        raise RuntimeError("connection lost")
+
+    async def flaky_steer_taken(entry_id: str, turn_id: str) -> bool:
+        if not reachable:
+            raise RuntimeError("runtime unreachable")
+        return await steer_taken(entry_id, turn_id)
+
+    runtime.steer_queued_turn = lossy_steer  # type: ignore[method-assign]
+    runtime.steer_taken = flaky_steer_taken  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await queue.steer(b, "turn-a")
+
+    # Do
+    reachable = check != "unknown"
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+
+    # Assert
+    promoted = [key for _text, key in runtime.started]
+    assert promoted == ([f"queue-{b}"] if check == "not taken" else [])
+    assert [item.id for item in queue.state.items] == (
+        [b] if check == "unknown" else []
+    )
+    assert queue.state.paused is (check == "unknown")
+
+
+@pytest.mark.asyncio
+async def test_a_drain_waiting_on_a_failing_steer_checks_it_before_promoting() -> None:
+    """*Prepare*: B queued behind a running Turn; B's steer, applied but with
+    its reply lost, is being checked, and the history does not show it yet.
+    *Do*: End the Turn while the check runs, so the drain waits for the lock,
+    then let the check answer "not taken"; history then shows B.
+    *Assert*: The drain checks B again instead of promoting it: B is retired.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    steer, steer_taken = runtime.steer_queued_turn, runtime.steer_taken
+    checking, answer = asyncio.Event(), asyncio.Event()
+    checks = 0
+
+    async def lossy_steer(item: QueuedItem, *, expected_turn_id: str, key: str) -> None:
+        await steer(item, expected_turn_id=expected_turn_id, key=key)
+        raise RuntimeError("connection lost")
+
+    async def late_steer_taken(entry_id: str, turn_id: str) -> bool:
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            checking.set()
+            await answer.wait()
+            return False
+        runtime.taken_steers.add(("client-b", "turn-a"))
+        return await steer_taken(entry_id, turn_id)
+
+    runtime.steer_queued_turn = lossy_steer  # type: ignore[method-assign]
+    runtime.steer_taken = late_steer_taken  # type: ignore[method-assign]
+    steering = asyncio.create_task(queue.steer(b, "turn-a"))
+    await checking.wait()
+
+    # Do
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    answer.set()
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await steering
+    await _settle(queue)
+
+    # Assert
+    assert runtime.started == []
+    assert queue.state.items == ()
+    assert checks == 2
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_check_of_a_lost_steer_does_not_hold_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: B queued behind a running Turn; its steer reply is lost and
+    the check of its outcome never answers.
+    *Do*: Steer B.
+    *Assert*: The steer fails after the check's timeout and B stays queued,
+    released.
+    """
+    # Prepare
+    from vibe.app_server._prompt_queue import _driver
+
+    monkeypatch.setattr(_driver, "_STEER_CHECK_SECONDS", 0.01)
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+
+    async def lost_steer(item: QueuedItem, *, expected_turn_id: str, key: str) -> None:
+        raise RuntimeError("connection lost")
+
+    async def hanging_steer_taken(entry_id: str, turn_id: str) -> bool:
+        await asyncio.Event().wait()
+        return False
+
+    runtime.steer_queued_turn = lost_steer  # type: ignore[method-assign]
+    runtime.steer_taken = hanging_steer_taken  # type: ignore[method-assign]
+
+    # Do
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await asyncio.wait_for(queue.steer(b, "turn-a"), 5)
+
+    # Assert
+    assert [item.id for item in queue.state.items] == [b]
+    assert queue.state.steer is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_steer_cancelled_while_its_outcome_is_checked_is_released(
+    fails: bool,
+) -> None:
+    """*Prepare*: B and C queued behind a running Turn; B's steer reply is
+    lost and the check of its outcome hangs.
+    *Do*: Cancel the steer of B during the check, let the check answer
+    "not taken" or fail, then steer C.
+    *Assert*: The caller sees its cancellation, B is released, still queued
+    and marked, and C steers.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries_b, entries_c = _user("B", entry_id="client-b"), _user("C")
+    b, _waits, _changed = await queue.enqueue(
+        entries_b, idempotency_key=None, request=entries_b
+    )
+    c, _waits, _changed = await queue.enqueue(
+        entries_c, idempotency_key=None, request=entries_c
+    )
+    steer = runtime.steer_queued_turn
+    checking, answer = asyncio.Event(), asyncio.Event()
+
+    async def lossy_steer(item: QueuedItem, *, expected_turn_id: str, key: str) -> None:
+        if item.id == b:
+            raise RuntimeError("connection lost")
+        await steer(item, expected_turn_id=expected_turn_id, key=key)
+
+    async def slow_steer_taken(entry_id: str, turn_id: str) -> bool:
+        checking.set()
+        await answer.wait()
+        if fails:
+            raise RuntimeError("runtime unreachable")
+        return False
+
+    runtime.steer_queued_turn = lossy_steer  # type: ignore[method-assign]
+    runtime.steer_taken = slow_steer_taken  # type: ignore[method-assign]
+    steering = asyncio.create_task(queue.steer(b, "turn-a"))
+    await checking.wait()
+
+    # Do
+    steering.cancel()
+    await asyncio.sleep(0)
+    answer.set()
+    with pytest.raises(asyncio.CancelledError):
+        await steering
+    assert await queue.steer(c, "turn-a") == "turn-a"
+
+    # Assert
+    assert [item.id for item in queue.state.items] == [b]
+    assert queue.state.steer is None
+    assert queue.state.unsettled_steer(b) is not None
+
+
+async def _lose_steer(
+    queue: PromptQueue,
+    runtime: _Runtime,
+    queue_item_id: str,
+    *,
+    taken: bool,
+    turn_id: str = "turn-a",
+) -> None:
+    """Steer ``queue_item_id``; its reply is lost and the check fails."""
+    steer, steer_taken = runtime.steer_queued_turn, runtime.steer_taken
+
+    async def lossy_steer(item: QueuedItem, *, expected_turn_id: str, key: str) -> None:
+        await steer(item, expected_turn_id=expected_turn_id, key=key)
+        entry = item.user_entry
+        if taken and entry is not None and entry.entry_id is not None:
+            runtime.taken_steers.add((entry.entry_id, expected_turn_id))
+        raise RuntimeError("connection lost")
+
+    async def unreachable(entry_id: str, turn_id: str) -> bool:
+        raise RuntimeError("runtime unreachable")
+
+    runtime.steer_queued_turn = lossy_steer  # type: ignore[method-assign]
+    runtime.steer_taken = unreachable  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="connection lost"):
+            await queue.steer(queue_item_id, turn_id)
+    finally:
+        runtime.steer_queued_turn = steer  # type: ignore[method-assign]
+        runtime.steer_taken = steer_taken  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_steer_of_a_marked_item_in_its_turn_keeps_its_key() -> None:
+    """*Prepare*: B queued behind Turn A; B's steer reply is lost after the
+    runtime took it, and the check fails.
+    *Do*: Steer B into Turn A again, refused as stale.
+    *Assert*: B keeps its key and its mark: Turn A's history may still lag.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    await _lose_steer(queue, runtime, b, taken=True)
+    steer = runtime.steer_queued_turn
+
+    async def stale_steer(item: QueuedItem, *, expected_turn_id: str, key: str) -> None:
+        raise SessionBackendError(ProtocolErrorCode.STALE_TURN, "stale")
+
+    # Do
+    runtime.steer_queued_turn = stale_steer  # type: ignore[method-assign]
+    with pytest.raises(SessionBackendError, match="stale"):
+        await queue.steer(b, "turn-a")
+    runtime.steer_queued_turn = steer  # type: ignore[method-assign]
+
+    # Assert
+    assert [item.attempt for item in queue.state.items] == [1]
+    assert queue.state.unsettled_steer(b) is not None
+    assert queue.state.steer is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["taken", "not taken", "unknown"])
+async def test_a_marked_item_refused_in_a_later_turn_checks_its_earlier_turns(
+    outcome: str,
+) -> None:
+    """*Prepare*: B queued; its steer into Turn A lost its reply (taken or
+    not by the runtime) and the check failed; Turn B now runs.
+    *Do*: Steer B into Turn B: the runtime refuses its reused key. Then
+    steer it again.
+    *Assert*: Taken: B is retired and the error says so. Not taken: B gets a
+    new key and the retry steers it. Unknown: B keeps its key and mark.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    await _lose_steer(queue, runtime, b, taken=outcome == "taken")
+    runtime.active = "turn-b"
+    if outcome == "unknown":
+
+        async def unreachable(entry_id: str, turn_id: str) -> bool:
+            raise RuntimeError("runtime unreachable")
+
+        runtime.steer_taken = unreachable  # type: ignore[method-assign]
+
+    # Do
+    with pytest.raises(SessionBackendError) as refused:
+        await queue.steer(b, "turn-b")
+    retried = None
+    if outcome == "not taken":
+        retried = await queue.steer(b, "turn-b")
+
+    # Assert
+    key = f"queue-steer:{b}"
+    if outcome == "taken":
+        assert "already steered into turn turn-a" in str(refused.value)
+        assert queue.state.items == ()
+        assert runtime.steered == [("B", "turn-a", key)]
+    elif outcome == "not taken":
+        assert retried == "turn-b"
+        assert queue.state.items == ()
+        assert queue.state.unsettled_steer(b) is None
+        assert [k for _text, _turn, k in runtime.steered] == [key, f"{key}:2"]
+    else:
+        assert refused.value.code == ProtocolErrorCode.CONFLICT
+        assert [item.attempt for item in queue.state.items] == [1]
+        assert queue.state.unsettled_steer(b) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_lost_steer_is_confirmed_live_only_in_the_requested_turn() -> None:
+    """*Prepare*: B queued; its steer into Turn A lost its reply after the
+    runtime took it, and the check failed; Turn B now runs.
+    *Do*: Steer B into Turn B, the reply lost again before the runtime took
+    it, then end Turn B.
+    *Assert*: The steer into Turn B fails rather than answering Turn A; B
+    stays queued until the promotion check retires it.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    await _lose_steer(queue, runtime, b, taken=True)
+    runtime.active = "turn-b"
+    steer = runtime.steer_queued_turn
+
+    async def lost_steer(item: QueuedItem, *, expected_turn_id: str, key: str) -> None:
+        raise RuntimeError("connection lost")
+
+    # Do
+    runtime.steer_queued_turn = lost_steer  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await queue.steer(b, "turn-b")
+    runtime.steer_queued_turn = steer  # type: ignore[method-assign]
+    assert [item.id for item in queue.state.items] == [b]
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+
+    # Assert
+    assert runtime.started == []
+    assert queue.state.items == ()
+    assert queue.state.steer_receipt(b) == SteerReceipt(
+        queue_item_id=b, turn_id="turn-a"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_lost_steer_is_checked_in_its_own_turn() -> None:
+    """*Prepare*: B queued behind Turn A; history already holds B's user entry
+    from elsewhere, and B's steer reply is lost before the runtime took it.
+    *Do*: End Turn A.
+    *Assert*: B is promoted: only a steer of B into Turn A retires it.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a", taken_entries={"client-b"}), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    await _lose_steer(queue, runtime, b, taken=False)
+
+    # Do
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+
+    # Assert
+    assert [key for _text, key in runtime.started] == [f"queue-{b}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("taken", [True, False])
+async def test_a_queue_paused_on_an_unknown_steer_checks_it_on_resume(
+    taken: bool,
+) -> None:
+    """*Prepare*: B queued behind Turn A; B's steer reply is lost, and the
+    checks fail until the queue pauses after Turn A.
+    *Do*: Resume the queue, the check now answering.
+    *Assert*: B is retired if the runtime took it, promoted if not.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    await _lose_steer(queue, runtime, b, taken=taken)
+    steer_taken = runtime.steer_taken
+
+    async def unreachable(entry_id: str, turn_id: str) -> bool:
+        raise RuntimeError("runtime unreachable")
+
+    runtime.steer_taken = unreachable  # type: ignore[method-assign]
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+    assert queue.state.paused
+    runtime.steer_taken = steer_taken  # type: ignore[method-assign]
+
+    # Do
+    await queue.resume()
+    queue.after_change()
+    await _settle(queue)
+
+    # Assert
+    assert [key for _text, key in runtime.started] == ([] if taken else [f"queue-{b}"])
+    assert queue.state.items == ()
+    assert queue.state.unsettled_steer(b) is None
+
+
+@pytest.mark.asyncio
+async def test_a_steer_lost_twice_keeps_its_key() -> None:
+    """*Prepare*: B queued behind Turn A.
+    *Do*: Steer B twice, each reply lost before the runtime took it, then a
+    third time.
+    *Assert*: Every steer of B uses the same key, so the runtime applies it
+    at most once.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+
+    # Do
+    await _lose_steer(queue, runtime, b, taken=False)
+    await _lose_steer(queue, runtime, b, taken=False)
+    unsettled = queue.state.unsettled_steer(b)
+    assert await queue.steer(b, "turn-a") == "turn-a"
+
+    # Assert
+    assert [key for _text, _turn, key in runtime.steered] == [f"queue-steer:{b}"] * 3
+    assert unsettled is not None
+    assert unsettled.steers == (("turn-a", "client-b"),)
+    assert queue.state.unsettled_steer(b) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("taken", [True, False])
+async def test_an_edit_before_a_lost_steer_settles_keeps_the_steered_entry(
+    taken: bool,
+) -> None:
+    """*Prepare*: B queued behind Turn A; B's steer reply is lost and its
+    check fails.
+    *Do*: Replace B with B2 under a new entry ID, then end Turn A.
+    *Assert*: The check asks for the entry steered as B: if the runtime took
+    it, B2 is retired, as the prompt already ran; if not, B2 is promoted.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    await _lose_steer(queue, runtime, b, taken=taken)
+
+    # Do
+    edited = _user("B2", entry_id="client-b2")
+    await queue.replace(b, edited, idempotency_key=None, request=edited)
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+
+    # Assert
+    started = [(text, key) for text, key in runtime.started]
+    assert started == ([] if taken else [("B2", f"queue-{b}")])
+    assert queue.state.items == ()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_check_of_an_item_removed_meanwhile_does_not_pause() -> None:
+    """*Prepare*: B and C queued behind Turn A; B's steer reply is lost and
+    its check fails.
+    *Do*: End Turn A; while the drain checks B, remove B, then fail the check.
+    *Assert*: The queue does not pause: C is promoted.
+    """
+    # Prepare
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await queue.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    c = await _enqueue(queue, "C")
+    await _lose_steer(queue, runtime, b, taken=False)
+    checking, answer = asyncio.Event(), asyncio.Event()
+
+    async def failing_check(entry_id: str, turn_id: str) -> bool:
+        checking.set()
+        await answer.wait()
+        raise RuntimeError("runtime unreachable")
+
+    runtime.steer_taken = failing_check  # type: ignore[method-assign]
+
+    # Do
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await checking.wait()
+    assert await queue.remove(b)
+    answer.set()
+    await _settle(queue)
+
+    # Assert
+    assert not queue.state.paused
+    assert [key for _text, key in runtime.started] == [f"queue-{c}"]
+
+
+@pytest.mark.asyncio
+async def test_an_unsettled_steer_survives_a_restore() -> None:
+    """*Prepare*: A saved queue holding B, whose steer into Turn A lost its
+    reply after the runtime took it.
+    *Do*: Restore the queue, then resume it.
+    *Assert*: B is retired, not promoted.
+    """
+    # Prepare
+    document = InMemoryQueueDocument()
+    first_runtime = _Runtime(active="turn-a")
+    first = _queue(first_runtime, _Host(), document)
+    entries = _user("B", entry_id="client-b")
+    b, _waits, _changed = await first.enqueue(
+        entries, idempotency_key=None, request=entries
+    )
+    await _lose_steer(first, first_runtime, b, taken=True)
+    runtime, host = _Runtime(taken_steers={("client-b", "turn-a")}), _Host()
+
+    # Do
+    restored = _queue(runtime, host, document)
+    await restored.restore()
+    await restored.resume()
+    restored.after_change()
+    await _settle(restored)
+
+    # Assert
+    assert runtime.started == []
+    assert restored.state.items == ()
 
 
 @pytest.mark.asyncio

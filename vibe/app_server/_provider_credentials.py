@@ -26,14 +26,11 @@ from mistralai_vibe_local_harness.vibe import (
     invalid_api_key_message,
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import ANTHROPIC_VERSION
+from vibe.app_server import _vertex_credentials
 from vibe.app_server._credential_command import (
     CREDENTIAL_COMMANDS,
     CredentialCommandError,
     CredentialCommandUnavailable,
-)
-from vibe.app_server._vertex_credentials import (
-    clear_vertex_credentials,
-    vertex_access_token,
 )
 from vibe.core.config.models import (
     CLI_OIDC_SIGN_IN_EXPIRED_MESSAGE,
@@ -367,7 +364,7 @@ class ProviderCredentialService:
             # than a new configuration. Clearing the shared credentials makes
             # the next resolution produce a different revision on its own, so
             # there is nothing to record.
-            await asyncio.to_thread(clear_vertex_credentials)
+            await asyncio.to_thread(_vertex_credentials.clear_vertex_credentials)
         elif provider.uses_credential_command:
             # The next resolution runs the command again. The revision is
             # withheld too, so a command that prints the refused credential
@@ -790,7 +787,7 @@ def _resolve_snapshot(
     credentials: Mapping[str, str] | None = None,
     *,
     allow_oidc: bool = True,
-) -> ProviderCredentialSnapshot | None:
+) -> ProviderCredentialSnapshot | ProviderAuthRequired | None:
     """Resolve one credential for ``provider``, or ``None`` when none exists.
 
     ``credentials``, when given, resolve before the process's own keys.
@@ -809,10 +806,23 @@ def _resolve_snapshot(
         #
         # Bearer alone: Vertex carries the Anthropic version in the request
         # body, not in a header.
-        token = vertex_access_token()
-        return _snapshot(
-            provider, token, {"Authorization": f"Bearer {token}"}, api_key_source=None
-        )
+        try:
+            token = _vertex_credentials.vertex_access_token()
+        except Exception as exc:
+            reason, message = _vertex_credentials.classify_google_auth_error(exc)
+            result: ProviderCredentialSnapshot | ProviderAuthRequired = (
+                ProviderAuthRequired(
+                    reason=reason, provider=provider.name, message=message
+                )
+            )
+        else:
+            result = _snapshot(
+                provider,
+                token,
+                {"Authorization": f"Bearer {token}"},
+                api_key_source=None,
+            )
+        return result
     if provider.uses_credential_command:
         # The command replaces the key variable. A failed or timed-out run
         # becomes ``ProviderAuthRequired`` ``unavailable``, a command that

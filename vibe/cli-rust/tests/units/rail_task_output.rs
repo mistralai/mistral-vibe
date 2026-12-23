@@ -99,6 +99,7 @@ fn output_selection(anchor: i32, head: i32) -> vibe_rs::app::Selection {
         edge_scroll: 0,
         scroll_target: vibe_rs::selection::ScrollTarget::Output,
         table_cell: None,
+        lines: None,
         text: String::new(),
     }
 }

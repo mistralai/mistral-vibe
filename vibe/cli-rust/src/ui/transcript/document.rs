@@ -8,7 +8,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 use super::viewport::{document_height, measure};
-use super::{entry, paint};
+use super::{entry, paint, placement};
 use crate::app::App;
 use crate::selection::{fold, Fold, Folds, RowChrome};
 
@@ -44,11 +44,11 @@ pub(crate) fn selection_slice(app: &App) -> Option<SelectionSlice> {
     let layout = cache.layout(transcript.revision())?;
     let spacer = view.queue_spacer;
     let total = document_height(banner.lines(), layout, width).saturating_add(spacer.height);
-    let start = selection.anchor.1.min(selection.head.1).max(0) as u16;
-    let end = selection
-        .anchor
+    let (first, last) = selection.endpoints();
+    let start = first.1.min(last.1).max(0) as u16;
+    let end = first
         .1
-        .max(selection.head.1)
+        .max(last.1)
         .clamp(0, i32::from(total.saturating_sub(1))) as u16;
     if total == 0 || start >= total || start > end {
         return None;
@@ -86,12 +86,11 @@ pub(crate) fn selection_slice(app: &App) -> Option<SelectionSlice> {
     );
     render_segment(&mut buffer, area, 0, banner_height, banner.lines(), false);
 
-    let entries_top = banner_height.saturating_add(u16::from(!layout.entries.is_empty()));
+    let entries_top = placement::entries_top(layout, banner_height);
     margins.extend(banner_height..entries_top);
     let spacer_top = entries_top.saturating_add(spacer.at);
     margins.extend(spacer_top..spacer_top.saturating_add(spacer.height));
-    for positioned in layout.entries.iter().filter(|entry| entry.height > 0) {
-        let y = entries_top.saturating_add(spacer.offset(positioned.top));
+    for (y, positioned) in placement::placed(layout, banner_height, spacer) {
         if y >= area.bottom() {
             break;
         }
@@ -120,22 +119,7 @@ pub(crate) fn selection_slice(app: &App) -> Option<SelectionSlice> {
         if crate::side_question::input_thread(value.id).is_some() {
             margins.extend(y..y.saturating_add(positioned.height));
         }
-        let queue = entry::QueueView {
-            selected: app.queue.selected.as_deref() == Some(value.id),
-            paused: app.queue.header_shortcuts(),
-            // The header's keys are chrome: a copy across it takes only its label.
-            hints: &[],
-            note: None,
-        };
-        let rendered = entry::render(
-            &value,
-            width,
-            expansion,
-            view.pulse_frame,
-            queue,
-            app.rewind.entry_id.as_deref() == Some(value.id),
-            None,
-        );
+        let rendered = placement::render(app, &value, width, expansion);
         let lines = rendered.lines();
         let prewrapped = positioned.prewrapped;
         let painted = Painted {

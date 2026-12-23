@@ -7,7 +7,7 @@ use crate::selection::flow::Row;
 use crate::selection::region::RowSpan;
 use crate::selection::Granularity;
 
-/// Widen the outer ends to whole words or whole rows; a `/raw` row keeps its indentation.
+/// Widen the outer ends to whole words or whole rows; a `/raw` or code row keeps its indentation.
 pub(super) fn snap(
     buf: &Buffer,
     mut rows: Vec<Row>,
@@ -20,7 +20,7 @@ pub(super) fn snap(
     };
     if granularity == Granularity::Paragraph {
         let first = &mut rows[0];
-        first.x0 = match raw(first.y) {
+        first.x0 = match raw(first.y) || first.fenced {
             true => first.lo,
             false => skip_blanks_right(buf, first.lo, first.hi, first.y),
         };

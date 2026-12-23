@@ -18,10 +18,10 @@ from vibe.core.config._external_monitoring import is_external_monitoring_disable
 from vibe.core.config.admin_config import AdminConfigOutcome
 from vibe.core.platform_auth import (
     AuthTelemetry,
-    AuthTelemetryProvider,
     PlatformCredentialFactory,
     PlatformCredentialRequired,
     PlatformCredentialTarget,
+    auth_telemetry_for,
 )
 from vibe.core.platform_auth._mistral import (
     MistralCredentials,
@@ -411,10 +411,8 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
     def _resolve_auth_telemetry(
         self, mistral: MistralCredentials
     ) -> AuthTelemetry | None:
-        if not isinstance(mistral.credentials, AuthTelemetryProvider):
-            return None
         try:
-            return mistral.credentials.auth_telemetry()
+            return auth_telemetry_for(mistral.credentials, mistral.provider.api_base)
         except Exception:
             return None
 
